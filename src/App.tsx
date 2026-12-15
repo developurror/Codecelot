@@ -99,8 +99,6 @@ const providerPresets: Omit<ProviderForm, "apiKey" | "hasKey" | "keySource">[] =
   { id: "openrouter", name: "OpenRouter free", kind: "direct-api", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", note: "Free models: daily limit; roster changes." },
   { id: "groq", name: "Groq", kind: "direct-api", baseUrl: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b", note: "Check limits on your account page." },
   { id: "meta-muse", name: "Meta Muse", kind: "direct-api", baseUrl: "https://api.meta.ai/v1", model: "", apiStyle: "responses", note: "Edit the address and model to match your Meta account. Responses style is a guess, not verified yet." },
-  { id: "opencode-zen", name: "OpenCode Zen", kind: "direct-api", baseUrl: "https://opencode.ai/zen/v1", model: "muse-spark-1.3-contributor-free", apiStyle: "responses", note: "Free Contributor tier may train on prompts. Free models may require OpenCode client; paid/Go models work from other clients." },
-  { id: "opencode-zen-paid", name: "OpenCode Zen (paid model)", kind: "direct-api", baseUrl: "https://opencode.ai/zen/v1", model: "muse-spark-1.3", apiStyle: "responses", note: "Standard paid model. Works from other clients with a Zen key." },
   { id: "ollama", name: "Local Ollama", kind: "direct-api", baseUrl: "http://host.docker.internal:11434/v1", model: "qwen3-coder", local: true, note: "Runs on your computer. No key needed." },
   { id: "custom", name: "Custom", kind: "direct-api", baseUrl: "https://", model: "", note: "" },
 ];
@@ -147,7 +145,7 @@ const defaultSettings: Settings = {
   inspectorCollapsed: false,
   editorCollapsed: false,
   chatMode: "direct",
-  harnessModel: "opencode/muse-spark-1.3-contributor-free",
+  harnessModel: "opencode/muse-ember-1.1-free",
   loadProjectSkills: true,
   shortcuts: defaultShortcuts,
   lint: defaultLint,
@@ -208,6 +206,9 @@ export function App() {
     return {
       ...defaultSettings,
       ...loaded,
+      // The old default model id is not offered by OpenCode logins; move
+      // only that exact saved value to the working free default.
+      harnessModel: loaded.harnessModel === undefined || loaded.harnessModel === "opencode/muse-spark-1.3-contributor-free" ? defaultSettings.harnessModel : loaded.harnessModel,
       shortcuts: { ...defaultShortcuts, ...(loaded.shortcuts ?? {}) },
       lint: { ...defaultLint, ...(loaded.lint ?? {}) },
     };
@@ -3478,17 +3479,17 @@ export function App() {
 
             <p className="panelText">Harness mode (OpenCode) needs the agent container: docker compose --profile agent up. First login once: docker compose exec agent opencode auth login. Logins stay in the agent-home volume.</p>
             <label>
-              Harness model <span className="lightbulb" title="Model the OpenCode harness uses, as provider/model. The harness default may be a paid model your login cannot use. List yours with: docker compose exec agent opencode models opencode. Empty uses the container AGENT_MODEL or harness default.">💡</span>
+              Harness model <span className="lightbulb" title="Model the OpenCode harness uses, as provider/model. Default is a free model. Muse Spark 1.3 is billed from your OpenCode balance or needs a Go subscription. Free models end in -free. List yours with: docker compose exec agent opencode models opencode. Empty uses the container AGENT_MODEL or harness default.">💡</span>
               <input
                 value={settings.harnessModel}
                 list="harnessModels"
-                placeholder="opencode/muse-spark-1.3-contributor-free"
+                placeholder="opencode/muse-ember-1.1-free"
                 onChange={(event) => setSettings((previous) => ({ ...previous, harnessModel: event.target.value }))}
               />
               <datalist id="harnessModels">
-                <option value="opencode/muse-spark-1.3-contributor-free" />
-                <option value="opencode/muse-spark-1.3" />
                 <option value="opencode/muse-ember-1.1-free" />
+                <option value="opencode/deepseek-v4.1-flash-free" />
+                <option value="opencode/muse-spark-1.3" />
               </datalist>
             </label>
             <h3>Agent providers <span className="lightbulb" title="Ways to reach a model. Keys are stored outside the workspace and never shown again. Local Ollama needs no key.">💡</span></h3>
@@ -3533,13 +3534,13 @@ export function App() {
                 <label>Or key from environment variable<input value={form.apiKeyRef ?? ""} placeholder="GEMINI_API_KEY" onChange={(event) => updateProviderForm(form.id, { apiKeyRef: event.target.value })} /></label>
                 <label>Note<input value={form.note ?? ""} placeholder="free tier — may train on prompts" onChange={(event) => updateProviderForm(form.id, { note: event.target.value })} /></label>
                 <label>
-                  API style <span className="lightbulb" title="How Codecelot talks to this provider. Chat completions fits most providers. Responses is the newer OpenAI style; Muse Spark on OpenCode Zen only answers there.">💡</span>
+                  API style <span className="lightbulb" title="How Codecelot talks to this provider. Chat completions fits most providers. Responses is the newer OpenAI style; pick it only when your provider asks for it.">💡</span>
                   <select
                     value={form.apiStyle ?? "chat"}
                     onChange={(event) => updateProviderForm(form.id, { apiStyle: event.target.value as ProviderForm["apiStyle"] })}
                   >
                     <option value="chat">Chat completions (most providers)</option>
-                    <option value="responses">Responses (Muse Spark on Zen)</option>
+                    <option value="responses">Responses (newer OpenAI style)</option>
                   </select>
                 </label>
                 <label>
