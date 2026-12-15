@@ -28,6 +28,14 @@ docker compose up --build
 
 Open http://localhost:8080
 
+If port 8080 is already used by another program, pick another port:
+
+```sh
+CODECELOT_PORT=18080 docker compose up --build
+```
+
+Then open http://localhost:18080
+
 Projects live in `./workspace`. Only that folder is shared with the
 container. Nothing else on your computer is visible inside it.
 Creating or editing a file in Codecelot changes the same file in that
