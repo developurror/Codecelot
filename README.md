@@ -21,11 +21,14 @@ Early. This repo has:
   Nothing is rewritten while you type unless you opt in
 - visual groups, classes you can open, and export/import between files
   from the Project panel, with relationship wires
-- pop-out windows for the graph, editor, and side panel, kept in sync
+- pop-out windows for the graph, editor, and side panel, kept in sync.
+  Unsaved drafts and chat history are kept in this browser
 - block descriptions and ports, saved in `.codecelot/project.json`
   inside the project
 - side panel on the right, or the left if you prefer (Settings)
-- Run graph: boxes show latest input, output or error, and time
+- Run graph: boxes show latest input, output or error, and time.
+  Step runs one block at a time so you can watch values land.
+  Errors point at the exact line in the editor
 - unit tests in `.test.js` files, run from the Unit tests panel
 - rules per block and for the whole project, checked and labelled
   by how they were checked; none is a proof

@@ -2,7 +2,7 @@
 // Module syntax is stripped and every block is collected into one registry,
 // so blocks can call each other across files. No server, no dependencies.
 
-import { parseBlocks, type CodeBlock } from "./blocks";
+import { parseBlocks, type CodeBlock } from "./blocks.ts";
 
 export interface ProjectFile {
   path: string;
@@ -67,18 +67,67 @@ type ConsoleSink = (line: string) => void;
 const isTestPath = (path: string) => path.includes(".test.");
 const isScriptPath = (path: string) => /\.(js|mjs|cjs)$/.test(path);
 
+// blankKeepLines replaces text with spaces, keeping newlines, so line
+// numbers still match the original file after stripping.
+function blankKeepLines(text: string): string {
+  return text.replace(/[^\n]/g, " ");
+}
+
 // stripModuleSyntax removes import/export so files can share one scope.
+// Line count is preserved: stack lines map back to the original file.
 export function stripModuleSyntax(source: string): string {
   let text = source;
-  // Remove import statements (possibly multi-line) using block ranges.
   const imports = parseBlocks(source).filter((block) => block.kind === "import");
   for (const block of [...imports].reverse()) {
-    text = text.slice(0, block.startOffset) + text.slice(block.endOffset);
+    text = text.slice(0, block.startOffset) + blankKeepLines(text.slice(block.startOffset, block.endOffset)) + text.slice(block.endOffset);
   }
-  text = text.replace(/export\s*\{[^}]*\}\s*;?/g, "");
-  text = text.replace(/export\s+default\s+[A-Za-z_$][\w$]*\s*;/g, "");
+  text = text.replace(/export\s*\{[^}]*\}\s*;?/g, (match) => blankKeepLines(match));
+  text = text.replace(/export\s+default\s+[A-Za-z_$][\w$]*\s*;/g, (match) => blankKeepLines(match));
   text = text.replace(/^(\s*)export\s+(default\s+)?/gm, "$1");
   return text;
+}
+
+// scriptFiles picks the runnable project files, in load order.
+function scriptFiles(files: ProjectFile[]): ProjectFile[] {
+  return files.filter((file) => isScriptPath(file.path) && !isTestPath(file.path));
+}
+
+// duplicateBlocks lists block names declared more than once across files.
+// The registry keeps the later one; callers warn instead of staying silent.
+export function duplicateBlocks(files: ProjectFile[]): { name: string; files: string[] }[] {
+  const seen = new Map<string, string[]>();
+  for (const file of scriptFiles(files)) {
+    for (const name of blockNames(file.text)) {
+      seen.set(name, [...(seen.get(name) ?? []), file.path]);
+    }
+  }
+  return [...seen.entries()]
+    .filter(([, paths]) => paths.length > 1)
+    .map(([name, paths]) => ({ name, files: paths }));
+}
+
+// registryBody is the exact text loadRegistry evaluates: a header comment
+// line per file, then the stripped file. locateInStack mirrors this layout.
+function registryBody(files: ProjectFile[]): string {
+  return scriptFiles(files).map((file) => `// ${file.path}\n${stripModuleSyntax(file.text)}`).join("\n");
+}
+
+// locateInStack maps the first generated-code frame of a stack trace back
+// to a project file and 1-based line. V8 reports <anonymous>:line:col where
+// line counts the Function wrapper and the "use strict" line, so body line
+// = reported - 3. Returns null when nothing maps (other engines, no frame).
+export function locateInStack(stack: string, files: ProjectFile[]): { file: string; line: number } | null {
+  const match = stack.match(/<anonymous>:(\d+):\d+/);
+  if (!match) return null;
+  let bodyLine = Number(match[1]) - 3; // 1-based line inside registryBody
+  if (bodyLine < 1) return null;
+  for (const file of scriptFiles(files)) {
+    const fileLines = file.text.split("\n").length;
+    if (bodyLine === 1) return { file: file.path, line: 1 }; // header line
+    if (bodyLine <= fileLines + 1) return { file: file.path, line: bodyLine - 1 };
+    bodyLine -= fileLines + 1;
+  }
+  return null;
 }
 
 // blockNames lists runnable block names declared in one file.
@@ -113,12 +162,20 @@ export function safeJson(value: unknown): string {
 // loadRegistry evaluates every non-test script file into one block registry.
 // Later files win on duplicate names. Throws with the failing file named.
 export function loadRegistry(files: ProjectFile[], sink: ConsoleSink): Registry {
-  const scripts = files.filter((file) => isScriptPath(file.path) && !isTestPath(file.path));
+  const scripts = scriptFiles(files);
   const names = [...new Set(scripts.flatMap((file) => blockNames(file.text)))];
-  const body = scripts.map((file) => `// ${file.path}\n${stripModuleSyntax(file.text)}`).join("\n");
   const returns = names.map((name) => `${JSON.stringify(name)}: typeof ${name} !== "undefined" ? ${name} : undefined`);
-  const factory = new Function("console", `"use strict";\n${body}\nreturn { ${returns.join(", ")} };`);
-  return factory(makeConsole(sink)) as Registry;
+  try {
+    const factory = new Function("console", `"use strict";\n${registryBody(files)}\nreturn { ${returns.join(", ")} };`);
+    return factory(makeConsole(sink)) as Registry;
+  } catch (error) {
+    // Name the file and line for load-time failures (syntax, duplicate
+    // const across files) instead of leaking generated-code positions.
+    const parts = errorParts(error);
+    const located = locateInStack(parts.stack, files);
+    if (located) throw new Error(`${located.file} line ${located.line}: ${parts.message}`);
+    throw error;
+  }
 }
 
 // errorParts splits a thrown value into message and stack text.
@@ -190,6 +247,58 @@ export function dependencyOrder(blocks: CodeBlock[]): CodeBlock[] {
   return ordered;
 }
 
+// StepRun is one graph run taken a block at a time, in dependency order.
+export interface StepRun {
+  order: CodeBlock[];
+  results: RunResult[];
+  next: () => Promise<RunResult | null>; // null when finished
+}
+
+// createStepRun prepares a step-through run: registry loaded once, each
+// next() call runs one block with merged dependency outputs, like runGraph.
+export function createStepRun(
+  files: ProjectFile[],
+  filePath: string,
+  blocks: CodeBlock[],
+  runInput: unknown,
+  sink: ConsoleSink,
+): StepRun {
+  const registry = loadRegistry(files, sink);
+  const order = dependencyOrder(blocks);
+  const outputs = new Map<string, unknown>();
+  const results: RunResult[] = [];
+  let index = 0;
+  return {
+    order,
+    results,
+    async next() {
+      if (index >= order.length) return null;
+      const block = order[index];
+      index += 1;
+      const merged: Record<string, unknown> =
+        runInput && typeof runInput === "object" && !Array.isArray(runInput)
+          ? { ...(runInput as Record<string, unknown>) }
+          : {};
+      for (const called of block.calls) {
+        const dependencyOutput = outputs.get(called);
+        if (dependencyOutput && typeof dependencyOutput === "object") {
+          Object.assign(merged, dependencyOutput as Record<string, unknown>);
+        }
+      }
+      const input = runInput && typeof runInput === "object" ? merged : runInput;
+      const result = await callBlock(registry, block.name, adaptInput(block, input), filePath);
+      results.push(result);
+      if (result.ok) outputs.set(block.name, result.output);
+      sink(
+        result.ok
+          ? `${block.name}(${safeJson(input)}) -> ${safeJson(result.output)} (${result.durationMs.toFixed(1)} ms)`
+          : `${block.name} failed: ${result.error}`,
+      );
+      return result;
+    },
+  };
+}
+
 // runGraph executes one file's blocks in dependency order. Each block gets
 // the run input merged with outputs of blocks it calls.
 export async function runGraph(
@@ -199,31 +308,11 @@ export async function runGraph(
   runInput: unknown,
   sink: ConsoleSink,
 ): Promise<RunResult[]> {
-  const registry = loadRegistry(files, sink);
-  const outputs = new Map<string, unknown>();
-  const results: RunResult[] = [];
-  for (const block of dependencyOrder(blocks)) {
-    const merged: Record<string, unknown> =
-      runInput && typeof runInput === "object" && !Array.isArray(runInput)
-        ? { ...(runInput as Record<string, unknown>) }
-        : {};
-    for (const called of block.calls) {
-      const dependencyOutput = outputs.get(called);
-      if (dependencyOutput && typeof dependencyOutput === "object") {
-        Object.assign(merged, dependencyOutput as Record<string, unknown>);
-      }
-    }
-    const input = runInput && typeof runInput === "object" ? merged : runInput;
-    const result = await callBlock(registry, block.name, adaptInput(block, input), filePath);
-    results.push(result);
-    if (result.ok) outputs.set(block.name, result.output);
-    sink(
-      result.ok
-        ? `${block.name}(${safeJson(input)}) -> ${safeJson(result.output)} (${result.durationMs.toFixed(1)} ms)`
-        : `${block.name} failed: ${result.error}`,
-    );
+  const stepRun = createStepRun(files, filePath, blocks, runInput, sink);
+  while ((await stepRun.next()) !== null) {
+    // Drain the step session.
   }
-  return results;
+  return stepRun.results;
 }
 
 // deepEqual compares JSON-shaped values.
