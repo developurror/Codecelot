@@ -92,7 +92,8 @@ then pick it in the project picker.
 3. Paste the API key once, or name an environment variable that holds it.
    Local Ollama needs no key.
 4. Test connection, then Save providers.
-5. Open Chat with your agent and ask.
+5. Open Chat with your agent and ask. Draft and fix replies use structured
+   output when the provider supports it (Settings per provider: Auto/On/Off).
 
 Keys are stored outside the workspace, in a Docker volume named
 `codecelot-config`. They are never put in a project and never shown again.
