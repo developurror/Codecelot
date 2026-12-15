@@ -16,6 +16,9 @@ const opencodeBin = process.env.OPENCODE_BIN || "opencode";
 // inside the project and denies the rest; "allow-all" trusts the harness
 // fully inside the container; "deny-all" refuses every request.
 const permissionPolicy = process.env.AGENT_PERMISSION_POLICY || "workspace";
+// Fallback harness model when a prompt request does not name one. Empty
+// means the harness default, which may be a paid model the login cannot use.
+const defaultModel = (process.env.AGENT_MODEL || "").trim();
 const maxCheckpointBytes = 50 * 1024 * 1024;
 const maxOutputBytes = 256 * 1024;
 
@@ -197,7 +200,35 @@ function normalizeUpdate(params) {
   return { type: "update", title: kind, status: "", locations: [] };
 }
 
-async function runAcpPrompt(project, prompt, emit, isGone) {
+// offeredModels lists model values from a session/new result, from the
+// configOptions select when present, else the older models list.
+function offeredModels(session) {
+  const option = (session.configOptions || []).find((item) => item.id === "model");
+  if (option?.options?.length) {
+    return option.options.map((item) => (typeof item === "string" ? item : item.value)).filter(Boolean);
+  }
+  return (session.models?.availableModels || []).map((item) => item.modelId).filter(Boolean);
+}
+
+// selectModel sets the session model before prompting. Without this the
+// harness default may be a model the login cannot use ("Invalid credential").
+// Throws a plain error naming the model and any spark/free options offered.
+async function selectModel(session, model, request, emit) {
+  const offered = offeredModels(session);
+  const hint = offered.filter((value) => /spark|free/i.test(value));
+  const hintText = hint.length ? ` Offered spark/free models: ${hint.join(", ")}.` : "";
+  if (offered.length && !offered.includes(model)) {
+    throw new Error(`harness model "${model}" is not offered for this login.${hintText} Change Settings ▸ Harness model.`);
+  }
+  try {
+    await request("session/set_config_option", { sessionId: session.sessionId, configId: "model", value: model });
+  } catch (error) {
+    throw new Error(`could not select harness model "${model}": ${error.message}.${hintText} Check the login with: docker compose exec agent opencode auth list`);
+  }
+  emit({ type: "model", model });
+}
+
+async function runAcpPrompt(project, prompt, model, emit, isGone) {
   const dir = projectDir(project);
   const checkpoint = await makeCheckpoint(project, "before agent prompt");
   emit({ type: "checkpoint", checkpoint });
@@ -278,6 +309,7 @@ async function runAcpPrompt(project, prompt, emit, isGone) {
     });
     const session = await request("session/new", { cwd: dir, mcpServers: [] });
     sessionId = session.sessionId;
+    if (model) await selectModel(session, model, request, emit);
     const result = await request("session/prompt", {
       sessionId,
       prompt: [{ type: "text", text: prompt }],
@@ -326,16 +358,19 @@ const server = createServer(async (request, response) => {
           : { available: false, version: "", note: "opencode binary not found in the agent container" },
         workspace: workspaceRoot,
         permissionPolicy,
+        defaultModel,
       });
     } else if (request.method === "POST" && url.pathname === "/acp/prompt") {
       const body = await readBody(request);
       if (!body.project || !body.prompt) throw new Error("project and prompt are required");
+      const model = String(body.model || "").trim() || defaultModel;
+      if (model && !/^[\w./:-]{1,128}$/.test(model)) throw new Error("bad harness model name");
       projectDir(body.project);
       response.writeHead(200, { "Content-Type": "application/x-ndjson" });
       let gone = false;
       request.on("close", () => { gone = true; });
       const emit = (event) => { if (!gone) response.write(JSON.stringify(event) + "\n"); };
-      await runAcpPrompt(body.project, String(body.prompt), emit, () => gone);
+      await runAcpPrompt(body.project, String(body.prompt), model, emit, () => gone);
       response.end();
     } else if (request.method === "POST" && url.pathname === "/run") {
       const body = await readBody(request);
