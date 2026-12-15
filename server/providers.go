@@ -1,0 +1,697 @@
+package main
+
+// Agent providers: direct model APIs only in this slice. Codecelot owns the
+// loop; the model only proposes changes and fixed code applies them after the
+// user accepts. Keys live in the config folder, outside the workspace, and
+// are never returned to the browser.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// providerRequestTimeout caps one provider call so chat cannot hang forever.
+const providerRequestTimeout = 60 * time.Second
+
+// maxProviderBodyBytes caps provider responses and chat requests.
+const maxProviderBodyBytes = 1 << 20
+
+var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// storedProvider is the on-disk shape. APIKey stays server-side only.
+type storedProvider struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	BaseURL   string `json:"baseUrl"`
+	Model     string `json:"model"`
+	APIKeyRef string `json:"apiKeyRef,omitempty"`
+	APIKey    string `json:"apiKey,omitempty"`
+	Local     bool   `json:"local,omitempty"`
+	Note      string `json:"note,omitempty"`
+}
+
+// providerInput is what the browser may send. APIKey is write-only: an empty
+// value keeps the stored key, ClearKey removes it.
+type providerInput struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	BaseURL   string `json:"baseUrl"`
+	Model     string `json:"model"`
+	APIKeyRef string `json:"apiKeyRef,omitempty"`
+	APIKey    string `json:"apiKey,omitempty"`
+	ClearKey  bool   `json:"clearKey,omitempty"`
+	Local     bool   `json:"local,omitempty"`
+	Note      string `json:"note,omitempty"`
+}
+
+// publicProvider is what the browser may see: key presence, never the key.
+type publicProvider struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	BaseURL   string `json:"baseUrl"`
+	Model     string `json:"model"`
+	APIKeyRef string `json:"apiKeyRef,omitempty"`
+	HasKey    bool   `json:"hasKey"`
+	KeySource string `json:"keySource"` // stored, env, or none
+	Local     bool   `json:"local,omitempty"`
+	Note      string `json:"note,omitempty"`
+}
+
+type providerFile struct {
+	Providers []storedProvider `json:"providers"`
+}
+
+// configDirPath resolves where provider settings live: CODECELOT_CONFIG_DIR,
+// else /config when it exists (Docker volume), else ~/.config/codecelot.
+// Never inside the workspace.
+func configDirPath() string {
+	if dir := os.Getenv("CODECELOT_CONFIG_DIR"); dir != "" {
+		return dir
+	}
+	if info, err := os.Stat("/config"); err == nil && info.IsDir() {
+		return "/config"
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".config", "codecelot")
+	}
+	return ".codecelot-config"
+}
+
+func (config serverConfig) providersPath() string {
+	dir := config.configDir
+	if dir == "" {
+		dir = configDirPath()
+	}
+	return filepath.Join(dir, "providers.json")
+}
+
+// loadProviders reads the registry; a missing file means no providers yet.
+func (config serverConfig) loadProviders() ([]storedProvider, error) {
+	data, err := os.ReadFile(config.providersPath())
+	if os.IsNotExist(err) {
+		return []storedProvider{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var file providerFile
+	if err := json.Unmarshal(data, &file); err != nil {
+		return nil, fmt.Errorf("provider settings are not valid JSON: %w", err)
+	}
+	if file.Providers == nil {
+		file.Providers = []storedProvider{}
+	}
+	return file.Providers, nil
+}
+
+// saveProviders writes the registry with owner-only permissions, atomically.
+func (config serverConfig) saveProviders(providers []storedProvider) error {
+	path := config.providersPath()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(providerFile{Providers: providers}, "", "  ")
+	if err != nil {
+		return err
+	}
+	tempPath := path + ".tmp"
+	if err := os.WriteFile(tempPath, append(data, '\n'), 0o600); err != nil {
+		return err
+	}
+	if err := os.Chmod(tempPath, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, path)
+}
+
+// providerKey resolves the secret for one provider: stored key first, then
+// the environment variable named by APIKeyRef (or CODECELOT_SECRET_<REF>).
+func providerKey(provider storedProvider) (string, string) {
+	if provider.APIKey != "" {
+		return provider.APIKey, "stored"
+	}
+	if provider.APIKeyRef != "" {
+		if value := os.Getenv(provider.APIKeyRef); value != "" {
+			return value, "env"
+		}
+		if value := os.Getenv("CODECELOT_SECRET_" + strings.ToUpper(provider.APIKeyRef)); value != "" {
+			return value, "env"
+		}
+	}
+	return "", "none"
+}
+
+func toPublicProvider(provider storedProvider) publicProvider {
+	key, source := providerKey(provider)
+	return publicProvider{
+		ID: provider.ID, Name: provider.Name, Kind: provider.Kind,
+		BaseURL: provider.BaseURL, Model: provider.Model,
+		APIKeyRef: provider.APIKeyRef, HasKey: key != "", KeySource: source,
+		Local: provider.Local, Note: provider.Note,
+	}
+}
+
+// validateProviderInput checks one registry row before it is stored or used.
+func validateProviderInput(input providerInput) error {
+	if strings.TrimSpace(input.Name) == "" {
+		return fmt.Errorf("provider needs a name")
+	}
+	if input.Kind != "" && input.Kind != "direct-api" {
+		return fmt.Errorf("only direct-api providers are supported in this slice")
+	}
+	if strings.TrimSpace(input.Model) == "" {
+		return fmt.Errorf("provider needs a model name")
+	}
+	if input.APIKeyRef != "" && !envNamePattern.MatchString(input.APIKeyRef) {
+		return fmt.Errorf("apiKeyRef must be an environment variable name")
+	}
+	_, err := parseProviderBaseURL(input.BaseURL, input.Local)
+	return err
+}
+
+// parseProviderBaseURL accepts http/https addresses. Private or loopback
+// addresses need the explicit local flag (the Ollama-on-host exception);
+// without it they are refused so a provider row cannot quietly point the
+// server at the home network.
+func parseProviderBaseURL(raw string, local bool) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" {
+		return nil, fmt.Errorf("provider address is not a valid URL")
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return nil, fmt.Errorf("provider address must start with http:// or https://")
+	}
+	if parsed.User != nil {
+		return nil, fmt.Errorf("provider address must not contain a password")
+	}
+	if !local && hostLooksPrivate(parsed.Hostname()) {
+		return nil, fmt.Errorf("that address is on this computer or home network; tick Local provider if that is intended")
+	}
+	return parsed, nil
+}
+
+// hostLooksPrivate reports loopback, private, and link-local hosts, by name
+// or by resolving the name. Resolution failure is not treated as private;
+// the real request will fail plainly instead.
+func hostLooksPrivate(host string) bool {
+	lower := strings.ToLower(host)
+	if lower == "localhost" || lower == "host.docker.internal" || strings.HasSuffix(lower, ".local") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
+	}
+	addresses, err := net.LookupIP(host)
+	if err != nil {
+		return false
+	}
+	for _, ip := range addresses {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+			return true
+		}
+	}
+	return false
+}
+
+func (config serverConfig) handleListProviders(response http.ResponseWriter, request *http.Request) {
+	providers, err := config.loadProviders()
+	if err != nil {
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	public := make([]publicProvider, 0, len(providers))
+	for _, provider := range providers {
+		public = append(public, toPublicProvider(provider))
+	}
+	writeJSON(response, http.StatusOK, map[string]any{"providers": public})
+}
+
+// handleSaveProviders replaces the registry. Empty apiKey keeps the stored
+// key for that id; clearKey removes it. Keys are never echoed back.
+func (config serverConfig) handleSaveProviders(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		Providers []providerInput `json:"providers"`
+	}
+	if err := decodeJSONBody(request, &body); err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	existing, err := config.loadProviders()
+	if err != nil {
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	byID := map[string]storedProvider{}
+	for _, provider := range existing {
+		byID[provider.ID] = provider
+	}
+	next := []storedProvider{}
+	seen := map[string]bool{}
+	for index, input := range body.Providers {
+		if err := validateProviderInput(input); err != nil {
+			writeError(response, http.StatusBadRequest, err)
+			return
+		}
+		id := strings.TrimSpace(input.ID)
+		if id == "" {
+			id = fmt.Sprintf("provider-%d", index+1)
+		}
+		if seen[id] {
+			writeError(response, http.StatusBadRequest, fmt.Errorf("duplicate provider id %s", id))
+			return
+		}
+		seen[id] = true
+		stored := storedProvider{
+			ID: id, Name: strings.TrimSpace(input.Name), Kind: "direct-api",
+			BaseURL: strings.TrimRight(strings.TrimSpace(input.BaseURL), "/"),
+			Model:   strings.TrimSpace(input.Model), APIKeyRef: strings.TrimSpace(input.APIKeyRef),
+			Local: input.Local, Note: strings.TrimSpace(input.Note),
+		}
+		switch {
+		case input.APIKey != "":
+			stored.APIKey = input.APIKey
+		case input.ClearKey:
+			stored.APIKey = ""
+		default:
+			stored.APIKey = byID[id].APIKey
+		}
+		next = append(next, stored)
+	}
+	if err := config.saveProviders(next); err != nil {
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	public := make([]publicProvider, 0, len(next))
+	for _, provider := range next {
+		public = append(public, toPublicProvider(provider))
+	}
+	writeJSON(response, http.StatusOK, map[string]any{"providers": public})
+}
+
+// resolveProviderInput merges a browser draft with the stored row so Test
+// works before saving, without the browser ever holding the stored key.
+func (config serverConfig) resolveProviderInput(input providerInput) (storedProvider, error) {
+	if err := validateProviderInput(input); err != nil {
+		return storedProvider{}, err
+	}
+	stored := storedProvider{
+		ID: input.ID, Name: strings.TrimSpace(input.Name), Kind: "direct-api",
+		BaseURL: strings.TrimRight(strings.TrimSpace(input.BaseURL), "/"),
+		Model:   strings.TrimSpace(input.Model), APIKeyRef: strings.TrimSpace(input.APIKeyRef),
+		APIKey: input.APIKey, Local: input.Local, Note: strings.TrimSpace(input.Note),
+	}
+	if stored.APIKey == "" && !input.ClearKey && input.ID != "" {
+		if existing, err := config.loadProviders(); err == nil {
+			for _, provider := range existing {
+				if provider.ID == input.ID {
+					stored.APIKey = provider.APIKey
+				}
+			}
+		}
+	}
+	return stored, nil
+}
+
+func (config serverConfig) findProvider(id string) (storedProvider, error) {
+	providers, err := config.loadProviders()
+	if err != nil {
+		return storedProvider{}, err
+	}
+	for _, provider := range providers {
+		if provider.ID == id {
+			return provider, nil
+		}
+	}
+	return storedProvider{}, fmt.Errorf("provider not found; add one in Settings")
+}
+
+// providerHTTPClient is shared; redirects stay on http/https and re-check
+// the private-address rule for the provider's local flag.
+func providerHTTPClient(local bool) *http.Client {
+	return &http.Client{
+		Timeout: providerRequestTimeout,
+		CheckRedirect: func(request *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return fmt.Errorf("too many redirects")
+			}
+			_, err := parseProviderBaseURL(request.URL.String(), local)
+			return err
+		},
+	}
+}
+
+// callProvider performs one authenticated request and returns status + body.
+// The key is only ever in the Authorization header, never in errors.
+func callProvider(ctx context.Context, provider storedProvider, method, path string, payload any) (int, []byte, error) {
+	base, err := parseProviderBaseURL(provider.BaseURL, provider.Local)
+	if err != nil {
+		return 0, nil, err
+	}
+	target := strings.TrimRight(base.String(), "/") + path
+	var bodyReader io.Reader
+	if payload != nil {
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		bodyReader = bytes.NewReader(data)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, target, bodyReader)
+	if err != nil {
+		return 0, nil, err
+	}
+	key, _ := providerKey(provider)
+	if key != "" {
+		request.Header.Set("Authorization", "Bearer "+key)
+	}
+	if payload != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	response, err := providerHTTPClient(provider.Local).Do(request)
+	if err != nil {
+		return 0, nil, fmt.Errorf("could not reach %s: %w", base.Host, err)
+	}
+	defer response.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxProviderBodyBytes))
+	if err != nil {
+		return response.StatusCode, nil, err
+	}
+	return response.StatusCode, data, nil
+}
+
+// providerErrorMessage turns a provider failure into one plain line.
+func providerErrorMessage(provider storedProvider, status int, data []byte) string {
+	key, _ := providerKey(provider)
+	text := strings.TrimSpace(string(data))
+	if key != "" {
+		text = strings.ReplaceAll(text, key, "[key hidden]")
+	}
+	var parsed struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(data, &parsed) == nil && parsed.Error.Message != "" {
+		text = parsed.Error.Message
+	}
+	if len(text) > 300 {
+		text = text[:300] + "…"
+	}
+	hint := ""
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		hint = " Check the API key."
+	case http.StatusNotFound:
+		hint = " Check the address and model name."
+	case http.StatusTooManyRequests:
+		hint = " Rate limited; wait or check the free-tier limit."
+	}
+	if text == "" {
+		return fmt.Sprintf("provider answered %d.%s", status, hint)
+	}
+	return fmt.Sprintf("provider answered %d: %s%s", status, text, hint)
+}
+
+// handleTestProvider checks one draft or saved provider: GET /models first,
+// a tiny chat completion when the service has no models list.
+func (config serverConfig) handleTestProvider(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		Provider *providerInput `json:"provider"`
+		ID       string         `json:"id"`
+	}
+	if err := decodeJSONBody(request, &body); err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	var provider storedProvider
+	var err error
+	if body.Provider != nil {
+		provider, err = config.resolveProviderInput(*body.Provider)
+	} else {
+		provider, err = config.findProvider(body.ID)
+	}
+	if err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	status, data, err := callProvider(request.Context(), provider, http.MethodGet, "/models", nil)
+	if err != nil {
+		writeJSON(response, http.StatusOK, map[string]any{"ok": false, "message": err.Error()})
+		return
+	}
+	if status >= 200 && status < 300 {
+		var models struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(data, &models)
+		names := []string{}
+		for _, model := range models.Data {
+			if len(names) < 20 {
+				names = append(names, model.ID)
+			}
+		}
+		message := fmt.Sprintf("Connected to %s.", provider.Name)
+		if len(models.Data) > 0 {
+			message = fmt.Sprintf("Connected to %s. %d models listed.", provider.Name, len(models.Data))
+		}
+		writeJSON(response, http.StatusOK, map[string]any{"ok": true, "message": message, "models": names})
+		return
+	}
+	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+		status, data, err = callProvider(request.Context(), provider, http.MethodPost, "/chat/completions", map[string]any{
+			"model": provider.Model, "max_tokens": 1,
+			"messages": []map[string]string{{"role": "user", "content": "ping"}},
+		})
+		if err == nil && status >= 200 && status < 300 {
+			writeJSON(response, http.StatusOK, map[string]any{"ok": true, "message": fmt.Sprintf("Connected to %s (model %s answered).", provider.Name, provider.Model)})
+			return
+		}
+	}
+	writeJSON(response, http.StatusOK, map[string]any{"ok": false, "message": providerErrorMessage(provider, status, data)})
+}
+
+// proposal is one suggested change. Nothing is written until accepted.
+type proposal struct {
+	Title       string `json:"title"`
+	File        string `json:"file"`
+	BlockName   string `json:"blockName,omitempty"`
+	NewCode     string `json:"newCode"`
+	Description string `json:"description,omitempty"`
+}
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// agentSystemPrompt tells the model the proposal contract, every turn.
+const agentSystemPrompt = `You are the agent inside Codecelot, a code editor with a graph of code blocks.
+You never edit files directly. When a code change would help, propose it.
+Reply in plain language first. Then, only if you propose changes, end with one fenced json block exactly like:
+` + "```json" + `
+{"proposals":[{"title":"Short title","file":"main.js","blockName":"validateTitle","newCode":"full replacement code for that block","description":"what it does"}]}
+` + "```" + `
+Rules: file is a project-relative path. blockName names the existing block newCode replaces; omit blockName to append newCode to the file (or create it). newCode is complete code, never a diff, never placeholders. For a new unit test, file is the .test.js file and newCode is one test(...) call. For a new rule, file is ".codecelot/rules" and newCode is the rule in plain language. Propose at most 5 changes. If no change is needed, send no json block.`
+
+// handleChat sends one turn to the chosen provider and returns the reply,
+// any proposals, and the same content as Codecelot events.
+func (config serverConfig) handleChat(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		ProviderID string        `json:"providerId"`
+		Messages   []chatMessage `json:"messages"`
+		Context    string        `json:"context"`
+	}
+	if err := decodeJSONBody(request, &body); err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	provider, err := config.findProvider(body.ProviderID)
+	if err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	if len(body.Messages) == 0 {
+		writeError(response, http.StatusBadRequest, fmt.Errorf("no message to send"))
+		return
+	}
+	messages := []chatMessage{{Role: "system", Content: agentSystemPrompt}}
+	if strings.TrimSpace(body.Context) != "" {
+		context := body.Context
+		if len(context) > 60000 {
+			context = context[:60000] + "\n[context trimmed]"
+		}
+		messages = append(messages, chatMessage{Role: "system", Content: "Current Codecelot context:\n" + context})
+	}
+	for _, message := range body.Messages {
+		if message.Role != "user" && message.Role != "assistant" {
+			continue
+		}
+		content := message.Content
+		if len(content) > 20000 {
+			content = content[:20000]
+		}
+		messages = append(messages, chatMessage{Role: message.Role, Content: content})
+	}
+	status, data, err := callProvider(request.Context(), provider, http.MethodPost, "/chat/completions", map[string]any{
+		"model": provider.Model, "messages": messages, "temperature": 0.2,
+	})
+	if err != nil {
+		writeError(response, http.StatusBadGateway, err)
+		return
+	}
+	if status < 200 || status >= 300 {
+		writeError(response, http.StatusBadGateway, fmt.Errorf("%s", providerErrorMessage(provider, status, data)))
+		return
+	}
+	reply, err := chatReplyText(data)
+	if err != nil {
+		writeError(response, http.StatusBadGateway, err)
+		return
+	}
+	cleanReply, proposals := parseProposals(reply)
+	events := []map[string]any{{"type": "message", "text": cleanReply}}
+	for _, item := range proposals {
+		events = append(events, map[string]any{"type": "proposal", "proposal": item})
+	}
+	events = append(events, map[string]any{"type": "turn-done", "provider": provider.Name, "model": provider.Model})
+	writeJSON(response, http.StatusOK, map[string]any{
+		"reply": cleanReply, "proposals": proposals, "events": events,
+		"provider": provider.Name, "model": provider.Model,
+	})
+}
+
+// chatReplyText reads choices[0].message.content, string or text parts.
+func chatReplyText(data []byte) (string, error) {
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil || len(parsed.Choices) == 0 {
+		return "", fmt.Errorf("provider reply was not in the expected shape")
+	}
+	raw := parsed.Choices[0].Message.Content
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return text, nil
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil {
+		joined := ""
+		for _, part := range parts {
+			joined += part.Text
+		}
+		if joined != "" {
+			return joined, nil
+		}
+	}
+	return "", fmt.Errorf("provider reply had no text")
+}
+
+// parseProposals extracts the proposals JSON block defensively: fenced
+// first, then a bare object. Bad proposals are dropped, never guessed at.
+// Returns the reply with the block removed, plus the valid proposals.
+func parseProposals(reply string) (string, []proposal) {
+	candidates := []string{}
+	rest := reply
+	for {
+		start := strings.Index(rest, "```")
+		if start < 0 {
+			break
+		}
+		after := rest[start+3:]
+		end := strings.Index(after, "```")
+		if end < 0 {
+			break
+		}
+		block := strings.TrimSpace(after[:end])
+		block = strings.TrimSpace(strings.TrimPrefix(block, "json"))
+		if strings.Contains(block, "\"proposals\"") {
+			candidates = append(candidates, block)
+		}
+		rest = after[end+3:]
+	}
+	if len(candidates) == 0 {
+		if start := strings.Index(reply, "{\"proposals\""); start >= 0 {
+			if end := strings.LastIndex(reply, "}"); end > start {
+				candidates = append(candidates, reply[start:end+1])
+			}
+		}
+	}
+	for _, candidate := range candidates {
+		var parsed struct {
+			Proposals []proposal `json:"proposals"`
+		}
+		if json.Unmarshal([]byte(candidate), &parsed) != nil {
+			continue
+		}
+		valid := []proposal{}
+		for _, item := range parsed.Proposals {
+			if clean, ok := cleanProposal(item); ok && len(valid) < 5 {
+				valid = append(valid, clean)
+			}
+		}
+		if len(valid) > 0 {
+			cleanReply := strings.Replace(reply, candidate, "", 1)
+			cleanReply = strings.ReplaceAll(cleanReply, "```json", "")
+			cleanReply = strings.ReplaceAll(cleanReply, "```", "")
+			cleanReply = strings.TrimSpace(cleanReply)
+			if cleanReply == "" {
+				cleanReply = "Proposal ready — not applied yet."
+			}
+			return cleanReply, valid
+		}
+	}
+	return strings.TrimSpace(reply), []proposal{}
+}
+
+// cleanProposal validates one proposal: project-relative file, real code.
+func cleanProposal(item proposal) (proposal, bool) {
+	item.Title = strings.TrimSpace(item.Title)
+	item.File = strings.TrimSpace(strings.ReplaceAll(item.File, "\\", "/"))
+	item.BlockName = strings.TrimSpace(item.BlockName)
+	item.Description = strings.TrimSpace(item.Description)
+	if item.File == "" || strings.TrimSpace(item.NewCode) == "" {
+		return proposal{}, false
+	}
+	if strings.HasPrefix(item.File, "/") || strings.Contains(item.File, "../") || item.File == ".." {
+		return proposal{}, false
+	}
+	if item.Title == "" {
+		item.Title = "Proposed change to " + item.File
+	}
+	return item, true
+}
+
+// decodeJSONBody reads one capped JSON request body.
+func decodeJSONBody(request *http.Request, target any) error {
+	data, err := io.ReadAll(io.LimitReader(request.Body, maxProviderBodyBytes))
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return fmt.Errorf("empty request")
+	}
+	return json.Unmarshal(data, target)
+}

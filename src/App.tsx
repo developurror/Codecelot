@@ -39,9 +39,31 @@ const emptyMeta = (): ProjectMeta => ({
   projectRules: [],
   performance: { runs: [], baseline: {} },
 });
+interface Provider {
+  id: string; name: string; kind: string; baseUrl: string; model: string;
+  apiKeyRef?: string; hasKey: boolean; keySource: string; local?: boolean; note?: string;
+}
+interface ProviderForm extends Provider { apiKey: string; clearKey?: boolean; testNote?: string }
+interface Proposal {
+  title: string; file: string; blockName?: string; newCode: string; description?: string;
+  state: "pending" | "applied" | "rejected";
+}
+interface ChatEntry { role: "user" | "assistant"; text: string; proposals?: Proposal[] }
+
+const providerPresets: Omit<ProviderForm, "apiKey" | "hasKey" | "keySource">[] = [
+  { id: "gemini", name: "Gemini free", kind: "direct-api", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.5-flash-lite", note: "Free tier may train on prompts. Throwaway code only." },
+  { id: "openrouter", name: "OpenRouter free", kind: "direct-api", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", note: "Free models: daily limit; roster changes." },
+  { id: "groq", name: "Groq", kind: "direct-api", baseUrl: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b", note: "Check limits on your account page." },
+  { id: "meta-muse", name: "Meta Muse", kind: "direct-api", baseUrl: "https://api.meta.ai/v1", model: "", note: "Edit the address and model to match your Meta account." },
+  { id: "ollama", name: "Local Ollama", kind: "direct-api", baseUrl: "http://host.docker.internal:11434/v1", model: "qwen3-coder", local: true, note: "Runs on your computer. No key needed." },
+  { id: "custom", name: "Custom", kind: "direct-api", baseUrl: "https://", model: "", note: "" },
+];
+
 interface Settings {
   panelSide: "left" | "right";
   rememberSession: boolean;
+  autoFixEnabled: boolean;
+  autoFixMaxAttempts: number;
   inspectorWidth: number;
   editorHeight: number;
   inspectorCollapsed: boolean;
@@ -57,7 +79,7 @@ const tabHelp: Record<InspectorTab, string> = {
   Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Results say how they were checked; none is a proof.",
   Performance: "Speed numbers from graph and test runs. Slowest block is marked; save a baseline to see changes.",
   Preview: "The running app when the project has one; otherwise run the selected block with JSON input.",
-  "Chat with your agent": "Talk to your agent about the selected block. Agent connection arrives in a later slice.",
+  "Chat with your agent": "Talk to your agent about the selected block. It only proposes changes; you accept or reject each one.",
   Console: "Output from runs, tests, rules, and Preview. Latest line at the bottom.",
   About: "What this version does, and where its settings and metadata live.",
 };
@@ -65,6 +87,8 @@ const tabHelp: Record<InspectorTab, string> = {
 const defaultSettings: Settings = {
   panelSide: "right",
   rememberSession: true,
+  autoFixEnabled: false,
+  autoFixMaxAttempts: 10,
   inspectorWidth: 320,
   editorHeight: 280,
   inspectorCollapsed: false,
@@ -169,6 +193,18 @@ export function App() {
   const [previewError, setPreviewError] = useState<{ block: string; message: string; stack: string } | null>(null);
   const [previewToast, setPreviewToast] = useState("");
   const [previewOutput, setPreviewOutput] = useState("");
+  const [providers, setProviders] = useState<Provider[]>([]);
+  const [providerForms, setProviderForms] = useState<ProviderForm[]>([]);
+  const [providerId, setProviderId] = useState("");
+  const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
+  const [chatDraft, setChatDraft] = useState("");
+  const [chatBusy, setChatBusy] = useState(false);
+  const [draftInputs, setDraftInputs] = useState<Record<string, string>>({});
+  const [autoFixNote, setAutoFixNote] = useState("");
+  const autoFixStopRef = useRef(false);
+  const autoFixRunningRef = useRef(false);
+  const chatBodyRef = useRef<HTMLDivElement>(null);
+  const chatEntriesRef = useRef<ChatEntry[]>([]);
 
   const graphRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
@@ -347,6 +383,10 @@ export function App() {
         if (cancelled) return;
         setWorkspaceName(health.workspace);
         setServerState("connected");
+        const providerResult = await apiJson<{ providers: Provider[] }>("/api/providers").catch(() => ({ providers: [] as Provider[] }));
+        setProviders(providerResult.providers);
+        setProviderForms(providerResult.providers.map((provider) => ({ ...provider, apiKey: "" })));
+        setProviderId(providerResult.providers[0]?.id ?? "");
         const result = await apiJson<{ projects: ProjectInfo[] }>("/api/projects");
         if (cancelled) return;
         setProjects(result.projects);
@@ -656,6 +696,7 @@ export function App() {
       const failed = results.find((result) => !result.ok);
       setFailedBlockId(failed ? (blocks.find((entry) => entry.name === failed.blockName)?.id ?? "") : "");
       log(failed ? `Run failed in ${failed.blockName}: ${failed.error}` : `Graph run finished: ${results.length} blocks.`);
+      if (failed) maybeAutoFix(`Graph run failed in ${failed.blockName}: ${failed.error}`);
       await recordPerformance("graph", timings);
     } catch (error) {
       log(error instanceof Error ? error.message : "graph run failed");
@@ -690,6 +731,7 @@ export function App() {
       }
       const passed = results.filter((result) => result.ok).length;
       log(`Unit tests: ${passed}/${results.length} passed.`);
+      if (passed < results.length) maybeAutoFix(`Unit tests failing: ${results.filter((result) => !result.ok).map((result) => `${result.test.description}: ${result.error}`).join("; ")}`);
       await recordPerformance("unit tests", timings);
     } catch (error) {
       log(error instanceof Error ? error.message : "unit tests failed to run");
@@ -769,6 +811,7 @@ export function App() {
       setRuleResults(results);
       const held = results.filter((result) => result.ok).length;
       log(`Rules: ${held} held, ${results.length - held} broken. None is a proof.`);
+      if (held < results.length) maybeAutoFix(`Rules broken: ${results.filter((result) => !result.ok).map((result) => `${result.rule.text}: ${result.detail}`).join("; ")}`);
     } catch (error) {
       log(error instanceof Error ? error.message : "rule check failed");
     } finally {
@@ -892,6 +935,325 @@ export function App() {
     }
   }
 
+
+  // --- Agent connection (direct API): model proposes, user accepts. ---
+
+  const activeProvider = providers.find((provider) => provider.id === providerId) ?? providers[0] ?? null;
+
+  // chatContext is the one-line summary plus the detail sent to the model.
+  function chatContext(): { summary: string; detail: string } {
+    const testSummary = testResults.length
+      ? `tests ${testResults.filter((result) => result.ok).length}/${testResults.length}`
+      : "tests not run";
+    const ruleSummary = ruleResults.length
+      ? `rules ${ruleResults.filter((result) => result.ok).length}/${ruleResults.length} held`
+      : "rules not checked";
+    const summary = `${project || "no project"} · ${currentFile || "no file"}${selectedBlock ? ` · ${selectedBlock.name}` : ""} · ${testSummary} · ${ruleSummary}`;
+    const lines = [
+      `Project: ${project}`,
+      `Open file: ${currentFile}`,
+      selectedBlock
+        ? `Selected block ${selectedBlock.name} (${selectedBlock.kind}):\n${selectedBlock.code}`
+        : "No block selected.",
+      `Whole open file:\n${fileText.slice(0, 12000)}`,
+      `Unit tests: ${visibleTests.map((test) => `${test.blockName}: ${test.description}`).join("; ") || "none"}`,
+      `Project rules: ${metadata.projectRules.map((rule) => rule.text).join("; ") || "none"}`,
+      selectedBlock
+        ? `Block rules: ${(metadata.blockRules[metaKey(currentFile, selectedBlock.name)] ?? []).map((rule) => rule.text).join("; ") || "none"}`
+        : "",
+      previewError ? `Last Preview error: ${previewError.block}: ${previewError.message}` : "",
+      `Last checks: ${testSummary}; ${ruleSummary}.`,
+    ];
+    return { summary, detail: lines.filter(Boolean).join("\n\n") };
+  }
+
+  // sendChat posts one turn; proposals land under the reply, unapplied.
+  async function sendChat(text: string): Promise<Proposal[]> {
+    const trimmed = text.trim();
+    if (!trimmed || chatBusy) return [];
+    if (!activeProvider) {
+      setActiveTab("Chat with your agent");
+      log("No agent provider yet. Add one in Project ▸ Settings ▸ Agent providers. Local Ollama needs no key.");
+      return [];
+    }
+    const history: ChatEntry[] = [...chatEntriesRef.current, { role: "user", text: trimmed }];
+    chatEntriesRef.current = history;
+    setChatEntries(history);
+    setChatBusy(true);
+    try {
+      const result = await apiJson<{ reply: string; proposals: Omit<Proposal, "state">[] }>("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          providerId: activeProvider.id,
+          messages: history.map((entry) => ({ role: entry.role, content: entry.text })),
+          context: chatContext().detail,
+        }),
+      });
+      const proposals = result.proposals.map((proposal) => ({ ...proposal, state: "pending" as const }));
+      chatEntriesRef.current = [...history, { role: "assistant", text: result.reply, proposals }];
+      setChatEntries(chatEntriesRef.current);
+      return proposals;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "agent request failed";
+      chatEntriesRef.current = [...history, { role: "assistant", text: `Could not reach ${activeProvider.name}: ${message}` }];
+      setChatEntries(chatEntriesRef.current);
+      log(message);
+      return [];
+    } finally {
+      setChatBusy(false);
+    }
+  }
+
+  function draftRequest(kind: "node" | "test" | "rule") {
+    const text = (draftInputs[kind] ?? "").trim();
+    if (!text) return;
+    setDraftInputs({ ...draftInputs, [kind]: "" });
+    setActiveTab("Chat with your agent");
+    const ask =
+      kind === "node"
+        ? `Draft a new code block for ${currentFile || "the open file"}: ${text}. Propose it as new code appended to that file.`
+        : kind === "test"
+          ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${matchingTestFile}: ${text}`
+          : `Draft a new ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}. Use file ".codecelot/rules" and put the rule in plain language as newCode.`;
+    void sendChat(ask);
+  }
+
+  // recheckAfterApply reruns all tests and rules on fresh file contents.
+  async function recheckAfterApply(loaded: ProjectFile[]): Promise<{ ok: boolean; summary: string }> {
+    const tests = collectTests(loaded, consoleSink);
+    const testOutcome = await runTests(loaded, tests, consoleSink);
+    setTestResults(testOutcome);
+    const blocksByFile = loaded
+      .filter((file) => !file.path.includes(".test."))
+      .map((file) => ({ file: file.path, blocks: parseBlocks(file.text) }));
+    const input = (() => { try { return JSON.parse(runInputText) as unknown; } catch { return {}; } })();
+    const ruleOutcome = await checkRules(loaded, blocksByFile, metadata.blockRules, metadata.projectRules, input, consoleSink);
+    setRuleResults(ruleOutcome);
+    const testsPassed = testOutcome.filter((result) => result.ok).length;
+    const rulesHeld = ruleOutcome.filter((result) => result.ok).length;
+    const failures = [
+      ...testOutcome.filter((result) => !result.ok).map((result) => `test ${result.test.description}: ${result.error}`),
+      ...ruleOutcome.filter((result) => !result.ok).map((result) => `rule ${result.rule.text}: ${result.detail}`),
+    ];
+    const summary = `Unit tests ${testsPassed}/${testOutcome.length} passed. Rules ${rulesHeld}/${ruleOutcome.length} held.${failures.length ? ` Failing: ${failures.join("; ")}` : ""}`;
+    log(summary);
+    return { ok: failures.length === 0, summary };
+  }
+
+  // applyProposal writes one accepted proposal, then rechecks tests/rules.
+  async function applyProposal(proposal: Proposal): Promise<{ ok: boolean; summary: string }> {
+    if (!project) return { ok: false, summary: "No project open." };
+    if (proposal.file === ".codecelot/rules") {
+      const rule: Rule = { text: proposal.newCode.trim(), kind: "static-forbids", pattern: "" };
+      if (proposal.blockName) {
+        const key = metaKey(currentFile, proposal.blockName);
+        await saveMetadata({ ...metadata, blockRules: { ...metadata.blockRules, [key]: [...(metadata.blockRules[key] ?? []), rule] } });
+      } else {
+        await saveMetadata({ ...metadata, projectRules: [...metadata.projectRules, rule] });
+      }
+      log("Rule added. Set how it is checked in the Rules panel, then Check rules.");
+      return { ok: true, summary: "Rule added; choose its check in the Rules panel." };
+    }
+    const existing = projectFiles.find((file) => file.path === proposal.file);
+    let baseText = existing?.text ?? "";
+    if (!existing) {
+      const response = await fetch(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(proposal.file)}`);
+      if (response.ok) baseText = await response.text();
+    }
+    let nextText: string;
+    const target = proposal.blockName
+      ? parseBlocks(baseText).find((block) => block.name === proposal.blockName)
+      : undefined;
+    if (target) {
+      nextText = baseText.slice(0, target.startOffset) + proposal.newCode.trimEnd() + baseText.slice(target.endOffset);
+    } else {
+      nextText = baseText + (baseText && !baseText.endsWith("\n") ? "\n" : "") + proposal.newCode.trimEnd() + "\n";
+    }
+    await apiJson(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(proposal.file)}`, {
+      method: "PUT",
+      body: nextText,
+    });
+    const loaded = await loadProjectFiles(project);
+    if (proposal.file === currentFile) {
+      setFileText(nextText);
+      if (!isDirty) {
+        setEditorText(editorMode === "block" && selectedBlock
+          ? (parseBlocks(nextText).find((block) => block.name === selectedBlock.name)?.code ?? nextText)
+          : nextText);
+        setSavedEditorText(editorMode === "block" && selectedBlock
+          ? (parseBlocks(nextText).find((block) => block.name === selectedBlock.name)?.code ?? nextText)
+          : nextText);
+      }
+    }
+    log(`Applied proposal: ${proposal.title}`);
+    return recheckAfterApply(loaded);
+  }
+
+  async function resolveProposal(entryIndex: number, proposalIndex: number, accept: boolean) {
+    const entry = chatEntries[entryIndex];
+    const proposal = entry?.proposals?.[proposalIndex];
+    if (!proposal || proposal.state !== "pending") return;
+    const mark = (state: Proposal["state"]) => {
+      chatEntriesRef.current = chatEntriesRef.current.map((item, at) =>
+        at === entryIndex
+          ? { ...item, proposals: item.proposals?.map((entry2, at2) => (at2 === proposalIndex ? { ...entry2, state } : entry2)) }
+          : item,
+      );
+      setChatEntries((previous) =>
+        previous.map((item, at) =>
+          at === entryIndex
+            ? { ...item, proposals: item.proposals?.map((entry2, at2) => (at2 === proposalIndex ? { ...entry2, state } : entry2)) }
+            : item,
+        ),
+      );
+    };
+    if (!accept) {
+      mark("rejected");
+      log(`Rejected proposal: ${proposal.title}`);
+      return;
+    }
+    setBusy("Applying proposal");
+    try {
+      const outcome = await applyProposal(proposal);
+      mark("applied");
+      chatEntriesRef.current = [...chatEntriesRef.current, { role: "assistant", text: `Applied "${proposal.title}". ${outcome.summary}` }];
+      setChatEntries(chatEntriesRef.current);
+    } catch (error) {
+      log(error instanceof Error ? error.message : "could not apply proposal");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  // Auto-fix: opt-in, off by default. Attempts count per error; a different
+  // error after a successful fix starts a fresh count.
+  async function autoFixLoop(firstError: string) {
+    if (!settings.autoFixEnabled || autoFixRunningRef.current || !activeProvider) return;
+    autoFixRunningRef.current = true;
+    autoFixStopRef.current = false;
+    let errorText = firstError;
+    let lastSignature = "";
+    let attemptsForError = 0;
+    try {
+      while (!autoFixStopRef.current) {
+        const signature = errorText.slice(0, 200);
+        attemptsForError = signature === lastSignature ? attemptsForError + 1 : 1;
+        lastSignature = signature;
+        if (attemptsForError > settings.autoFixMaxAttempts) {
+          setAutoFixNote(`Auto-fix stopped: same error after ${settings.autoFixMaxAttempts} attempts per error.`);
+          break;
+        }
+        setAutoFixNote(`Auto-fix attempt ${attemptsForError} for this error…`);
+        const proposals = await sendChat(
+          `This error happened: ${errorText}. Explain it briefly and propose a fix.`,
+        );
+        if (autoFixStopRef.current) break;
+        if (proposals.length === 0) {
+          setAutoFixNote("Auto-fix stopped: the agent proposed no change.");
+          break;
+        }
+        let outcome = { ok: false, summary: "" };
+        for (const proposal of proposals) {
+          outcome = await applyProposal(proposal);
+        }
+        chatEntriesRef.current = [
+          ...chatEntriesRef.current.map((entry) => ({
+            ...entry,
+            proposals: entry.proposals?.map((proposal) =>
+              proposal.state === "pending" ? { ...proposal, state: "applied" as const } : proposal,
+            ),
+          })),
+          { role: "assistant", text: `Auto-fix applied ${proposals.length} proposal(s). ${outcome.summary}` },
+        ];
+        setChatEntries(chatEntriesRef.current);
+        if (outcome.ok) {
+          setAutoFixNote("Auto-fix: all errors cleared.");
+          setPreviewError(null);
+          setFailedBlockId("");
+          break;
+        }
+        errorText = outcome.summary;
+      }
+      if (autoFixStopRef.current) setAutoFixNote("Auto-fix stopped by you.");
+    } finally {
+      autoFixRunningRef.current = false;
+    }
+  }
+
+  function maybeAutoFix(errorText: string) {
+    if (settings.autoFixEnabled && errorText) void autoFixLoop(errorText);
+  }
+
+
+  // Provider settings: keys are write-only from here; the server stores them
+  // outside the workspace and only reports whether one is set.
+  async function saveProviders() {
+    try {
+      const result = await apiJson<{ providers: Provider[] }>("/api/providers", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          providers: providerForms.map((form) => ({
+            id: form.id, name: form.name, kind: "direct-api", baseUrl: form.baseUrl,
+            model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
+            clearKey: Boolean(form.clearKey), local: Boolean(form.local), note: form.note ?? "",
+          })),
+        }),
+      });
+      setProviders(result.providers);
+      setProviderForms(result.providers.map((provider) => ({ ...provider, apiKey: "" })));
+      if (!result.providers.some((provider) => provider.id === providerId)) {
+        setProviderId(result.providers[0]?.id ?? "");
+      }
+      setSettingsSaved(true);
+      log("Agent providers saved. Keys stay outside the workspace.");
+    } catch (error) {
+      log(error instanceof Error ? error.message : "could not save providers");
+    }
+  }
+
+  async function testProvider(form: ProviderForm) {
+    const note = (message: string) =>
+      setProviderForms((previous) => previous.map((entry) => (entry.id === form.id ? { ...entry, testNote: message } : entry)));
+    note("Testing…");
+    try {
+      const result = await apiJson<{ ok: boolean; message: string }>("/api/providers/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: {
+            id: form.id, name: form.name, kind: "direct-api", baseUrl: form.baseUrl,
+            model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
+            clearKey: Boolean(form.clearKey), local: Boolean(form.local), note: form.note ?? "",
+          },
+        }),
+      });
+      note(result.message);
+    } catch (error) {
+      note(error instanceof Error ? error.message : "test failed");
+    }
+  }
+
+  function addProviderPreset(preset: (typeof providerPresets)[number]) {
+    let id = preset.id;
+    let suffix = 2;
+    while (providerForms.some((form) => form.id === id)) {
+      id = `${preset.id}-${suffix}`;
+      suffix += 1;
+    }
+    setProviderForms([...providerForms, { ...preset, id, apiKey: "", hasKey: false, keySource: "none" }]);
+  }
+
+  function updateProviderForm(id: string, patch: Partial<ProviderForm>) {
+    setProviderForms((previous) => previous.map((form) => (form.id === id ? { ...form, ...patch } : form)));
+  }
+
+  useEffect(() => {
+    const body = chatBodyRef.current;
+    if (body && activeTab === "Chat with your agent") body.scrollTop = body.scrollHeight;
+  }, [chatEntries, chatBusy, activeTab]);
+
   useEffect(() => {
     const body = consoleRef.current;
     if (body) body.scrollTop = body.scrollHeight;
@@ -924,6 +1286,20 @@ export function App() {
       </div>
     );
   }
+
+  const draftBox = (kind: "node" | "test" | "rule", label: string, placeholder: string) => (
+    <div className="draftBox">
+      <div className="panelHeading"><span>{label}</span><span className="lightbulb" title="Ask your agent to draft this. It arrives as a proposal in Chat; nothing is applied until you accept.">💡</span></div>
+      <textarea
+        value={draftInputs[kind] ?? ""}
+        placeholder={placeholder}
+        onChange={(event) => setDraftInputs({ ...draftInputs, [kind]: event.target.value })}
+      />
+      <button type="button" disabled={chatBusy || !(draftInputs[kind] ?? "").trim()} onClick={() => draftRequest(kind)}>
+        {chatBusy ? <span className="spinner" /> : null} Draft with agent
+      </button>
+    </div>
+  );
 
   const inspector = (
     <aside
@@ -1053,6 +1429,7 @@ export function App() {
                 ) : (
                   <p className="panelText">Select a block in the graph to edit its description and ports.</p>
                 )}
+                {draftBox("node", "Draft current new node", "Describe here what you want this code block to do")}
               </>
             ) : activeTab === "Unit tests" ? (
               <div className="testPanel">
@@ -1093,6 +1470,7 @@ export function App() {
                     );
                   })}
                 </ul>
+                {draftBox("test", "Draft a new unit test", "Describe what the test should check")}
               </div>
             ) : activeTab === "Rules" ? (
               <div>
@@ -1147,6 +1525,7 @@ export function App() {
                     </li>
                   ))}
                 </ul>
+                {draftBox("rule", selectedBlock ? "Draft a new rule" : "Draft a new project-wide rule", "Describe what must never happen")}
               </div>
             ) : activeTab === "Performance" ? (
               <div>
@@ -1204,6 +1583,16 @@ export function App() {
                       <summary>Stack trace</summary>
                       <pre className="stackTrace">{previewError.stack}</pre>
                     </details>
+                    <div className="panelActions">
+                      <button type="button" disabled={chatBusy} onClick={() => { setActiveTab("Chat with your agent"); void sendChat(`Explain this bug to me: ${previewError.block} failed: ${previewError.message}`); }}>
+                        Ask your agent for help
+                      </button>
+                      {settings.autoFixEnabled ? (
+                        <button type="button" disabled={chatBusy} onClick={() => void autoFixLoop(`Preview failed in ${previewError.block}: ${previewError.message}`)}>
+                          Auto-fix this error
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
                 ) : null}
                 {hasTodoPreview ? (
@@ -1265,7 +1654,92 @@ export function App() {
                   </div>
                 )}
               </div>
-            ) : activeTab === "Console" ? (
+                        ) : activeTab === "Chat with your agent" ? (
+              <div className="chatPanel">
+                <div className="panelHeading">
+                  <span>Chat with your agent</span>
+                  <span className="lightbulb" title={tabHelp["Chat with your agent"]}>💡</span>
+                </div>
+                {providers.length === 0 ? (
+                  <div className="chatEmpty">
+                    <p className="panelText">No agent provider yet. Add one in Settings. Local Ollama needs no key; free cloud tiers work too.</p>
+                    <button type="button" onClick={() => { setSettingsSaved(false); setSettingsModalOpen(true); }}>Open Settings</button>
+                  </div>
+                ) : (
+                  <>
+                    <label className="providerPicker">
+                      Provider
+                      <select value={activeProvider?.id ?? ""} onChange={(event) => setProviderId(event.target.value)}>
+                        {providers.map((provider) => (
+                          <option key={provider.id} value={provider.id}>
+                            {provider.name} · {provider.model}{provider.hasKey ? "" : provider.local ? " · no key needed" : " · no key set"}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <p className="chatContext" title="Context sent with each message">{chatContext().summary}</p>
+                    {autoFixNote ? (
+                      <div className="autoFixBanner">
+                        <span>{chatBusy ? <span className="spinner" /> : null}{autoFixNote}</span>
+                        <button type="button" onClick={() => { autoFixStopRef.current = true; setAutoFixNote("Auto-fix stopping…"); }}>Stop</button>
+                        <button type="button" onClick={() => setAutoFixNote("")}>Dismiss</button>
+                      </div>
+                    ) : null}
+                    <div className="chatBody" ref={chatBodyRef}>
+                      {chatEntries.length === 0 ? <p className="panelText">Ask about the selected block, or ask for a change. Changes arrive as proposals.</p> : null}
+                      {chatEntries.map((entry, entryIndex) => (
+                        <div key={entryIndex} className={`chatEntry ${entry.role}`}>
+                          <span className="chatRole">{entry.role === "user" ? "You" : activeProvider?.name ?? "Agent"}</span>
+                          <p>{entry.text}</p>
+                          {entry.proposals?.map((proposal, proposalIndex) => (
+                            <div key={proposalIndex} className="proposalCard">
+                              <strong>{proposal.state === "pending" ? "Proposal ready — not applied yet" : `Proposal ${proposal.state}`}: {proposal.title}</strong>
+                              <span className="proposalMeta">{proposal.file}{proposal.blockName ? ` · ${proposal.blockName}` : ""}</span>
+                              {proposal.description ? <p>{proposal.description}</p> : null}
+                              <details>
+                                <summary>Code</summary>
+                                <pre className="stackTrace">{proposal.newCode}</pre>
+                              </details>
+                              {proposal.state === "pending" ? (
+                                <div className="panelActions">
+                                  <button type="button" disabled={Boolean(busy)} onClick={() => void resolveProposal(entryIndex, proposalIndex, true)}>
+                                    {busy === "Applying proposal" ? <span className="spinner" /> : null} Accept and apply
+                                  </button>
+                                  <button type="button" disabled={Boolean(busy)} onClick={() => void resolveProposal(entryIndex, proposalIndex, false)}>Reject</button>
+                                </div>
+                              ) : null}
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                      {chatBusy ? <p className="panelText"><span className="spinner" /> Your agent is working…</p> : null}
+                    </div>
+                    <div className="chatInputRow">
+                      <textarea
+                        value={chatDraft}
+                        placeholder="Message your agent. Enter sends, Shift+Enter adds a line."
+                        onChange={(event) => setChatDraft(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" && !event.shiftKey) {
+                            event.preventDefault();
+                            const text = chatDraft;
+                            setChatDraft("");
+                            void sendChat(text);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={chatBusy || !chatDraft.trim()}
+                        onClick={() => { const text = chatDraft; setChatDraft(""); void sendChat(text); }}
+                      >
+                        {chatBusy ? <span className="spinner" /> : null} Send
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+) : activeTab === "Console" ? (
               <>
                 <div className="panelHeading">
                   <span>Console</span>
@@ -1295,7 +1769,7 @@ export function App() {
                   Block descriptions, ports, box positions, rules, and performance history live in .codecelot/project.json inside each
                   project (hidden from the tree). Settings and last session live in this browser for now.
                 </p>
-                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Preview, and Console work. Agent chat arrives in a later slice. Rules are labelled by check strength; none is a proof.</p>
+                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Preview, and Console work. Agent chat uses direct model APIs; keys live outside the workspace in the config volume. Rules are labelled by check strength; none is a proof.</p>
               </>
             ) : (
               <>
@@ -1674,7 +2148,7 @@ export function App() {
 
       {settingsModalOpen ? (
         <div className="modalOverlay" onClick={() => setSettingsModalOpen(false)}>
-          <div className="modal" role="dialog" aria-label="Settings" onClick={(event) => event.stopPropagation()}>
+          <div className="modal modalWide" role="dialog" aria-label="Settings" onClick={(event) => event.stopPropagation()}>
             <h2>Settings</h2>
             <fieldset>
               <legend>Side panel</legend>
@@ -1707,6 +2181,77 @@ export function App() {
               />
               Remember last session
             </label>
+            
+            <h3>Agent providers <span className="lightbulb" title="Ways to reach a model. Keys are stored outside the workspace and never shown again. Local Ollama needs no key.">💡</span></h3>
+            <div className="presetRow">
+              {providerPresets.map((preset) => (
+                <button key={preset.id} type="button" onClick={() => addProviderPreset(preset)}>+ {preset.name}</button>
+              ))}
+            </div>
+            {providerForms.length === 0 ? <p className="panelText">No providers yet. Add one above.</p> : null}
+            {providerForms.map((form) => (
+              <fieldset key={form.id} className="providerForm">
+                <legend>{form.name || "Provider"} · key: {form.hasKey ? `set (${form.keySource})` : form.local ? "none needed" : "not set"}</legend>
+                <label>Name<input value={form.name} onChange={(event) => updateProviderForm(form.id, { name: event.target.value })} /></label>
+                <label>Address<input value={form.baseUrl} onChange={(event) => updateProviderForm(form.id, { baseUrl: event.target.value })} /></label>
+                <label>Model<input value={form.model} placeholder="model name" onChange={(event) => updateProviderForm(form.id, { model: event.target.value })} /></label>
+                <label>
+                  API key
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={form.apiKey}
+                    placeholder={form.hasKey ? "set — leave empty to keep" : "paste once, stored outside workspace"}
+                    onChange={(event) => updateProviderForm(form.id, { apiKey: event.target.value, clearKey: false })}
+                  />
+                </label>
+                <label>Or key from environment variable<input value={form.apiKeyRef ?? ""} placeholder="GEMINI_API_KEY" onChange={(event) => updateProviderForm(form.id, { apiKeyRef: event.target.value })} /></label>
+                <label>Note<input value={form.note ?? ""} placeholder="free tier — may train on prompts" onChange={(event) => updateProviderForm(form.id, { note: event.target.value })} /></label>
+                <label className="checkRow">
+                  <input type="checkbox" checked={Boolean(form.local)} onChange={(event) => updateProviderForm(form.id, { local: event.target.checked })} />
+                  Local provider (this computer / home network)
+                </label>
+                {form.hasKey ? (
+                  <label className="checkRow">
+                    <input type="checkbox" checked={Boolean(form.clearKey)} onChange={(event) => updateProviderForm(form.id, { clearKey: event.target.checked, apiKey: "" })} />
+                    Remove stored key on save
+                  </label>
+                ) : null}
+                {form.testNote ? <p className="panelText">{form.testNote}</p> : null}
+                <div className="panelActions">
+                  <button type="button" onClick={() => void testProvider(form)}>Test connection</button>
+                  <button type="button" onClick={() => setProviderForms(providerForms.filter((entry) => entry.id !== form.id))}>Delete</button>
+                </div>
+              </fieldset>
+            ))}
+            <div className="panelActions">
+              <button type="button" onClick={() => void saveProviders()}>Save providers</button>
+            </div>
+            <h3>Auto-fix</h3>
+            <label className="checkRow">
+              <input
+                type="checkbox"
+                checked={settings.autoFixEnabled}
+                onChange={(event) => setSettings((previous) => ({ ...previous, autoFixEnabled: event.target.checked }))}
+              />
+              Automatically report and fix errors
+            </label>
+            <label>
+              Maximum fix attempts per error
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={settings.autoFixMaxAttempts}
+                onChange={(event) =>
+                  setSettings((previous) => ({
+                    ...previous,
+                    autoFixMaxAttempts: Math.min(20, Math.max(1, Number(event.target.value) || 10)),
+                  }))
+                }
+              />
+            </label>
+            <p className="panelText">Off by default. The count resets when a fix clears its error.</p>
             {settingsSaved ? <p className="savedNote">Settings saved!</p> : null}
             <div className="modalActions">
               <button

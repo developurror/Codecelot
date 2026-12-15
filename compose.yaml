@@ -1,6 +1,7 @@
 # Standalone Codecelot. Only the workspace folder is mounted into the
 # container, at /workspace — projects live inside it, and nothing else from
-# the host is visible inside.
+# the host is visible inside. Agent provider keys live in the named volume
+# codecelot-config (outside the workspace, never in a project).
 #
 #   docker compose up --build
 #   CODECELOT_WORKSPACE=/path/to/your/workspace docker compose up --build
@@ -17,8 +18,14 @@ services:
     user: "${CODECELOT_UID:-1000}:${CODECELOT_GID:-1000}"
     environment:
       CODECELOT_WORKSPACE_ROOT: /workspace
+      CODECELOT_CONFIG_DIR: /config
     volumes:
       - ${CODECELOT_WORKSPACE:-./workspace}:/workspace
+      - codecelot-config:/config
+    # Lets a Local Ollama provider reach a model server on the host.
+    # Only used when you configure a local provider.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     read_only: true
     tmpfs:
       - /tmp
@@ -45,3 +52,4 @@ services:
 
 volumes:
   web-dev-node-modules:
+  codecelot-config:

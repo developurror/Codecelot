@@ -78,8 +78,26 @@ memory, and CPU. The screen is reachable from this computer only
 (`127.0.0.1:8080`).
 
 Even if the server had a safety bug, the rest of the disk is not there
-to reach. An agent added later runs inside this same boundary: free
-inside the container, never outside it.
+to reach. The agent runs inside this same boundary: free inside the
+container, never outside it.
+
+## Agent connection
+
+Chat talks to direct model APIs: any OpenAI-compatible address (Gemini,
+OpenRouter, Groq, Meta, local Ollama, custom). Codecelot owns the loop.
+The model only proposes changes as a JSON block; nothing is written until
+the user accepts a proposal, and unit tests plus rules are rechecked
+after applying. Provider settings and keys live outside the workspace in
+`CODECELOT_CONFIG_DIR` (Docker: the `codecelot-config` named volume at
+`/config`; local: `~/.config/codecelot`), file permissions 0600. Keys are
+write-only from the screen: the server reports only whether one is set.
+A key can also come from an environment variable named in Settings.
+Provider addresses must be http/https; private or loopback addresses are
+refused unless the provider is marked Local (the Ollama-on-host
+exception, reached through `host.docker.internal`). Auto-fix is opt-in,
+off by default, capped per error, and the count resets after a fix
+clears its error. Harnesses (OpenCode over ACP first) are a later slice
+behind the same event shapes: message, proposal, turn-done.
 
 ## Screen parity, slice by slice
 
@@ -87,8 +105,7 @@ The standalone screen now matches the Space layout: graph in the centre,
 inspector panel on the right (Settings can move it left), editor at the
 bottom. File tabs sit in the graph bar; the inspector holds Project,
 Unit tests, Rules, Performance, Preview, Chat with your agent, Console,
-and About. All do real work now except Chat with your agent, which waits
-for the agent connection and says so plainly instead of faking it.
+and About. All do real work now, Chat included.
 
 `src/runner.ts` runs project JavaScript in the browser, like the Space:
 import/export lines are stripped, every block from every script file is

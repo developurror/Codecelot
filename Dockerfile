@@ -20,11 +20,14 @@ FROM alpine:3.21
 # Fixed ids so compose can run the container as the workspace owner.
 RUN addgroup -g 1000 codecelot && adduser -D -u 1000 -G codecelot codecelot
 WORKDIR /app
+# Provider keys live here (named volume), owned by the runtime user.
+RUN mkdir -p /config && chown codecelot:codecelot /config && chmod 700 /config
 COPY --from=server-build /codecelot-server /app/codecelot-server
 COPY --from=web-build /build/dist /app/dist
 ENV CODECELOT_WORKSPACE_ROOT=/workspace \
     CODECELOT_WEB_ROOT=/app/dist \
-    CODECELOT_ADDR=:8080
+    CODECELOT_ADDR=:8080 \
+    CODECELOT_CONFIG_DIR=/config
 EXPOSE 8080
 USER codecelot
 ENTRYPOINT ["/app/codecelot-server"]
