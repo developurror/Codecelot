@@ -1333,7 +1333,7 @@ export function App() {
       kind === "node"
         ? `Draft a new code block for ${currentFile || "the open file"}: ${text}. Propose it as new code appended to that file.`
         : kind === "test"
-          ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${matchingTestFile}: ${text}`
+          ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${matchingTestFile}: ${text}. Use exactly test("name", () => { ... }) with assertEqual(actual, expected), assertTrue(value), assertThrows(fn). No expect().toBe, no jest/vitest APIs. Use the real method names from the selected block code${selectedBlock ? `:\n${selectedBlock.code}` : ""}. A method that only console.log(...)s returns undefined; capture console.log in the test and assertEqual the captured text.`
           : `Draft a new ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}. Use file ".codecelot/rules" and put the rule in plain language as newCode.`;
     const expectedProposal: ExpectedProposal =
       kind === "node"
