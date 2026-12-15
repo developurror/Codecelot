@@ -43,6 +43,7 @@ type storedProvider struct {
 	Local            bool   `json:"local,omitempty"`
 	Note             string `json:"note,omitempty"`
 	StructuredOutput string `json:"structuredOutput,omitempty"` // auto, on, or off
+	APIStyle         string `json:"apiStyle,omitempty"`         // chat or responses
 }
 
 // providerInput is what the browser may send. APIKey is write-only: an empty
@@ -59,6 +60,7 @@ type providerInput struct {
 	Local            bool   `json:"local,omitempty"`
 	Note             string `json:"note,omitempty"`
 	StructuredOutput string `json:"structuredOutput,omitempty"`
+	APIStyle         string `json:"apiStyle,omitempty"`
 }
 
 // publicProvider is what the browser may see: key presence, never the key.
@@ -74,6 +76,7 @@ type publicProvider struct {
 	Local            bool   `json:"local,omitempty"`
 	Note             string `json:"note,omitempty"`
 	StructuredOutput string `json:"structuredOutput"`
+	APIStyle         string `json:"apiStyle"`
 }
 
 type providerFile struct {
@@ -169,6 +172,7 @@ func toPublicProvider(provider storedProvider) publicProvider {
 		APIKeyRef: provider.APIKeyRef, HasKey: key != "", KeySource: source,
 		Local: provider.Local, Note: provider.Note,
 		StructuredOutput: normalizeStructuredOutput(provider.StructuredOutput),
+		APIStyle:         effectiveAPIStyle(provider),
 	}
 }
 
@@ -188,6 +192,11 @@ func validateProviderInput(input providerInput) error {
 	default:
 		return fmt.Errorf("structuredOutput must be auto, on, or off")
 	}
+	switch normalizeAPIStyle(input.APIStyle) {
+	case "chat", "responses":
+	default:
+		return fmt.Errorf("apiStyle must be chat or responses")
+	}
 	if input.APIKeyRef != "" && !envNamePattern.MatchString(input.APIKeyRef) {
 		return fmt.Errorf("apiKeyRef must be an environment variable name")
 	}
@@ -202,6 +211,31 @@ func normalizeStructuredOutput(value string) string {
 		return "auto"
 	}
 	return value
+}
+
+// normalizeAPIStyle defaults empty to chat completions, the original style.
+// Some models (Muse Spark on OpenCode Zen) are only served by the newer
+// Responses endpoint, so those providers set "responses".
+func normalizeAPIStyle(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "" {
+		return "chat"
+	}
+	return value
+}
+
+// effectiveAPIStyle is the style actually used. An explicit setting wins;
+// a provider saved before this setting existed still works when it is
+// Muse Spark on OpenCode Zen, which only answers on Responses.
+func effectiveAPIStyle(provider storedProvider) string {
+	if strings.TrimSpace(provider.APIStyle) != "" {
+		return normalizeAPIStyle(provider.APIStyle)
+	}
+	if strings.Contains(provider.BaseURL, "opencode.ai/zen") &&
+		strings.HasPrefix(provider.Model, "muse-spark") {
+		return "responses"
+	}
+	return "chat"
 }
 
 // parseProviderBaseURL accepts http/https addresses. Private or loopback
@@ -302,6 +336,7 @@ func (config serverConfig) handleSaveProviders(response http.ResponseWriter, req
 			Model:   strings.TrimSpace(input.Model), APIKeyRef: strings.TrimSpace(input.APIKeyRef),
 			Local: input.Local, Note: strings.TrimSpace(input.Note),
 			StructuredOutput: normalizeStructuredOutput(input.StructuredOutput),
+			APIStyle:         strings.ToLower(strings.TrimSpace(input.APIStyle)),
 		}
 		switch {
 		case input.APIKey != "":
@@ -336,6 +371,7 @@ func (config serverConfig) resolveProviderInput(input providerInput) (storedProv
 		Model:   strings.TrimSpace(input.Model), APIKeyRef: strings.TrimSpace(input.APIKeyRef),
 		APIKey: input.APIKey, Local: input.Local, Note: strings.TrimSpace(input.Note),
 		StructuredOutput: normalizeStructuredOutput(input.StructuredOutput),
+		APIStyle:         strings.ToLower(strings.TrimSpace(input.APIStyle)),
 	}
 	if stored.APIKey == "" && !input.ClearKey && input.ID != "" {
 		if existing, err := config.loadProviders(); err == nil {
@@ -427,9 +463,14 @@ func providerErrorMessage(provider storedProvider, status int, data []byte) stri
 		Error struct {
 			Message string `json:"message"`
 		} `json:"error"`
+		Message string `json:"message"`
 	}
-	if json.Unmarshal(data, &parsed) == nil && parsed.Error.Message != "" {
-		text = parsed.Error.Message
+	if json.Unmarshal(data, &parsed) == nil {
+		if parsed.Error.Message != "" {
+			text = parsed.Error.Message
+		} else if parsed.Message != "" {
+			text = parsed.Message
+		}
 	}
 	if len(text) > 300 {
 		text = text[:300] + "…"
@@ -486,10 +527,17 @@ func (config serverConfig) handleTestProvider(response http.ResponseWriter, requ
 		return
 	}
 	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
-		status, data, err = callProvider(request.Context(), provider, http.MethodPost, "/chat/completions", map[string]any{
-			"model": provider.Model, "max_tokens": 1,
-			"messages": []map[string]string{{"role": "user", "content": "ping"}},
-		})
+		if effectiveAPIStyle(provider) == "responses" {
+			status, data, err = callProvider(request.Context(), provider, http.MethodPost, "/responses", map[string]any{
+				"model": provider.Model, "instructions": "", "input": "ping",
+				"stream": false, "max_output_tokens": 16,
+			})
+		} else {
+			status, data, err = callProvider(request.Context(), provider, http.MethodPost, "/chat/completions", map[string]any{
+				"model": provider.Model, "max_tokens": 1,
+				"messages": []map[string]string{{"role": "user", "content": "ping"}},
+			})
+		}
 		if err == nil && status >= 200 && status < 300 {
 			writeJSON(response, http.StatusOK, map[string]any{"ok": true, "message": fmt.Sprintf("Connected to %s (model %s answered).", provider.Name, provider.Model)})
 			return
@@ -696,38 +744,57 @@ func applyExpectedProposal(proposals []proposal, expected *expectedProposal) []p
 	return proposals
 }
 
-// structuredReplyFormat is the OpenAI-compatible response_format that forces
-// {reply, proposals}. Schema subset only (no anyOf/allOf): Gemini rejects
-// combinators, and tools+response_format together is a 400 there, so this
-// request never sends tools.
-func structuredReplyFormat() map[string]any {
+// structuredReplySchema is the shared {reply, proposals} schema. Schema
+// subset only (no anyOf/allOf): Gemini rejects combinators, and
+// tools+structured output together is a 400 there, so these requests never
+// send tools.
+func structuredReplySchema() map[string]any {
 	stringField := map[string]any{"type": "string"}
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"reply": stringField,
+			"proposals": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"title": stringField, "file": stringField,
+						"blockName": stringField, "mode": stringField,
+						"description": stringField, "newCode": stringField,
+					},
+					"required":             []string{"title", "file", "newCode"},
+					"additionalProperties": false,
+				},
+			},
+		},
+		"required":             []string{"reply", "proposals"},
+		"additionalProperties": false,
+	}
+}
+
+// structuredReplyFormat is the chat-completions response_format that forces
+// {reply, proposals}.
+func structuredReplyFormat() map[string]any {
 	return map[string]any{
 		"type": "json_schema",
 		"json_schema": map[string]any{
 			"name":   "codecelot_reply",
 			"strict": true,
-			"schema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"reply": stringField,
-					"proposals": map[string]any{
-						"type": "array",
-						"items": map[string]any{
-							"type": "object",
-							"properties": map[string]any{
-								"title": stringField, "file": stringField,
-								"blockName": stringField, "mode": stringField,
-								"description": stringField, "newCode": stringField,
-							},
-							"required":             []string{"title", "file", "newCode"},
-							"additionalProperties": false,
-						},
-					},
-				},
-				"required":             []string{"reply", "proposals"},
-				"additionalProperties": false,
-			},
+			"schema": structuredReplySchema(),
+		},
+	}
+}
+
+// structuredResponsesText is the Responses API text.format that forces the
+// same {reply, proposals} shape.
+func structuredResponsesText() map[string]any {
+	return map[string]any{
+		"format": map[string]any{
+			"type":   "json_schema",
+			"name":   "codecelot_reply",
+			"strict": true,
+			"schema": structuredReplySchema(),
 		},
 	}
 }
@@ -740,7 +807,7 @@ var structuredUnsupported = struct {
 }{keys: map[string]bool{}}
 
 func structuredMemoryKey(provider storedProvider) string {
-	return provider.ID + "|" + provider.BaseURL + "|" + provider.Model
+	return provider.ID + "|" + provider.BaseURL + "|" + provider.Model + "|" + effectiveAPIStyle(provider)
 }
 
 func structuredKnownUnsupported(provider storedProvider) bool {
@@ -763,6 +830,7 @@ func structuredRejected(status int, data []byte) bool {
 	}
 	text := strings.ToLower(string(data))
 	return strings.Contains(text, "response_format") ||
+		strings.Contains(text, "text.format") ||
 		strings.Contains(text, "json_schema") ||
 		strings.Contains(text, "structured") ||
 		strings.Contains(text, "unsupported") && strings.Contains(text, "schema")
@@ -862,6 +930,17 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	structuredUsed := false
 	structuredFallback := false
 	send := func(structured bool) (int, []byte, error) {
+		if effectiveAPIStyle(provider) == "responses" {
+			instructions, input := responsesPrompt(messages)
+			payload := map[string]any{
+				"model": provider.Model, "instructions": instructions,
+				"input": input, "stream": false,
+			}
+			if structured {
+				payload["text"] = structuredResponsesText()
+			}
+			return callProvider(request.Context(), provider, http.MethodPost, "/responses", payload)
+		}
 		payload := map[string]any{
 			"model": provider.Model, "messages": messages, "temperature": 0.2,
 		}
@@ -890,7 +969,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		writeError(response, http.StatusBadGateway, fmt.Errorf("%s", providerErrorMessage(provider, status, data)))
 		return
 	}
-	reply, err := chatReplyText(data)
+	reply, err := providerReplyText(provider, data)
 	if err != nil {
 		writeError(response, http.StatusBadGateway, err)
 		return
@@ -914,6 +993,73 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		"structured": structuredUsed, "structuredFallback": structuredFallback,
 		"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
 	})
+}
+
+// responsesPrompt splits chat messages for the Responses API: system text
+// becomes instructions, the conversation becomes one input string. A lone
+// user message stays plain; longer history keeps role labels.
+func responsesPrompt(messages []chatMessage) (string, string) {
+	instructions := []string{}
+	conversation := []chatMessage{}
+	for _, message := range messages {
+		if message.Role == "system" {
+			instructions = append(instructions, message.Content)
+		} else {
+			conversation = append(conversation, message)
+		}
+	}
+	if len(conversation) == 1 && conversation[0].Role == "user" {
+		return strings.Join(instructions, "\n\n"), conversation[0].Content
+	}
+	lines := []string{}
+	for _, message := range conversation {
+		label := "User"
+		if message.Role == "assistant" {
+			label = "Assistant"
+		}
+		lines = append(lines, label+": "+message.Content)
+	}
+	return strings.Join(instructions, "\n\n"), strings.Join(lines, "\n\n")
+}
+
+// providerReplyText reads the reply text in the provider's API style.
+func providerReplyText(provider storedProvider, data []byte) (string, error) {
+	if effectiveAPIStyle(provider) == "responses" {
+		return responsesReplyText(data)
+	}
+	return chatReplyText(data)
+}
+
+// responsesReplyText reads output_text, or joins output[].content[].text
+// parts (reasoning and other non-text items are skipped).
+func responsesReplyText(data []byte) (string, error) {
+	var parsed struct {
+		OutputText string `json:"output_text"`
+		Output     []struct {
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"output"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return "", fmt.Errorf("provider reply was not in the expected shape")
+	}
+	if strings.TrimSpace(parsed.OutputText) != "" {
+		return parsed.OutputText, nil
+	}
+	joined := ""
+	for _, item := range parsed.Output {
+		for _, part := range item.Content {
+			if part.Type == "output_text" || part.Type == "text" || part.Type == "" {
+				joined += part.Text
+			}
+		}
+	}
+	if joined != "" {
+		return joined, nil
+	}
+	return "", fmt.Errorf("provider reply had no text")
 }
 
 // chatReplyText reads choices[0].message.content, string or text parts.

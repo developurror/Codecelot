@@ -99,6 +99,8 @@ then pick it in the project picker.
 4. Test connection, then Save providers.
 5. Open Chat with your agent and ask. Draft and fix replies use structured
    output when the provider supports it (Settings per provider: Auto/On/Off).
+   Muse Spark on OpenCode Zen needs API style "Responses" (the Zen presets
+   set it); most other providers use "Chat completions".
 
 Keys are stored outside the workspace, in a Docker volume named
 `codecelot-config`. They are never put in a project and never shown again.
