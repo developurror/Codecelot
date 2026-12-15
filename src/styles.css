@@ -480,3 +480,9 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .shortcutRow button { font-family: ui-monospace, monospace; font-size: 12px; min-width: 110px; }
 
 .structuredChip { display: inline-block; font-size: 11px; color: var(--muted); border: 1px solid var(--border, #333); border-radius: 999px; padding: 1px 8px; margin-top: 4px; }
+
+/* Parity round: stepping highlight, status flash, toast error colour. */
+.block.stepping { outline: 2px solid #e8b93e; outline-offset: 2px; }
+.blockStatus { animation: statusFlash 0.6s ease-out; }
+@keyframes statusFlash { from { background: rgba(232, 185, 62, 0.25); } to { background: transparent; } }
+.previewToast.error { color: #ff8a8a; border-color: #ff8a8a; }

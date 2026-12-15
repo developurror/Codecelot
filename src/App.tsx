@@ -6,6 +6,9 @@ import {
   callBlock,
   checkRules,
   collectTests,
+  createStepRun,
+  duplicateBlocks,
+  locateInStack,
   loadRegistry,
   parseTestList,
   ruleLabels,
@@ -18,7 +21,8 @@ import {
   type RuleResult,
   type RunResult,
   type TestResult,
-} from "./runner";
+} from "./runner.ts";
+import type { StepRun } from "./runner.ts";
 import {
   defaultLint,
   defaultShortcuts,
@@ -251,7 +255,9 @@ export function App() {
   const [previewTodos, setPreviewTodos] = useState<{ id: number; title: string; done: boolean }[]>([]);
   const [previewTitle, setPreviewTitle] = useState("");
   const [previewError, setPreviewError] = useState<{ block: string; message: string; stack: string } | null>(null);
-  const [previewToast, setPreviewToast] = useState("");
+  const [previewToast, setPreviewToast] = useState<{ message: string; status: string } | null>(null);
+  const [renamingTodo, setRenamingTodo] = useState<{ id: number; title: string } | null>(null);
+  const [stepState, setStepState] = useState<{ index: number; total: number; currentId: string } | null>(null);
   const [previewOutput, setPreviewOutput] = useState("");
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerForms, setProviderForms] = useState<ProviderForm[]>([]);
@@ -274,7 +280,7 @@ export function App() {
   const [findIndex, setFindIndex] = useState(0);
   const [helpOpen, setHelpOpen] = useState(false);
   const [goToLineText, setGoToLineText] = useState("");
-  const [errorAnnotation, setErrorAnnotation] = useState<{ file: string; blockName: string; message: string } | null>(null);
+  const [errorAnnotation, setErrorAnnotation] = useState<{ file: string; blockName: string; message: string; line?: number } | null>(null);
   const [newBlockForm, setNewBlockForm] = useState<null | { name: string; kind: "function" | "data" | "class"; description: string; inputs: string; outputs: string }>(null);
   const [classInside, setClassInside] = useState("");
   const [selectedGroupId, setSelectedGroupId] = useState("");
@@ -286,6 +292,21 @@ export function App() {
   const autoFixRunningRef = useRef(false);
   const chatBodyRef = useRef<HTMLDivElement>(null);
   const chatEntriesRef = useRef<ChatEntry[]>([]);
+  // Unsaved editor drafts, keyed project::file::block (or ::whole / test path).
+  // Selecting or deselecting never silently throws a draft away.
+  const draftsRef = useRef(new Map<string, string>(
+    (() => {
+      try {
+        return Object.entries(JSON.parse(localStorage.getItem("codecelot.drafts") ?? "{}") as Record<string, string>);
+      } catch {
+        return [];
+      }
+    })(),
+  ));
+  const stepRunRef = useRef<StepRun | null>(null);
+  const toastTimerRef = useRef(0);
+  const duplicateWarnedRef = useRef("");
+  const stashDraftRef = useRef(() => {});
 
   const graphRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
@@ -340,6 +361,50 @@ export function App() {
       );
     }
   }, [settings.rememberSession, project, currentFile, activeTab, zoom, pan]);
+
+  // Persist chat per project; pop-out windows pick it up via storage events.
+  useEffect(() => {
+    if (!project) return;
+    localStorage.setItem(`codecelot.chat.${project}`, JSON.stringify(chatEntries.slice(-100)));
+  }, [project, chatEntries]);
+  useEffect(() => {
+    function onChatStorage(event: StorageEvent) {
+      if (!project || event.key !== `codecelot.chat.${project}` || !event.newValue) return;
+      try {
+        const entries = JSON.parse(event.newValue) as ChatEntry[];
+        if (JSON.stringify(entries) !== JSON.stringify(chatEntriesRef.current)) {
+          chatEntriesRef.current = entries;
+          setChatEntries(entries);
+        }
+      } catch {
+        // Ignore malformed chat payloads from other windows.
+      }
+    }
+    window.addEventListener("storage", onChatStorage);
+    return () => window.removeEventListener("storage", onChatStorage);
+  }, [project]);
+  useEffect(() => {
+    if (project) localStorage.setItem(`codecelot.chatDraft.${project}`, chatDraft);
+  }, [project, chatDraft]);
+  // Chat opens at the latest message and follows new ones.
+  useEffect(() => {
+    if (activeTab !== "Chat with your agent") return;
+    const body = chatBodyRef.current;
+    if (body) body.scrollTop = body.scrollHeight;
+  }, [activeTab, chatEntries, chatBusy]);
+
+  // Duplicate block names: warn once per change, never silently later-win.
+  useEffect(() => {
+    const duplicates = duplicateBlocks(projectFiles);
+    const signature = duplicates.map((entry) => `${entry.name}:${entry.files.join(",")}`).join("|");
+    if (signature && signature !== duplicateWarnedRef.current) {
+      duplicateWarnedRef.current = signature;
+      for (const entry of duplicates) {
+        log(`Warning: block ${entry.name} is declared in ${entry.files.join(" and ")}. Runs use the later one (${entry.files[entry.files.length - 1]}). Rename one to be sure.`);
+      }
+    }
+    if (!signature) duplicateWarnedRef.current = "";
+  }, [projectFiles, log]);
 
   // Pop-out windows sync project/file/tab through localStorage events.
   useEffect(() => {
@@ -438,6 +503,7 @@ export function App() {
 
   const openFile = useCallback(
     async (projectName: string, path: string) => {
+      stashDraftRef.current();
       const response = await fetch(
         `/api/file?project=${encodeURIComponent(projectName)}&path=${encodeURIComponent(path)}`,
       );
@@ -448,7 +514,7 @@ export function App() {
       const text = await response.text();
       setCurrentFile(path);
       setFileText(text);
-      setEditorText(text);
+      setEditorText(draftsRef.current.get(`${projectName}::${path}::whole`) ?? text);
       setSavedEditorText(text);
       setEditorMode("whole");
       setSelectedBlockId("");
@@ -459,7 +525,17 @@ export function App() {
 
   const openProject = useCallback(
     async (projectName: string, fileToOpen = "") => {
+      stashDraftRef.current();
       setProject(projectName);
+      // Chat history is kept per project in this browser, proposals included.
+      try {
+        const savedChat = JSON.parse(localStorage.getItem(`codecelot.chat.${projectName}`) ?? "[]") as ChatEntry[];
+        chatEntriesRef.current = Array.isArray(savedChat) ? savedChat.slice(-100) : [];
+      } catch {
+        chatEntriesRef.current = [];
+      }
+      setChatEntries(chatEntriesRef.current);
+      setChatDraft(localStorage.getItem(`codecelot.chatDraft.${projectName}`) ?? "");
       setCurrentFile("");
       setFileText("");
       setEditorText("");
@@ -497,7 +573,13 @@ export function App() {
         setServerState("connected");
         const providerResult = await apiJson<{ providers: Provider[] }>("/api/providers").catch(() => ({ providers: [] as Provider[] }));
         setProviders(providerResult.providers);
-        setProviderForms(providerResult.providers.map((provider) => ({ ...provider, apiKey: "" })));
+        const savedModels = loadJson<Record<string, { models?: string[]; modelCount?: number; testNote?: string }>>(
+          "codecelot.providerModels",
+          {},
+        );
+        setProviderForms(
+          providerResult.providers.map((provider) => ({ ...provider, apiKey: "", ...(savedModels[provider.id] ?? {}) })),
+        );
         setProviderId(providerResult.providers[0]?.id ?? "");
         const result = await apiJson<{ projects: ProjectInfo[] }>("/api/projects");
         if (cancelled) return;
@@ -548,19 +630,32 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedBlockId, currentFile]);
 
+  // stashDraft keeps the current unsaved editor text before switching view.
+  const stashDraft = useCallback(() => {
+    if (!project || !currentFile) return;
+    const key = `${project}::${currentFile}::${editorMode === "block" && selectedBlockId ? selectedBlockId : "whole"}`;
+    if (editorText !== savedEditorText) draftsRef.current.set(key, editorText);
+    else draftsRef.current.delete(key);
+    localStorage.setItem("codecelot.drafts", JSON.stringify(Object.fromEntries(draftsRef.current)));
+  }, [project, currentFile, editorMode, selectedBlockId, editorText, savedEditorText]);
+
+  stashDraftRef.current = stashDraft;
+
   const selectBlock = useCallback((block: CodeBlock) => {
+    stashDraft();
     setSelectedBlockId(block.id);
     setEditorMode("block");
-    setEditorText(block.code);
     setSavedEditorText(block.code);
-  }, []);
+    setEditorText(draftsRef.current.get(`${project}::${currentFile}::${block.id}`) ?? block.code);
+  }, [stashDraft, project, currentFile]);
 
   const showWholeFile = useCallback(() => {
+    stashDraft();
     setSelectedBlockId("");
     setEditorMode("whole");
-    setEditorText(fileText);
     setSavedEditorText(fileText);
-  }, [fileText]);
+    setEditorText(draftsRef.current.get(`${project}::${currentFile}::whole`) ?? fileText);
+  }, [stashDraft, project, currentFile, fileText]);
 
   const saveEditor = useCallback(async () => {
     if (!project || !currentFile || !isDirty) return;
@@ -580,6 +675,9 @@ export function App() {
         { method: "PUT", body: nextFileText },
       );
       setFileText(nextFileText);
+      draftsRef.current.delete(
+        `${project}::${currentFile}::${editorMode === "block" && selectedBlock ? selectedBlock.id : "whole"}`,
+      );
       setEditorText(lintedEditor);
       setSavedEditorText(lintedEditor);
       setErrorAnnotation(null);
@@ -856,7 +954,12 @@ export function App() {
       setBlockResults(byId);
       const failed = results.find((result) => !result.ok);
       setFailedBlockId(failed ? (blocks.find((entry) => entry.name === failed.blockName)?.id ?? "") : "");
-      setErrorAnnotation(failed ? { file: currentFile, blockName: failed.blockName, message: failed.error } : null);
+      const located = failed ? locateInStack(failed.stack, projectFiles) : null;
+      setErrorAnnotation(
+        failed
+          ? { file: located?.file ?? currentFile, blockName: failed.blockName, message: failed.error, line: located?.line }
+          : null,
+      );
       log(failed ? `Run failed in ${failed.blockName}: ${failed.error}` : `Graph run finished: ${results.length} blocks.`);
       if (failed) maybeAutoFix(`Graph run failed in ${failed.blockName}: ${failed.error}`);
       await recordPerformance("graph", timings);
@@ -865,6 +968,64 @@ export function App() {
     } finally {
       setBusy("");
     }
+  }
+
+  // stepGraphAction runs one block per click, in dependency order, so the
+  // graph shows values arriving block by block. Reset starts over.
+  async function stepGraphAction() {
+    if (!currentFile || blocks.length === 0) return;
+    if (!stepRunRef.current) {
+      const input = parsedRunInput();
+      if (input === null) return;
+      try {
+        stepRunRef.current = createStepRun(projectFiles, currentFile, blocks, input, consoleSink);
+      } catch (error) {
+        log(error instanceof Error ? error.message : "step run could not start");
+        return;
+      }
+      setBlockResults({});
+      setFailedBlockId("");
+      setErrorAnnotation(null);
+      log(`Stepping ${stepRunRef.current.order.length} blocks in dependency order. Click Step for each one.`);
+    }
+    const stepRun = stepRunRef.current;
+    const result = await stepRun.next();
+    if (!result) {
+      stepRunRef.current = null;
+      setStepState(null);
+      log("Step run finished.");
+      return;
+    }
+    const block = blocks.find((entry) => entry.name === result.blockName);
+    if (block) {
+      setBlockResults((previous) => ({ ...previous, [block.id]: result }));
+      setHighlightBlockId(block.id);
+    }
+    setStepState({
+      index: stepRun.results.length,
+      total: stepRun.order.length,
+      currentId: block?.id ?? "",
+    });
+    if (!result.ok) {
+      setFailedBlockId(block?.id ?? "");
+      const located = locateInStack(result.stack, projectFiles);
+      setErrorAnnotation({ file: located?.file ?? currentFile, blockName: result.blockName, message: result.error, line: located?.line });
+      log(`Step failed in ${result.blockName}: ${result.error}`);
+    }
+    if (stepRun.results.length >= stepRun.order.length) {
+      const timings: Record<string, number> = {};
+      for (const entry of stepRun.results) timings[metaKey(currentFile, entry.blockName)] = entry.durationMs;
+      stepRunRef.current = null;
+      log(`Step run finished: ${stepRun.results.length} blocks.`);
+      await recordPerformance("step run", timings);
+    }
+  }
+
+  function resetStepRun() {
+    stepRunRef.current = null;
+    setStepState(null);
+    setHighlightBlockId("");
+    log("Step run reset.");
   }
 
   // visibleTests filters collected tests to the selected block or open file.
@@ -893,7 +1054,13 @@ export function App() {
       }
       const firstFailure = results.find((result) => !result.ok);
       if (firstFailure?.test.blockName) {
-        setErrorAnnotation({ file: currentFile, blockName: firstFailure.test.blockName, message: firstFailure.error });
+        const located = locateInStack(firstFailure.stack, projectFiles);
+        setErrorAnnotation({
+          file: located?.file ?? currentFile,
+          blockName: firstFailure.test.blockName,
+          message: firstFailure.error,
+          line: located?.line,
+        });
         const failedBlock = blocks.find((entry) => entry.name === firstFailure.test.blockName);
         if (failedBlock) setFailedBlockId(failedBlock.id);
       } else if (!firstFailure) setErrorAnnotation(null);
@@ -991,11 +1158,9 @@ export function App() {
   useEffect(() => {
     if (activeTab !== "Unit tests" || !matchingTestFile) return;
     const existing = projectFiles.find((file) => file.path === matchingTestFile);
-    setTestEditor(
-      existing
-        ? { path: existing.path, text: existing.text, saved: existing.text }
-        : { path: matchingTestFile, text: "", saved: "" },
-    );
+    const saved = existing?.text ?? "";
+    const draft = draftsRef.current.get(`${project}::${matchingTestFile}::test`);
+    setTestEditor({ path: matchingTestFile, text: draft ?? saved, saved });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, matchingTestFile]);
 
@@ -1008,6 +1173,8 @@ export function App() {
         `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(testEditor.path)}`,
         { method: "PUT", body: linted },
       );
+      draftsRef.current.delete(`${project}::${testEditor.path}::test`);
+      localStorage.setItem("codecelot.drafts", JSON.stringify(Object.fromEntries(draftsRef.current)));
       setTestEditor({ ...testEditor, text: linted, saved: linted });
       await loadProjectFiles(project);
       log(`Saved ${testEditor.path}.`);
@@ -1030,7 +1197,8 @@ export function App() {
     if (block) setBlockResults((previous) => ({ ...previous, [block.id]: result }));
     if (!result.ok) {
       setFailedBlockId(block?.id ?? "");
-      setErrorAnnotation({ file: currentFile, blockName, message: result.error });
+      const located = locateInStack(result.stack, projectFiles);
+      setErrorAnnotation({ file: located?.file ?? currentFile, blockName, message: result.error, line: located?.line });
       setPreviewError({ block: blockName, message: result.error, stack: result.stack });
     } else {
       setFailedBlockId("");
@@ -1047,10 +1215,15 @@ export function App() {
       const confirmation = await callBlock(registry, "crudConfirmation", { operation, todos, ...extra });
       if (!confirmation.ok) return;
       const shown = await callBlock(registry, "showCrudToast", confirmation.output);
-      const output = shown.output as { message?: string } | undefined;
-      if (shown.ok && output?.message) {
-        setPreviewToast(output.message);
-        window.setTimeout(() => setPreviewToast(""), 3000);
+      const output = shown.output as { message?: string; status?: string; durationMs?: number } | undefined;
+      const confirmationOutput = confirmation.output as { message?: string; status?: string; durationMs?: number } | undefined;
+      const message = output?.message ?? confirmationOutput?.message;
+      if (shown.ok && message) {
+        // Duration and status come from the project's toast nodes.
+        const durationMs = Math.min(15000, Math.max(500, output?.durationMs ?? confirmationOutput?.durationMs ?? 3000));
+        setPreviewToast({ message, status: output?.status ?? confirmationOutput?.status ?? "ok" });
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = window.setTimeout(() => setPreviewToast(null), durationMs);
       }
     } catch {
       // Toast is decoration; never fail the todo operation for it.
@@ -1616,6 +1789,14 @@ export function App() {
       setProviderForms((previous) => previous.map((entry) => (entry.id === form.id
         ? { ...entry, testNote: result.message, models: result.models ?? entry.models, modelCount: result.modelCount ?? entry.modelCount }
         : entry)));
+      // Remember the model list across reloads; Test connection refreshes it.
+      try {
+        const saved = JSON.parse(localStorage.getItem("codecelot.providerModels") ?? "{}") as Record<string, unknown>;
+        saved[form.id] = { models: result.models ?? form.models, modelCount: result.modelCount ?? form.modelCount, testNote: result.message };
+        localStorage.setItem("codecelot.providerModels", JSON.stringify(saved));
+      } catch {
+        // Model list is a convenience; failing to save it is not an error.
+      }
     } catch (error) {
       note(error instanceof Error ? error.message : "test failed");
     }
@@ -1675,8 +1856,13 @@ export function App() {
 
   // --- Editor parity helpers ---
   const setDisplayText = (text: string) => {
-    if (showingTests) setTestEditor({ ...testEditor, text });
-    else setEditorText(text);
+    if (showingTests) {
+      setTestEditor({ ...testEditor, text });
+      const key = `${project}::${testEditor.path}::test`;
+      if (text !== testEditor.saved) draftsRef.current.set(key, text);
+      else draftsRef.current.delete(key);
+      localStorage.setItem("codecelot.drafts", JSON.stringify(Object.fromEntries(draftsRef.current)));
+    } else setEditorText(text);
   };
   const applyTextEdit = (edit: TextEdit) => {
     setDisplayText(edit.text);
@@ -2232,7 +2418,20 @@ export function App() {
                   {selectedBlock ? `Tests for ${selectedBlock.name}` : `Tests for ${currentFile || "this file"}`} · {matchingTestFile}
                 </p>
                 <div className="panelActions">
-                  <button type="button" className="magentaButton" disabled={Boolean(busy) || visibleTests.length === 0} onClick={() => void runTestsAction()}>
+                  <button
+          type="button"
+          disabled={Boolean(busy) || blocks.length === 0}
+          title="Run one block at a time, in dependency order, watching values land on each box."
+          onClick={() => void stepGraphAction()}
+        >
+          {stepState ? `Step ${stepState.index}/${stepState.total} ▸` : "Step ▸"}
+        </button>
+        {stepState ? (
+          <button type="button" title="Stop stepping and start over next time." onClick={resetStepRun}>
+            Reset steps
+          </button>
+        ) : null}
+        <button type="button" className="magentaButton" disabled={Boolean(busy) || visibleTests.length === 0} onClick={() => void runTestsAction()}>
                     {busy === "Running unit tests" ? <span className="spinner" /> : null} Run unit tests
                   </button>
                   <button type="button" disabled={Boolean(busy) || !currentFile} onClick={() => void addTestAction()}>
@@ -2410,16 +2609,42 @@ export function App() {
                             />
                             <span className={todo.done ? "todoDone" : ""}>{todo.title}</span>
                           </label>
-                          <button
-                            type="button"
-                            title="Rename this todo"
-                            onClick={() => {
-                              const title = window.prompt("New title", todo.title);
-                              if (title) void previewTodoOperation("renameTodo", { id: todo.id, title }, "rename");
-                            }}
-                          >
-                            Rename
-                          </button>
+                          {renamingTodo?.id === todo.id ? (
+                            <>
+                              <input
+                                autoFocus
+                                value={renamingTodo.title}
+                                aria-label="New title"
+                                onChange={(event) => setRenamingTodo({ id: todo.id, title: event.target.value })}
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter" && renamingTodo.title.trim()) {
+                                    void previewTodoOperation("renameTodo", { id: todo.id, title: renamingTodo.title.trim() }, "rename");
+                                    setRenamingTodo(null);
+                                  }
+                                  if (event.key === "Escape") setRenamingTodo(null);
+                                }}
+                              />
+                              <button
+                                type="button"
+                                disabled={!renamingTodo.title.trim()}
+                                onClick={() => {
+                                  void previewTodoOperation("renameTodo", { id: todo.id, title: renamingTodo.title.trim() }, "rename");
+                                  setRenamingTodo(null);
+                                }}
+                              >
+                                Save
+                              </button>
+                              <button type="button" onClick={() => setRenamingTodo(null)}>Cancel</button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              title="Rename this todo inline"
+                              onClick={() => setRenamingTodo({ id: todo.id, title: todo.title })}
+                            >
+                              Rename
+                            </button>
+                          )}
                           <button
                             type="button"
                             title="Delete this todo"
@@ -2431,7 +2656,11 @@ export function App() {
                       ))}
                     </ul>
                     {previewTodos.length === 0 ? <p className="panelText">No todos yet.</p> : null}
-                    {previewToast ? <p className="previewToast">{previewToast}</p> : null}
+                    {previewToast ? (
+                      <p className={`previewToast ${previewToast.status === "error" || previewToast.status === "failed" ? "error" : ""}`}>
+                        {previewToast.message}
+                      </p>
+                    ) : null}
                   </div>
                 ) : (
                   <div>
@@ -2838,6 +3067,7 @@ export function App() {
                       block.id === selectedBlockId ? "selected" : "",
                       block.id === highlightBlockId ? "highlighted" : "",
                       block.id === failedBlockId ? "failed" : "",
+                      stepState?.currentId === block.id ? "stepping" : "",
                     ].filter(Boolean).join(" ")}
                     style={{ left: position.x, top: position.y }}
                     onPointerDown={(event) => {
@@ -2869,7 +3099,10 @@ export function App() {
                       <span>in: {saved?.inputs ?? (block.inputs.join(", ") || "—")}</span>
                       <span>out: {saved?.outputs ?? (block.outputs.join(", ") || "—")}</span>
                     </div>
-                    <div className="blockStatus">
+                    <div
+                      className="blockStatus"
+                      key={blockResults[block.id] ? `${blockResults[block.id].durationMs}-${blockResults[block.id].ok}` : "idle"}
+                    >
                       {blockResults[block.id] ? (
                         <>
                           <span>{safeJson(blockResults[block.id].input)}</span>
@@ -3052,8 +3285,8 @@ export function App() {
                   ) : tokensByLine(displayText).map((lineTokens, lineIndex) => {
                     const annotationLine = errorAnnotation && errorAnnotation.file === currentFile && !showingTests
                       ? editorMode === "block" && selectedBlock?.name === errorAnnotation.blockName
-                        ? 1
-                        : blocks.find((block) => block.name === errorAnnotation.blockName)?.startLine ?? -1
+                        ? Math.max(1, (errorAnnotation.line ?? selectedBlock.startLine) - selectedBlock.startLine + 1)
+                        : errorAnnotation.line ?? blocks.find((block) => block.name === errorAnnotation.blockName)?.startLine ?? -1
                       : -1;
                     return (
                       <span key={lineIndex} className={`codeLine${lineIndex + 1 === caretLine ? " currentLine" : ""}${lineIndex + 1 === annotationLine ? " errorLine" : ""}`}>

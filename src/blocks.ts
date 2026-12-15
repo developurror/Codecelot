@@ -22,25 +22,43 @@ export interface CodeBlock {
 
 interface LineInfo {
   text: string;
+  stripped: string;
   offset: number;
   depthBefore: number;
 }
 
-// stripNoise blanks strings and comments so brace counting stays honest.
-function stripNoise(line: string, inBlockComment: boolean): { text: string; inBlockComment: boolean } {
+interface NoiseState { inBlockComment: boolean; inTemplate: boolean }
+const freshNoise = (): NoiseState => ({ inBlockComment: false, inTemplate: false });
+
+// stripNoise blanks strings, templates, regexes, and comments so brace
+// counting stays honest. Template state carries across lines.
+function stripNoise(line: string, state: NoiseState): { text: string; state: NoiseState } {
   let result = "";
   let index = 0;
-  let blockComment = inBlockComment;
+  let { inBlockComment: blockComment, inTemplate } = state;
   while (index < line.length) {
     const pair = line.slice(index, index + 2);
     if (blockComment) {
       if (pair === "*/") { blockComment = false; index += 2; } else index += 1;
       result += " ";
+    } else if (inTemplate) {
+      if (line[index] === "\\") index += 2;
+      else if (line[index] === "`") { inTemplate = false; index += 1; }
+      else index += 1;
+      result += " ";
     } else if (pair === "/*") {
       blockComment = true; index += 2; result += "  ";
     } else if (pair === "//") {
       break;
-    } else if (line[index] === '"' || line[index] === "'" || line[index] === "`") {
+    } else if (line[index] === "`") {
+      inTemplate = true; index += 1; result += '""';
+      // Consume to the closing backtick on this line when there is one.
+      while (index < line.length && inTemplate) {
+        if (line[index] === "\\") index += 2;
+        else if (line[index] === "`") { inTemplate = false; index += 1; }
+        else index += 1;
+      }
+    } else if (line[index] === '"' || line[index] === "'") {
       const quote = line[index];
       index += 1;
       while (index < line.length && line[index] !== quote) {
@@ -49,12 +67,24 @@ function stripNoise(line: string, inBlockComment: boolean): { text: string; inBl
       }
       index += 1;
       result += '""';
+    } else if (line[index] === "/" && /(?:^|[=(,:[!&|?;]|return\s*)$/.test(result.trimEnd())) {
+      // Regex literal: blank to the closing slash, honouring [classes].
+      index += 1;
+      let inClass = false;
+      while (index < line.length) {
+        if (line[index] === "\\") index += 2;
+        else if (line[index] === "[") { inClass = true; index += 1; }
+        else if (line[index] === "]") { inClass = false; index += 1; }
+        else if (line[index] === "/" && !inClass) { index += 1; break; }
+        else index += 1;
+      }
+      result += '""';
     } else {
       result += line[index];
       index += 1;
     }
   }
-  return { text: result, inBlockComment: blockComment };
+  return { text: result, state: { inBlockComment: blockComment, inTemplate } };
 }
 
 // splitLines returns each line with its offset and brace depth before it.
@@ -62,11 +92,11 @@ function splitLines(source: string): LineInfo[] {
   const lines: LineInfo[] = [];
   let offset = 0;
   let depth = 0;
-  let inBlockComment = false;
+  let noise = freshNoise();
   for (const text of source.split("\n")) {
-    lines.push({ text, offset, depthBefore: depth });
-    const stripped = stripNoise(text, inBlockComment);
-    inBlockComment = stripped.inBlockComment;
+    const stripped = stripNoise(text, noise);
+    noise = stripped.state;
+    lines.push({ text, stripped: stripped.text, offset, depthBefore: depth });
     for (const character of stripped.text) {
       if (character === "{") depth += 1;
       if (character === "}") depth = Math.max(0, depth - 1);
@@ -119,7 +149,7 @@ function returnOutputs(code: string): string[] {
 function declarationEnd(lines: LineInfo[], startIndex: number): number {
   let sawBrace = false;
   for (let index = startIndex; index < lines.length; index += 1) {
-    const stripped = stripNoise(lines[index].text, false).text;
+    const stripped = lines[index].stripped;
     if (stripped.includes("{")) sawBrace = true;
     const depthAfter = index + 1 < lines.length ? lines[index + 1].depthBefore : 0;
     if (sawBrace && depthAfter === 0) return index;
