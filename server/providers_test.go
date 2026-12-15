@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -177,5 +178,72 @@ func TestProviderModelsListedSortedForPicker(t *testing.T) {
 		if !strings.Contains(text, `"modelCount":2`) {
 			t.Fatalf("%s should report 2 unique models: %s", target, text)
 		}
+	}
+}
+
+func TestChatDraftRecoversCodeFenceProposal(t *testing.T) {
+	var providerRequest string
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		providerRequest = string(body)
+		content := "Here you go.\n```javascript\ntest(\"Cat\", \"meows\", () => { assertTrue(true); });\n```"
+		if strings.Contains(providerRequest, "plain reply please") {
+			content = "I cannot draft that."
+		}
+		response.Header().Set("Content-Type", "application/json")
+		escaped := strings.ReplaceAll(content, "\\", "\\\\")
+		escaped = strings.ReplaceAll(escaped, "\"", "\\\"")
+		escaped = strings.ReplaceAll(escaped, "\n", "\\n")
+		_, _ = response.Write([]byte(`{"choices":[{"message":{"content":"` + escaped + `"}}]}`))
+	}))
+	defer fake.Close()
+
+	handler, _ := providerTestHandler(t)
+	save := `{"providers":[{"id":"fake","name":"Fake","kind":"direct-api","baseUrl":"` + fake.URL + `/v1","model":"m","apiKey":"test-key-value","local":true}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusOK {
+		t.Fatalf("save fake provider: %s", recorder.Body.String())
+	}
+	chat := `{"providerId":"fake","messages":[{"role":"user","content":"draft a test"}],"expectedProposal":{"kind":"test","file":"main.test.js","blockName":"Cat"}}`
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("chat: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(providerRequest, "Return exactly one proposal") ||
+		!strings.Contains(providerRequest, "separate code fence") ||
+		!strings.Contains(providerRequest, "main.test.js") {
+		t.Fatalf("draft prompt missing contract: %s", providerRequest)
+	}
+	text := recorder.Body.String()
+	for _, want := range []string{
+		`"title":"Drafted unit test"`,
+		`"file":"main.test.js"`,
+		`"blockName":"Cat"`,
+		`test(\"Cat\"`,
+		`"description":"Recovered from agent reply code block"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("recovered proposal missing %s: %s", want, text)
+		}
+	}
+	if strings.Contains(text, "Here you go.\\n```") {
+		t.Fatalf("code fence should be removed from reply: %s", text)
+	}
+
+	chat = `{"providerId":"fake","messages":[{"role":"user","content":"plain reply please"}],"expectedProposal":{"kind":"test","file":"main.test.js","blockName":"Cat"}}`
+	recorder = doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if !strings.Contains(recorder.Body.String(), `"proposals":[]`) {
+		t.Fatalf("reply without a fence should produce no proposal: %s", recorder.Body.String())
+	}
+}
+
+func TestRecoverDraftRuleFromPlainReply(t *testing.T) {
+	clean, proposals := recoverDraftProposal("Never call eval.", expectedProposal{
+		Kind: "rule", File: ".codecelot/rules", BlockName: "Cat",
+	})
+	if clean != "Proposal ready — not applied yet." {
+		t.Fatalf("clean reply %q", clean)
+	}
+	if len(proposals) != 1 || proposals[0].NewCode != "Never call eval." || proposals[0].BlockName != "Cat" {
+		t.Fatalf("rule proposal %+v", proposals)
 	}
 }
