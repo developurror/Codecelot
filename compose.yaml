@@ -4,6 +4,7 @@
 #
 #   docker compose up --build
 #   CODECELOT_WORKSPACE=/path/to/your/workspace docker compose up --build
+#   CODECELOT_PORT=18080 docker compose up --build   # if 8080 is taken
 #
 # Files the container creates belong to CODECELOT_UID/GID. Set them to your
 # own ids (`id -u` and `id -g`) so workspace files stay yours.
@@ -12,7 +13,7 @@ services:
   codecelot:
     build: .
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${CODECELOT_PORT:-8080}:8080"
     user: "${CODECELOT_UID:-1000}:${CODECELOT_GID:-1000}"
     environment:
       CODECELOT_WORKSPACE_ROOT: /workspace
