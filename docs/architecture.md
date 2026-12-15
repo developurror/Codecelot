@@ -87,8 +87,25 @@ The standalone screen now matches the Space layout: graph in the centre,
 inspector panel on the right (Settings can move it left), editor at the
 bottom. File tabs sit in the graph bar; the inspector holds Project,
 Unit tests, Rules, Performance, Preview, Chat with your agent, Console,
-and About. Only Project, Console, and About do real work so far; the
-rest say so plainly instead of faking it.
+and About. All do real work now except Chat with your agent, which waits
+for the agent connection and says so plainly instead of faking it.
+
+`src/runner.ts` runs project JavaScript in the browser, like the Space:
+import/export lines are stripped, every block from every script file is
+collected into one registry, and blocks call each other across files.
+Run graph executes boxes in dependency order and writes input, output or
+error, and time into each box's status view; a failed box turns red.
+Unit tests live in `.test.js` files, either as a spec
+(`test("block", "what it should do", { input, expected })`) or as a
+function with `assertEqual`, `assertTrue`, and `assertThrows`. Rules are
+per block plus project-wide, checked four ways (code must contain, code
+must not contain, runs without throwing, generated inputs) and labelled
+by how they were checked — never "proven", because no proof checker
+exists yet. Graph and test runs record per-block timings (last 50 runs);
+the Performance panel marks the slowest block and compares against a
+saved baseline. Preview runs the Todo blocks as a small app when a
+project has them, with the toast hook when present, and otherwise runs
+the selected block with JSON input.
 
 The graph is parsed from the open file by `src/blocks.ts`: top-level
 functions, data, classes, and imports become boxes, and a box that calls
@@ -96,7 +113,8 @@ another gets a wire. Selecting a box shows only its block in the editor;
 saving replaces exactly that block's lines. Whole-file saving re-parses
 the graph. Nothing is rewritten while typing.
 
-Block descriptions, port labels, and box positions live in
+Block descriptions, port labels, box positions, rules, and performance
+history live in
 `.codecelot/project.json` inside the project folder, written through the
 same file API, so they travel with the project. Settings and the last
 session live in the browser for now.

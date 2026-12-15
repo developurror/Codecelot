@@ -1,6 +1,6 @@
 // Unit tests for main.js, in Codecelot's test(...) shape: block name,
-// plain-language description, input, expected output. The standalone runner
-// does not execute these yet; they are the contract fixture.
+// plain-language description, input, expected output. Run them from the
+// Unit tests panel.
 
 test("validateTitle", "Surrounding spaces are trimmed", {
 	input: { title: "  Buy milk  " },
