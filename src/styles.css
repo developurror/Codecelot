@@ -1,0 +1,228 @@
+/* Dark, low-glare shell. Layout direction only; real panels replace this. */
+:root {
+  color-scheme: dark;
+  --background: #101216;
+  --surface: #171a21;
+  --surfaceRaised: #1e222c;
+  --border: #2a2f3a;
+  --text: #d7dae0;
+  --muted: #8b919e;
+  --accent: #8b7cf6;
+  --testMagenta: #d657c8;
+  --okGreen: #57c98a;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--text);
+  font-family: system-ui, sans-serif;
+  font-size: 14px;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+.topBar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.logo {
+  font-weight: 700;
+  font-size: 16px;
+}
+
+.badge {
+  padding: 2px 8px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.serverState {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.workspace {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.graphPane {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.paneTitle {
+  padding: 8px 14px;
+  color: var(--muted);
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+}
+
+.graphCanvas {
+  flex: 1;
+  display: flex;
+  gap: 28px;
+  align-items: flex-start;
+  padding: 24px;
+  overflow: auto;
+  background-image: radial-gradient(circle, #232833 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+.block {
+  width: 280px;
+  text-align: left;
+  background: var(--surfaceRaised);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font: inherit;
+}
+
+.block.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.blockHeader {
+  display: flex;
+  justify-content: space-between;
+  font-family: ui-monospace, monospace;
+  font-weight: 600;
+}
+
+.blockKind {
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.blockDescription {
+  color: var(--muted);
+  font-size: 12px;
+  min-height: 5em;
+}
+
+.blockPorts {
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  color: var(--okGreen);
+}
+
+.blockStatus {
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  background: var(--background);
+  border-radius: 6px;
+  padding: 6px 8px;
+  min-height: 3em;
+}
+
+.paneHint {
+  padding: 8px 14px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.sidePane {
+  width: 300px;
+  border-left: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+}
+
+.panelTabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.tab {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 6px 10px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+}
+
+.tab.active {
+  color: var(--text);
+  border-color: var(--border);
+  background: var(--surfaceRaised);
+}
+
+.fileList {
+  list-style: none;
+  margin: 0;
+  padding: 12px 14px;
+  font-family: ui-monospace, monospace;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fileList .testFile {
+  color: var(--testMagenta);
+}
+
+.panelText {
+  padding: 12px 14px;
+  color: var(--muted);
+  margin: 0;
+}
+
+.editorPane {
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.codeView {
+  margin: 0;
+  padding: 12px 14px;
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+  overflow: auto;
+  tab-size: 4;
+}
+
+@media (max-width: 800px) {
+  .workspace {
+    flex-direction: column;
+  }
+  .sidePane {
+    width: auto;
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
+}
