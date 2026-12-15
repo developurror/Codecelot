@@ -69,7 +69,13 @@ interface Proposal {
   title: string; file: string; blockName?: string; newCode: string; description?: string;
   state: "pending" | "applied" | "rejected";
 }
-interface ChatEntry { role: "user" | "assistant"; text: string; proposals?: Proposal[] }
+interface ExpectedProposal { kind: "node" | "test" | "rule"; file: string; blockName?: string }
+interface ChatEntry {
+  role: "user" | "assistant";
+  text: string;
+  proposals?: Proposal[];
+  retryDraft?: { prompt: string; expectedProposal: ExpectedProposal };
+}
 
 const providerPresets: Omit<ProviderForm, "apiKey" | "hasKey" | "keySource">[] = [
   { id: "gemini", name: "Gemini free", kind: "direct-api", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.5-flash-lite", note: "Free tier may train on prompts. Throwaway code only." },
@@ -1107,7 +1113,7 @@ export function App() {
   }
 
   // sendChat posts one turn; proposals land under the reply, unapplied.
-  async function sendChat(text: string): Promise<Proposal[]> {
+  async function sendChat(text: string, expectedProposal?: ExpectedProposal): Promise<Proposal[]> {
     const trimmed = text.trim();
     if (!trimmed || chatBusy) return [];
     if (settings.chatMode === "harness") {
@@ -1131,10 +1137,22 @@ export function App() {
           providerId: activeProvider.id,
           messages: history.map((entry) => ({ role: entry.role, content: entry.text })),
           context: chatContext().detail,
+          expectedProposal,
         }),
       });
       const proposals = result.proposals.map((proposal) => ({ ...proposal, state: "pending" as const }));
-      chatEntriesRef.current = [...history, { role: "assistant", text: result.reply, proposals }];
+      chatEntriesRef.current = [
+        ...history,
+        {
+          role: "assistant",
+          text: result.reply,
+          proposals,
+          retryDraft:
+            expectedProposal && proposals.length === 0
+              ? { prompt: trimmed, expectedProposal }
+              : undefined,
+        },
+      ];
       setChatEntries(chatEntriesRef.current);
       return proposals;
     } catch (error) {
@@ -1317,7 +1335,13 @@ export function App() {
         : kind === "test"
           ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${matchingTestFile}: ${text}`
           : `Draft a new ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}. Use file ".codecelot/rules" and put the rule in plain language as newCode.`;
-    void sendChat(ask);
+    const expectedProposal: ExpectedProposal =
+      kind === "node"
+        ? { kind, file: currentFile || "main.js" }
+        : kind === "test"
+          ? { kind, file: matchingTestFile || "main.test.js", blockName: selectedBlock?.name }
+          : { kind, file: ".codecelot/rules", blockName: selectedBlock?.name };
+    void sendChat(ask, expectedProposal);
   }
 
   // recheckAfterApply reruns all tests and rules on fresh file contents.
@@ -1356,14 +1380,24 @@ export function App() {
       log("Rule added. Set how it is checked in the Rules panel, then Check rules.");
       return { ok: true, summary: "Rule added; choose its check in the Rules panel." };
     }
+    const isTestFile = /\.test\.(js|mjs|cjs)$/.test(proposal.file);
     const existing = projectFiles.find((file) => file.path === proposal.file);
     let baseText = existing?.text ?? "";
+    let fileExisted = Boolean(existing);
     if (!existing) {
       const response = await fetch(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(proposal.file)}`);
-      if (response.ok) baseText = await response.text();
+      if (response.ok) {
+        baseText = await response.text();
+        fileExisted = true;
+      } else if (response.status !== 404) {
+        throw new Error(`could not read ${proposal.file} before applying the proposal (${response.status})`);
+      }
     }
+    if (isTestFile && !baseText.trim()) baseText = "// Unit tests.\n";
     let nextText: string;
-    const target = proposal.blockName
+    // A drafted test is appended. Its blockName names the block under test,
+    // not a block in the test file to replace.
+    const target = proposal.blockName && !isTestFile
       ? parseBlocks(baseText).find((block) => block.name === proposal.blockName)
       : undefined;
     if (target) {
@@ -1375,7 +1409,16 @@ export function App() {
       method: "PUT",
       body: nextText,
     });
+    // Reloading project files also reloads tree entries, so a newly created
+    // test file appears in the tree and the Unit tests list right away.
     const loaded = await loadProjectFiles(project);
+    if (isTestFile) {
+      const updated = loaded.find((file) => file.path === proposal.file);
+      if (updated) setTestEditor({ path: updated.path, text: updated.text, saved: updated.text });
+      log(fileExisted
+        ? `Added drafted test to ${proposal.file}.`
+        : `Created ${proposal.file} and added the drafted test.`);
+    }
     if (proposal.file === currentFile) {
       setFileText(nextText);
       if (!isDirty) {
@@ -2399,6 +2442,18 @@ export function App() {
                         <div key={entryIndex} className={`chatEntry ${entry.role}`}>
                           <span className="chatRole">{entry.role === "user" ? "You" : settings.chatMode === "harness" ? "OpenCode" : activeProvider?.name ?? "Agent"}</span>
                           <p>{entry.text}</p>
+                          {entry.retryDraft ? (
+                            <div className="draftWarning">
+                              <span>Agent replied without a proposal — nothing was applied. Try again or ask it to return a proposal.</span>
+                              <button
+                                type="button"
+                                disabled={chatBusy}
+                                onClick={() => void sendChat(entry.retryDraft!.prompt, entry.retryDraft!.expectedProposal)}
+                              >
+                                {chatBusy ? <span className="spinner" /> : null} Retry draft
+                              </button>
+                            </div>
+                          ) : null}
                           {entry.proposals?.map((proposal, proposalIndex) => (
                             <div key={proposalIndex} className="proposalCard">
                               <strong>{proposal.state === "pending" ? "Proposal ready — not applied yet" : `Proposal ${proposal.state}`}: {proposal.title}</strong>

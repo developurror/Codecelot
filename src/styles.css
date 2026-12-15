@@ -404,6 +404,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .chatEntry.user { align-self: flex-end; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; max-width: 92%; }
 .chatRole { font-size: 11px; color: var(--muted); text-transform: uppercase; }
 .proposalCard { border: 1px solid var(--accent); border-radius: 8px; padding: 8px 10px; margin-top: 6px; display: flex; flex-direction: column; gap: 4px; }
+.draftWarning { border: 1px solid var(--amber); border-radius: 8px; padding: 8px 10px; margin-top: 6px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .proposalMeta { font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; }
 .chatInputRow { display: flex; gap: 6px; padding: 10px 14px; border-top: 1px solid var(--border); }
 .chatInputRow textarea { flex: 1; min-height: 44px; resize: vertical; }

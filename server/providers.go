@@ -542,6 +542,15 @@ type chatMessage struct {
 	Content string `json:"content"`
 }
 
+// expectedProposal marks a draft turn that must produce one proposal for a
+// known target, so a plain code fence can be recovered if the model ignores
+// the JSON contract.
+type expectedProposal struct {
+	Kind      string `json:"kind"`
+	File      string `json:"file"`
+	BlockName string `json:"blockName,omitempty"`
+}
+
 // agentSystemPrompt tells the model the proposal contract, every turn.
 const agentSystemPrompt = `You are the agent inside Codecelot, a code editor with a graph of code blocks.
 You never edit files directly. When a code change would help, propose it.
@@ -551,13 +560,37 @@ Reply in plain language first. Then, only if you propose changes, end with one f
 ` + "```" + `
 Rules: file is a project-relative path. blockName names the existing block newCode replaces; omit blockName to append newCode to the file (or create it). newCode is complete code, never a diff, never placeholders. For a new unit test, file is the .test.js file and newCode is one test(...) call. For a new rule, file is ".codecelot/rules" and newCode is the rule in plain language. Propose at most 5 changes. If no change is needed, send no json block.`
 
+// draftProposalPrompt makes the proposal contract explicit for draft turns.
+// Returns "" when the expected target is not usable.
+func draftProposalPrompt(expected *expectedProposal) string {
+	if expected == nil || !validExpectedProposal(*expected) {
+		return ""
+	}
+	target := fmt.Sprintf("kind %q, file %q", expected.Kind, expected.File)
+	if expected.BlockName != "" {
+		target += fmt.Sprintf(", blockName %q", expected.BlockName)
+	}
+	return fmt.Sprintf(`This is a draft turn. Return exactly one proposal in the fenced json block, for %s.
+Put the drafted code only inside that proposal's newCode. Do not put a separate code fence or the drafted code in the reply text. Keep any reply text to one short sentence. For a rule, newCode is the rule in plain language.`, target)
+}
+
+// validExpectedProposal checks the draft kind and target path.
+func validExpectedProposal(expected expectedProposal) bool {
+	if expected.Kind != "node" && expected.Kind != "test" && expected.Kind != "rule" {
+		return false
+	}
+	_, ok := cleanProposal(proposal{File: expected.File, NewCode: "draft"})
+	return ok
+}
+
 // handleChat sends one turn to the chosen provider and returns the reply,
 // any proposals, and the same content as Codecelot events.
 func (config serverConfig) handleChat(response http.ResponseWriter, request *http.Request) {
 	var body struct {
-		ProviderID string        `json:"providerId"`
-		Messages   []chatMessage `json:"messages"`
-		Context    string        `json:"context"`
+		ProviderID       string            `json:"providerId"`
+		Messages         []chatMessage     `json:"messages"`
+		Context          string            `json:"context"`
+		ExpectedProposal *expectedProposal `json:"expectedProposal,omitempty"`
 	}
 	if err := decodeJSONBody(request, &body); err != nil {
 		writeError(response, http.StatusBadRequest, err)
@@ -579,6 +612,9 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 			context = context[:60000] + "\n[context trimmed]"
 		}
 		messages = append(messages, chatMessage{Role: "system", Content: "Current Codecelot context:\n" + context})
+	}
+	if prompt := draftProposalPrompt(body.ExpectedProposal); prompt != "" {
+		messages = append(messages, chatMessage{Role: "system", Content: prompt})
 	}
 	for _, message := range body.Messages {
 		if message.Role != "user" && message.Role != "assistant" {
@@ -607,6 +643,9 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		return
 	}
 	cleanReply, proposals := parseProposals(reply)
+	if len(proposals) == 0 && body.ExpectedProposal != nil {
+		cleanReply, proposals = recoverDraftProposal(reply, *body.ExpectedProposal)
+	}
 	events := []map[string]any{{"type": "message", "text": cleanReply}}
 	for _, item := range proposals {
 		events = append(events, map[string]any{"type": "proposal", "proposal": item})
@@ -705,6 +744,101 @@ func parseProposals(reply string) (string, []proposal) {
 		}
 	}
 	return strings.TrimSpace(reply), []proposal{}
+}
+
+type codeFence struct {
+	language string
+	content  string
+	raw      string
+}
+
+// extractCodeFences returns complete fenced blocks from a model reply.
+func extractCodeFences(reply string) []codeFence {
+	fences := []codeFence{}
+	rest := reply
+	for {
+		start := strings.Index(rest, "```")
+		if start < 0 {
+			break
+		}
+		after := rest[start+3:]
+		end := strings.Index(after, "```")
+		if end < 0 {
+			break
+		}
+		raw := rest[start : start+3+end+3]
+		block := after[:end]
+		language := ""
+		if newline := strings.Index(block, "\n"); newline >= 0 {
+			language = strings.TrimSpace(block[:newline])
+			// A one-word first line is the language tag; anything else is code.
+			if language == "" || !strings.ContainsAny(language, " \t(){};=<>") {
+				block = block[newline+1:]
+			} else {
+				language = ""
+			}
+		}
+		fences = append(fences, codeFence{
+			language: strings.ToLower(language),
+			content:  strings.TrimSpace(block),
+			raw:      raw,
+		})
+		rest = after[end+3:]
+	}
+	return fences
+}
+
+// recoverDraftProposal turns a plain code fence into the one proposal a
+// draft turn asked for. It only runs when the JSON contract produced none.
+func recoverDraftProposal(reply string, expected expectedProposal) (string, []proposal) {
+	if !validExpectedProposal(expected) {
+		return strings.TrimSpace(reply), []proposal{}
+	}
+	var chosen *codeFence
+	for _, fence := range extractCodeFences(reply) {
+		if fence.content == "" || fence.language == "json" || strings.Contains(fence.content, "\"proposals\"") {
+			continue
+		}
+		candidate := fence
+		if chosen == nil || len(candidate.content) >= len(chosen.content) {
+			chosen = &candidate
+		}
+	}
+	newCode := ""
+	cleanReply := strings.TrimSpace(reply)
+	if chosen != nil {
+		newCode = chosen.content
+		cleanReply = strings.TrimSpace(strings.Replace(reply, chosen.raw, "", 1))
+	} else if expected.Kind == "rule" {
+		newCode = strings.TrimSpace(reply)
+		cleanReply = ""
+	}
+	if strings.TrimSpace(newCode) == "" {
+		return strings.TrimSpace(reply), []proposal{}
+	}
+	titles := map[string]string{
+		"node": "Drafted code block",
+		"test": "Drafted unit test",
+		"rule": "Drafted rule",
+	}
+	blockName := expected.BlockName
+	if expected.Kind == "node" {
+		blockName = "" // a drafted node is appended, never replaces the selection
+	}
+	recovered, ok := cleanProposal(proposal{
+		Title:       titles[expected.Kind],
+		File:        expected.File,
+		BlockName:   blockName,
+		NewCode:     newCode,
+		Description: "Recovered from agent reply code block",
+	})
+	if !ok {
+		return strings.TrimSpace(reply), []proposal{}
+	}
+	if cleanReply == "" {
+		cleanReply = "Proposal ready — not applied yet."
+	}
+	return cleanReply, []proposal{recovered}
 }
 
 // cleanProposal validates one proposal: project-relative file, real code.
