@@ -14,6 +14,7 @@ FROM golang:1.23-alpine AS server-build
 WORKDIR /build
 COPY server/go.mod ./
 COPY server/*.go ./
+COPY server/skills ./skills
 RUN CGO_ENABLED=0 go build -trimpath -o /codecelot-server .
 
 FROM alpine:3.21

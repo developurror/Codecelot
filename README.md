@@ -38,6 +38,8 @@ Early. This repo has:
   proposes changes; you accept or reject each one. Tests and rules are
   rechecked after an accepted change
 - optional auto-fix for errors, off by default
+- project skills: `SKILLS.md` plus `skills/*.md` are sent to your agent
+  as instructions (Settings toggle, on by default)
 - optional agent container with the OpenCode harness: it edits inside
   its container after a checkpoint you can restore; a Terminal
   (commands) box runs one command there, no shell
@@ -113,6 +115,15 @@ Harness logins live in a Docker volume named `agent-home`.
 Free tiers may train on what you send; use throwaway code there.
 A local provider can reach a model server on your computer
 (`host.docker.internal`); other providers cannot reach your home network.
+
+## Teach your agent (optional)
+
+A project can carry instructions for agents: `SKILLS.md` in the project
+root, plus any `skills/*.md` files. They are sent with each chat turn
+(capped at 32 KiB; turn it off in Settings ▸ Load project skills).
+In the Project panel, **Add editor skill** writes a ready-made
+`SKILLS.md` that explains Codecelot itself: blocks, tests, rules, the
+proposal format, and the container boundary. Edit it to fit your project.
 
 ## Run without Docker
 

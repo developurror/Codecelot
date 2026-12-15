@@ -718,6 +718,8 @@ func parseStructuredReply(reply string) (string, []proposal, bool) {
 func (config serverConfig) handleChat(response http.ResponseWriter, request *http.Request) {
 	var body struct {
 		ProviderID       string            `json:"providerId"`
+		Project          string            `json:"project,omitempty"`
+		LoadSkills       *bool             `json:"loadSkills,omitempty"` // absent means on
 		Messages         []chatMessage     `json:"messages"`
 		Context          string            `json:"context"`
 		ExpectedProposal *expectedProposal `json:"expectedProposal,omitempty"`
@@ -736,7 +738,17 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		writeError(response, http.StatusBadRequest, fmt.Errorf("no message to send"))
 		return
 	}
-	messages := []chatMessage{{Role: "system", Content: agentSystemPrompt}}
+	// Project skills (SKILLS.md + skills/*.md) join the system prompt,
+	// unless the user turned loading off in Settings.
+	skills := loadedSkills{Files: []string{}}
+	if body.Project != "" && (body.LoadSkills == nil || *body.LoadSkills) {
+		skills = config.loadProjectSkills(body.Project)
+	}
+	systemPrompt := agentSystemPrompt
+	if skills.Text != "" {
+		systemPrompt += "\n\n" + skills.Text
+	}
+	messages := []chatMessage{{Role: "system", Content: systemPrompt}}
 	if strings.TrimSpace(body.Context) != "" {
 		context := body.Context
 		if len(context) > 60000 {
@@ -812,11 +824,12 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	for _, item := range proposals {
 		events = append(events, map[string]any{"type": "proposal", "proposal": item})
 	}
-	events = append(events, map[string]any{"type": "turn-done", "provider": provider.Name, "model": provider.Model, "structured": structuredUsed, "structuredFallback": structuredFallback})
+	events = append(events, map[string]any{"type": "turn-done", "provider": provider.Name, "model": provider.Model, "structured": structuredUsed, "structuredFallback": structuredFallback, "skillFiles": skills.Files, "skillsTruncated": skills.Truncated})
 	writeJSON(response, http.StatusOK, map[string]any{
 		"reply": cleanReply, "proposals": proposals, "events": events,
 		"provider": provider.Name, "model": provider.Model,
 		"structured": structuredUsed, "structuredFallback": structuredFallback,
+		"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
 	})
 }
 
