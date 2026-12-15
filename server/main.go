@@ -29,6 +29,7 @@ type serverConfig struct {
 	workspaceRoot string
 	webRoot       string
 	address       string
+	configDir     string
 }
 
 func main() {
@@ -76,7 +77,7 @@ func loadConfig() (serverConfig, error) {
 	if address == "" {
 		address = ":8080"
 	}
-	return serverConfig{workspaceRoot: absoluteRoot, webRoot: absoluteWebRoot, address: address}, nil
+	return serverConfig{workspaceRoot: absoluteRoot, webRoot: absoluteWebRoot, address: address, configDir: configDirPath()}, nil
 }
 
 // firstExistingDir returns the first candidate that exists, else the first
@@ -100,6 +101,10 @@ func newHandler(config serverConfig) http.Handler {
 	mux.HandleFunc("PUT /api/file", config.handleWriteFile)
 	mux.HandleFunc("DELETE /api/file", config.handleDeleteEntry)
 	mux.HandleFunc("POST /api/folders", config.handleCreateFolder)
+	mux.HandleFunc("GET /api/providers", config.handleListProviders)
+	mux.HandleFunc("PUT /api/providers", config.handleSaveProviders)
+	mux.HandleFunc("POST /api/providers/test", config.handleTestProvider)
+	mux.HandleFunc("POST /api/chat", config.handleChat)
 	mux.HandleFunc("/", config.handleWebUI)
 	return mux
 }

@@ -1,0 +1,138 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Provider settings hold secrets, so the store gets tests: the key is saved
+// owner-only, never echoed to the browser, and kept when the form resubmits
+// an empty key field.
+
+func providerTestHandler(t *testing.T) (http.Handler, string) {
+	t.Helper()
+	configDir := t.TempDir()
+	workspaceRoot := t.TempDir()
+	return newHandler(serverConfig{workspaceRoot: workspaceRoot, webRoot: workspaceRoot, address: ":0", configDir: configDir}), configDir
+}
+
+func doProviderRequest(handler http.Handler, method, target, body string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(method, target, strings.NewReader(body))
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	return recorder
+}
+
+func TestProviderKeyStoredOwnerOnlyAndNeverEchoed(t *testing.T) {
+	handler, configDir := providerTestHandler(t)
+	save := `{"providers":[{"id":"gemini","name":"Gemini free","kind":"direct-api","baseUrl":"https://example.com/v1","model":"some-model","apiKey":"test-key-value"}]}`
+	recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("save providers: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if strings.Contains(recorder.Body.String(), "test-key-value") {
+		t.Fatal("save response echoed the key")
+	}
+	if !strings.Contains(recorder.Body.String(), `"hasKey":true`) {
+		t.Fatalf("save response should report hasKey: %s", recorder.Body.String())
+	}
+	info, err := os.Stat(filepath.Join(configDir, "providers.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("providers.json permissions %v, expected 0600", info.Mode().Perm())
+	}
+	recorder = doProviderRequest(handler, http.MethodGet, "/api/providers", "")
+	if strings.Contains(recorder.Body.String(), "test-key-value") {
+		t.Fatal("list response echoed the key")
+	}
+
+	// Resubmitting with an empty key keeps the stored one.
+	resave := `{"providers":[{"id":"gemini","name":"Gemini free","kind":"direct-api","baseUrl":"https://example.com/v1","model":"other-model"}]}`
+	recorder = doProviderRequest(handler, http.MethodPut, "/api/providers", resave)
+	if !strings.Contains(recorder.Body.String(), `"hasKey":true`) {
+		t.Fatalf("empty key field should keep the stored key: %s", recorder.Body.String())
+	}
+
+	// clearKey removes it.
+	clear := `{"providers":[{"id":"gemini","name":"Gemini free","kind":"direct-api","baseUrl":"https://example.com/v1","model":"other-model","clearKey":true}]}`
+	recorder = doProviderRequest(handler, http.MethodPut, "/api/providers", clear)
+	if !strings.Contains(recorder.Body.String(), `"hasKey":false`) {
+		t.Fatalf("clearKey should remove the key: %s", recorder.Body.String())
+	}
+}
+
+func TestProviderPrivateAddressNeedsLocalFlag(t *testing.T) {
+	handler, _ := providerTestHandler(t)
+	body := `{"providers":[{"id":"sneaky","name":"Sneaky","kind":"direct-api","baseUrl":"http://127.0.0.1:11434/v1","model":"m"}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", body); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("private address without local flag: status %d, expected bad request", recorder.Code)
+	}
+	body = `{"providers":[{"id":"ollama","name":"Local Ollama","kind":"direct-api","baseUrl":"http://127.0.0.1:11434/v1","model":"m","local":true}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", body); recorder.Code != http.StatusOK {
+		t.Fatalf("private address with local flag: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestParseProposalsFencedBlock(t *testing.T) {
+	reply := "Here is the fix.\n```json\n{\"proposals\":[{\"title\":\"Fix it\",\"file\":\"main.js\",\"blockName\":\"validateTitle\",\"newCode\":\"function validateTitle() {}\"}]}\n```"
+	clean, proposals := parseProposals(reply)
+	if clean != "Here is the fix." {
+		t.Fatalf("clean reply %q", clean)
+	}
+	if len(proposals) != 1 || proposals[0].BlockName != "validateTitle" {
+		t.Fatalf("proposals %+v", proposals)
+	}
+}
+
+func TestParseProposalsDropsUnsafeAndBroken(t *testing.T) {
+	reply := "```json\n{\"proposals\":[{\"title\":\"Escape\",\"file\":\"../outside.js\",\"newCode\":\"x\"},{\"title\":\"Empty\",\"file\":\"main.js\",\"newCode\":\"\"}]}\n```"
+	_, proposals := parseProposals(reply)
+	if len(proposals) != 0 {
+		t.Fatalf("unsafe proposals kept: %+v", proposals)
+	}
+	_, proposals = parseProposals("No changes needed, it already works.")
+	if len(proposals) != 0 {
+		t.Fatalf("plain reply produced proposals: %+v", proposals)
+	}
+	_, proposals = parseProposals("```json\n{not json}\n```")
+	if len(proposals) != 0 {
+		t.Fatalf("broken json produced proposals: %+v", proposals)
+	}
+}
+
+func TestChatAgainstFakeProvider(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/v1/chat/completions" {
+			http.NotFound(response, request)
+			return
+		}
+		if request.Header.Get("Authorization") != "Bearer test-key-value" {
+			t.Errorf("missing bearer key header")
+		}
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"choices":[{"message":{"content":"Done.\n` + "```json" + `\n{\"proposals\":[{\"title\":\"Add\",\"file\":\"main.js\",\"newCode\":\"const x = 1;\"}]}\n` + "```" + `"}}]}`))
+	}))
+	defer fake.Close()
+
+	handler, _ := providerTestHandler(t)
+	save := `{"providers":[{"id":"fake","name":"Fake","kind":"direct-api","baseUrl":"` + fake.URL + `/v1","model":"m","apiKey":"test-key-value","local":true}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusOK {
+		t.Fatalf("save fake provider: %s", recorder.Body.String())
+	}
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", `{"providerId":"fake","messages":[{"role":"user","content":"add x"}],"context":"file main.js"}`)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("chat: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if strings.Contains(recorder.Body.String(), "test-key-value") {
+		t.Fatal("chat response echoed the key")
+	}
+	if !strings.Contains(recorder.Body.String(), `"const x = 1;"`) {
+		t.Fatalf("chat response missing proposal: %s", recorder.Body.String())
+	}
+}

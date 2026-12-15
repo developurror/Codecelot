@@ -27,10 +27,16 @@ Early. This repo has:
 - Preview: the Todo example runs as a small app; other projects can
   run the selected block with JSON input
 - a Console panel with output from runs, tests, rules, and Preview
+- Chat with your agent: direct model APIs (Gemini, OpenRouter, Groq,
+  Meta, local Ollama, or any OpenAI-compatible address). The agent only
+  proposes changes; you accept or reject each one. Tests and rules are
+  rechecked after an accepted change
+- optional auto-fix for errors, off by default
 - a small server, and a Docker setup that shares only the workspace folder
 - a small example project in `examples/todo-crud`
 
-Not here yet: terminal, Git, language support, AI connection.
+Not here yet: terminal, Git, language support, agent harnesses
+(OpenCode and friends).
 
 ## Run with Docker
 
@@ -68,6 +74,22 @@ CODECELOT_UID=$(id -u) CODECELOT_GID=$(id -g) docker compose up --build
 
 Try the example: copy `examples/todo-crud` into your workspace folder,
 then pick it in the project picker.
+
+## Add an agent (optional)
+
+1. Open Project ▸ Settings ▸ Agent providers.
+2. Add a provider: Gemini, OpenRouter, Groq, Meta, Local Ollama,
+   or Custom.
+3. Paste the API key once, or name an environment variable that holds it.
+   Local Ollama needs no key.
+4. Test connection, then Save providers.
+5. Open Chat with your agent and ask.
+
+Keys are stored outside the workspace, in a Docker volume named
+`codecelot-config`. They are never put in a project and never shown again.
+Free tiers may train on what you send; use throwaway code there.
+A local provider can reach a model server on your computer
+(`host.docker.internal`); other providers cannot reach your home network.
 
 ## Run without Docker
 
