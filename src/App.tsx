@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseBlocks, type CodeBlock } from "./blocks";
+import { applyProposalToText, proposalActionLabel, type ProposalMode } from "./proposals.ts";
+import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
 import {
   callBlock,
   checkRules,
@@ -67,10 +69,16 @@ interface Provider {
 }
 interface ProviderForm extends Provider { apiKey: string; clearKey?: boolean; testNote?: string; models?: string[]; modelCount?: number }
 interface Proposal {
-  title: string; file: string; blockName?: string; newCode: string; description?: string;
+  title: string; file: string; blockName?: string; mode?: ProposalMode;
+  newCode: string; description?: string;
   state: "pending" | "applied" | "rejected";
 }
-interface ExpectedProposal { kind: "node" | "test" | "rule"; file: string; blockName?: string }
+interface ExpectedProposal {
+  kind: "node" | "test" | "rule"; file: string; mode: "append";
+  // blockName is only a rule's scope. For node/test drafts the selected
+  // block is context/example only, never a block to replace.
+  blockName?: string; contextBlockName?: string;
+}
 interface ChatEntry {
   role: "user" | "assistant";
   text: string;
@@ -285,7 +293,7 @@ export function App() {
   const consoleRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<
     | { kind: "box"; blockId: string; startX: number; startY: number; originX: number; originY: number }
-    | { kind: "pan"; startX: number; startY: number; originX: number; originY: number }
+    | { kind: "pan"; button: number; moved: boolean; deselectOnClick: boolean; startX: number; startY: number; originX: number; originY: number }
     | { kind: "inspector"; startX: number; originWidth: number }
     | { kind: "editor"; startY: number; originHeight: number }
     | { kind: "group"; groupId: string; startX: number; startY: number; origins: Record<string, { x: number; y: number }> }
@@ -671,7 +679,13 @@ export function App() {
           },
         }));
       } else if (drag.kind === "pan") {
-        setPan({ x: drag.originX + event.clientX - drag.startX, y: drag.originY + event.clientY - drag.startY });
+        if (!drag.moved && panMoved(drag.startX, drag.startY, event.clientX, event.clientY)) {
+          drag.moved = true;
+          setFitOn(false);
+        }
+        if (drag.moved) {
+          setPan({ x: drag.originX + event.clientX - drag.startX, y: drag.originY + event.clientY - drag.startY });
+        }
       } else if (drag.kind === "group") {
         const deltaX = (event.clientX - drag.startX) / zoom;
         const deltaY = (event.clientY - drag.startY) / zoom;
@@ -693,9 +707,13 @@ export function App() {
         setSettings((previous) => ({ ...previous, editorHeight: Math.min(720, Math.max(120, height)) }));
       }
     }
-    function onUp() {
+    function onUp(event: PointerEvent) {
       const drag = dragRef.current;
       dragRef.current = null;
+      if (drag?.kind === "pan" && shouldDeselectOnPanRelease({ ...drag, button: event.button })) {
+        setSelectedGroupId("");
+        showWholeFile();
+      }
       if (drag?.kind === "box" || drag?.kind === "group") {
         const movedIds = drag.kind === "box" ? [drag.blockId] : Object.keys(drag.origins);
         const nextBlocks = { ...metadata.blocks };
@@ -716,7 +734,7 @@ export function App() {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
-  }, [zoom, settings.panelSide, blocks, positions, currentFile, metadata, saveMetadata]);
+  }, [zoom, settings.panelSide, blocks, positions, currentFile, metadata, saveMetadata, showWholeFile]);
 
   async function createProject() {
     const name = newProjectName.trim();
@@ -1351,16 +1369,16 @@ export function App() {
     setActiveTab("Chat with your agent");
     const ask =
       kind === "node"
-        ? `Draft a new code block for ${currentFile || "the open file"}: ${text}. Propose it as new code appended to that file.`
+        ? `Draft a new code block for ${currentFile || "the open file"}: ${text}. Propose it as new code appended to that file (mode "append").${selectedBlock ? ` The selected block ${selectedBlock.name} is context/example only: do not replace, remove, or rename it.` : ""} newCode is only the new block.`
         : kind === "test"
-          ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${matchingTestFile}: ${text}. Use exactly test("name", () => { ... }) with assertEqual(actual, expected), assertTrue(value), assertThrows(fn). No expect().toBe, no jest/vitest APIs. Use the real method names from the selected block code${selectedBlock ? `:\n${selectedBlock.code}` : ""}. A method that only console.log(...)s returns undefined; capture console.log in the test and assertEqual the captured text.`
-          : `Draft a new ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}. Use file ".codecelot/rules" and put the rule in plain language as newCode.`;
+          ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${matchingTestFile}: ${text}. Append it (mode "append"); do not replace ${selectedBlock ? selectedBlock.name : "any existing block"}. Use exactly test("name", () => { ... }) with assertEqual(actual, expected), assertTrue(value), assertThrows(fn). No expect().toBe, no jest/vitest APIs. Use the real method names from the selected block code${selectedBlock ? `:\n${selectedBlock.code}` : ""}. A method that only console.log(...)s returns undefined; capture console.log in the test and assertEqual the captured text.`
+          : `Draft a new ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}. Use file ".codecelot/rules", mode "append", and put the rule in plain language as newCode.`;
     const expectedProposal: ExpectedProposal =
       kind === "node"
-        ? { kind, file: currentFile || "main.js" }
+        ? { kind, file: currentFile || "main.js", mode: "append", contextBlockName: selectedBlock?.name }
         : kind === "test"
-          ? { kind, file: matchingTestFile || "main.test.js", blockName: selectedBlock?.name }
-          : { kind, file: ".codecelot/rules", blockName: selectedBlock?.name };
+          ? { kind, file: matchingTestFile || "main.test.js", mode: "append", contextBlockName: selectedBlock?.name }
+          : { kind, file: ".codecelot/rules", mode: "append", blockName: selectedBlock?.name, contextBlockName: selectedBlock?.name };
     void sendChat(ask, expectedProposal);
   }
 
@@ -1414,17 +1432,9 @@ export function App() {
       }
     }
     if (isTestFile && !baseText.trim()) baseText = "// Unit tests.\n";
-    let nextText: string;
-    // A drafted test is appended. Its blockName names the block under test,
-    // not a block in the test file to replace.
-    const target = proposal.blockName && !isTestFile
-      ? parseBlocks(baseText).find((block) => block.name === proposal.blockName)
-      : undefined;
-    if (target) {
-      nextText = baseText.slice(0, target.startOffset) + proposal.newCode.trimEnd() + baseText.slice(target.endOffset);
-    } else {
-      nextText = baseText + (baseText && !baseText.endsWith("\n") ? "\n" : "") + proposal.newCode.trimEnd() + "\n";
-    }
+    // Append mode never replaces an existing block, even when blockName
+    // matches one; a duplicate declared name throws before any write.
+    const nextText = applyProposalToText(baseText, proposal);
     await apiJson(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(proposal.file)}`, {
       method: "PUT",
       body: nextText,
@@ -1484,7 +1494,10 @@ export function App() {
       chatEntriesRef.current = [...chatEntriesRef.current, { role: "assistant", text: `Applied "${proposal.title}". ${outcome.summary}` }];
       setChatEntries(chatEntriesRef.current);
     } catch (error) {
-      log(error instanceof Error ? error.message : "could not apply proposal");
+      const message = error instanceof Error ? error.message : "could not apply proposal";
+      log(message);
+      chatEntriesRef.current = [...chatEntriesRef.current, { role: "assistant", text: `Could not apply "${proposal.title}": ${message}` }];
+      setChatEntries(chatEntriesRef.current);
     } finally {
       setBusy("");
     }
@@ -2510,7 +2523,7 @@ export function App() {
                           {entry.proposals?.map((proposal, proposalIndex) => (
                             <div key={proposalIndex} className="proposalCard">
                               <strong>{proposal.state === "pending" ? "Proposal ready — not applied yet" : `Proposal ${proposal.state}`}: {proposal.title}</strong>
-                              <span className="proposalMeta">{proposal.file}{proposal.blockName ? ` · ${proposal.blockName}` : ""}</span>
+                              <span className="proposalMeta">{proposalActionLabel(proposal)}</span>
                               {proposal.description ? <p>{proposal.description}</p> : null}
                               <details>
                                 <summary>Code</summary>
@@ -2720,25 +2733,20 @@ export function App() {
             onPointerDown={(event) => {
               if (event.button === 1 || event.button === 2) {
                 event.preventDefault();
-                setFitOn(false);
-                dragRef.current = { kind: "pan", startX: event.clientX, startY: event.clientY, originX: pan.x, originY: pan.y };
-              } else if (event.button === 0 && event.target === event.currentTarget) {
-                showWholeFile();
-                setFitOn(false);
-                dragRef.current = { kind: "pan", startX: event.clientX, startY: event.clientY, originX: pan.x, originY: pan.y };
+                dragRef.current = { kind: "pan", button: event.button, moved: false, deselectOnClick: false, startX: event.clientX, startY: event.clientY, originX: pan.x, originY: pan.y };
+              } else if (event.button === 0) {
+                // Empty background deselects on release if it stays a
+                // click; blocks, group headers, and controls handle
+                // their own pointer down (and stop it reaching here).
+                const target = event.target as HTMLElement;
+                if (target.closest(".block, .visualGroupHeader, .graphControls, button")) return;
+                dragRef.current = { kind: "pan", button: 0, moved: false, deselectOnClick: true, startX: event.clientX, startY: event.clientY, originX: pan.x, originY: pan.y };
               }
             }}
           >
             <div
               className="graphWorld"
               style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
-              onPointerDown={(event) => {
-                if (event.button === 0 && event.target === event.currentTarget) {
-                  showWholeFile();
-                  setFitOn(false);
-                  dragRef.current = { kind: "pan", startX: event.clientX, startY: event.clientY, originX: pan.x, originY: pan.y };
-                }
-              }}
             >
               <svg className="wireLayer" width="4000" height="3000">
                 {wires.map((wire) => {
@@ -2905,7 +2913,7 @@ export function App() {
               </button>
               {popOutButton("graph", "the graph")}
             </div>
-            <span className="graphHint">Right-drag to pan · Shift+scroll to zoom</span>
+            <span className="graphHint">Click empty space to deselect · drag to pan · Shift+scroll to zoom</span>
           </div>
         </section>
         ) : null}

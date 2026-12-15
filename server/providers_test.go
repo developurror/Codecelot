@@ -124,14 +124,63 @@ func TestParseProposalsArrayAndSingleShapes(t *testing.T) {
 }
 
 func TestDraftTestPromptCarriesHarnessContract(t *testing.T) {
-	prompt := draftProposalPrompt(&expectedProposal{Kind: "test", File: "main.test.js", BlockName: "Cat"})
-	for _, want := range []string{"assertEqual(actual, expected)", "assertThrows(fn)", "Never use expect().toBe", "capture console.log", "do not invent methods", "Expected return format", `{"proposals":[{"title":"...","file":"main.test.js","blockName":"Cat"`, "No bare array", `no "kind" field`} {
+	prompt := draftProposalPrompt(&expectedProposal{Kind: "test", File: "main.test.js", Mode: "append", ContextBlockName: "Cat"})
+	for _, want := range []string{"assertEqual(actual, expected)", "assertThrows(fn)", "Never use expect().toBe", "capture console.log", "do not invent methods", "Expected return format", `{"proposals":[{"title":"...","file":"main.test.js","blockName":"Cat","mode":"append"`, "No bare array", `no "kind" field`} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("draft prompt missing %q: %s", want, prompt)
 		}
 	}
 	if !strings.Contains(agentSystemPrompt, "Test harness contract") {
 		t.Fatal("system prompt missing harness contract")
+	}
+}
+
+func TestDraftNodePromptAppendContextOnly(t *testing.T) {
+	prompt := draftProposalPrompt(&expectedProposal{Kind: "node", File: "main.js", Mode: "append", ContextBlockName: "Cat"})
+	for _, want := range []string{
+		`mode "append"`,
+		`selected block "Cat" is context/example only: do not replace, remove, or rename it`,
+		`{"proposals":[{"title":"...","file":"main.js","blockName":"NewBlockName","mode":"append"`,
+		"blockName is the name of the NEW block declared in newCode, never an existing block",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("node draft prompt missing %q: %s", want, prompt)
+		}
+	}
+	if strings.Contains(prompt, `"blockName":"Cat"`) {
+		t.Fatalf("node draft prompt must not name the selected block as target: %s", prompt)
+	}
+}
+
+// The screenshot bug: model returned blockName Cat with a new Dog class.
+// Stamping must turn it into an append of Dog, never a replace of Cat.
+func TestApplyExpectedProposalStampsAppend(t *testing.T) {
+	proposals := applyExpectedProposal([]proposal{{
+		Title: "Add Dog class", File: "main.js", BlockName: "Cat", Mode: "replace",
+		NewCode: "class Dog {\n\tbark() { console.log(\"woof!\"); }\n}",
+	}}, &expectedProposal{Kind: "node", File: "main.js", Mode: "append", ContextBlockName: "Cat"})
+	if len(proposals) != 1 || proposals[0].Mode != "append" || proposals[0].BlockName != "Dog" || proposals[0].File != "main.js" {
+		t.Fatalf("stamped proposal %+v", proposals)
+	}
+	// Test draft: blockName becomes the block under test, mode append.
+	proposals = applyExpectedProposal([]proposal{{
+		Title: "t", File: "elsewhere.js", BlockName: "Whatever", Mode: "replace",
+		NewCode: `test("meows", () => { assertTrue(true); });`,
+	}}, &expectedProposal{Kind: "test", File: "main.test.js", Mode: "append", ContextBlockName: "Cat"})
+	if proposals[0].Mode != "append" || proposals[0].BlockName != "Cat" || proposals[0].File != "main.test.js" {
+		t.Fatalf("stamped test proposal %+v", proposals)
+	}
+	// Normal chat (no expected target) is untouched: replace stays replace.
+	proposals = applyExpectedProposal([]proposal{{
+		Title: "fix", File: "main.js", BlockName: "Cat", Mode: "replace", NewCode: "class Cat {}",
+	}}, nil)
+	if proposals[0].Mode != "replace" || proposals[0].BlockName != "Cat" {
+		t.Fatalf("normal proposal changed: %+v", proposals)
+	}
+	if declaredBlockName("export async function fetchTodos() {}") != "fetchTodos" ||
+		declaredBlockName("const cat = new Cat();") != "cat" ||
+		declaredBlockName(`test("x", () => {});`) != "" {
+		t.Fatal("declaredBlockName mismatch")
 	}
 }
 
@@ -262,6 +311,7 @@ func TestChatDraftRecoversCodeFenceProposal(t *testing.T) {
 		`"title":"Drafted unit test"`,
 		`"file":"main.test.js"`,
 		`"blockName":"Cat"`,
+		`"mode":"append"`,
 		`test(\"Cat\"`,
 		`"description":"Recovered from agent reply code block"`,
 	} {
@@ -317,7 +367,7 @@ func TestChatStructuredOutputProposal(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("chat: status %d, body %s", recorder.Code, recorder.Body.String())
 	}
-	for _, want := range []string{`"response_format"`, `"json_schema"`, `"codecelot_reply"`, `"strict":true`, `"additionalProperties":false`} {
+	for _, want := range []string{`"response_format"`, `"json_schema"`, `"codecelot_reply"`, `"strict":true`, `"additionalProperties":false`, `"mode":{"type":"string"}`} {
 		if !strings.Contains(providerRequest, want) {
 			t.Fatalf("structured request missing %s: %s", want, providerRequest)
 		}
