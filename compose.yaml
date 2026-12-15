@@ -1,0 +1,31 @@
+# Standalone Codecelot. Only the project folder is mounted into the
+# container, at /project — nothing else from the host is visible inside.
+#
+#   docker compose up --build
+#   CODECELOT_PROJECT=/path/to/your/project docker compose up --build
+
+services:
+  codecelot:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      CODECELOT_PROJECT_ROOT: /project
+    volumes:
+      - ${CODECELOT_PROJECT:-./examples/todo-crud}:/project
+
+  # Optional frontend dev server with the source bind-mounted for live edits:
+  #   docker compose --profile dev up web-dev
+  web-dev:
+    profiles: ["dev"]
+    image: node:24-alpine
+    working_dir: /app
+    ports:
+      - "5173:5173"
+    volumes:
+      - .:/app
+      - web-dev-node-modules:/app/node_modules
+    command: sh -c "npm install --no-audit --no-fund && npm run dev -- --host 0.0.0.0"
+
+volumes:
+  web-dev-node-modules:
