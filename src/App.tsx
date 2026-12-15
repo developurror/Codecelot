@@ -63,6 +63,7 @@ const emptyMeta = (): ProjectMeta => ({
 interface Provider {
   id: string; name: string; kind: string; baseUrl: string; model: string;
   apiKeyRef?: string; hasKey: boolean; keySource: string; local?: boolean; note?: string;
+  structuredOutput?: "auto" | "on" | "off";
 }
 interface ProviderForm extends Provider { apiKey: string; clearKey?: boolean; testNote?: string; models?: string[]; modelCount?: number }
 interface Proposal {
@@ -75,6 +76,8 @@ interface ChatEntry {
   text: string;
   proposals?: Proposal[];
   retryDraft?: { prompt: string; expectedProposal: ExpectedProposal };
+  structured?: boolean;
+  structuredFallback?: boolean;
 }
 
 const providerPresets: Omit<ProviderForm, "apiKey" | "hasKey" | "keySource">[] = [
@@ -1113,7 +1116,7 @@ export function App() {
   }
 
   // sendChat posts one turn; proposals land under the reply, unapplied.
-  async function sendChat(text: string, expectedProposal?: ExpectedProposal): Promise<Proposal[]> {
+  async function sendChat(text: string, expectedProposal?: ExpectedProposal, structured = false): Promise<Proposal[]> {
     const trimmed = text.trim();
     if (!trimmed || chatBusy) return [];
     if (settings.chatMode === "harness") {
@@ -1130,7 +1133,7 @@ export function App() {
     setChatEntries(history);
     setChatBusy(true);
     try {
-      const result = await apiJson<{ reply: string; proposals: Omit<Proposal, "state">[] }>("/api/chat", {
+      const result = await apiJson<{ reply: string; proposals: Omit<Proposal, "state">[]; structured?: boolean; structuredFallback?: boolean }>("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1138,6 +1141,7 @@ export function App() {
           messages: history.map((entry) => ({ role: entry.role, content: entry.text })),
           context: chatContext().detail,
           expectedProposal,
+          structured,
         }),
       });
       const proposals = result.proposals.map((proposal) => ({ ...proposal, state: "pending" as const }));
@@ -1147,6 +1151,8 @@ export function App() {
           role: "assistant",
           text: result.reply,
           proposals,
+          structured: result.structured,
+          structuredFallback: result.structuredFallback,
           retryDraft:
             expectedProposal && proposals.length === 0
               ? { prompt: trimmed, expectedProposal }
@@ -1154,6 +1160,9 @@ export function App() {
         },
       ];
       setChatEntries(chatEntriesRef.current);
+      if (result.structuredFallback) {
+        log(`${activeProvider.name} rejected structured output; retried without it and will skip it this session.`);
+      }
       return proposals;
     } catch (error) {
       const message = error instanceof Error ? error.message : "agent request failed";
@@ -1491,6 +1500,8 @@ export function App() {
         setAutoFixNote(`Auto-fix attempt ${attemptsForError} for this error…`);
         const proposals = await sendChat(
           `This error happened: ${errorText}. Explain it briefly and propose a fix.`,
+          undefined,
+          true,
         );
         if (autoFixStopRef.current) break;
         if (proposals.length === 0) {
@@ -1542,6 +1553,7 @@ export function App() {
             id: form.id, name: form.name, kind: "direct-api", baseUrl: form.baseUrl,
             model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
             clearKey: Boolean(form.clearKey), local: Boolean(form.local), note: form.note ?? "",
+            structuredOutput: form.structuredOutput ?? "auto",
           })),
         }),
       });
@@ -1573,6 +1585,7 @@ export function App() {
             id: form.id, name: form.name, kind: "direct-api", baseUrl: form.baseUrl,
             model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
             clearKey: Boolean(form.clearKey), local: Boolean(form.local), note: form.note ?? "",
+            structuredOutput: form.structuredOutput ?? "auto",
           },
         }),
       });
@@ -2442,6 +2455,8 @@ export function App() {
                         <div key={entryIndex} className={`chatEntry ${entry.role}`}>
                           <span className="chatRole">{entry.role === "user" ? "You" : settings.chatMode === "harness" ? "OpenCode" : activeProvider?.name ?? "Agent"}</span>
                           <p>{entry.text}</p>
+                          {entry.structured ? <span className="structuredChip" title="The provider answered in the enforced reply + proposals format.">structured output</span> : null}
+                          {entry.structuredFallback ? <span className="structuredChip" title="This provider rejected structured output, so Codecelot retried without it.">structured output rejected — plain reply</span> : null}
                           {entry.retryDraft ? (
                             <div className="draftWarning">
                               <span>Agent replied without a proposal — nothing was applied. Try again or ask it to return a proposal.</span>
@@ -3208,6 +3223,17 @@ export function App() {
                 </label>
                 <label>Or key from environment variable<input value={form.apiKeyRef ?? ""} placeholder="GEMINI_API_KEY" onChange={(event) => updateProviderForm(form.id, { apiKeyRef: event.target.value })} /></label>
                 <label>Note<input value={form.note ?? ""} placeholder="free tier — may train on prompts" onChange={(event) => updateProviderForm(form.id, { note: event.target.value })} /></label>
+                <label>
+                  Structured output <span className="lightbulb" title="Forces draft and fix replies into the reply + proposals format. Auto tries it and falls back once if the provider rejects it. On fails instead. Off uses prompt wording only.">💡</span>
+                  <select
+                    value={form.structuredOutput ?? "auto"}
+                    onChange={(event) => updateProviderForm(form.id, { structuredOutput: event.target.value as ProviderForm["structuredOutput"] })}
+                  >
+                    <option value="auto">Auto — try, fall back if rejected</option>
+                    <option value="on">On — required</option>
+                    <option value="off">Off — prompt only</option>
+                  </select>
+                </label>
                 <label className="checkRow">
                   <input type="checkbox" checked={Boolean(form.local)} onChange={(event) => updateProviderForm(form.id, { local: event.target.checked })} />
                   Local provider (this computer / home network)

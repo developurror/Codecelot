@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -32,44 +33,47 @@ var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // storedProvider is the on-disk shape. APIKey stays server-side only.
 type storedProvider struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Kind      string `json:"kind"`
-	BaseURL   string `json:"baseUrl"`
-	Model     string `json:"model"`
-	APIKeyRef string `json:"apiKeyRef,omitempty"`
-	APIKey    string `json:"apiKey,omitempty"`
-	Local     bool   `json:"local,omitempty"`
-	Note      string `json:"note,omitempty"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Kind             string `json:"kind"`
+	BaseURL          string `json:"baseUrl"`
+	Model            string `json:"model"`
+	APIKeyRef        string `json:"apiKeyRef,omitempty"`
+	APIKey           string `json:"apiKey,omitempty"`
+	Local            bool   `json:"local,omitempty"`
+	Note             string `json:"note,omitempty"`
+	StructuredOutput string `json:"structuredOutput,omitempty"` // auto, on, or off
 }
 
 // providerInput is what the browser may send. APIKey is write-only: an empty
 // value keeps the stored key, ClearKey removes it.
 type providerInput struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Kind      string `json:"kind"`
-	BaseURL   string `json:"baseUrl"`
-	Model     string `json:"model"`
-	APIKeyRef string `json:"apiKeyRef,omitempty"`
-	APIKey    string `json:"apiKey,omitempty"`
-	ClearKey  bool   `json:"clearKey,omitempty"`
-	Local     bool   `json:"local,omitempty"`
-	Note      string `json:"note,omitempty"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Kind             string `json:"kind"`
+	BaseURL          string `json:"baseUrl"`
+	Model            string `json:"model"`
+	APIKeyRef        string `json:"apiKeyRef,omitempty"`
+	APIKey           string `json:"apiKey,omitempty"`
+	ClearKey         bool   `json:"clearKey,omitempty"`
+	Local            bool   `json:"local,omitempty"`
+	Note             string `json:"note,omitempty"`
+	StructuredOutput string `json:"structuredOutput,omitempty"`
 }
 
 // publicProvider is what the browser may see: key presence, never the key.
 type publicProvider struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Kind      string `json:"kind"`
-	BaseURL   string `json:"baseUrl"`
-	Model     string `json:"model"`
-	APIKeyRef string `json:"apiKeyRef,omitempty"`
-	HasKey    bool   `json:"hasKey"`
-	KeySource string `json:"keySource"` // stored, env, or none
-	Local     bool   `json:"local,omitempty"`
-	Note      string `json:"note,omitempty"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Kind             string `json:"kind"`
+	BaseURL          string `json:"baseUrl"`
+	Model            string `json:"model"`
+	APIKeyRef        string `json:"apiKeyRef,omitempty"`
+	HasKey           bool   `json:"hasKey"`
+	KeySource        string `json:"keySource"` // stored, env, or none
+	Local            bool   `json:"local,omitempty"`
+	Note             string `json:"note,omitempty"`
+	StructuredOutput string `json:"structuredOutput"`
 }
 
 type providerFile struct {
@@ -164,6 +168,7 @@ func toPublicProvider(provider storedProvider) publicProvider {
 		BaseURL: provider.BaseURL, Model: provider.Model,
 		APIKeyRef: provider.APIKeyRef, HasKey: key != "", KeySource: source,
 		Local: provider.Local, Note: provider.Note,
+		StructuredOutput: normalizeStructuredOutput(provider.StructuredOutput),
 	}
 }
 
@@ -178,11 +183,25 @@ func validateProviderInput(input providerInput) error {
 	if strings.TrimSpace(input.Model) == "" {
 		return fmt.Errorf("provider needs a model name")
 	}
+	switch normalizeStructuredOutput(input.StructuredOutput) {
+	case "auto", "on", "off":
+	default:
+		return fmt.Errorf("structuredOutput must be auto, on, or off")
+	}
 	if input.APIKeyRef != "" && !envNamePattern.MatchString(input.APIKeyRef) {
 		return fmt.Errorf("apiKeyRef must be an environment variable name")
 	}
 	_, err := parseProviderBaseURL(input.BaseURL, input.Local)
 	return err
+}
+
+// normalizeStructuredOutput defaults empty to auto (try, fall back once).
+func normalizeStructuredOutput(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "" {
+		return "auto"
+	}
+	return value
 }
 
 // parseProviderBaseURL accepts http/https addresses. Private or loopback
@@ -282,6 +301,7 @@ func (config serverConfig) handleSaveProviders(response http.ResponseWriter, req
 			BaseURL: strings.TrimRight(strings.TrimSpace(input.BaseURL), "/"),
 			Model:   strings.TrimSpace(input.Model), APIKeyRef: strings.TrimSpace(input.APIKeyRef),
 			Local: input.Local, Note: strings.TrimSpace(input.Note),
+			StructuredOutput: normalizeStructuredOutput(input.StructuredOutput),
 		}
 		switch {
 		case input.APIKey != "":
@@ -315,6 +335,7 @@ func (config serverConfig) resolveProviderInput(input providerInput) (storedProv
 		BaseURL: strings.TrimRight(strings.TrimSpace(input.BaseURL), "/"),
 		Model:   strings.TrimSpace(input.Model), APIKeyRef: strings.TrimSpace(input.APIKeyRef),
 		APIKey: input.APIKey, Local: input.Local, Note: strings.TrimSpace(input.Note),
+		StructuredOutput: normalizeStructuredOutput(input.StructuredOutput),
 	}
 	if stored.APIKey == "" && !input.ClearKey && input.ID != "" {
 		if existing, err := config.loadProviders(); err == nil {
@@ -593,6 +614,105 @@ func validExpectedProposal(expected expectedProposal) bool {
 	return ok
 }
 
+// structuredReplyFormat is the OpenAI-compatible response_format that forces
+// {reply, proposals}. Schema subset only (no anyOf/allOf): Gemini rejects
+// combinators, and tools+response_format together is a 400 there, so this
+// request never sends tools.
+func structuredReplyFormat() map[string]any {
+	stringField := map[string]any{"type": "string"}
+	return map[string]any{
+		"type": "json_schema",
+		"json_schema": map[string]any{
+			"name":   "codecelot_reply",
+			"strict": true,
+			"schema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"reply": stringField,
+					"proposals": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"title": stringField, "file": stringField,
+								"blockName": stringField, "description": stringField,
+								"newCode": stringField,
+							},
+							"required":             []string{"title", "file", "newCode"},
+							"additionalProperties": false,
+						},
+					},
+				},
+				"required":             []string{"reply", "proposals"},
+				"additionalProperties": false,
+			},
+		},
+	}
+}
+
+// structuredUnsupported remembers, for this server session, providers that
+// rejected response_format, so auto mode stops paying a failed request.
+var structuredUnsupported = struct {
+	sync.Mutex
+	keys map[string]bool
+}{keys: map[string]bool{}}
+
+func structuredMemoryKey(provider storedProvider) string {
+	return provider.ID + "|" + provider.BaseURL + "|" + provider.Model
+}
+
+func structuredKnownUnsupported(provider storedProvider) bool {
+	structuredUnsupported.Lock()
+	defer structuredUnsupported.Unlock()
+	return structuredUnsupported.keys[structuredMemoryKey(provider)]
+}
+
+func rememberStructuredUnsupported(provider storedProvider) {
+	structuredUnsupported.Lock()
+	defer structuredUnsupported.Unlock()
+	structuredUnsupported.keys[structuredMemoryKey(provider)] = true
+}
+
+// structuredRejected reports a 400/422 that blames the structured-output
+// request itself, the one case auto mode retries without it.
+func structuredRejected(status int, data []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+		return false
+	}
+	text := strings.ToLower(string(data))
+	return strings.Contains(text, "response_format") ||
+		strings.Contains(text, "json_schema") ||
+		strings.Contains(text, "structured") ||
+		strings.Contains(text, "unsupported") && strings.Contains(text, "schema")
+}
+
+// parseStructuredReply reads the schema shape {reply, proposals}. Returns
+// ok=false when the text is not that shape, so tolerant parsing takes over.
+func parseStructuredReply(reply string) (string, []proposal, bool) {
+	text := strings.TrimSpace(reply)
+	if !strings.HasPrefix(text, "{") {
+		return "", nil, false
+	}
+	var parsed struct {
+		Reply     *string    `json:"reply"`
+		Proposals []proposal `json:"proposals"`
+	}
+	if json.Unmarshal([]byte(text), &parsed) != nil || parsed.Reply == nil {
+		return "", nil, false
+	}
+	valid := []proposal{}
+	for _, item := range parsed.Proposals {
+		if clean, ok := cleanProposal(item); ok && len(valid) < 5 {
+			valid = append(valid, clean)
+		}
+	}
+	cleanReply := strings.TrimSpace(*parsed.Reply)
+	if cleanReply == "" && len(valid) > 0 {
+		cleanReply = "Proposal ready — not applied yet."
+	}
+	return cleanReply, valid, true
+}
+
 // handleChat sends one turn to the chosen provider and returns the reply,
 // any proposals, and the same content as Codecelot events.
 func (config serverConfig) handleChat(response http.ResponseWriter, request *http.Request) {
@@ -601,6 +721,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		Messages         []chatMessage     `json:"messages"`
 		Context          string            `json:"context"`
 		ExpectedProposal *expectedProposal `json:"expectedProposal,omitempty"`
+		Structured       bool              `json:"structured,omitempty"`
 	}
 	if err := decodeJSONBody(request, &body); err != nil {
 		writeError(response, http.StatusBadRequest, err)
@@ -636,12 +757,40 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		}
 		messages = append(messages, chatMessage{Role: message.Role, Content: content})
 	}
-	status, data, err := callProvider(request.Context(), provider, http.MethodPost, "/chat/completions", map[string]any{
-		"model": provider.Model, "messages": messages, "temperature": 0.2,
-	})
+	// Structured output for draft/auto-fix/proposal turns, per provider
+	// setting. Auto tries it, retries plain once on a schema rejection, and
+	// remembers the rejection for the session. On surfaces the error. Off
+	// is the prompt-only path.
+	wantStructured := body.ExpectedProposal != nil || body.Structured
+	mode := normalizeStructuredOutput(provider.StructuredOutput)
+	useStructured := wantStructured && mode != "off" &&
+		(mode == "on" || !structuredKnownUnsupported(provider))
+	structuredUsed := false
+	structuredFallback := false
+	send := func(structured bool) (int, []byte, error) {
+		payload := map[string]any{
+			"model": provider.Model, "messages": messages, "temperature": 0.2,
+		}
+		if structured {
+			payload["response_format"] = structuredReplyFormat()
+		}
+		return callProvider(request.Context(), provider, http.MethodPost, "/chat/completions", payload)
+	}
+	status, data, err := send(useStructured)
 	if err != nil {
 		writeError(response, http.StatusBadGateway, err)
 		return
+	}
+	if useStructured && mode == "auto" && structuredRejected(status, data) {
+		rememberStructuredUnsupported(provider)
+		structuredFallback = true
+		status, data, err = send(false)
+		if err != nil {
+			writeError(response, http.StatusBadGateway, err)
+			return
+		}
+	} else if useStructured && status >= 200 && status < 300 {
+		structuredUsed = true
 	}
 	if status < 200 || status >= 300 {
 		writeError(response, http.StatusBadGateway, fmt.Errorf("%s", providerErrorMessage(provider, status, data)))
@@ -652,7 +801,10 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		writeError(response, http.StatusBadGateway, err)
 		return
 	}
-	cleanReply, proposals := parseProposals(reply)
+	cleanReply, proposals, structuredParsed := parseStructuredReply(reply)
+	if !structuredParsed {
+		cleanReply, proposals = parseProposals(reply)
+	}
 	if len(proposals) == 0 && body.ExpectedProposal != nil {
 		cleanReply, proposals = recoverDraftProposal(reply, *body.ExpectedProposal)
 	}
@@ -660,10 +812,11 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	for _, item := range proposals {
 		events = append(events, map[string]any{"type": "proposal", "proposal": item})
 	}
-	events = append(events, map[string]any{"type": "turn-done", "provider": provider.Name, "model": provider.Model})
+	events = append(events, map[string]any{"type": "turn-done", "provider": provider.Name, "model": provider.Model, "structured": structuredUsed, "structuredFallback": structuredFallback})
 	writeJSON(response, http.StatusOK, map[string]any{
 		"reply": cleanReply, "proposals": proposals, "events": events,
 		"provider": provider.Name, "model": provider.Model,
+		"structured": structuredUsed, "structuredFallback": structuredFallback,
 	})
 }
 

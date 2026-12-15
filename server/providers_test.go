@@ -291,3 +291,130 @@ func TestRecoverDraftRuleFromPlainReply(t *testing.T) {
 		t.Fatalf("rule proposal %+v", proposals)
 	}
 }
+
+// Structured output: draft turns send response_format json_schema and the
+// schema-shaped reply parses into proposals.
+func TestChatStructuredOutputProposal(t *testing.T) {
+	var providerRequest string
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		providerRequest = string(body)
+		content := `{"reply":"Here is the test.","proposals":[{"title":"Cat meows","file":"main.test.js","blockName":"Cat","description":"checks meow","newCode":"test(\"meows\", () => { assertTrue(true); });"}]}`
+		escaped := strings.ReplaceAll(content, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"choices":[{"message":{"content":"` + escaped + `"}}]}`))
+	}))
+	defer fake.Close()
+
+	handler, _ := providerTestHandler(t)
+	save := `{"providers":[{"id":"fake","name":"Fake","kind":"direct-api","baseUrl":"` + fake.URL + `/v1","model":"m","apiKey":"test-key-value","local":true}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusOK {
+		t.Fatalf("save fake provider: %s", recorder.Body.String())
+	}
+	chat := `{"providerId":"fake","messages":[{"role":"user","content":"draft a test"}],"expectedProposal":{"kind":"test","file":"main.test.js","blockName":"Cat"}}`
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("chat: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	for _, want := range []string{`"response_format"`, `"json_schema"`, `"codecelot_reply"`, `"strict":true`, `"additionalProperties":false`} {
+		if !strings.Contains(providerRequest, want) {
+			t.Fatalf("structured request missing %s: %s", want, providerRequest)
+		}
+	}
+	if strings.Contains(providerRequest, `"tools"`) {
+		t.Fatalf("structured request must not send tools: %s", providerRequest)
+	}
+	text := recorder.Body.String()
+	for _, want := range []string{`"reply":"Here is the test."`, `"title":"Cat meows"`, `"structured":true`, `"structuredFallback":false`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("structured reply missing %s: %s", want, text)
+		}
+	}
+}
+
+// Auto mode: a 400 blaming response_format retries once plain, flags the
+// fallback, and later turns skip structured for that provider.
+func TestChatStructuredFallbackOnRejection(t *testing.T) {
+	requests := []string{}
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		requests = append(requests, string(body))
+		response.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(body), "response_format") {
+			response.WriteHeader(http.StatusBadRequest)
+			_, _ = response.Write([]byte(`{"error":{"message":"response_format json_schema is not supported by this model"}}`))
+			return
+		}
+		content := "Done.\n```json\n{\"proposals\":[{\"title\":\"Add\",\"file\":\"main.js\",\"newCode\":\"const x = 1;\"}]}\n```"
+		escaped := strings.ReplaceAll(content, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+		escaped = strings.ReplaceAll(escaped, "\n", `\n`)
+		_, _ = response.Write([]byte(`{"choices":[{"message":{"content":"` + escaped + `"}}]}`))
+	}))
+	defer fake.Close()
+
+	handler, _ := providerTestHandler(t)
+	save := `{"providers":[{"id":"fake","name":"Fake","kind":"direct-api","baseUrl":"` + fake.URL + `/v1","model":"m","apiKey":"test-key-value","local":true,"structuredOutput":"auto"}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusOK {
+		t.Fatalf("save fake provider: %s", recorder.Body.String())
+	}
+	chat := `{"providerId":"fake","messages":[{"role":"user","content":"add x"}],"structured":true}`
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("chat: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	text := recorder.Body.String()
+	for _, want := range []string{`"structured":false`, `"structuredFallback":true`, `"const x = 1;"`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("fallback reply missing %s: %s", want, text)
+		}
+	}
+	if len(requests) != 2 || !strings.Contains(requests[0], "response_format") || strings.Contains(requests[1], "response_format") {
+		t.Fatalf("expected structured then plain request, got %d requests", len(requests))
+	}
+	// Session memory: the next turn goes straight to plain.
+	recorder = doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("second chat: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if len(requests) != 3 || strings.Contains(requests[2], "response_format") {
+		t.Fatalf("remembered rejection should skip structured, got %d requests", len(requests))
+	}
+	if !strings.Contains(recorder.Body.String(), `"structuredFallback":false`) {
+		t.Fatalf("second turn is plain by memory, not a fallback: %s", recorder.Body.String())
+	}
+}
+
+// Off mode never sends response_format, even on draft turns.
+func TestChatStructuredOffSendsNoResponseFormat(t *testing.T) {
+	var providerRequest string
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		providerRequest = string(body)
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"choices":[{"message":{"content":"plain answer"}}]}`))
+	}))
+	defer fake.Close()
+
+	handler, _ := providerTestHandler(t)
+	save := `{"providers":[{"id":"fake","name":"Fake","kind":"direct-api","baseUrl":"` + fake.URL + `/v1","model":"m","apiKey":"test-key-value","local":true,"structuredOutput":"off"}]}`
+	recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("save fake provider: %s", recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), `"structuredOutput":"off"`) {
+		t.Fatalf("saved provider should report structuredOutput off: %s", recorder.Body.String())
+	}
+	chat := `{"providerId":"fake","messages":[{"role":"user","content":"draft a test"}],"expectedProposal":{"kind":"test","file":"main.test.js","blockName":"Cat"}}`
+	recorder = doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("chat: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if strings.Contains(providerRequest, "response_format") {
+		t.Fatalf("off mode must not send response_format: %s", providerRequest)
+	}
+	if !strings.Contains(recorder.Body.String(), `"structured":false`) {
+		t.Fatalf("off mode reply should say structured false: %s", recorder.Body.String())
+	}
+}
