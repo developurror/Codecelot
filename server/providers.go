@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -455,23 +456,12 @@ func (config serverConfig) handleTestProvider(response http.ResponseWriter, requ
 		return
 	}
 	if status >= 200 && status < 300 {
-		var models struct {
-			Data []struct {
-				ID string `json:"id"`
-			} `json:"data"`
-		}
-		_ = json.Unmarshal(data, &models)
-		names := []string{}
-		for _, model := range models.Data {
-			if len(names) < 20 {
-				names = append(names, model.ID)
-			}
-		}
+		names, total := parseProviderModels(data)
 		message := fmt.Sprintf("Connected to %s.", provider.Name)
-		if len(models.Data) > 0 {
-			message = fmt.Sprintf("Connected to %s. %d models listed.", provider.Name, len(models.Data))
+		if total > 0 {
+			message = fmt.Sprintf("Connected to %s. %d models listed.", provider.Name, total)
 		}
-		writeJSON(response, http.StatusOK, map[string]any{"ok": true, "message": message, "models": names})
+		writeJSON(response, http.StatusOK, map[string]any{"ok": true, "message": message, "models": names, "modelCount": total})
 		return
 	}
 	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
@@ -485,6 +475,57 @@ func (config serverConfig) handleTestProvider(response http.ResponseWriter, requ
 		}
 	}
 	writeJSON(response, http.StatusOK, map[string]any{"ok": false, "message": providerErrorMessage(provider, status, data)})
+}
+
+// maxProviderModels caps the model id list sent to the browser.
+const maxProviderModels = 200
+
+// parseProviderModels reads an OpenAI-style /models reply: sorted, unique,
+// non-empty ids, capped. Returns the ids and the total listed.
+func parseProviderModels(data []byte) ([]string, int) {
+	var models struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(data, &models)
+	seen := map[string]bool{}
+	names := []string{}
+	for _, model := range models.Data {
+		id := strings.TrimSpace(model.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		names = append(names, id)
+	}
+	sort.Strings(names)
+	total := len(names)
+	if len(names) > maxProviderModels {
+		names = names[:maxProviderModels]
+	}
+	return names, total
+}
+
+// handleProviderModels lists model ids for one saved provider, so the
+// Settings model field can offer real choices. Key stays server-side.
+func (config serverConfig) handleProviderModels(response http.ResponseWriter, request *http.Request) {
+	provider, err := config.findProvider(request.URL.Query().Get("providerId"))
+	if err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	status, data, err := callProvider(request.Context(), provider, http.MethodGet, "/models", nil)
+	if err != nil {
+		writeJSON(response, http.StatusOK, map[string]any{"ok": false, "message": err.Error(), "models": []string{}})
+		return
+	}
+	if status < 200 || status >= 300 {
+		writeJSON(response, http.StatusOK, map[string]any{"ok": false, "message": providerErrorMessage(provider, status, data), "models": []string{}})
+		return
+	}
+	names, total := parseProviderModels(data)
+	writeJSON(response, http.StatusOK, map[string]any{"ok": true, "models": names, "modelCount": total})
 }
 
 // proposal is one suggested change. Nothing is written until accepted.
