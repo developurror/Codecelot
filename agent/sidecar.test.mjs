@@ -1,0 +1,116 @@
+// Black-box sidecar test with a fake OpenCode ACP process. The fake reads
+// fake-mode.txt in the project folder: "ok", "missing-model", or "set-fails".
+// It logs every ACP method to acp-log.jsonl in the project folder.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { chmod, mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const sidecarPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "sidecar.mjs");
+const fakeSource = `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from "node:fs";
+const mode = readFileSync("fake-mode.txt", "utf8").trim();
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let newline;
+  while ((newline = buffer.indexOf("\\n")) >= 0) {
+    const line = buffer.slice(0, newline).trim();
+    buffer = buffer.slice(newline + 1);
+    if (!line) continue;
+    const message = JSON.parse(line);
+    appendFileSync("acp-log.jsonl", JSON.stringify(message) + "\\n");
+    const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\\n");
+    const fail = (text) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: text } }) + "\\n");
+    if (message.method === "initialize") reply({ protocolVersion: 1 });
+    else if (message.method === "session/new") reply({
+      sessionId: "fake-session",
+      configOptions: [{ id: "model", type: "select", currentValue: "opencode/muse-spark-1.3",
+        options: mode === "missing-model"
+          ? [{ value: "opencode/muse-spark-1.3" }, { value: "opencode/muse-ember-1.1-free" }]
+          : [{ value: "opencode/muse-spark-1.3" }, { value: "opencode/muse-spark-1.3-contributor-free" }] }],
+    });
+    else if (message.method === "session/set_config_option") {
+      if (mode === "set-fails") fail("Invalid credential"); else reply({});
+    }
+    else if (message.method === "session/prompt") reply({ stopReason: "end_turn" });
+  }
+});
+`;
+
+// runPrompt starts the sidecar against a temp workspace and posts one prompt.
+// Returns { events, calls } with the ACP messages the fake received.
+async function runPrompt(mode, port, body) {
+  const root = await mkdtemp(path.join(tmpdir(), "codecelot-sidecar-"));
+  const workspace = path.join(root, "workspace");
+  const project = path.join(workspace, "demo");
+  await mkdir(project, { recursive: true });
+  await writeFile(path.join(project, "main.js"), "export const x = 1;\n");
+  await writeFile(path.join(project, "fake-mode.txt"), mode);
+  const fakeBin = path.join(root, "fake-opencode.mjs");
+  await writeFile(fakeBin, fakeSource);
+  await chmod(fakeBin, 0o755);
+  const sidecar = spawn(process.execPath, [sidecarPath], {
+    env: {
+      ...process.env,
+      CODECELOT_WORKSPACE_ROOT: workspace,
+      AGENT_HOME: path.join(root, "agent-home"),
+      AGENT_PORT: String(port),
+      OPENCODE_BIN: fakeBin,
+    },
+    stdio: "ignore",
+  });
+  try {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try {
+        const health = await fetch(`http://127.0.0.1:${port}/health`);
+        if (health.ok) break;
+      } catch { /* not up yet */ }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const response = await fetch(`http://127.0.0.1:${port}/acp/prompt`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project: "demo", prompt: "say hi", ...body }),
+    });
+    const events = (await response.text()).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const calls = (await readFile(path.join(project, "acp-log.jsonl"), "utf8"))
+      .trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    return { events, calls };
+  } finally {
+    sidecar.kill("SIGKILL");
+  }
+}
+
+test("requested model is set before the prompt", async () => {
+  const { events, calls } = await runPrompt("ok", 18101, { model: "opencode/muse-spark-1.3-contributor-free" });
+  const methods = calls.map((call) => call.method);
+  assert.deepEqual(methods, ["initialize", "session/new", "session/set_config_option", "session/prompt"]);
+  assert.deepEqual(calls[2].params, {
+    sessionId: "fake-session",
+    configId: "model",
+    value: "opencode/muse-spark-1.3-contributor-free",
+  });
+  assert.ok(events.some((event) => event.type === "model" && event.model.endsWith("contributor-free")));
+  assert.ok(events.some((event) => event.type === "turn-done"));
+});
+
+test("model not offered fails plainly and never prompts", async () => {
+  const { events, calls } = await runPrompt("missing-model", 18102, { model: "opencode/muse-spark-1.3-contributor-free" });
+  assert.ok(!calls.some((call) => call.method === "session/prompt"));
+  const error = events.find((event) => event.type === "error");
+  assert.match(error.message, /not offered/);
+  assert.match(error.message, /muse-ember-1\.1-free/);
+});
+
+test("set_config_option failure names the model and the auth check", async () => {
+  const { events, calls } = await runPrompt("set-fails", 18103, { model: "opencode/muse-spark-1.3-contributor-free" });
+  assert.ok(!calls.some((call) => call.method === "session/prompt"));
+  const error = events.find((event) => event.type === "error");
+  assert.match(error.message, /could not select harness model/);
+  assert.match(error.message, /opencode auth list/);
+});

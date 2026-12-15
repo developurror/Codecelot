@@ -65,6 +65,8 @@ services:
       XDG_CONFIG_HOME: /agent-home/.config
       XDG_CACHE_HOME: /agent-home/.cache
       AGENT_PERMISSION_POLICY: ${AGENT_PERMISSION_POLICY:-workspace}
+      # Fallback harness model when Settings leaves it empty.
+      AGENT_MODEL: ${AGENT_MODEL:-}
     volumes:
       - ${CODECELOT_WORKSPACE:-./workspace}:/workspace
       - agent-home:/agent-home

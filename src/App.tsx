@@ -115,6 +115,7 @@ interface Settings {
   inspectorCollapsed: boolean;
   editorCollapsed: boolean;
   chatMode: "direct" | "harness";
+  harnessModel: string;
   loadProjectSkills: boolean;
   shortcuts: Record<ShortcutAction, string>;
   lint: LintSettings;
@@ -146,6 +147,7 @@ const defaultSettings: Settings = {
   inspectorCollapsed: false,
   editorCollapsed: false,
   chatMode: "direct",
+  harnessModel: "opencode/muse-spark-1.3-contributor-free",
   loadProjectSkills: true,
   shortcuts: defaultShortcuts,
   lint: defaultLint,
@@ -1432,6 +1434,7 @@ export function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           project,
+          model: settings.harnessModel.trim(),
           prompt: `${settings.loadProjectSkills ? "Before starting, read SKILLS.md in the project root and any skills/*.md files if present, and follow them.\n\n" : ""}${trimmed}\n\nContext:\n${chatContext().detail}`,
         }),
       });
@@ -1453,7 +1456,7 @@ export function App() {
           newline = buffer.indexOf("\n");
           if (!line) continue;
           const event = JSON.parse(line) as {
-            type: string; text?: string; title?: string; status?: string;
+            type: string; text?: string; title?: string; status?: string; model?: string;
             locations?: string[]; allowed?: boolean; message?: string;
             checkpoint?: Checkpoint; stopReason?: string;
           };
@@ -1463,6 +1466,8 @@ export function App() {
             entries[entries.length - 1] = { ...last, text: last.text + event.text };
             chatEntriesRef.current = entries;
             setChatEntries(entries);
+          } else if (event.type === "model") {
+            appendLine(`Model: ${event.model}`);
           } else if (event.type === "checkpoint") {
             appendLine(`Checkpoint saved (${event.checkpoint?.kind ?? "copy"}). Restore it below if needed.`);
           } else if (event.type === "tool" || event.type === "file-changed") {
@@ -3472,6 +3477,20 @@ export function App() {
             </label>
 
             <p className="panelText">Harness mode (OpenCode) needs the agent container: docker compose --profile agent up. First login once: docker compose exec agent opencode auth login. Logins stay in the agent-home volume.</p>
+            <label>
+              Harness model <span className="lightbulb" title="Model the OpenCode harness uses, as provider/model. The harness default may be a paid model your login cannot use. List yours with: docker compose exec agent opencode models opencode. Empty uses the container AGENT_MODEL or harness default.">💡</span>
+              <input
+                value={settings.harnessModel}
+                list="harnessModels"
+                placeholder="opencode/muse-spark-1.3-contributor-free"
+                onChange={(event) => setSettings((previous) => ({ ...previous, harnessModel: event.target.value }))}
+              />
+              <datalist id="harnessModels">
+                <option value="opencode/muse-spark-1.3-contributor-free" />
+                <option value="opencode/muse-spark-1.3" />
+                <option value="opencode/muse-ember-1.1-free" />
+              </datalist>
+            </label>
             <h3>Agent providers <span className="lightbulb" title="Ways to reach a model. Keys are stored outside the workspace and never shown again. Local Ollama needs no key.">💡</span></h3>
             <div className="presetRow">
               {providerPresets.map((preset) => (

@@ -113,6 +113,11 @@ docker compose exec agent opencode auth login
 ```
 
 Then in Chat with your agent, set Agent kind to Harness (OpenCode).
+Settings ▸ Harness model picks the model (default the free Muse Spark
+Contributor tier); the harness default may be a paid model your login
+cannot use. Check your login and models with
+`docker compose exec agent opencode auth list` and
+`docker compose exec agent opencode models opencode`.
 The agent container sees only the workspace folder. It cannot see your
 home folder, SSH keys, or Docker. A checkpoint is saved before each
 harness turn and each terminal command; restore it from the Chat panel.
