@@ -550,10 +550,13 @@ func (config serverConfig) handleProviderModels(response http.ResponseWriter, re
 }
 
 // proposal is one suggested change. Nothing is written until accepted.
+// Mode "append" adds newCode at the end of the file and never replaces an
+// existing block; mode "replace" swaps the block named by BlockName.
 type proposal struct {
 	Title       string `json:"title"`
 	File        string `json:"file"`
 	BlockName   string `json:"blockName,omitempty"`
+	Mode        string `json:"mode,omitempty"`
 	NewCode     string `json:"newCode"`
 	Description string `json:"description,omitempty"`
 }
@@ -567,9 +570,13 @@ type chatMessage struct {
 // known target, so a plain code fence can be recovered if the model ignores
 // the JSON contract.
 type expectedProposal struct {
-	Kind      string `json:"kind"`
-	File      string `json:"file"`
-	BlockName string `json:"blockName,omitempty"`
+	Kind string `json:"kind"`
+	File string `json:"file"`
+	Mode string `json:"mode,omitempty"`
+	// BlockName is only a rule's scope. For node/test drafts the selected
+	// block travels as ContextBlockName: example/context, never a target.
+	BlockName        string `json:"blockName,omitempty"`
+	ContextBlockName string `json:"contextBlockName,omitempty"`
 }
 
 // agentSystemPrompt tells the model the proposal contract, every turn.
@@ -577,28 +584,62 @@ const agentSystemPrompt = `You are the agent inside Codecelot, a code editor wit
 You never edit files directly. When a code change would help, propose it.
 Reply in plain language first. Then, only if you propose changes, end with one fenced json block exactly like:
 ` + "```json" + `
-{"proposals":[{"title":"Short title","file":"main.js","blockName":"validateTitle","newCode":"full replacement code for that block","description":"what it does"}]}
+{"proposals":[{"title":"Short title","file":"main.js","blockName":"validateTitle","mode":"replace","newCode":"full replacement code for that block","description":"what it does"}]}
 ` + "```" + `
 Test harness contract: a unit test is exactly test("name", () => { ... }) using only assertEqual(actual, expected), assertTrue(value), and assertThrows(fn). Never use expect().toBe or any jest/vitest API; they do not exist here. Use the real method and property names from the context code. A method that only console.log(...)s returns undefined; to assert its output, capture console.log inside the test and assertEqual the captured text.
 Return only that shape: no bare array, no single object, no "kind" field. Inside newCode use real newlines, escaped as JSON requires (\n in the JSON text), never double-escaped.
-Rules: file is a project-relative path. blockName names the existing block newCode replaces; omit blockName to append newCode to the file (or create it). newCode is complete code, never a diff, never placeholders. For a new unit test, file is the .test.js file and newCode is one test(...) call. For a new rule, file is ".codecelot/rules" and newCode is the rule in plain language. Propose at most 5 changes. If no change is needed, send no json block.`
+Rules: file is a project-relative path. mode "replace": blockName names the existing block newCode replaces. mode "append": newCode is new code added at the end of the file (or creates it) and never replaces anything; blockName is the name of the new block declared in newCode (for a unit test, the block under test). Always send mode. newCode is complete code, never a diff, never placeholders. For a new unit test, file is the .test.js file, mode is "append", and newCode is one test(...) call. For a new rule, file is ".codecelot/rules", mode is "append", and newCode is the rule in plain language. Propose at most 5 changes. If no change is needed, send no json block.`
+
+// normalizeExpectedProposal forces draft turns to append mode. A selected
+// block on a node/test draft is context/example only, so any blockName an
+// older client sent moves to ContextBlockName and stops being a target.
+func normalizeExpectedProposal(expected *expectedProposal) {
+	if expected == nil {
+		return
+	}
+	expected.Mode = "append"
+	expected.ContextBlockName = strings.TrimSpace(expected.ContextBlockName)
+	if expected.Kind == "node" || expected.Kind == "test" {
+		if expected.ContextBlockName == "" {
+			expected.ContextBlockName = strings.TrimSpace(expected.BlockName)
+		}
+		expected.BlockName = ""
+	}
+}
 
 // draftProposalPrompt makes the proposal contract explicit for draft turns.
 // Returns "" when the expected target is not usable.
 func draftProposalPrompt(expected *expectedProposal) string {
-	if expected == nil || !validExpectedProposal(*expected) {
+	if expected == nil {
 		return ""
 	}
-	target := fmt.Sprintf("kind %q, file %q", expected.Kind, expected.File)
-	if expected.BlockName != "" {
-		target += fmt.Sprintf(", blockName %q", expected.BlockName)
+	normalized := *expected
+	normalizeExpectedProposal(&normalized)
+	if !validExpectedProposal(normalized) {
+		return ""
 	}
-	prompt := fmt.Sprintf(`This is a draft turn. Return exactly one proposal in the fenced json block, for %s.
+	contextNote := ""
+	if normalized.ContextBlockName != "" {
+		contextNote = fmt.Sprintf(" The selected block %q is context/example only: do not replace, remove, or rename it.", normalized.ContextBlockName)
+	}
+	var example, meaning string
+	switch normalized.Kind {
+	case "node":
+		example = fmt.Sprintf(`{"proposals":[{"title":"...","file":%q,"blockName":"NewBlockName","mode":"append","description":"...","newCode":"..."}]}`, normalized.File)
+		meaning = "blockName is the name of the NEW block declared in newCode, never an existing block. newCode is only the new appended code."
+	case "test":
+		example = fmt.Sprintf(`{"proposals":[{"title":"...","file":%q,"blockName":%q,"mode":"append","description":"...","newCode":"..."}]}`, normalized.File, normalized.ContextBlockName)
+		meaning = "blockName names the block under test; the test itself is appended and replaces nothing."
+	default: // rule
+		example = fmt.Sprintf(`{"proposals":[{"title":"...","file":%q,"blockName":%q,"mode":"append","description":"...","newCode":"..."}]}`, normalized.File, normalized.BlockName)
+		meaning = "blockName is the rule's scope (empty means project-wide); newCode is the rule in plain language."
+	}
+	prompt := fmt.Sprintf(`This is a draft turn. Return exactly one proposal in the fenced json block, kind %q, file %q, mode "append".%s
 Expected return format, exactly this shape and nothing else:
-{"proposals":[{"title":"...","file":"main.test.js","blockName":"Cat","description":"...","newCode":"..."}]}
-Use the target file and blockName above in place of the example values. No bare array, no single object, no "kind" field. Inside newCode use real newlines, escaped as JSON requires, never double-escaped.
-Put the drafted code only inside that proposal's newCode. Do not put a separate code fence or the drafted code in the reply text. Keep any reply text to one short sentence. For a rule, newCode is the rule in plain language.`, target)
-	if expected.Kind == "test" {
+%s
+%s No bare array, no single object, no "kind" field. Inside newCode use real newlines, escaped as JSON requires, never double-escaped.
+Put the drafted code only inside that proposal's newCode. Do not put a separate code fence or the drafted code in the reply text. Keep any reply text to one short sentence.`, normalized.Kind, normalized.File, contextNote, example, meaning)
+	if normalized.Kind == "test" {
 		prompt += `
 Test harness contract: write exactly test("name", () => { ... }) using only assertEqual(actual, expected), assertTrue(value), and assertThrows(fn). Never use expect().toBe or any jest/vitest API; they do not exist here. Use the real method and property names from the selected block code in context; do not invent methods. A method that only console.log(...)s returns undefined; to assert its output, capture console.log inside the test and assertEqual the captured text.`
 	}
@@ -610,8 +651,49 @@ func validExpectedProposal(expected expectedProposal) bool {
 	if expected.Kind != "node" && expected.Kind != "test" && expected.Kind != "rule" {
 		return false
 	}
+	if expected.Mode != "" && expected.Mode != "append" {
+		return false
+	}
 	_, ok := cleanProposal(proposal{File: expected.File, NewCode: "draft"})
 	return ok
+}
+
+// declaredBlockName reads the first top-level name new code declares.
+var declaredBlockPattern = regexp.MustCompile(`(?m)^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\s*\*?|class|const|let|var|interface|type|enum)\s+([A-Za-z_$][\w$]*)`)
+
+func declaredBlockName(code string) string {
+	match := declaredBlockPattern.FindStringSubmatch(code)
+	if match == nil {
+		return ""
+	}
+	return match[1]
+}
+
+// applyExpectedProposal stamps a draft turn's append target onto whatever
+// the model returned, so a stray blockName (the selected example block)
+// can never turn a draft into a replacement.
+func applyExpectedProposal(proposals []proposal, expected *expectedProposal) []proposal {
+	if expected == nil {
+		return proposals
+	}
+	normalized := *expected
+	normalizeExpectedProposal(&normalized)
+	if !validExpectedProposal(normalized) {
+		return proposals
+	}
+	for index := range proposals {
+		proposals[index].Mode = "append"
+		proposals[index].File = normalized.File
+		switch normalized.Kind {
+		case "node":
+			proposals[index].BlockName = declaredBlockName(proposals[index].NewCode)
+		case "test":
+			proposals[index].BlockName = normalized.ContextBlockName
+		case "rule":
+			proposals[index].BlockName = normalized.BlockName
+		}
+	}
+	return proposals
 }
 
 // structuredReplyFormat is the OpenAI-compatible response_format that forces
@@ -635,8 +717,8 @@ func structuredReplyFormat() map[string]any {
 							"type": "object",
 							"properties": map[string]any{
 								"title": stringField, "file": stringField,
-								"blockName": stringField, "description": stringField,
-								"newCode": stringField,
+								"blockName": stringField, "mode": stringField,
+								"description": stringField, "newCode": stringField,
 							},
 							"required":             []string{"title", "file", "newCode"},
 							"additionalProperties": false,
@@ -820,6 +902,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	if len(proposals) == 0 && body.ExpectedProposal != nil {
 		cleanReply, proposals = recoverDraftProposal(reply, *body.ExpectedProposal)
 	}
+	proposals = applyExpectedProposal(proposals, body.ExpectedProposal)
 	events := []map[string]any{{"type": "message", "text": cleanReply}}
 	for _, item := range proposals {
 		events = append(events, map[string]any{"type": "proposal", "proposal": item})
@@ -1047,14 +1130,19 @@ func recoverDraftProposal(reply string, expected expectedProposal) (string, []pr
 		"test": "Drafted unit test",
 		"rule": "Drafted rule",
 	}
+	normalizeExpectedProposal(&expected)
 	blockName := expected.BlockName
-	if expected.Kind == "node" {
-		blockName = "" // a drafted node is appended, never replaces the selection
+	switch expected.Kind {
+	case "node":
+		blockName = declaredBlockName(newCode) // the new block, never the selection
+	case "test":
+		blockName = expected.ContextBlockName
 	}
 	recovered, ok := cleanProposal(proposal{
 		Title:       titles[expected.Kind],
 		File:        expected.File,
 		BlockName:   blockName,
+		Mode:        "append",
 		NewCode:     newCode,
 		Description: "Recovered from agent reply code block",
 	})
@@ -1072,6 +1160,10 @@ func cleanProposal(item proposal) (proposal, bool) {
 	item.Title = strings.TrimSpace(item.Title)
 	item.File = strings.TrimSpace(strings.ReplaceAll(item.File, "\\", "/"))
 	item.BlockName = strings.TrimSpace(item.BlockName)
+	item.Mode = strings.ToLower(strings.TrimSpace(item.Mode))
+	if item.Mode != "append" && item.Mode != "replace" {
+		item.Mode = ""
+	}
 	item.Description = strings.TrimSpace(item.Description)
 	item.NewCode = unescapeLiteralCode(item.NewCode)
 	if item.File == "" || strings.TrimSpace(item.NewCode) == "" {

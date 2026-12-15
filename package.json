@@ -17,7 +17,7 @@
     "build": "tsc --noEmit && vite build",
     "dev": "vite",
     "preview": "vite preview",
-    "test": "cd server && go test ./..."
+    "test": "node --test src/proposals.test.mjs src/graph.test.mjs && cd server && go test ./..."
   },
   "type": "module",
   "version": "0.0.1",
