@@ -12,13 +12,18 @@ Runs on your computer. Your projects live in one workspace folder.
 Early. This repo has:
 
 - a workspace folder holding your projects, one folder per project
-- a project picker and file tree; the tree root is the project folder
-- a plain editor that opens and saves real files (Ctrl+S)
+- Project menu: new project, open project, Settings
+- a graph of the open file's code blocks, with wires for calls
+- a Project tree; the tree root is the project folder
+- an editor for the whole file, or one block at a time (Ctrl+S)
+- block descriptions and ports, saved in `.codecelot/project.json`
+  inside the project
+- side panel on the right, or the left if you prefer (Settings)
 - a small server, and a Docker setup that shares only the workspace folder
 - a small example project in `examples/todo-crud`
 
-Not here yet: the box graph, running tests and rules, terminal, Git,
-language support, AI connection.
+Not here yet: running tests and rules, performance audits, Preview,
+terminal, Git, language support, AI connection.
 
 ## Run with Docker
 

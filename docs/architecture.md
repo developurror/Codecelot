@@ -81,6 +81,26 @@ Even if the server had a safety bug, the rest of the disk is not there
 to reach. An agent added later runs inside this same boundary: free
 inside the container, never outside it.
 
+## Screen parity, slice by slice
+
+The standalone screen now matches the Space layout: graph in the centre,
+inspector panel on the right (Settings can move it left), editor at the
+bottom. File tabs sit in the graph bar; the inspector holds Project,
+Unit tests, Rules, Performance, Preview, Chat with your agent, Console,
+and About. Only Project, Console, and About do real work so far; the
+rest say so plainly instead of faking it.
+
+The graph is parsed from the open file by `src/blocks.ts`: top-level
+functions, data, classes, and imports become boxes, and a box that calls
+another gets a wire. Selecting a box shows only its block in the editor;
+saving replaces exactly that block's lines. Whole-file saving re-parses
+the graph. Nothing is rewritten while typing.
+
+Block descriptions, port labels, and box positions live in
+`.codecelot/project.json` inside the project folder, written through the
+same file API, so they travel with the project. Settings and the last
+session live in the browser for now.
+
 ## Bringing the Space code here
 
 The Space version's code is not in this repo yet. There is no direct way
