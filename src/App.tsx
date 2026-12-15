@@ -64,7 +64,7 @@ interface Provider {
   id: string; name: string; kind: string; baseUrl: string; model: string;
   apiKeyRef?: string; hasKey: boolean; keySource: string; local?: boolean; note?: string;
 }
-interface ProviderForm extends Provider { apiKey: string; clearKey?: boolean; testNote?: string }
+interface ProviderForm extends Provider { apiKey: string; clearKey?: boolean; testNote?: string; models?: string[]; modelCount?: number }
 interface Proposal {
   title: string; file: string; blockName?: string; newCode: string; description?: string;
   state: "pending" | "applied" | "rejected";
@@ -1503,7 +1503,10 @@ export function App() {
         }),
       });
       setProviders(result.providers);
-      setProviderForms(result.providers.map((provider) => ({ ...provider, apiKey: "" })));
+      setProviderForms(result.providers.map((provider) => {
+        const previous = providerForms.find((form) => form.id === provider.id);
+        return { ...provider, apiKey: "", models: previous?.models, modelCount: previous?.modelCount, testNote: previous?.testNote };
+      }));
       if (!result.providers.some((provider) => provider.id === providerId)) {
         setProviderId(result.providers[0]?.id ?? "");
       }
@@ -1519,7 +1522,7 @@ export function App() {
       setProviderForms((previous) => previous.map((entry) => (entry.id === form.id ? { ...entry, testNote: message } : entry)));
     note("Testing…");
     try {
-      const result = await apiJson<{ ok: boolean; message: string }>("/api/providers/test", {
+      const result = await apiJson<{ ok: boolean; message: string; models?: string[]; modelCount?: number }>("/api/providers/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1530,7 +1533,9 @@ export function App() {
           },
         }),
       });
-      note(result.message);
+      setProviderForms((previous) => previous.map((entry) => (entry.id === form.id
+        ? { ...entry, testNote: result.message, models: result.models ?? entry.models, modelCount: result.modelCount ?? entry.modelCount }
+        : entry)));
     } catch (error) {
       note(error instanceof Error ? error.message : "test failed");
     }
@@ -3119,7 +3124,23 @@ export function App() {
                 <legend>{form.name || "Provider"} · key: {form.hasKey ? `set (${form.keySource})` : form.local ? "none needed" : "not set"}</legend>
                 <label>Name<input value={form.name} onChange={(event) => updateProviderForm(form.id, { name: event.target.value })} /></label>
                 <label>Address<input value={form.baseUrl} onChange={(event) => updateProviderForm(form.id, { baseUrl: event.target.value })} /></label>
-                <label>Model<input value={form.model} placeholder="model name" onChange={(event) => updateProviderForm(form.id, { model: event.target.value })} /></label>
+                <label>
+                  Model
+                  <input
+                    value={form.model}
+                    placeholder="model name"
+                    list={`provider-models-${form.id}`}
+                    onChange={(event) => updateProviderForm(form.id, { model: event.target.value })}
+                  />
+                  <datalist id={`provider-models-${form.id}`}>
+                    {(form.models ?? []).map((modelId) => <option key={modelId} value={modelId} />)}
+                  </datalist>
+                  {form.models && form.models.length > 0 ? (
+                    <span className="panelText">{form.modelCount ?? form.models.length} models from Test connection — pick one or type your own.</span>
+                  ) : (
+                    <span className="panelText">Test connection to list this provider’s models here.</span>
+                  )}
+                </label>
                 <label>
                   API key
                   <input

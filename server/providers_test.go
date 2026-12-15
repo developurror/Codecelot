@@ -136,3 +136,46 @@ func TestChatAgainstFakeProvider(t *testing.T) {
 		t.Fatalf("chat response missing proposal: %s", recorder.Body.String())
 	}
 }
+
+func TestProviderModelsListedSortedForPicker(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/v1/models" {
+			http.NotFound(response, request)
+			return
+		}
+		if request.Header.Get("Authorization") != "Bearer test-key-value" {
+			t.Errorf("missing bearer key header")
+		}
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"data":[{"id":"gemini-3.5-flash-lite"},{"id":"gemini-2.5-flash"},{"id":"gemini-2.5-flash"},{"id":""}]}`))
+	}))
+	defer fake.Close()
+
+	handler, _ := providerTestHandler(t)
+	save := `{"providers":[{"id":"fake","name":"Fake","kind":"direct-api","baseUrl":"` + fake.URL + `/v1","model":"m","apiKey":"test-key-value","local":true}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusOK {
+		t.Fatalf("save fake provider: %s", recorder.Body.String())
+	}
+	for _, target := range []string{"/api/providers/test", "/api/providers/models?providerId=fake"} {
+		method, body := http.MethodGet, ""
+		if strings.HasSuffix(target, "/test") {
+			method, body = http.MethodPost, `{"id":"fake"}`
+		}
+		recorder := doProviderRequest(handler, method, target, body)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("%s: status %d, body %s", target, recorder.Code, recorder.Body.String())
+		}
+		text := recorder.Body.String()
+		if strings.Contains(text, "test-key-value") {
+			t.Fatalf("%s echoed the key", target)
+		}
+		first := strings.Index(text, "gemini-2.5-flash")
+		second := strings.Index(text, "gemini-3.5-flash-lite")
+		if first < 0 || second < 0 || first > second {
+			t.Fatalf("%s models not sorted: %s", target, text)
+		}
+		if !strings.Contains(text, `"modelCount":2`) {
+			t.Fatalf("%s should report 2 unique models: %s", target, text)
+		}
+	}
+}
