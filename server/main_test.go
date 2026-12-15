@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,5 +84,79 @@ func TestResolveProjectPathAllowsSymlinkInsideProject(t *testing.T) {
 	}
 	if !strings.HasPrefix(resolved, resolvedRoot+string(filepath.Separator)) {
 		t.Fatalf("resolved %q is not inside project root %q", resolved, resolvedRoot)
+	}
+}
+
+func TestValidateProjectName(t *testing.T) {
+	for _, name := range []string{"todo-app", "my_game2", "a.b", "X"} {
+		if err := validateProjectName(name); err != nil {
+			t.Fatalf("name %q refused: %v", name, err)
+		}
+	}
+	for _, name := range []string{"", ".hidden", "../escape", "a/b", `a\b`, "a..b", "-lead", "has space"} {
+		if err := validateProjectName(name); err == nil {
+			t.Fatalf("name %q was allowed, expected refusal", name)
+		}
+	}
+}
+
+func TestResolveProjectRootRefusesSymlinkEscape(t *testing.T) {
+	workspaceRoot := t.TempDir()
+	outsideDir := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(workspaceRoot, "escape")); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+	if _, err := resolveProjectRoot(workspaceRoot, "escape"); err == nil {
+		t.Fatal("symlinked project escaping the workspace was allowed")
+	}
+}
+
+// TestProjectHandlersEndToEnd drives the workspace API the way the screen
+// does: create a project, list it, write and read a file, refuse deleting a
+// non-empty folder, then delete the file and the empty folder.
+func TestProjectHandlersEndToEnd(t *testing.T) {
+	workspaceRoot := t.TempDir()
+	handler := newHandler(serverConfig{workspaceRoot: workspaceRoot, webRoot: workspaceRoot, address: ":0"})
+
+	doRequest := func(method, target, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, target, strings.NewReader(body))
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	if recorder := doRequest(http.MethodPost, "/api/projects", `{"name":"demo"}`); recorder.Code != http.StatusCreated {
+		t.Fatalf("create project: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder := doRequest(http.MethodPost, "/api/projects", `{"name":"demo"}`); recorder.Code != http.StatusConflict {
+		t.Fatalf("duplicate project: status %d, expected conflict", recorder.Code)
+	}
+	if recorder := doRequest(http.MethodPost, "/api/projects", `{"name":"../escape"}`); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("escaping project name: status %d, expected bad request", recorder.Code)
+	}
+	if recorder := doRequest(http.MethodGet, "/api/projects", ""); !strings.Contains(recorder.Body.String(), `"demo"`) {
+		t.Fatalf("project list missing demo: %s", recorder.Body.String())
+	}
+	if recorder := doRequest(http.MethodPut, "/api/file?project=demo&path=src/app.js", "const answer = 42;\n"); recorder.Code != http.StatusOK {
+		t.Fatalf("write file: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	recorder := doRequest(http.MethodGet, "/api/file?project=demo&path=src/app.js", "")
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "answer = 42") {
+		t.Fatalf("read file: status %d, body %q", recorder.Code, recorder.Body.String())
+	}
+	if recorder := doRequest(http.MethodGet, "/api/files?project=demo", ""); !strings.Contains(recorder.Body.String(), `"src/app.js"`) {
+		t.Fatalf("file list missing src/app.js: %s", recorder.Body.String())
+	}
+	if recorder := doRequest(http.MethodDelete, "/api/file?project=demo&path=src", ""); recorder.Code != http.StatusConflict {
+		t.Fatalf("delete non-empty folder: status %d, expected conflict", recorder.Code)
+	}
+	if recorder := doRequest(http.MethodDelete, "/api/file?project=demo&path=src/app.js", ""); recorder.Code != http.StatusOK {
+		t.Fatalf("delete file: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder := doRequest(http.MethodDelete, "/api/file?project=demo&path=src", ""); recorder.Code != http.StatusOK {
+		t.Fatalf("delete empty folder: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder := doRequest(http.MethodGet, "/api/file?project=demo&path=../outside.txt", ""); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("traversal read: status %d, expected bad request", recorder.Code)
 	}
 }

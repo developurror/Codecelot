@@ -1,4 +1,4 @@
-/* Dark, low-glare shell. Layout direction only; real panels replace this. */
+/* Dark, low-glare standalone shell. */
 :root {
   color-scheme: dark;
   --background: #101216;
@@ -9,7 +9,6 @@
   --muted: #8b919e;
   --accent: #8b7cf6;
   --testMagenta: #d657c8;
-  --okGreen: #57c98a;
 }
 
 * {
@@ -24,6 +23,28 @@ body {
   font-size: 14px;
 }
 
+button,
+input,
+select {
+  font: inherit;
+  color: var(--text);
+  background: var(--surfaceRaised);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled,
+input:disabled,
+select:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .app {
   display: flex;
   flex-direction: column;
@@ -33,7 +54,8 @@ body {
 .topBar {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
+  flex-wrap: wrap;
   padding: 8px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
@@ -44,18 +66,19 @@ body {
   font-size: 16px;
 }
 
-.badge {
-  padding: 2px 8px;
-  border: 1px solid var(--accent);
-  border-radius: 999px;
-  color: var(--accent);
-  font-size: 12px;
+.projectPicker,
+.newProject {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
 }
 
 .serverState {
   margin-left: auto;
   color: var(--muted);
   font-size: 12px;
+  font-family: ui-monospace, monospace;
 }
 
 .workspace {
@@ -64,11 +87,14 @@ body {
   min-height: 0;
 }
 
-.graphPane {
-  flex: 1;
+.sidePane {
+  width: 300px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border);
+  background: var(--surface);
   display: flex;
   flex-direction: column;
-  min-width: 0;
+  overflow: auto;
 }
 
 .paneTitle {
@@ -78,142 +104,140 @@ body {
   font-size: 12px;
 }
 
-.graphCanvas {
-  flex: 1;
-  display: flex;
-  gap: 28px;
-  align-items: flex-start;
-  padding: 24px;
-  overflow: auto;
-  background-image: radial-gradient(circle, #232833 1px, transparent 1px);
-  background-size: 22px 22px;
-}
-
-.block {
-  width: 280px;
-  text-align: left;
-  background: var(--surfaceRaised);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 12px;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  font: inherit;
-}
-
-.block.selected {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent);
-}
-
-.blockHeader {
-  display: flex;
-  justify-content: space-between;
+.treeRoot {
+  padding: 0 14px 6px;
   font-family: ui-monospace, monospace;
   font-weight: 600;
 }
 
-.blockKind {
-  color: var(--muted);
-  font-size: 11px;
-  text-transform: uppercase;
+.tree {
+  list-style: none;
+  margin: 0;
+  padding: 0;
 }
 
-.blockDescription {
-  color: var(--muted);
-  font-size: 12px;
-  min-height: 5em;
-}
-
-.blockPorts {
-  font-family: ui-monospace, monospace;
-  font-size: 12px;
-  color: var(--okGreen);
-}
-
-.blockStatus {
-  font-family: ui-monospace, monospace;
-  font-size: 12px;
-  background: var(--background);
-  border-radius: 6px;
-  padding: 6px 8px;
-  min-height: 3em;
-}
-
-.paneHint {
-  padding: 8px 14px;
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.sidePane {
-  width: 300px;
-  border-left: 1px solid var(--border);
-  background: var(--surface);
-  display: flex;
-  flex-direction: column;
-}
-
-.panelTabs {
-  display: flex;
-  gap: 4px;
-  padding: 8px;
-  border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
-}
-
-.tab {
+.treeRow {
+  display: block;
+  width: 100%;
+  text-align: left;
   background: transparent;
-  color: var(--muted);
-  border: 1px solid transparent;
-  border-radius: 8px;
-  padding: 6px 10px;
-  cursor: pointer;
-  font: inherit;
+  border: none;
+  border-radius: 0;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  font-family: ui-monospace, monospace;
   font-size: 13px;
 }
 
-.tab.active {
-  color: var(--text);
-  border-color: var(--border);
+.treeRow:hover {
   background: var(--surfaceRaised);
 }
 
-.fileList {
-  list-style: none;
-  margin: 0;
-  padding: 12px 14px;
-  font-family: ui-monospace, monospace;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+.treeRow.selected {
+  background: var(--surfaceRaised);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
-.fileList .testFile {
+.treeRow.testFile {
   color: var(--testMagenta);
 }
 
+.treeActions,
+.entryForm {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  margin-top: auto;
+}
+
+.entryForm {
+  margin-top: 0;
+}
+
+.entryForm input {
+  flex: 1;
+  min-width: 120px;
+}
+
 .panelText {
-  padding: 12px 14px;
+  padding: 0 14px;
   color: var(--muted);
-  margin: 0;
+}
+
+.graphPane {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.graphPlaceholder {
+  flex: 1;
+  margin: 0 14px 14px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 24px;
+  background-image: radial-gradient(circle, #232833 1px, transparent 1px);
+  background-size: 22px 22px;
+  font-family: ui-monospace, monospace;
+}
+
+.muted {
+  color: var(--muted);
+  font-family: system-ui, sans-serif;
+  max-width: 52ch;
 }
 
 .editorPane {
   border-top: 1px solid var(--border);
   background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  height: 38vh;
 }
 
-.codeView {
-  margin: 0;
-  padding: 12px 14px;
+.editorBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-right: 14px;
+}
+
+.editor {
+  flex: 1;
+  resize: none;
+  border: none;
+  outline: none;
+  background: var(--background);
+  color: var(--text);
   font-family: ui-monospace, monospace;
   font-size: 13px;
-  overflow: auto;
+  line-height: 1.55;
+  padding: 12px 14px;
   tab-size: 4;
+}
+
+.notice {
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.missingServer {
+  padding: 32px;
+  max-width: 60ch;
+}
+
+.missingServer pre {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  font-family: ui-monospace, monospace;
 }
 
 @media (max-width: 800px) {
@@ -222,7 +246,8 @@ body {
   }
   .sidePane {
     width: auto;
-    border-left: none;
-    border-top: 1px solid var(--border);
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    max-height: 40vh;
   }
 }

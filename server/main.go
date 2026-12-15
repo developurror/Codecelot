@@ -1,6 +1,7 @@
 // Command codecelot-server is the standalone Codecelot backend: it serves the
-// built web UI and a small project-file API confined to one project folder.
-// Standard library only, on purpose: this is coordination work, not compute.
+// built web UI and a small file API confined to one workspace folder.
+// Projects are the folders inside the workspace. Standard library only, on
+// purpose: this is coordination work, not compute.
 package main
 
 import (
@@ -21,13 +22,13 @@ import (
 // the editor. Raise it when real projects prove they need more.
 const maxFileBytes = 2 << 20 // 2 MiB
 
-// maxListedFiles caps the file listing for the same reason.
-const maxListedFiles = 5000
+// maxListedEntries caps one project listing for the same reason.
+const maxListedEntries = 5000
 
 type serverConfig struct {
-	projectRoot string
-	webRoot     string
-	address     string
+	workspaceRoot string
+	webRoot       string
+	address       string
 }
 
 func main() {
@@ -36,27 +37,30 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 	handler := newHandler(config)
-	log.Printf("Codecelot standalone listening on %s, project folder %s", config.address, config.projectRoot)
+	log.Printf("Codecelot standalone listening on %s, workspace folder %s", config.address, config.workspaceRoot)
 	log.Fatal(http.ListenAndServe(config.address, handler))
 }
 
-// loadConfig reads environment configuration and checks the project folder
-// exists. Defaults make `go run .` from server/ open the Todo example.
+// loadConfig reads environment configuration and makes sure the workspace
+// folder exists. Defaults make `go run .` from server/ use ../workspace.
 func loadConfig() (serverConfig, error) {
-	projectRoot := os.Getenv("CODECELOT_PROJECT_ROOT")
-	if projectRoot == "" {
-		projectRoot = firstExistingDir("../examples/todo-crud", "examples/todo-crud")
+	workspaceRoot := os.Getenv("CODECELOT_WORKSPACE_ROOT")
+	if workspaceRoot == "" {
+		workspaceRoot = firstExistingDir("../workspace", "workspace")
 	}
-	absoluteRoot, err := filepath.Abs(projectRoot)
+	absoluteRoot, err := filepath.Abs(workspaceRoot)
 	if err != nil {
 		return serverConfig{}, err
 	}
+	if err := os.MkdirAll(absoluteRoot, 0o755); err != nil {
+		return serverConfig{}, fmt.Errorf("workspace folder: %w", err)
+	}
 	info, err := os.Stat(absoluteRoot)
 	if err != nil {
-		return serverConfig{}, fmt.Errorf("project folder: %w", err)
+		return serverConfig{}, fmt.Errorf("workspace folder: %w", err)
 	}
 	if !info.IsDir() {
-		return serverConfig{}, fmt.Errorf("project folder %s is not a directory", absoluteRoot)
+		return serverConfig{}, fmt.Errorf("workspace folder %s is not a directory", absoluteRoot)
 	}
 
 	webRoot := os.Getenv("CODECELOT_WEB_ROOT")
@@ -72,11 +76,11 @@ func loadConfig() (serverConfig, error) {
 	if address == "" {
 		address = ":8080"
 	}
-	return serverConfig{projectRoot: absoluteRoot, webRoot: absoluteWebRoot, address: address}, nil
+	return serverConfig{workspaceRoot: absoluteRoot, webRoot: absoluteWebRoot, address: address}, nil
 }
 
 // firstExistingDir returns the first candidate that exists, else the first
-// candidate so the error message names the expected place.
+// candidate so it gets created in the expected place.
 func firstExistingDir(candidates ...string) string {
 	for _, candidate := range candidates {
 		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
@@ -89,27 +93,68 @@ func firstExistingDir(candidates ...string) string {
 func newHandler(config serverConfig) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", config.handleHealth)
+	mux.HandleFunc("GET /api/projects", config.handleListProjects)
+	mux.HandleFunc("POST /api/projects", config.handleCreateProject)
 	mux.HandleFunc("GET /api/files", config.handleListFiles)
 	mux.HandleFunc("GET /api/file", config.handleReadFile)
 	mux.HandleFunc("PUT /api/file", config.handleWriteFile)
+	mux.HandleFunc("DELETE /api/file", config.handleDeleteEntry)
+	mux.HandleFunc("POST /api/folders", config.handleCreateFolder)
 	mux.HandleFunc("/", config.handleWebUI)
 	return mux
 }
 
 func (config serverConfig) handleHealth(response http.ResponseWriter, request *http.Request) {
 	writeJSON(response, http.StatusOK, map[string]string{
-		"status":  "ok",
-		"project": filepath.Base(config.projectRoot),
+		"status":    "ok",
+		"workspace": filepath.Base(config.workspaceRoot),
 	})
 }
 
-// handleListFiles returns project-relative file paths, skipping dependency
-// and VCS folders that are never part of the editable project view.
-func (config serverConfig) handleListFiles(response http.ResponseWriter, request *http.Request) {
-	files := []string{}
-	walkErr := filepath.WalkDir(config.projectRoot, func(path string, entry fs.DirEntry, err error) error {
+type projectInfo struct {
+	Name      string `json:"name"`
+	FileCount int    `json:"fileCount"`
+}
+
+// handleListProjects returns the project folders in the workspace: every
+// non-hidden directory that does not escape the workspace through a link.
+func (config serverConfig) handleListProjects(response http.ResponseWriter, request *http.Request) {
+	entries, err := os.ReadDir(config.workspaceRoot)
+	if err != nil {
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	projects := []projectInfo{}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		projectRoot, err := resolveProjectRoot(config.workspaceRoot, entry.Name())
 		if err != nil {
-			return err
+			continue
+		}
+		info, err := os.Stat(projectRoot)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		projects = append(projects, projectInfo{
+			Name:      entry.Name(),
+			FileCount: countProjectFiles(projectRoot),
+		})
+	}
+	sort.Slice(projects, func(left, right int) bool {
+		return projects[left].Name < projects[right].Name
+	})
+	writeJSON(response, http.StatusOK, map[string]any{"projects": projects})
+}
+
+// countProjectFiles counts editable files, skipping dependency and VCS
+// folders. The count stops at the listing cap.
+func countProjectFiles(projectRoot string) int {
+	count := 0
+	_ = filepath.WalkDir(projectRoot, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
 		}
 		if entry.IsDir() {
 			if entry.Name() == "node_modules" || entry.Name() == ".git" {
@@ -117,12 +162,80 @@ func (config serverConfig) handleListFiles(response http.ResponseWriter, request
 			}
 			return nil
 		}
-		relativePath, err := filepath.Rel(config.projectRoot, path)
+		count++
+		if count >= maxListedEntries {
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return count
+}
+
+// handleCreateProject makes one new project folder in the workspace and
+// seeds it with a starter main.js.
+func (config serverConfig) handleCreateProject(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		Name string `json:"name"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(request.Body, 4096))
+	if err := decoder.Decode(&body); err != nil {
+		writeError(response, http.StatusBadRequest, errors.New("expected a JSON body like {\"name\": \"my-project\"}"))
+		return
+	}
+	if err := validateProjectName(body.Name); err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	projectRoot := filepath.Join(config.workspaceRoot, body.Name)
+	if err := os.Mkdir(projectRoot, 0o755); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			writeError(response, http.StatusConflict, fmt.Errorf("project %q already exists", body.Name))
+			return
+		}
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	starter := "// " + body.Name + "\n// Write your first block of code here.\n"
+	if err := os.WriteFile(filepath.Join(projectRoot, "main.js"), []byte(starter), 0o644); err != nil {
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(response, http.StatusCreated, projectInfo{Name: body.Name, FileCount: 1})
+}
+
+type fileEntry struct {
+	Path string `json:"path"`
+	Kind string `json:"kind"` // "file" or "folder"
+}
+
+// handleListFiles returns the entries of one project, project-relative, so
+// the screen can build the tree. Dependency and VCS folders are skipped.
+func (config serverConfig) handleListFiles(response http.ResponseWriter, request *http.Request) {
+	projectRoot, ok := config.projectFromQuery(response, request)
+	if !ok {
+		return
+	}
+	entries := []fileEntry{}
+	walkErr := filepath.WalkDir(projectRoot, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		files = append(files, filepath.ToSlash(relativePath))
-		if len(files) >= maxListedFiles {
+		if path == projectRoot {
+			return nil
+		}
+		if entry.IsDir() && (entry.Name() == "node_modules" || entry.Name() == ".git") {
+			return filepath.SkipDir
+		}
+		relativePath, err := filepath.Rel(projectRoot, path)
+		if err != nil {
+			return err
+		}
+		kind := "file"
+		if entry.IsDir() {
+			kind = "folder"
+		}
+		entries = append(entries, fileEntry{Path: filepath.ToSlash(relativePath), Kind: kind})
+		if len(entries) >= maxListedEntries {
 			return fs.SkipAll
 		}
 		return nil
@@ -131,14 +244,15 @@ func (config serverConfig) handleListFiles(response http.ResponseWriter, request
 		writeError(response, http.StatusInternalServerError, walkErr)
 		return
 	}
-	sort.Strings(files)
-	writeJSON(response, http.StatusOK, map[string]any{"files": files})
+	sort.Slice(entries, func(left, right int) bool {
+		return entries[left].Path < entries[right].Path
+	})
+	writeJSON(response, http.StatusOK, map[string]any{"entries": entries})
 }
 
 func (config serverConfig) handleReadFile(response http.ResponseWriter, request *http.Request) {
-	absolutePath, err := resolveProjectPath(config.projectRoot, request.URL.Query().Get("path"))
-	if err != nil {
-		writeError(response, http.StatusBadRequest, err)
+	absolutePath, ok := config.entryFromQuery(response, request)
+	if !ok {
 		return
 	}
 	content, err := readLimitedFile(absolutePath)
@@ -151,7 +265,11 @@ func (config serverConfig) handleReadFile(response http.ResponseWriter, request 
 }
 
 func (config serverConfig) handleWriteFile(response http.ResponseWriter, request *http.Request) {
-	absolutePath, err := resolveProjectPath(config.projectRoot, request.URL.Query().Get("path"))
+	projectRoot, ok := config.projectFromQuery(response, request)
+	if !ok {
+		return
+	}
+	absolutePath, err := resolveProjectPath(projectRoot, request.URL.Query().Get("path"))
 	if err != nil {
 		writeError(response, http.StatusBadRequest, err)
 		return
@@ -171,7 +289,7 @@ func (config serverConfig) handleWriteFile(response http.ResponseWriter, request
 	}
 	// Re-resolve after creating folders: a freshly created path must still be
 	// inside the project (guards against a symlink planted mid-request).
-	absolutePath, err = resolveProjectPath(config.projectRoot, request.URL.Query().Get("path"))
+	absolutePath, err = resolveProjectPath(projectRoot, request.URL.Query().Get("path"))
 	if err != nil {
 		writeError(response, http.StatusBadRequest, err)
 		return
@@ -183,6 +301,145 @@ func (config serverConfig) handleWriteFile(response http.ResponseWriter, request
 	writeJSON(response, http.StatusOK, map[string]any{"written": len(content)})
 }
 
+// handleCreateFolder makes one folder (and any missing parents) in a project.
+func (config serverConfig) handleCreateFolder(response http.ResponseWriter, request *http.Request) {
+	projectRoot, ok := config.projectFromQuery(response, request)
+	if !ok {
+		return
+	}
+	absolutePath, err := resolveProjectPath(projectRoot, request.URL.Query().Get("path"))
+	if err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	if err := os.MkdirAll(absolutePath, 0o755); err != nil {
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	if _, err := resolveProjectPath(projectRoot, request.URL.Query().Get("path")); err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(response, http.StatusCreated, map[string]any{"created": request.URL.Query().Get("path")})
+}
+
+// handleDeleteEntry deletes one file, or one empty folder. A folder with
+// anything in it is refused, so a misclick cannot wipe a tree.
+func (config serverConfig) handleDeleteEntry(response http.ResponseWriter, request *http.Request) {
+	absolutePath, ok := config.entryFromQuery(response, request)
+	if !ok {
+		return
+	}
+	info, err := os.Lstat(absolutePath)
+	if err != nil {
+		writeError(response, statusForFileError(err), err)
+		return
+	}
+	if info.IsDir() {
+		children, err := os.ReadDir(absolutePath)
+		if err != nil {
+			writeError(response, http.StatusInternalServerError, err)
+			return
+		}
+		if len(children) > 0 {
+			writeError(response, http.StatusConflict, errors.New("folder is not empty; delete its contents first"))
+			return
+		}
+	}
+	if err := os.Remove(absolutePath); err != nil {
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(response, http.StatusOK, map[string]any{"deleted": request.URL.Query().Get("path")})
+}
+
+// projectFromQuery resolves ?project=NAME to a folder inside the workspace,
+// writing the error response itself when the name is refused or missing.
+func (config serverConfig) projectFromQuery(response http.ResponseWriter, request *http.Request) (string, bool) {
+	projectRoot, err := resolveProjectRoot(config.workspaceRoot, request.URL.Query().Get("project"))
+	if err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return "", false
+	}
+	info, err := os.Stat(projectRoot)
+	if err != nil {
+		writeError(response, statusForFileError(err), fmt.Errorf("project %q not found", request.URL.Query().Get("project")))
+		return "", false
+	}
+	if !info.IsDir() {
+		writeError(response, http.StatusBadRequest, fmt.Errorf("project %q is not a folder", request.URL.Query().Get("project")))
+		return "", false
+	}
+	return projectRoot, true
+}
+
+// entryFromQuery resolves ?project=NAME&path=RELATIVE to one confined path.
+func (config serverConfig) entryFromQuery(response http.ResponseWriter, request *http.Request) (string, bool) {
+	projectRoot, ok := config.projectFromQuery(response, request)
+	if !ok {
+		return "", false
+	}
+	absolutePath, err := resolveProjectPath(projectRoot, request.URL.Query().Get("path"))
+	if err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return "", false
+	}
+	return absolutePath, true
+}
+
+// validateProjectName keeps a project name to one plain folder name:
+// letters, numbers, dash, underscore, and single dots, starting with a
+// letter or number. No slashes, no leading dot, no "..".
+func validateProjectName(name string) error {
+	if name == "" {
+		return errors.New("project name is empty")
+	}
+	if len(name) > 64 {
+		return errors.New("project name is longer than 64 characters")
+	}
+	if strings.Contains(name, "..") {
+		return errors.New("project name must not contain \"..\"")
+	}
+	for index, character := range name {
+		isLetter := (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
+		isDigit := character >= '0' && character <= '9'
+		if index == 0 && !isLetter && !isDigit {
+			return errors.New("project name must start with a letter or number")
+		}
+		if !isLetter && !isDigit && character != '-' && character != '_' && character != '.' {
+			return fmt.Errorf("project name must not contain %q", character)
+		}
+	}
+	return nil
+}
+
+// resolveProjectRoot turns a project name into its folder inside the
+// workspace and refuses names that escape it, including a symlinked project
+// folder pointing outside.
+func resolveProjectRoot(workspaceRoot string, name string) (string, error) {
+	if err := validateProjectName(name); err != nil {
+		return "", err
+	}
+	projectRoot := filepath.Join(workspaceRoot, name)
+	resolvedWorkspace, err := filepath.EvalSymlinks(workspaceRoot)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(projectRoot); err != nil {
+		// Not created yet: the joined path is inside by construction, since
+		// the name is one plain segment.
+		return filepath.Join(resolvedWorkspace, name), nil
+	}
+	resolvedProject, err := filepath.EvalSymlinks(projectRoot)
+	if err != nil {
+		return "", err
+	}
+	if !isInsideDir(resolvedWorkspace, resolvedProject) {
+		return "", errors.New("project folder escapes the workspace through a symlink")
+	}
+	return resolvedProject, nil
+}
+
 // handleWebUI serves the built frontend, falling back to index.html for
 // client-side routes. Without a build it says so plainly instead of 404ing.
 func (config serverConfig) handleWebUI(response http.ResponseWriter, request *http.Request) {
@@ -191,7 +448,7 @@ func (config serverConfig) handleWebUI(response http.ResponseWriter, request *ht
 		response.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(response, "Codecelot standalone server is running, but the web UI is not built yet.")
 		fmt.Fprintln(response, "Run `npm install && npm run build` in the repo root, then reload.")
-		fmt.Fprintln(response, "The API is available at /api/health and /api/files.")
+		fmt.Fprintln(response, "The API is available at /api/health and /api/projects.")
 		return
 	}
 	requestedPath := filepath.Join(config.webRoot, filepath.FromSlash(request.URL.Path))
