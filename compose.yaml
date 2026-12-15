@@ -58,6 +58,12 @@ services:
     environment:
       CODECELOT_WORKSPACE_ROOT: /workspace
       AGENT_HOME: /agent-home
+      # Same home the sidecar gives the harness, so `docker compose exec
+      # agent opencode auth login` saves the login on the private volume.
+      HOME: /agent-home
+      XDG_DATA_HOME: /agent-home/.local/share
+      XDG_CONFIG_HOME: /agent-home/.config
+      XDG_CACHE_HOME: /agent-home/.cache
       AGENT_PERMISSION_POLICY: ${AGENT_PERMISSION_POLICY:-workspace}
     volumes:
       - ${CODECELOT_WORKSPACE:-./workspace}:/workspace
