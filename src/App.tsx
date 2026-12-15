@@ -78,6 +78,7 @@ interface ChatEntry {
   retryDraft?: { prompt: string; expectedProposal: ExpectedProposal };
   structured?: boolean;
   structuredFallback?: boolean;
+  skillFiles?: string[];
 }
 
 const providerPresets: Omit<ProviderForm, "apiKey" | "hasKey" | "keySource">[] = [
@@ -101,6 +102,7 @@ interface Settings {
   inspectorCollapsed: boolean;
   editorCollapsed: boolean;
   chatMode: "direct" | "harness";
+  loadProjectSkills: boolean;
   shortcuts: Record<ShortcutAction, string>;
   lint: LintSettings;
 }
@@ -131,6 +133,7 @@ const defaultSettings: Settings = {
   inspectorCollapsed: false,
   editorCollapsed: false,
   chatMode: "direct",
+  loadProjectSkills: true,
   shortcuts: defaultShortcuts,
   lint: defaultLint,
 };
@@ -1135,11 +1138,13 @@ export function App() {
     setChatEntries(history);
     setChatBusy(true);
     try {
-      const result = await apiJson<{ reply: string; proposals: Omit<Proposal, "state">[]; structured?: boolean; structuredFallback?: boolean }>("/api/chat", {
+      const result = await apiJson<{ reply: string; proposals: Omit<Proposal, "state">[]; structured?: boolean; structuredFallback?: boolean; skillFiles?: string[]; skillsTruncated?: boolean }>("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           providerId: activeProvider.id,
+          project,
+          loadSkills: settings.loadProjectSkills,
           messages: history.map((entry) => ({ role: entry.role, content: entry.text })),
           context: chatContext().detail,
           expectedProposal,
@@ -1155,6 +1160,7 @@ export function App() {
           proposals,
           structured: result.structured,
           structuredFallback: result.structuredFallback,
+          skillFiles: result.skillFiles,
           retryDraft:
             expectedProposal && proposals.length === 0
               ? { prompt: trimmed, expectedProposal }
@@ -1164,6 +1170,9 @@ export function App() {
       setChatEntries(chatEntriesRef.current);
       if (result.structuredFallback) {
         log(`${activeProvider.name} rejected structured output; retried without it and will skip it this session.`);
+      }
+      if (result.skillFiles && result.skillFiles.length > 0) {
+        log(`Loaded project skills: ${result.skillFiles.join(", ")}${result.skillsTruncated ? " (trimmed at 32 KiB)" : ""}.`);
       }
       return proposals;
     } catch (error) {
@@ -1231,7 +1240,7 @@ export function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           project,
-          prompt: `${trimmed}\n\nContext:\n${chatContext().detail}`,
+          prompt: `${settings.loadProjectSkills ? "Before starting, read SKILLS.md in the project root and any skills/*.md files if present, and follow them.\n\n" : ""}${trimmed}\n\nContext:\n${chatContext().detail}`,
         }),
       });
       if (!response.ok || !response.body) {
@@ -1777,6 +1786,24 @@ export function App() {
     }
   };
 
+  // addEditorSkill writes the bundled Codecelot skill into the project as
+  // SKILLS.md, so any agent working here knows what the editor can do.
+  const addEditorSkill = async () => {
+    if (!project) return;
+    const exists = entries.some((entry) => entry.path === "SKILLS.md" && entry.kind === "file");
+    if (exists && !window.confirm("SKILLS.md already exists in this project. Overwrite it with the editor skill?")) return;
+    try {
+      const response = await fetch("/api/skills/codecelot");
+      if (!response.ok) throw new Error(`could not fetch the editor skill (${response.status})`);
+      const text = await response.text();
+      await writeProjectFile("SKILLS.md", text);
+      await openFile(project, "SKILLS.md");
+      log("Editor skill written to SKILLS.md. Agents load it with project skills on (Settings).");
+    } catch (error) {
+      log(error instanceof Error ? error.message : "could not add the editor skill");
+    }
+  };
+
   const toggleExport = async (filePath: string, block: CodeBlock) => {
     const file = projectFiles.find((entry) => entry.path === filePath);
     if (!file) return;
@@ -1993,6 +2020,14 @@ export function App() {
                   </button>
                   <button type="button" disabled={!selectedTreePath} onClick={() => void deleteTreeEntry()}>
                     Delete
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!project}
+                    title="Write SKILLS.md into this project: what Codecelot is, the proposal format, the test harness, and the rules any agent should follow here."
+                    onClick={() => void addEditorSkill()}
+                  >
+                    Add editor skill
                   </button>
                 </div>
                 {newEntryKind ? (
@@ -2459,6 +2494,7 @@ export function App() {
                           <p>{entry.text}</p>
                           {entry.structured ? <span className="structuredChip" title="The provider answered in the enforced reply + proposals format.">structured output</span> : null}
                           {entry.structuredFallback ? <span className="structuredChip" title="This provider rejected structured output, so Codecelot retried without it.">structured output rejected — plain reply</span> : null}
+                          {entry.skillFiles && entry.skillFiles.length > 0 ? <span className="structuredChip" title="Project skill files sent to the agent with this turn.">skills: {entry.skillFiles.join(", ")}</span> : null}
                           {entry.retryDraft ? (
                             <div className="draftWarning">
                               <span>Agent replied without a proposal — nothing was applied. Try again or ask it to return a proposal.</span>
@@ -3182,7 +3218,17 @@ export function App() {
               />
               Remember last session
             </label>
-            
+            <label className="checkRow">
+              <input
+                type="checkbox"
+                checked={settings.loadProjectSkills}
+                onChange={(event) =>
+                  setSettings((previous) => ({ ...previous, loadProjectSkills: event.target.checked }))
+                }
+              />
+              Load project skills <span className="lightbulb" title="Sends SKILLS.md and skills/*.md from the project to your agent as instructions. Direct chat adds them to the system prompt; harness chat is told to read them first. Capped at 32 KiB.">💡</span>
+            </label>
+
             <p className="panelText">Harness mode (OpenCode) needs the agent container: docker compose --profile agent up. First login once: docker compose exec agent opencode auth login. Logins stay in the agent-home volume.</p>
             <h3>Agent providers <span className="lightbulb" title="Ways to reach a model. Keys are stored outside the workspace and never shown again. Local Ollama needs no key.">💡</span></h3>
             <div className="presetRow">
