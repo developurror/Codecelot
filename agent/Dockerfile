@@ -7,9 +7,19 @@ RUN apk add --no-cache git \
     && npm install --global --no-audit --no-fund opencode-ai@1.19.6
 
 WORKDIR /agent
-COPY sidecar.mjs ./sidecar.mjs
+COPY agent/sidecar.mjs ./sidecar.mjs
+
+# Harness home on the private volume, owned by the runtime user so a fresh
+# named volume is writable. HOME/XDG point there too, so a plain
+# `docker compose exec agent opencode auth login` writes the login where
+# the sidecar looks for it, not to the read-only image home.
+RUN mkdir -p /agent-home && chown node:node /agent-home && chmod 700 /agent-home
 
 ENV AGENT_HOME=/agent-home \
+    HOME=/agent-home \
+    XDG_DATA_HOME=/agent-home/.local/share \
+    XDG_CONFIG_HOME=/agent-home/.config \
+    XDG_CACHE_HOME=/agent-home/.cache \
     CODECELOT_WORKSPACE_ROOT=/workspace \
     AGENT_PORT=8090
 
