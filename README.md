@@ -87,8 +87,8 @@ then pick it in the project picker.
 ## Add an agent (optional)
 
 1. Open Project ▸ Settings ▸ Agent providers.
-2. Add a provider: Gemini, OpenRouter, Groq, Meta, Local Ollama,
-   or Custom.
+2. Add a provider: Gemini, OpenRouter, Groq, Meta, OpenCode Zen,
+   Local Ollama, or Custom. Add more than one to compare models.
 3. Paste the API key once, or name an environment variable that holds it.
    Local Ollama needs no key.
 4. Test connection, then Save providers.

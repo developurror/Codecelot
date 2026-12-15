@@ -85,6 +85,8 @@ const providerPresets: Omit<ProviderForm, "apiKey" | "hasKey" | "keySource">[] =
   { id: "openrouter", name: "OpenRouter free", kind: "direct-api", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", note: "Free models: daily limit; roster changes." },
   { id: "groq", name: "Groq", kind: "direct-api", baseUrl: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b", note: "Check limits on your account page." },
   { id: "meta-muse", name: "Meta Muse", kind: "direct-api", baseUrl: "https://api.meta.ai/v1", model: "", note: "Edit the address and model to match your Meta account." },
+  { id: "opencode-zen", name: "OpenCode Zen", kind: "direct-api", baseUrl: "https://opencode.ai/zen/v1", model: "muse-spark-1.3-contributor-free", note: "Free Contributor tier may train on prompts. Free models may require OpenCode client; paid/Go models work from other clients." },
+  { id: "opencode-zen-paid", name: "OpenCode Zen (paid model)", kind: "direct-api", baseUrl: "https://opencode.ai/zen/v1", model: "muse-spark-1.3", note: "Standard paid model. Works from other clients with a Zen key." },
   { id: "ollama", name: "Local Ollama", kind: "direct-api", baseUrl: "http://host.docker.internal:11434/v1", model: "qwen3-coder", local: true, note: "Runs on your computer. No key needed." },
   { id: "custom", name: "Custom", kind: "direct-api", baseUrl: "https://", model: "", note: "" },
 ];
