@@ -19,11 +19,18 @@ Early. This repo has:
 - block descriptions and ports, saved in `.codecelot/project.json`
   inside the project
 - side panel on the right, or the left if you prefer (Settings)
+- Run graph: boxes show latest input, output or error, and time
+- unit tests in `.test.js` files, run from the Unit tests panel
+- rules per block and for the whole project, checked and labelled
+  by how they were checked; none is a proof
+- performance numbers from runs, slowest block marked, with a baseline
+- Preview: the Todo example runs as a small app; other projects can
+  run the selected block with JSON input
+- a Console panel with output from runs, tests, rules, and Preview
 - a small server, and a Docker setup that shares only the workspace folder
 - a small example project in `examples/todo-crud`
 
-Not here yet: running tests and rules, performance audits, Preview,
-terminal, Git, language support, AI connection.
+Not here yet: terminal, Git, language support, AI connection.
 
 ## Run with Docker
 

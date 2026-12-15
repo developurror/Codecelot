@@ -1,5 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseBlocks, type CodeBlock } from "./blocks";
+import {
+  callBlock,
+  checkRules,
+  collectTests,
+  loadRegistry,
+  parseTestList,
+  ruleLabels,
+  runGraph,
+  runTests,
+  safeJson,
+  type ProjectFile,
+  type Rule,
+  type RuleKind,
+  type RuleResult,
+  type RunResult,
+  type TestResult,
+} from "./runner";
 
 // Standalone parity slice 2: Space-matching layout (graph centre, inspector
 // right by default, editor bottom), a real block graph parsed from the open
@@ -9,7 +26,19 @@ interface ProjectInfo { name: string; fileCount: number }
 interface FileEntry { path: string; kind: "file" | "folder" }
 interface TreeNode { name: string; path: string; kind: "file" | "folder"; children: TreeNode[] }
 interface BlockMeta { description?: string; inputs?: string; outputs?: string; x?: number; y?: number }
-interface ProjectMeta { blocks: Record<string, BlockMeta> }
+interface PerfRun { at: string; source: string; timings: Record<string, number> }
+interface ProjectMeta {
+  blocks: Record<string, BlockMeta>;
+  blockRules: Record<string, Rule[]>;
+  projectRules: Rule[];
+  performance: { runs: PerfRun[]; baseline: Record<string, number> };
+}
+const emptyMeta = (): ProjectMeta => ({
+  blocks: {},
+  blockRules: {},
+  projectRules: [],
+  performance: { runs: [], baseline: {} },
+});
 interface Settings {
   panelSide: "left" | "right";
   rememberSession: boolean;
@@ -24,12 +53,12 @@ type InspectorTab = (typeof inspectorTabs)[number];
 
 const tabHelp: Record<InspectorTab, string> = {
   Project: "Project tree. Click a file to open it, manage files and folders, edit the selected block's description and ports.",
-  "Unit tests": "Unit tests for the open file and selected block. Runner arrives in a later slice.",
-  Rules: "Rules each block must obey, plus project-wide rules. Checker arrives in a later slice.",
-  Performance: "Speed numbers from runs. Audits arrive with the run engine.",
-  Preview: "The running app, when the project has one. Arrives in a later slice.",
+  "Unit tests": "Unit tests for the open file or selected block. Write test(\"block\", \"what it should do\", { input, expected }) or test(\"name\", () => { assertEqual(a, b); assertTrue(x); assertThrows(fn); }) in a .test.js file.",
+  Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Results say how they were checked; none is a proof.",
+  Performance: "Speed numbers from graph and test runs. Slowest block is marked; save a baseline to see changes.",
+  Preview: "The running app when the project has one; otherwise run the selected block with JSON input.",
   "Chat with your agent": "Talk to your agent about the selected block. Agent connection arrives in a later slice.",
-  Console: "Messages from Codecelot itself: saves, loads, and problems.",
+  Console: "Output from runs, tests, rules, and Preview. Latest line at the bottom.",
   About: "What this version does, and where its settings and metadata live.",
 };
 
@@ -110,7 +139,7 @@ export function App() {
   const [selectedBlockId, setSelectedBlockId] = useState("");
   const [highlightBlockId, setHighlightBlockId] = useState("");
   const [activeTab, setActiveTab] = useState<InspectorTab>("Project");
-  const [metadata, setMetadata] = useState<ProjectMeta>({ blocks: {} });
+  const [metadata, setMetadata] = useState<ProjectMeta>(emptyMeta);
   const [positions, setPositions] = useState<Record<string, { x: number; y: number }>>({});
   const [notice, setNotice] = useState("");
   const [consoleLines, setConsoleLines] = useState<string[]>([]);
@@ -126,10 +155,25 @@ export function App() {
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [fitOn, setFitOn] = useState(false);
   const [propertyDraft, setPropertyDraft] = useState({ description: "", inputs: "", outputs: "" });
+  const [projectFiles, setProjectFiles] = useState<ProjectFile[]>([]);
+  const [busy, setBusy] = useState("");
+  const [runInputText, setRunInputText] = useState('{ "title": "Buy milk", "todos": [], "id": 1 }');
+  const [blockResults, setBlockResults] = useState<Record<string, RunResult>>({});
+  const [failedBlockId, setFailedBlockId] = useState("");
+  const [testResults, setTestResults] = useState<TestResult[]>([]);
+  const [ruleResults, setRuleResults] = useState<RuleResult[]>([]);
+  const [ruleDraft, setRuleDraft] = useState<Rule[]>([]);
+  const [testEditor, setTestEditor] = useState<{ path: string; text: string; saved: string } | null>(null);
+  const [previewTodos, setPreviewTodos] = useState<{ id: number; title: string; done: boolean }[]>([]);
+  const [previewTitle, setPreviewTitle] = useState("");
+  const [previewError, setPreviewError] = useState<{ block: string; message: string; stack: string } | null>(null);
+  const [previewToast, setPreviewToast] = useState("");
+  const [previewOutput, setPreviewOutput] = useState("");
 
   const graphRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
+  const consoleRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<
     | { kind: "box"; blockId: string; startX: number; startY: number; originX: number; originY: number }
     | { kind: "pan"; startX: number; startY: number; originX: number; originY: number }
@@ -144,6 +188,9 @@ export function App() {
   );
   const selectedBlock = blocks.find((block) => block.id === selectedBlockId) ?? null;
   const isDirty = editorText !== savedEditorText;
+  const showingTests = activeTab === "Unit tests" && testEditor !== null;
+  const displayText = showingTests ? testEditor.text : editorText;
+  const displayDirty = showingTests ? testEditor.text !== testEditor.saved : isDirty;
   const visibleEntries = entries.filter((entry) => !entry.path.startsWith(".codecelot"));
   const fileTabs = visibleEntries.filter((entry) => entry.kind === "file");
   const tree = useMemo(() => {
@@ -155,8 +202,11 @@ export function App() {
   }, [entries, treeSearch]);
 
   const log = useCallback((line: string) => {
-    setConsoleLines((previous) => [...previous.slice(-99), line]);
+    setConsoleLines((previous) => [...previous.slice(-199), line]);
     setNotice(line);
+  }, []);
+  const consoleSink = useCallback((line: string) => {
+    setConsoleLines((previous) => [...previous.slice(-199), line]);
   }, []);
 
   // Persist settings and (when allowed) the session.
@@ -180,19 +230,44 @@ export function App() {
     return result.entries;
   }, []);
 
+  // loadProjectFiles reads every script file so the runner sees the project.
+  const loadProjectFiles = useCallback(async (projectName: string, knownEntries?: FileEntry[]) => {
+    const entriesToUse = knownEntries ?? (await loadEntries(projectName));
+    const scripts = entriesToUse.filter(
+      (entry) => entry.kind === "file" && /\.(js|mjs|cjs)$/.test(entry.path) && !entry.path.startsWith(".codecelot"),
+    );
+    const loaded: ProjectFile[] = [];
+    for (const entry of scripts) {
+      const response = await fetch(
+        `/api/file?project=${encodeURIComponent(projectName)}&path=${encodeURIComponent(entry.path)}`,
+      );
+      if (response.ok) loaded.push({ path: entry.path, text: await response.text() });
+    }
+    setProjectFiles(loaded);
+    return loaded;
+  }, [loadEntries]);
+
   const loadMetadata = useCallback(async (projectName: string) => {
     try {
       const response = await fetch(
         `/api/file?project=${encodeURIComponent(projectName)}&path=${encodeURIComponent(".codecelot/project.json")}`,
       );
       if (!response.ok) {
-        setMetadata({ blocks: {} });
+        setMetadata(emptyMeta());
         return;
       }
-      const parsed = JSON.parse(await response.text()) as ProjectMeta;
-      setMetadata({ blocks: parsed.blocks ?? {} });
+      const parsed = JSON.parse(await response.text()) as Partial<ProjectMeta>;
+      setMetadata({
+        blocks: parsed.blocks ?? {},
+        blockRules: parsed.blockRules ?? {},
+        projectRules: parsed.projectRules ?? [],
+        performance: {
+          runs: parsed.performance?.runs ?? [],
+          baseline: parsed.performance?.baseline ?? {},
+        },
+      });
     } catch {
-      setMetadata({ blocks: {} });
+      setMetadata(emptyMeta());
       log("Metadata file .codecelot/project.json could not be read; treating it as empty.");
     }
   }, [log]);
@@ -242,8 +317,18 @@ export function App() {
       setEditorText("");
       setSavedEditorText("");
       setSelectedBlockId("");
+      setBlockResults({});
+      setFailedBlockId("");
+      setTestResults([]);
+      setRuleResults([]);
+      setRuleDraft([]);
+      setTestEditor(null);
+      setPreviewTodos([]);
+      setPreviewError(null);
+      setPreviewOutput("");
       const loadedEntries = await loadEntries(projectName);
       await loadMetadata(projectName);
+      await loadProjectFiles(projectName, loadedEntries);
       const firstFile =
         loadedEntries.find((entry) => entry.path === fileToOpen && entry.kind === "file")?.path ??
         loadedEntries.find((entry) => entry.kind === "file" && entry.path.endsWith("main.js"))?.path ??
@@ -251,7 +336,7 @@ export function App() {
         "";
       if (firstFile) await openFile(projectName, firstFile);
     },
-    [loadEntries, loadMetadata, openFile],
+    [loadEntries, loadMetadata, loadProjectFiles, openFile],
   );
 
   useEffect(() => {
@@ -327,6 +412,7 @@ export function App() {
 
   const saveEditor = useCallback(async () => {
     if (!project || !currentFile || !isDirty) return;
+    setBusy("Saving");
     try {
       let nextFileText = editorText;
       if (editorMode === "block" && selectedBlock) {
@@ -340,17 +426,20 @@ export function App() {
       setFileText(nextFileText);
       setSavedEditorText(editorText);
       log(editorMode === "block" && selectedBlock ? `Saved block ${selectedBlock.name}.` : `Saved ${currentFile}.`);
-      await loadEntries(project);
+      await loadProjectFiles(project);
     } catch (error) {
       log(error instanceof Error ? error.message : "could not save");
+    } finally {
+      setBusy("");
     }
-  }, [project, currentFile, isDirty, editorMode, selectedBlock, editorText, fileText, loadEntries, log]);
+  }, [project, currentFile, isDirty, editorMode, selectedBlock, editorText, fileText, loadProjectFiles, log]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
-        void saveEditor();
+        if (activeTab === "Unit tests" && testEditor) void saveTestEditor();
+        else void saveEditor();
       }
       if (event.key === "Escape") {
         setProjectModalOpen(false);
@@ -359,7 +448,7 @@ export function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [saveEditor]);
+  }, [saveEditor, activeTab, testEditor, project, loadProjectFiles, log]);
 
   // Shift+scroll zooms the graph; plain scroll keeps its normal meaning.
   useEffect(() => {
@@ -435,6 +524,7 @@ export function App() {
         if (block && position) {
           const key = metaKey(currentFile, block.name);
           void saveMetadata({
+            ...metadata,
             blocks: { ...metadata.blocks, [key]: { ...metadata.blocks[key], x: Math.round(position.x), y: Math.round(position.y) } },
           });
         }
@@ -479,7 +569,7 @@ export function App() {
       }
       setNewEntryPath("");
       setNewEntryKind("");
-      await loadEntries(project);
+      await loadProjectFiles(project);
       if (newEntryKind === "file") await openFile(project, path);
       log(`Created ${path}.`);
     } catch (error) {
@@ -502,7 +592,7 @@ export function App() {
         setSavedEditorText("");
       }
       setSelectedTreePath("");
-      await loadEntries(project);
+      await loadProjectFiles(project);
     } catch (error) {
       log(error instanceof Error ? error.message : "could not delete entry");
     }
@@ -512,6 +602,7 @@ export function App() {
     if (!selectedBlock) return;
     const key = metaKey(currentFile, selectedBlock.name);
     await saveMetadata({
+      ...metadata,
       blocks: { ...metadata.blocks, [key]: { ...metadata.blocks[key], ...propertyDraft } },
     });
     log(`Saved properties for ${selectedBlock.name}.`);
@@ -525,6 +616,286 @@ export function App() {
     const block = blocks.find((entry) => line >= entry.startLine && line <= entry.endLine);
     setHighlightBlockId(block?.id ?? "");
   }
+
+
+  // parsedRunInput reads the JSON run input, reporting bad JSON plainly.
+  function parsedRunInput(): unknown {
+    try {
+      return JSON.parse(runInputText) as unknown;
+    } catch {
+      log("Run input is not valid JSON.");
+      return null;
+    }
+  }
+
+  // recordPerformance appends one run's timings to metadata history (cap 50).
+  const recordPerformance = useCallback(
+    async (source: string, timings: Record<string, number>) => {
+      if (Object.keys(timings).length === 0) return;
+      const runs = [...metadata.performance.runs, { at: new Date().toISOString(), source, timings }].slice(-50);
+      await saveMetadata({ ...metadata, performance: { ...metadata.performance, runs } });
+    },
+    [metadata, saveMetadata],
+  );
+
+  async function runGraphAction() {
+    if (!currentFile || blocks.length === 0) return;
+    const input = parsedRunInput();
+    if (input === null) return;
+    setBusy("Running graph");
+    try {
+      const results = await runGraph(projectFiles, currentFile, blocks, input, consoleSink);
+      const byId: Record<string, RunResult> = {};
+      const timings: Record<string, number> = {};
+      for (const result of results) {
+        const block = blocks.find((entry) => entry.name === result.blockName);
+        if (block) byId[block.id] = result;
+        timings[metaKey(currentFile, result.blockName)] = result.durationMs;
+      }
+      setBlockResults(byId);
+      const failed = results.find((result) => !result.ok);
+      setFailedBlockId(failed ? (blocks.find((entry) => entry.name === failed.blockName)?.id ?? "") : "");
+      log(failed ? `Run failed in ${failed.blockName}: ${failed.error}` : `Graph run finished: ${results.length} blocks.`);
+      await recordPerformance("graph", timings);
+    } catch (error) {
+      log(error instanceof Error ? error.message : "graph run failed");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  // visibleTests filters collected tests to the selected block or open file.
+  const collectedTests = useMemo(() => parseTestList(projectFiles), [projectFiles]);
+  const visibleTests = collectedTests.filter((test) => {
+    if (selectedBlock) return test.blockName === selectedBlock.name || test.description.includes(selectedBlock.name);
+    const base = currentFile.replace(/\.test\.(js|mjs|cjs)$/, "").replace(/\.(js|mjs|cjs)$/, "");
+    return test.file.replace(/\.test\.(js|mjs|cjs)$/, "") === base || blocks.some((block) => block.name === test.blockName);
+  });
+
+  async function runTestsAction() {
+    setBusy("Running unit tests");
+    try {
+      const wanted = new Set(visibleTests.map((test) => `${test.file}::${test.blockName}::${test.description}`));
+      const realTests = collectTests(projectFiles, consoleSink).filter((test) =>
+        wanted.has(`${test.file}::${test.blockName}::${test.description}`),
+      );
+      const results = await runTests(projectFiles, realTests, consoleSink);
+      setTestResults(results);
+      const timings: Record<string, number> = {};
+      for (const result of results) {
+        if (result.test.blockName) {
+          const key = metaKey(currentFile, result.test.blockName);
+          timings[key] = (timings[key] ?? 0) + result.durationMs;
+        }
+      }
+      const passed = results.filter((result) => result.ok).length;
+      log(`Unit tests: ${passed}/${results.length} passed.`);
+      await recordPerformance("unit tests", timings);
+    } catch (error) {
+      log(error instanceof Error ? error.message : "unit tests failed to run");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  // matchingTestFile names the test file for the open source file.
+  const matchingTestFile = currentFile.includes(".test.")
+    ? currentFile
+    : currentFile.replace(/\.(js|mjs|cjs)$/, ".test.$1");
+
+  async function addTestAction() {
+    if (!project || !currentFile) return;
+    const blockName = selectedBlock?.name ?? blocks.find((block) => block.kind === "function")?.name ?? "blockName";
+    const stub = `\ntest("${blockName}", "Describe what ${blockName} should do", {\n\tinput: {},\n\texpected: {},\n});\n`;
+    setBusy("Adding test");
+    try {
+      const existing = projectFiles.find((file) => file.path === matchingTestFile);
+      await apiJson(
+        `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(matchingTestFile)}`,
+        { method: "PUT", body: (existing?.text ?? `// Unit tests for ${currentFile}.\n`) + stub },
+      );
+      const loaded = await loadProjectFiles(project);
+      const updated = loaded.find((file) => file.path === matchingTestFile);
+      if (updated) setTestEditor({ path: updated.path, text: updated.text, saved: updated.text });
+      log(`Test added to ${matchingTestFile}. Edit it in the editor, then Save tests.`);
+    } catch (error) {
+      log(error instanceof Error ? error.message : "could not add test");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  // Rule draft follows selection: block rules, or project rules when none.
+  useEffect(() => {
+    setRuleDraft(
+      selectedBlock
+        ? (metadata.blockRules[metaKey(currentFile, selectedBlock.name)] ?? [])
+        : metadata.projectRules,
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedBlockId, currentFile]);
+
+  async function saveRulesAction() {
+    setBusy("Saving rules");
+    try {
+      if (selectedBlock) {
+        const key = metaKey(currentFile, selectedBlock.name);
+        await saveMetadata({ ...metadata, blockRules: { ...metadata.blockRules, [key]: ruleDraft } });
+      } else {
+        await saveMetadata({ ...metadata, projectRules: ruleDraft });
+      }
+      log(selectedBlock ? `Saved rules for ${selectedBlock.name}.` : "Saved project rules.");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function checkRulesAction() {
+    const input = parsedRunInput();
+    if (input === null) return;
+    setBusy("Checking rules");
+    try {
+      const blocksByFile = projectFiles
+        .filter((file) => !file.path.includes(".test."))
+        .map((file) => ({ file: file.path, blocks: parseBlocks(file.text) }));
+      const results = await checkRules(
+        projectFiles,
+        blocksByFile,
+        metadata.blockRules,
+        metadata.projectRules,
+        input,
+        consoleSink,
+      );
+      setRuleResults(results);
+      const held = results.filter((result) => result.ok).length;
+      log(`Rules: ${held} held, ${results.length - held} broken. None is a proof.`);
+    } catch (error) {
+      log(error instanceof Error ? error.message : "rule check failed");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  // Test editor follows the Unit tests tab: editor shows the test file.
+  useEffect(() => {
+    if (activeTab !== "Unit tests" || !matchingTestFile) return;
+    const existing = projectFiles.find((file) => file.path === matchingTestFile);
+    setTestEditor(
+      existing
+        ? { path: existing.path, text: existing.text, saved: existing.text }
+        : { path: matchingTestFile, text: "", saved: "" },
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, matchingTestFile]);
+
+  async function saveTestEditor() {
+    if (!project || !testEditor) return;
+    setBusy("Saving tests");
+    try {
+      await apiJson(
+        `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(testEditor.path)}`,
+        { method: "PUT", body: testEditor.text },
+      );
+      setTestEditor({ ...testEditor, saved: testEditor.text });
+      await loadProjectFiles(project);
+      log(`Saved ${testEditor.path}.`);
+    } catch (error) {
+      log(error instanceof Error ? error.message : "could not save tests");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  // Preview: Todo CRUD when the project has those blocks, else generic run.
+  const hasTodoPreview = ["validateTitle", "createTodo", "listTodos", "toggleTodo", "renameTodo", "deleteTodo"].every(
+    (name) => projectFiles.some((file) => parseBlocks(file.text).some((block) => block.name === name)),
+  );
+
+  async function previewCall(blockName: string, input: unknown): Promise<RunResult> {
+    const registry = loadRegistry(projectFiles, consoleSink);
+    const result = await callBlock(registry, blockName, input);
+    const block = blocks.find((entry) => entry.name === blockName);
+    if (block) setBlockResults((previous) => ({ ...previous, [block.id]: result }));
+    if (!result.ok) {
+      setFailedBlockId(block?.id ?? "");
+      setPreviewError({ block: blockName, message: result.error, stack: result.stack });
+    } else {
+      setFailedBlockId("");
+      setPreviewError(null);
+    }
+    return result;
+  }
+
+  async function previewToastHook(operation: string, todos: unknown, extra: Record<string, unknown> = {}) {
+    try {
+      const registry = loadRegistry(projectFiles, consoleSink);
+      if (typeof registry.crudConfirmation !== "function" || typeof registry.showCrudToast !== "function") return;
+      const confirmation = await callBlock(registry, "crudConfirmation", { operation, todos, ...extra });
+      if (!confirmation.ok) return;
+      const shown = await callBlock(registry, "showCrudToast", confirmation.output);
+      const output = shown.output as { message?: string } | undefined;
+      if (shown.ok && output?.message) {
+        setPreviewToast(output.message);
+        window.setTimeout(() => setPreviewToast(""), 3000);
+      }
+    } catch {
+      // Toast is decoration; never fail the todo operation for it.
+    }
+  }
+
+  async function previewAddTodo() {
+    setBusy("Preview");
+    try {
+      const validated = await previewCall("validateTitle", { title: previewTitle });
+      if (!validated.ok) return;
+      const title = (validated.output as { title: string }).title;
+      const created = await previewCall("createTodo", { title, todos: previewTodos });
+      if (!created.ok) return;
+      const todos = (created.output as { todos: typeof previewTodos }).todos;
+      setPreviewTodos(todos);
+      setPreviewTitle("");
+      await previewToastHook("create", todos);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function previewTodoOperation(
+    blockName: "toggleTodo" | "renameTodo" | "deleteTodo",
+    input: Record<string, unknown>,
+    operation: string,
+  ) {
+    setBusy("Preview");
+    try {
+      const result = await previewCall(blockName, { todos: previewTodos, ...input });
+      if (!result.ok) return;
+      const todos = (result.output as { todos: typeof previewTodos }).todos;
+      setPreviewTodos(todos);
+      await previewToastHook(operation, todos, input);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function previewRunSelected() {
+    if (!selectedBlock) return;
+    const input = parsedRunInput();
+    if (input === null) return;
+    setBusy("Preview");
+    try {
+      const result = await previewCall(selectedBlock.name, input);
+      setPreviewOutput(result.ok ? safeJson(result.output) : "");
+    } catch (error) {
+      log(error instanceof Error ? error.message : "preview run failed");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  useEffect(() => {
+    const body = consoleRef.current;
+    if (body) body.scrollTop = body.scrollHeight;
+  }, [consoleLines, activeTab]);
 
   const wires = useMemo(() => {
     const result: { key: string; from: CodeBlock; to: CodeBlock }[] = [];
@@ -683,16 +1054,232 @@ export function App() {
                   <p className="panelText">Select a block in the graph to edit its description and ports.</p>
                 )}
               </>
+            ) : activeTab === "Unit tests" ? (
+              <div className="testPanel">
+                <div className="panelHeading">
+                  <span>Unit tests</span>
+                  <span className="lightbulb" title={tabHelp["Unit tests"]}>💡</span>
+                </div>
+                <p className="panelText">
+                  {selectedBlock ? `Tests for ${selectedBlock.name}` : `Tests for ${currentFile || "this file"}`} · {matchingTestFile}
+                </p>
+                <div className="panelActions">
+                  <button type="button" className="magentaButton" disabled={Boolean(busy) || visibleTests.length === 0} onClick={() => void runTestsAction()}>
+                    {busy === "Running unit tests" ? <span className="spinner" /> : null} Run unit tests
+                  </button>
+                  <button type="button" disabled={Boolean(busy) || !currentFile} onClick={() => void addTestAction()}>
+                    Add test
+                  </button>
+                </div>
+                {visibleTests.length === 0 ? <p className="panelText">No tests yet. Add one, or write test(...) in {matchingTestFile}.</p> : null}
+                <ul className="resultList">
+                  {visibleTests.map((test, index) => {
+                    const result = testResults.find(
+                      (entry) => entry.test.file === test.file && entry.test.description === test.description && entry.test.blockName === test.blockName,
+                    );
+                    return (
+                      <li key={`${test.file}-${index}`} className={result ? (result.ok ? "resultOk" : "resultBad") : ""}>
+                        <span>{result ? (result.ok ? "✓" : "✕") : "·"} {test.blockName ? `${test.blockName}: ` : ""}{test.description}</span>
+                        {result && !result.ok ? (
+                          <>
+                            <p className="errorText">{result.error}</p>
+                            <details>
+                              <summary>Stack trace</summary>
+                              <pre className="stackTrace">{result.stack}</pre>
+                            </details>
+                          </>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ) : activeTab === "Rules" ? (
+              <div>
+                <div className="panelHeading">
+                  <span>{selectedBlock ? `Rules · ${selectedBlock.name}` : "Project rules"}</span>
+                  <span className="lightbulb" title={tabHelp.Rules}>💡</span>
+                </div>
+                <p className="panelText">Labelled by how each was checked. None is a proof.</p>
+                {ruleDraft.map((rule, index) => (
+                  <div key={index} className="ruleRow">
+                    <input
+                      value={rule.text}
+                      placeholder="What must hold, in plain language"
+                      onChange={(event) => setRuleDraft(ruleDraft.map((entry, at) => (at === index ? { ...entry, text: event.target.value } : entry)))}
+                    />
+                    <div className="ruleControls">
+                      <select
+                        value={rule.kind}
+                        title="How this rule is checked"
+                        onChange={(event) => setRuleDraft(ruleDraft.map((entry, at) => (at === index ? { ...entry, kind: event.target.value as RuleKind } : entry)))}
+                      >
+                        <option value="static-contains">code must contain</option>
+                        <option value="static-forbids">code must not contain</option>
+                        <option value="runtime-no-throw">runs without throwing</option>
+                        <option value="generated-no-throw">generated inputs, no throw</option>
+                      </select>
+                      <input
+                        value={rule.pattern}
+                        placeholder={rule.kind.startsWith("static") ? "text" : "output key (optional)"}
+                        onChange={(event) => setRuleDraft(ruleDraft.map((entry, at) => (at === index ? { ...entry, pattern: event.target.value } : entry)))}
+                      />
+                      <button type="button" title="Delete this rule" onClick={() => setRuleDraft(ruleDraft.filter((_, at) => at !== index))}>×</button>
+                    </div>
+                    <span className="ruleLabel">{ruleLabels[rule.kind]}</span>
+                  </div>
+                ))}
+                <div className="panelActions">
+                  <button type="button" onClick={() => setRuleDraft([...ruleDraft, { text: "", kind: "static-forbids", pattern: "" }])}>
+                    Add rule
+                  </button>
+                  <button type="button" disabled={Boolean(busy)} onClick={() => void saveRulesAction()}>
+                    {busy === "Saving rules" ? <span className="spinner" /> : null} {selectedBlock ? "Save rules" : "Save project rules"}
+                  </button>
+                  <button type="button" disabled={Boolean(busy)} onClick={() => void checkRulesAction()}>
+                    {busy === "Checking rules" ? <span className="spinner" /> : null} Check rules
+                  </button>
+                </div>
+                <ul className="resultList">
+                  {ruleResults.map((result, index) => (
+                    <li key={index} className={result.ok ? "resultOk" : "resultBad"}>
+                      {result.ok ? "Held" : "Broken"} [{result.scope}] {result.rule.text} ({result.label}) — {result.detail}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : activeTab === "Performance" ? (
+              <div>
+                <div className="panelHeading">
+                  <span>Performance</span>
+                  <span className="lightbulb" title={tabHelp.Performance}>💡</span>
+                </div>
+                {metadata.performance.runs.length === 0 ? (
+                  <p className="panelText">No runs yet. Run the graph or the unit tests.</p>
+                ) : (
+                  <>
+                    <table className="perfTable">
+                      <thead>
+                        <tr><th>Block</th><th>Last</th><th>Avg</th><th>Runs</th><th>vs base</th></tr>
+                      </thead>
+                      <tbody>
+                        {performanceRows(metadata).map((row) => (
+                          <tr key={row.key} className={row.slowest ? "bottleneck" : ""}>
+                            <td>{row.name}{row.slowest ? " · slowest" : ""}</td>
+                            <td>{row.last.toFixed(2)} ms</td>
+                            <td>{row.average.toFixed(2)} ms</td>
+                            <td>{row.count}</td>
+                            <td>{row.delta === null ? "—" : `${row.delta >= 0 ? "+" : ""}${row.delta.toFixed(2)} ms`}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    <div className="panelActions">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const baseline: Record<string, number> = {};
+                          for (const row of performanceRows(metadata)) baseline[row.key] = row.average;
+                          void saveMetadata({ ...metadata, performance: { ...metadata.performance, baseline } });
+                          log("Performance baseline saved.");
+                        }}
+                      >
+                        Save baseline
+                      </button>
+                    </div>
+                    <p className="panelText">{metadata.performance.runs.length} runs kept (last 50).</p>
+                  </>
+                )}
+              </div>
+            ) : activeTab === "Preview" ? (
+              <div>
+                <div className="panelHeading">
+                  <span>Preview</span>
+                  <span className="lightbulb" title={tabHelp.Preview}>💡</span>
+                </div>
+                {previewError ? (
+                  <div className="errorBanner">
+                    <strong>{previewError.block} failed:</strong> {previewError.message}
+                    <details>
+                      <summary>Stack trace</summary>
+                      <pre className="stackTrace">{previewError.stack}</pre>
+                    </details>
+                  </div>
+                ) : null}
+                {hasTodoPreview ? (
+                  <div className="previewTodo">
+                    <div className="entryForm">
+                      <input
+                        value={previewTitle}
+                        placeholder="New todo title"
+                        onChange={(event) => setPreviewTitle(event.target.value)}
+                        onKeyDown={(event) => { if (event.key === "Enter") void previewAddTodo(); }}
+                      />
+                      <button type="button" disabled={Boolean(busy)} onClick={() => void previewAddTodo()}>
+                        {busy === "Preview" ? <span className="spinner" /> : null} Add
+                      </button>
+                    </div>
+                    <ul className="todoList">
+                      {previewTodos.map((todo) => (
+                        <li key={todo.id}>
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={todo.done}
+                              onChange={() => void previewTodoOperation("toggleTodo", { id: todo.id }, "toggle")}
+                            />
+                            <span className={todo.done ? "todoDone" : ""}>{todo.title}</span>
+                          </label>
+                          <button
+                            type="button"
+                            title="Rename this todo"
+                            onClick={() => {
+                              const title = window.prompt("New title", todo.title);
+                              if (title) void previewTodoOperation("renameTodo", { id: todo.id, title }, "rename");
+                            }}
+                          >
+                            Rename
+                          </button>
+                          <button
+                            type="button"
+                            title="Delete this todo"
+                            onClick={() => void previewTodoOperation("deleteTodo", { id: todo.id, removedTitle: todo.title }, "delete")}
+                          >
+                            Delete
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                    {previewTodos.length === 0 ? <p className="panelText">No todos yet.</p> : null}
+                    {previewToast ? <p className="previewToast">{previewToast}</p> : null}
+                  </div>
+                ) : (
+                  <div>
+                    <p className="panelText">Run the selected block with the JSON run input from the top bar.</p>
+                    <div className="panelActions">
+                      <button type="button" disabled={Boolean(busy) || !selectedBlock} onClick={() => void previewRunSelected()}>
+                        {busy === "Preview" ? <span className="spinner" /> : null} Run {selectedBlock?.name ?? "selected block"}
+                      </button>
+                    </div>
+                    {previewOutput ? <pre className="previewOutput">{previewOutput}</pre> : null}
+                  </div>
+                )}
+              </div>
             ) : activeTab === "Console" ? (
               <>
                 <div className="panelHeading">
                   <span>Console</span>
                   <span className="lightbulb" title={tabHelp.Console}>💡</span>
+                  <button type="button" className="iconButton" title="Clear the console" onClick={() => setConsoleLines([])}>
+                    Clear
+                  </button>
                 </div>
-                {consoleLines.length === 0 ? <p className="panelText">Nothing yet.</p> : null}
-                {consoleLines.map((line, index) => (
-                  <p key={index} className="consoleLine">{line}</p>
-                ))}
+                <div className="consoleBody" ref={consoleRef}>
+                  {consoleLines.length === 0 ? <p className="panelText">Nothing yet.</p> : null}
+                  {consoleLines.map((line, index) => (
+                    <p key={index} className="consoleLine">{line}</p>
+                  ))}
+                </div>
               </>
             ) : activeTab === "About" ? (
               <>
@@ -705,10 +1292,10 @@ export function App() {
                   with the container.
                 </p>
                 <p className="panelText">
-                  Block descriptions, ports, and box positions live in .codecelot/project.json inside each
+                  Block descriptions, ports, box positions, rules, and performance history live in .codecelot/project.json inside each
                   project (hidden from the tree). Settings and last session live in this browser for now.
                 </p>
-                <p className="panelText">Graph, editor, and Project tree work. Tests, rules, performance, Preview, and agent chat arrive in later slices.</p>
+                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Preview, and Console work. Agent chat arrives in a later slice. Rules are labelled by check strength; none is a proof.</p>
               </>
             ) : (
               <>
@@ -745,6 +1332,22 @@ export function App() {
         <span className="topStatus">
           {project ? `${project}${currentFile ? ` · ${currentFile}` : ""}` : "no project open"}
         </span>
+        <input
+          className="runInput"
+          value={runInputText}
+          title="JSON input for Run graph, runtime rules, and Preview"
+          onChange={(event) => setRunInputText(event.target.value)}
+        />
+        <button type="button" disabled={Boolean(busy) || blocks.length === 0} onClick={() => void runGraphAction()}>
+          {busy === "Running graph" ? <span className="spinner" /> : null} Run graph
+        </button>
+        <button type="button" className="magentaButton" disabled={Boolean(busy) || visibleTests.length === 0} onClick={() => void runTestsAction()}>
+          {busy === "Running unit tests" ? <span className="spinner" /> : null} Run unit tests
+        </button>
+        <button type="button" disabled={Boolean(busy)} onClick={() => void checkRulesAction()}>
+          {busy === "Checking rules" ? <span className="spinner" /> : null} Check rules
+        </button>
+        {busy ? <span className="busyNote"><span className="spinner" /> {busy}…</span> : null}
         <span className="serverState">
           {serverState === "connected" ? `workspace: ${workspaceName}` : "connecting…"}
         </span>
@@ -824,7 +1427,7 @@ export function App() {
                     <path
                       key={wire.key}
                       d={`M ${startX} ${startY} C ${startX + bend} ${startY}, ${endX - bend} ${endY}, ${endX} ${endY}`}
-                      className="wire"
+                      className={wire.from.id === failedBlockId || wire.to.id === failedBlockId ? "wire failedWire" : "wire"}
                     />
                   );
                 })}
@@ -839,6 +1442,7 @@ export function App() {
                       "block",
                       block.id === selectedBlockId ? "selected" : "",
                       block.id === highlightBlockId ? "highlighted" : "",
+                      block.id === failedBlockId ? "failed" : "",
                     ].filter(Boolean).join(" ")}
                     style={{ left: position.x, top: position.y }}
                     onPointerDown={(event) => {
@@ -871,9 +1475,23 @@ export function App() {
                       <span>out: {saved?.outputs ?? (block.outputs.join(", ") || "—")}</span>
                     </div>
                     <div className="blockStatus">
-                      <span>lines {block.startLine}–{block.endLine}</span>
-                      <span>{block.calls.length ? `calls ${block.calls.join(", ")}` : "calls nothing here"}</span>
-                      <span>{block.members.length && block.kind === "class" ? block.members.join(", ") : block.exported ? "exported" : "local"}</span>
+                      {blockResults[block.id] ? (
+                        <>
+                          <span>{safeJson(blockResults[block.id].input)}</span>
+                          <span>
+                            {blockResults[block.id].ok
+                              ? `-> ${safeJson(blockResults[block.id].output)}`
+                              : `✕ failed: ${blockResults[block.id].error}`}
+                          </span>
+                          <span>{blockResults[block.id].durationMs.toFixed(2)} ms</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>lines {block.startLine}–{block.endLine}</span>
+                          <span>{block.calls.length ? `calls ${block.calls.join(", ")}` : "calls nothing here"}</span>
+                          <span>{block.members.length && block.kind === "class" ? block.members.join(", ") : block.exported ? "exported" : "local"}</span>
+                        </>
+                      )}
                     </div>
                   </article>
                 );
@@ -926,19 +1544,27 @@ export function App() {
         style={settings.editorCollapsed ? undefined : { height: settings.editorHeight }}
       >
         <div className="editorBar">
-          <span className="editorTitle" title={currentFile}>
-            {currentFile
-              ? editorMode === "block" && selectedBlock
-                ? `${currentFile} · ${selectedBlock.name}`
-                : currentFile
-              : "no file open"}
-            {isDirty ? " · unsaved" : ""}
+          <span className="editorTitle" title={showingTests ? testEditor.path : currentFile}>
+            {showingTests
+              ? testEditor.path
+              : currentFile
+                ? editorMode === "block" && selectedBlock
+                  ? `${currentFile} · ${selectedBlock.name}`
+                  : currentFile
+                : "no file open"}
+            {displayDirty ? " · unsaved" : ""}
           </span>
           <span className="lightbulb" title="Text editor. Whole file by default; selecting a box shows only its block. Ctrl+S saves. Nothing is rewritten while you type.">
             💡
           </span>
-          <button type="button" disabled={!currentFile || !isDirty} onClick={() => void saveEditor()}>
-            {editorMode === "block" ? "Save block (Ctrl+S)" : "Save file (Ctrl+S)"}
+          <button
+            type="button"
+            className={showingTests ? "magentaButton" : ""}
+            disabled={showingTests ? !displayDirty || Boolean(busy) : !currentFile || !isDirty || Boolean(busy)}
+            onClick={() => void (showingTests ? saveTestEditor() : saveEditor())}
+          >
+            {busy === "Saving" || busy === "Saving tests" ? <span className="spinner" /> : null}
+            {showingTests ? "Save tests (Ctrl+S)" : editorMode === "block" ? "Save block (Ctrl+S)" : "Save file (Ctrl+S)"}
           </button>
           <button
             type="button"
@@ -952,18 +1578,22 @@ export function App() {
         {!settings.editorCollapsed ? (
           <div className="editorBody">
             <div className="lineNumbers" ref={gutterRef} aria-hidden="true">
-              {editorText.split("\n").map((_, index) => (
+              {displayText.split("\n").map((_, index) => (
                 <span key={index}>{index + 1}</span>
               ))}
             </div>
             <textarea
               ref={editorRef}
               className="editor"
-              value={editorText}
-              disabled={!currentFile}
+              value={displayText}
+              disabled={!currentFile && !showingTests}
               spellCheck={false}
               placeholder={currentFile ? "" : "Open a file from the Project tree."}
-              onChange={(event) => setEditorText(event.target.value)}
+              onChange={(event) =>
+                showingTests
+                  ? setTestEditor({ ...testEditor, text: event.target.value })
+                  : setEditorText(event.target.value)
+              }
               onClick={onEditorCaret}
               onKeyUp={onEditorCaret}
               onScroll={(event) => {
@@ -974,7 +1604,9 @@ export function App() {
                   event.preventDefault();
                   const area = event.currentTarget;
                   const start = area.selectionStart;
-                  setEditorText(editorText.slice(0, start) + "\t" + editorText.slice(area.selectionEnd));
+                  const nextText = displayText.slice(0, start) + "\t" + displayText.slice(area.selectionEnd);
+                  if (showingTests) setTestEditor({ ...testEditor, text: nextText });
+                  else setEditorText(nextText);
                   requestAnimationFrame(() => {
                     area.selectionStart = start + 1;
                     area.selectionEnd = start + 1;
@@ -1094,6 +1726,32 @@ export function App() {
       ) : null}
     </div>
   );
+}
+
+// performanceRows summarises timing history per block, slowest last-run first.
+function performanceRows(metadata: ProjectMeta) {
+  const byKey = new Map<string, number[]>();
+  for (const run of metadata.performance.runs) {
+    for (const [key, ms] of Object.entries(run.timings)) {
+      byKey.set(key, [...(byKey.get(key) ?? []), ms]);
+    }
+  }
+  const rows = [...byKey.entries()].map(([key, values]) => {
+    const average = values.reduce((sum, value) => sum + value, 0) / values.length;
+    const baseline = metadata.performance.baseline[key];
+    return {
+      key,
+      name: key.split("::").pop() ?? key,
+      last: values[values.length - 1],
+      average,
+      count: values.length,
+      delta: baseline === undefined ? null : average - baseline,
+      slowest: false,
+    };
+  });
+  rows.sort((a, b) => b.last - a.last);
+  if (rows.length > 0) rows[0].slowest = true;
+  return rows;
 }
 
 // TreeRow renders one file or folder, and a folder's children under it.
