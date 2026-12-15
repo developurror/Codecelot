@@ -15,7 +15,13 @@ Early. This repo has:
 - Project menu: new project, open project, Settings
 - a graph of the open file's code blocks, with wires for calls
 - a Project tree; the tree root is the project folder
-- an editor for the whole file, or one block at a time (Ctrl+S)
+- an editor for the whole file, or one block at a time, with syntax
+  colours, find and replace, line tools, and remappable shortcuts
+  (Settings). Linting applies on save: tabs by default, imports first.
+  Nothing is rewritten while you type unless you opt in
+- visual groups, classes you can open, and export/import between files
+  from the Project panel, with relationship wires
+- pop-out windows for the graph, editor, and side panel, kept in sync
 - block descriptions and ports, saved in `.codecelot/project.json`
   inside the project
 - side panel on the right, or the left if you prefer (Settings)
