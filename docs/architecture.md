@@ -19,9 +19,9 @@ The first plan was Vue. Rewriting now would mean keeping two editors
 alive while the tool is still taking shape. So: same screen approach,
 different underneath. A Vue rewrite can come later, only if needed.
 
-The screen talks to a small set of addresses: `/api/health`, `/api/files`,
-`/api/file`. In the Space version, the same screens talk to Space storage
-instead.
+The screen talks to a small set of addresses: `/api/health`,
+`/api/projects`, `/api/files`, `/api/file`, `/api/folders`. In the Space
+version, the same screens talk to Space storage instead.
 
 ## Space version
 
@@ -32,8 +32,10 @@ It stays maintained; it is good for small projects and quick tries.
 ## Standalone version: a small Go server
 
 One Go program, no outside packages. It shows the built screen and gives
-it access to one real project folder: list files, read a file, write a
-file. Later it grows Git, a terminal, language support, and AI connection.
+it access to one workspace folder. Projects are the folders inside the
+workspace, one folder per project. The Project tree root is the project
+folder itself. Later the server grows Git, a terminal, language support,
+and AI connection.
 
 Go because the job is handling files, programs, and connections, and one
 Go program runs the same on Linux, macOS, and Windows with nothing to
@@ -41,31 +43,43 @@ install first.
 
 Settings, all optional:
 
-- `CODECELOT_PROJECT_ROOT` — the one folder it may touch
+- `CODECELOT_WORKSPACE_ROOT` — the one folder it may touch
 - `CODECELOT_ADDR` — where it listens (default `:8080`)
 - `CODECELOT_WEB_ROOT` — where the built screen is
 
 ## Folder safety
 
-The server may only read and write inside the opened project folder.
-A path like `../secret`, a full path like `/etc/passwd`, or a link that
-points outside must be refused.
+The server may only read and write inside the workspace folder, and each
+file request must stay inside its own project folder. A path like
+`../secret`, a full path like `/etc/passwd`, or a link that points
+outside must be refused. A project folder that is itself a link pointing
+outside the workspace is refused too. Deleting a folder only works when
+the folder is empty.
 
 Every file request goes through one check, `resolveProjectPath` in
-`server/main.go`. Its tests are in `server/main_test.go`: going up a
-folder, full paths, nested files, and a link escaping the project.
+`server/main.go`, and every project name through `resolveProjectRoot`.
+Their tests are in `server/main_test.go`: going up a folder, full paths,
+nested files, links escaping the project or the workspace, and the
+project endpoints end to end.
 
 One small tested check is the first wall. System file permissions are
-the second.
+the second. The container is the third.
 
-## Docker: only the project folder goes in
+## Docker: only the workspace folder goes in
 
 `Dockerfile` builds the screen and the server into one image.
-`compose.yaml` shares exactly one folder with it: the project, at
-`/project`. Nothing else from your computer is visible inside.
+`compose.yaml` shares exactly one folder with it: the workspace, at
+`/workspace`. Nothing else from your computer is visible inside. No home
+folder, no SSH keys, no Docker socket.
+
+The container also runs as a normal user, with a read-only filesystem
+outside the workspace, no Linux capabilities, and limits on processes,
+memory, and CPU. The screen is reachable from this computer only
+(`127.0.0.1:8080`).
 
 Even if the server had a safety bug, the rest of the disk is not there
-to reach.
+to reach. An agent added later runs inside this same boundary: free
+inside the container, never outside it.
 
 ## Bringing the Space code here
 

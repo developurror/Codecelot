@@ -34,3 +34,7 @@ Thumbs.db
 # Go build output
 server/codecelot-server
 *.test
+
+# the local workspace: projects live here, they are not part of this repo
+workspace/*
+!workspace/.gitkeep

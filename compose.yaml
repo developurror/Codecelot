@@ -1,18 +1,33 @@
-# Standalone Codecelot. Only the project folder is mounted into the
-# container, at /project — nothing else from the host is visible inside.
+# Standalone Codecelot. Only the workspace folder is mounted into the
+# container, at /workspace — projects live inside it, and nothing else from
+# the host is visible inside.
 #
 #   docker compose up --build
-#   CODECELOT_PROJECT=/path/to/your/project docker compose up --build
+#   CODECELOT_WORKSPACE=/path/to/your/workspace docker compose up --build
+#
+# Files the container creates belong to CODECELOT_UID/GID. Set them to your
+# own ids (`id -u` and `id -g`) so workspace files stay yours.
 
 services:
   codecelot:
     build: .
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
+    user: "${CODECELOT_UID:-1000}:${CODECELOT_GID:-1000}"
     environment:
-      CODECELOT_PROJECT_ROOT: /project
+      CODECELOT_WORKSPACE_ROOT: /workspace
     volumes:
-      - ${CODECELOT_PROJECT:-./examples/todo-crud}:/project
+      - ${CODECELOT_WORKSPACE:-./workspace}:/workspace
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 2.0
 
   # Optional frontend dev server with the source bind-mounted for live edits:
   #   docker compose --profile dev up web-dev
@@ -21,7 +36,7 @@ services:
     image: node:24-alpine
     working_dir: /app
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     volumes:
       - .:/app
       - web-dev-node-modules:/app/node_modules
