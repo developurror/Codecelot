@@ -70,6 +70,7 @@ interface Provider {
   id: string; name: string; kind: string; baseUrl: string; model: string;
   apiKeyRef?: string; hasKey: boolean; keySource: string; local?: boolean; note?: string;
   structuredOutput?: "auto" | "on" | "off";
+  apiStyle?: "chat" | "responses";
 }
 interface ProviderForm extends Provider { apiKey: string; clearKey?: boolean; testNote?: string; models?: string[]; modelCount?: number }
 interface Proposal {
@@ -97,9 +98,9 @@ const providerPresets: Omit<ProviderForm, "apiKey" | "hasKey" | "keySource">[] =
   { id: "gemini", name: "Gemini free", kind: "direct-api", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.5-flash-lite", note: "Free tier may train on prompts. Throwaway code only." },
   { id: "openrouter", name: "OpenRouter free", kind: "direct-api", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", note: "Free models: daily limit; roster changes." },
   { id: "groq", name: "Groq", kind: "direct-api", baseUrl: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b", note: "Check limits on your account page." },
-  { id: "meta-muse", name: "Meta Muse", kind: "direct-api", baseUrl: "https://api.meta.ai/v1", model: "", note: "Edit the address and model to match your Meta account." },
-  { id: "opencode-zen", name: "OpenCode Zen", kind: "direct-api", baseUrl: "https://opencode.ai/zen/v1", model: "muse-spark-1.3-contributor-free", note: "Free Contributor tier may train on prompts. Free models may require OpenCode client; paid/Go models work from other clients." },
-  { id: "opencode-zen-paid", name: "OpenCode Zen (paid model)", kind: "direct-api", baseUrl: "https://opencode.ai/zen/v1", model: "muse-spark-1.3", note: "Standard paid model. Works from other clients with a Zen key." },
+  { id: "meta-muse", name: "Meta Muse", kind: "direct-api", baseUrl: "https://api.meta.ai/v1", model: "", apiStyle: "responses", note: "Edit the address and model to match your Meta account. Responses style is a guess, not verified yet." },
+  { id: "opencode-zen", name: "OpenCode Zen", kind: "direct-api", baseUrl: "https://opencode.ai/zen/v1", model: "muse-spark-1.3-contributor-free", apiStyle: "responses", note: "Free Contributor tier may train on prompts. Free models may require OpenCode client; paid/Go models work from other clients." },
+  { id: "opencode-zen-paid", name: "OpenCode Zen (paid model)", kind: "direct-api", baseUrl: "https://opencode.ai/zen/v1", model: "muse-spark-1.3", apiStyle: "responses", note: "Standard paid model. Works from other clients with a Zen key." },
   { id: "ollama", name: "Local Ollama", kind: "direct-api", baseUrl: "http://host.docker.internal:11434/v1", model: "qwen3-coder", local: true, note: "Runs on your computer. No key needed." },
   { id: "custom", name: "Custom", kind: "direct-api", baseUrl: "https://", model: "", note: "" },
 ];
@@ -1750,7 +1751,7 @@ export function App() {
             id: form.id, name: form.name, kind: "direct-api", baseUrl: form.baseUrl,
             model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
             clearKey: Boolean(form.clearKey), local: Boolean(form.local), note: form.note ?? "",
-            structuredOutput: form.structuredOutput ?? "auto",
+            structuredOutput: form.structuredOutput ?? "auto", apiStyle: form.apiStyle ?? "chat",
           })),
         }),
       });
@@ -1782,7 +1783,7 @@ export function App() {
             id: form.id, name: form.name, kind: "direct-api", baseUrl: form.baseUrl,
             model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
             clearKey: Boolean(form.clearKey), local: Boolean(form.local), note: form.note ?? "",
-            structuredOutput: form.structuredOutput ?? "auto",
+            structuredOutput: form.structuredOutput ?? "auto", apiStyle: form.apiStyle ?? "chat",
           },
         }),
       });
@@ -3512,6 +3513,16 @@ export function App() {
                 </label>
                 <label>Or key from environment variable<input value={form.apiKeyRef ?? ""} placeholder="GEMINI_API_KEY" onChange={(event) => updateProviderForm(form.id, { apiKeyRef: event.target.value })} /></label>
                 <label>Note<input value={form.note ?? ""} placeholder="free tier — may train on prompts" onChange={(event) => updateProviderForm(form.id, { note: event.target.value })} /></label>
+                <label>
+                  API style <span className="lightbulb" title="How Codecelot talks to this provider. Chat completions fits most providers. Responses is the newer OpenAI style; Muse Spark on OpenCode Zen only answers there.">💡</span>
+                  <select
+                    value={form.apiStyle ?? "chat"}
+                    onChange={(event) => updateProviderForm(form.id, { apiStyle: event.target.value as ProviderForm["apiStyle"] })}
+                  >
+                    <option value="chat">Chat completions (most providers)</option>
+                    <option value="responses">Responses (Muse Spark on Zen)</option>
+                  </select>
+                </label>
                 <label>
                   Structured output <span className="lightbulb" title="Forces draft and fix replies into the reply + proposals format. Auto tries it and falls back once if the provider rejects it. On fails instead. Off uses prompt wording only.">💡</span>
                   <select

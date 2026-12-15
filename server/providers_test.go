@@ -468,3 +468,169 @@ func TestChatStructuredOffSendsNoResponseFormat(t *testing.T) {
 		t.Fatalf("off mode reply should say structured false: %s", recorder.Body.String())
 	}
 }
+
+// Responses style: draft turns POST /responses with instructions/input and
+// text.format json_schema; output_text parses into proposals.
+func TestChatResponsesStyleStructuredProposal(t *testing.T) {
+	var providerPath, providerRequest string
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		providerPath = request.URL.Path
+		providerRequest = string(body)
+		content := `{"reply":"Here is the test.","proposals":[{"title":"Cat meows","file":"main.test.js","blockName":"Cat","mode":"append","newCode":"test(\"meows\", () => { assertTrue(true); });"}]}`
+		escaped := strings.ReplaceAll(content, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"output_text":"` + escaped + `"}`))
+	}))
+	defer fake.Close()
+
+	handler, _ := providerTestHandler(t)
+	save := `{"providers":[{"id":"zen","name":"OpenCode Zen","kind":"direct-api","baseUrl":"` + fake.URL + `/v1","model":"muse-spark-1.3-contributor-free","apiKey":"test-key-value","local":true,"apiStyle":"responses"}]}`
+	recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"apiStyle":"responses"`) {
+		t.Fatalf("save responses provider: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	chat := `{"providerId":"zen","messages":[{"role":"user","content":"draft a test"}],"expectedProposal":{"kind":"test","file":"main.test.js","blockName":"Cat"}}`
+	recorder = doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("chat: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if providerPath != "/v1/responses" {
+		t.Fatalf("expected /v1/responses, got %s", providerPath)
+	}
+	for _, want := range []string{`"instructions":`, `"input":"draft a test"`, `"stream":false`, `"text":{"format":{"name":"codecelot_reply"`, `"type":"json_schema"`, `"strict":true`, `"additionalProperties":false`} {
+		if !strings.Contains(providerRequest, want) {
+			t.Fatalf("responses request missing %s: %s", want, providerRequest)
+		}
+	}
+	for _, unwanted := range []string{`"response_format"`, `"messages"`, `"tools"`} {
+		if strings.Contains(providerRequest, unwanted) {
+			t.Fatalf("responses request must not send %s: %s", unwanted, providerRequest)
+		}
+	}
+	text := recorder.Body.String()
+	for _, want := range []string{`"reply":"Here is the test."`, `"title":"Cat meows"`, `"structured":true`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("responses reply missing %s: %s", want, text)
+		}
+	}
+}
+
+// Responses style without output_text: output[].content[].text parts join,
+// reasoning items are skipped. Plain (non-draft) turns send no text.format.
+func TestChatResponsesStyleOutputArray(t *testing.T) {
+	var providerRequest string
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		providerRequest = string(body)
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"output":[{"type":"reasoning","content":[]},{"type":"message","content":[{"type":"output_text","text":"Hello "},{"type":"output_text","text":"from Spark."}]}]}`))
+	}))
+	defer fake.Close()
+
+	handler, _ := providerTestHandler(t)
+	save := `{"providers":[{"id":"zen","name":"OpenCode Zen","kind":"direct-api","baseUrl":"` + fake.URL + `/v1","model":"muse-spark-1.3","apiKey":"test-key-value","local":true,"apiStyle":"responses"}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusOK {
+		t.Fatalf("save: %s", recorder.Body.String())
+	}
+	chat := `{"providerId":"zen","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"again"}]}`
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("chat: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), `"reply":"Hello from Spark."`) {
+		t.Fatalf("output array reply not joined: %s", recorder.Body.String())
+	}
+	if strings.Contains(providerRequest, `"format"`) {
+		t.Fatalf("plain turn must not send text.format: %s", providerRequest)
+	}
+	if !strings.Contains(providerRequest, `User: hi\n\nAssistant: hello\n\nUser: again`) {
+		t.Fatalf("history should keep role labels in input: %s", providerRequest)
+	}
+}
+
+// Auto structured fallback works the same on Responses: a schema rejection
+// retries once without text.format.
+func TestChatResponsesStructuredFallback(t *testing.T) {
+	requests := []string{}
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		requests = append(requests, string(body))
+		response.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(body), "json_schema") {
+			response.WriteHeader(http.StatusBadRequest)
+			_, _ = response.Write([]byte(`{"error":{"message":"text.format json_schema is not supported by this model"}}`))
+			return
+		}
+		_, _ = response.Write([]byte(`{"output_text":"plain answer"}`))
+	}))
+	defer fake.Close()
+
+	handler, _ := providerTestHandler(t)
+	save := `{"providers":[{"id":"zen","name":"OpenCode Zen","kind":"direct-api","baseUrl":"` + fake.URL + `/v1","model":"muse-spark-1.3","apiKey":"test-key-value","local":true,"apiStyle":"responses","structuredOutput":"auto"}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusOK {
+		t.Fatalf("save: %s", recorder.Body.String())
+	}
+	chat := `{"providerId":"zen","messages":[{"role":"user","content":"add x"}],"structured":true}`
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("chat: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	text := recorder.Body.String()
+	for _, want := range []string{`"reply":"plain answer"`, `"structured":false`, `"structuredFallback":true`} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("fallback reply missing %s: %s", want, text)
+		}
+	}
+	if len(requests) != 2 || !strings.Contains(requests[0], "json_schema") || strings.Contains(requests[1], "json_schema") {
+		t.Fatalf("expected structured then plain responses request, got %d requests", len(requests))
+	}
+}
+
+// Test connection: /models first; with no models list, a tiny Responses
+// call proves a responses-style provider.
+func TestProviderTestResponsesFallback(t *testing.T) {
+	var paths []string
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		paths = append(paths, request.Method+" "+request.URL.Path)
+		response.Header().Set("Content-Type", "application/json")
+		if request.URL.Path == "/v1/models" {
+			response.WriteHeader(http.StatusNotFound)
+			_, _ = response.Write([]byte(`{"error":{"message":"no models here"}}`))
+			return
+		}
+		_, _ = response.Write([]byte(`{"output_text":"pong"}`))
+	}))
+	defer fake.Close()
+
+	handler, _ := providerTestHandler(t)
+	body := `{"provider":{"id":"zen","name":"OpenCode Zen","kind":"direct-api","baseUrl":"` + fake.URL + `/v1","model":"muse-spark-1.3","apiKey":"test-key-value","local":true,"apiStyle":"responses"}}`
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/providers/test", body)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"ok":true`) {
+		t.Fatalf("test provider: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if len(paths) != 2 || paths[0] != "GET /v1/models" || paths[1] != "POST /v1/responses" {
+		t.Fatalf("expected models then responses, got %v", paths)
+	}
+}
+
+// apiStyle defaults to chat, rejects unknown values, and a provider saved
+// before the setting existed still infers Responses for Spark on Zen.
+func TestProviderAPIStyleDefaultAndInference(t *testing.T) {
+	handler, _ := providerTestHandler(t)
+	save := `{"providers":[{"id":"gemini","name":"Gemini free","kind":"direct-api","baseUrl":"https://example.com/v1","model":"some-model"}]}`
+	recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save)
+	if !strings.Contains(recorder.Body.String(), `"apiStyle":"chat"`) {
+		t.Fatalf("default apiStyle should be chat: %s", recorder.Body.String())
+	}
+	save = `{"providers":[{"id":"zen","name":"OpenCode Zen","kind":"direct-api","baseUrl":"https://opencode.ai/zen/v1","model":"muse-spark-1.3-contributor-free"}]}`
+	recorder = doProviderRequest(handler, http.MethodPut, "/api/providers", save)
+	if !strings.Contains(recorder.Body.String(), `"apiStyle":"responses"`) {
+		t.Fatalf("Spark on Zen without apiStyle should infer responses: %s", recorder.Body.String())
+	}
+	save = `{"providers":[{"id":"bad","name":"Bad","kind":"direct-api","baseUrl":"https://example.com/v1","model":"m","apiStyle":"carrier-pigeon"}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("unknown apiStyle: status %d, expected bad request", recorder.Code)
+	}
+}
