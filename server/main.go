@@ -105,6 +105,11 @@ func newHandler(config serverConfig) http.Handler {
 	mux.HandleFunc("PUT /api/providers", config.handleSaveProviders)
 	mux.HandleFunc("POST /api/providers/test", config.handleTestProvider)
 	mux.HandleFunc("POST /api/chat", config.handleChat)
+	mux.HandleFunc("GET /api/agent/health", config.handleAgentHealth)
+	mux.HandleFunc("POST /api/agent/prompt", config.handleAgentPrompt)
+	mux.HandleFunc("POST /api/agent/run", config.handleAgentRun)
+	mux.HandleFunc("GET /api/agent/checkpoints", config.handleAgentCheckpoints)
+	mux.HandleFunc("POST /api/agent/checkpoints/restore", config.handleAgentCheckpointRestore)
 	mux.HandleFunc("/", config.handleWebUI)
 	return mux
 }

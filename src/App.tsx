@@ -68,7 +68,10 @@ interface Settings {
   editorHeight: number;
   inspectorCollapsed: boolean;
   editorCollapsed: boolean;
+  chatMode: "direct" | "harness";
 }
+
+interface Checkpoint { id: string; at: string; reason: string; kind: string }
 
 const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Chat with your agent", "Console", "About"] as const;
 type InspectorTab = (typeof inspectorTabs)[number];
@@ -79,8 +82,8 @@ const tabHelp: Record<InspectorTab, string> = {
   Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Results say how they were checked; none is a proof.",
   Performance: "Speed numbers from graph and test runs. Slowest block is marked; save a baseline to see changes.",
   Preview: "The running app when the project has one; otherwise run the selected block with JSON input.",
-  "Chat with your agent": "Talk to your agent about the selected block. It only proposes changes; you accept or reject each one.",
-  Console: "Output from runs, tests, rules, and Preview. Latest line at the bottom.",
+  "Chat with your agent": "Talk to your agent about the selected block. Direct API only proposes changes you accept or reject. Harness (OpenCode) edits inside its container after a checkpoint.",
+  Console: "Output from runs, tests, rules, and Preview. Terminal (commands) runs one command in the agent container, no shell.",
   About: "What this version does, and where its settings and metadata live.",
 };
 
@@ -93,6 +96,7 @@ const defaultSettings: Settings = {
   editorHeight: 280,
   inspectorCollapsed: false,
   editorCollapsed: false,
+  chatMode: "direct",
 };
 
 // loadJson reads one localStorage key, falling back when absent or corrupt.
@@ -201,6 +205,10 @@ export function App() {
   const [chatBusy, setChatBusy] = useState(false);
   const [draftInputs, setDraftInputs] = useState<Record<string, string>>({});
   const [autoFixNote, setAutoFixNote] = useState("");
+  const [agentHealth, setAgentHealth] = useState("");
+  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
+  const [terminalCommand, setTerminalCommand] = useState("");
+  const [terminalBusy, setTerminalBusy] = useState(false);
   const autoFixStopRef = useRef(false);
   const autoFixRunningRef = useRef(false);
   const chatBodyRef = useRef<HTMLDivElement>(null);
@@ -971,6 +979,10 @@ export function App() {
   async function sendChat(text: string): Promise<Proposal[]> {
     const trimmed = text.trim();
     if (!trimmed || chatBusy) return [];
+    if (settings.chatMode === "harness") {
+      await sendHarnessChat(trimmed);
+      return [];
+    }
     if (!activeProvider) {
       setActiveTab("Chat with your agent");
       log("No agent provider yet. Add one in Project ▸ Settings ▸ Agent providers. Local Ollama needs no key.");
@@ -1002,6 +1014,164 @@ export function App() {
       return [];
     } finally {
       setChatBusy(false);
+    }
+  }
+
+
+  // --- Agent harness (OpenCode in its container, over ACP) ---
+
+  async function refreshCheckpoints() {
+    if (!project) return;
+    try {
+      const result = await apiJson<{ checkpoints: Checkpoint[] }>(
+        `/api/agent/checkpoints?project=${encodeURIComponent(project)}`,
+      );
+      setCheckpoints([...result.checkpoints].reverse());
+    } catch {
+      setCheckpoints([]);
+    }
+  }
+
+  async function checkAgentHealth() {
+    setAgentHealth("Checking agent container…");
+    try {
+      const result = await apiJson<{ opencode: { available: boolean; version: string; note?: string }; permissionPolicy: string }>(
+        "/api/agent/health",
+      );
+      setAgentHealth(
+        result.opencode.available
+          ? `Agent container up. OpenCode ${result.opencode.version}. Permission policy: ${result.permissionPolicy}.`
+          : `Agent container up, but ${result.opencode.note ?? "opencode is missing"}.`,
+      );
+    } catch (error) {
+      setAgentHealth(error instanceof Error ? error.message : "agent container not reachable");
+    }
+  }
+
+  // sendHarnessChat streams ACP events into one assistant entry, then
+  // refreshes files and rechecks tests/rules: the harness edits directly,
+  // inside its container, after a checkpoint.
+  async function sendHarnessChat(text: string): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed || chatBusy || !project) return;
+    const history: ChatEntry[] = [...chatEntriesRef.current, { role: "user", text: trimmed }];
+    chatEntriesRef.current = [...history, { role: "assistant", text: "" }];
+    setChatEntries(chatEntriesRef.current);
+    setChatBusy(true);
+    const appendLine = (line: string) => {
+      const entries = [...chatEntriesRef.current];
+      const last = entries[entries.length - 1];
+      entries[entries.length - 1] = { ...last, text: last.text ? `${last.text}\n${line}` : line };
+      chatEntriesRef.current = entries;
+      setChatEntries(entries);
+    };
+    try {
+      const response = await fetch("/api/agent/prompt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project,
+          prompt: `${trimmed}\n\nContext:\n${chatContext().detail}`,
+        }),
+      });
+      if (!response.ok || !response.body) {
+        const body = (await response.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `agent request failed (${response.status})`);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let newline = buffer.indexOf("\n");
+        while (newline >= 0) {
+          const line = buffer.slice(0, newline).trim();
+          buffer = buffer.slice(newline + 1);
+          newline = buffer.indexOf("\n");
+          if (!line) continue;
+          const event = JSON.parse(line) as {
+            type: string; text?: string; title?: string; status?: string;
+            locations?: string[]; allowed?: boolean; message?: string;
+            checkpoint?: Checkpoint; stopReason?: string;
+          };
+          if (event.type === "message" && event.text) {
+            const entries = [...chatEntriesRef.current];
+            const last = entries[entries.length - 1];
+            entries[entries.length - 1] = { ...last, text: last.text + event.text };
+            chatEntriesRef.current = entries;
+            setChatEntries(entries);
+          } else if (event.type === "checkpoint") {
+            appendLine(`Checkpoint saved (${event.checkpoint?.kind ?? "copy"}). Restore it below if needed.`);
+          } else if (event.type === "tool" || event.type === "file-changed") {
+            appendLine(`${event.type === "file-changed" ? "Edited" : "Tool"}: ${event.title}${event.locations?.length ? ` (${event.locations.join(", ")})` : ""}${event.status ? ` · ${event.status}` : ""}`);
+          } else if (event.type === "permission") {
+            appendLine(`Permission ${event.allowed ? "allowed" : "denied"}: ${event.title}`);
+          } else if (event.type === "error") {
+            appendLine(`Agent error: ${event.message}`);
+          } else if (event.type === "turn-done") {
+            appendLine(`Turn done (${event.stopReason ?? "end_turn"}). Rechecking tests and rules…`);
+          }
+        }
+      }
+      await loadEntries(project);
+      const loaded = await loadProjectFiles(project);
+      if (currentFile && !isDirty) await openFile(project, currentFile).catch(() => {});
+      const outcome = await recheckAfterApply(loaded);
+      appendLine(outcome.summary);
+      await refreshCheckpoints();
+    } catch (error) {
+      appendLine(error instanceof Error ? error.message : "agent harness failed");
+    } finally {
+      setChatBusy(false);
+    }
+  }
+
+  async function restoreCheckpoint(checkpoint: Checkpoint) {
+    if (!project) return;
+    if (!window.confirm(`Restore checkpoint from ${checkpoint.at} (${checkpoint.reason})? Project files will be overwritten.`)) return;
+    try {
+      await apiJson("/api/agent/checkpoints/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, id: checkpoint.id }),
+      });
+      await loadEntries(project);
+      await loadProjectFiles(project);
+      if (currentFile) await openFile(project, currentFile).catch(() => {});
+      log(`Checkpoint restored: ${checkpoint.at}`);
+      await refreshCheckpoints();
+    } catch (error) {
+      log(error instanceof Error ? error.message : "could not restore checkpoint");
+    }
+  }
+
+  // Terminal (commands): one argv command in the agent container, no shell,
+  // so no pipes or redirects. A real PTY/xterm comes later.
+  async function runTerminalCommand() {
+    const words = terminalCommand.match(/"([^"]*)"|'([^']*)'|\S+/g)?.map((word) =>
+      word.replace(/^["']|["']$/g, ""),
+    ) ?? [];
+    if (words.length === 0 || !project || terminalBusy) return;
+    setTerminalBusy(true);
+    consoleSink(`$ ${terminalCommand}`);
+    try {
+      const result = await apiJson<{ code: number; stdout: string; stderr: string }>("/api/agent/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, command: words }),
+      });
+      if (result.stdout) result.stdout.trimEnd().split("\n").forEach(consoleSink);
+      if (result.stderr) result.stderr.trimEnd().split("\n").forEach((line) => consoleSink(`stderr: ${line}`));
+      consoleSink(`exit code ${result.code}`);
+      await loadEntries(project);
+      await loadProjectFiles(project);
+      await refreshCheckpoints();
+    } catch (error) {
+      consoleSink(error instanceof Error ? error.message : "command failed");
+    } finally {
+      setTerminalBusy(false);
     }
   }
 
@@ -1660,13 +1830,35 @@ export function App() {
                   <span>Chat with your agent</span>
                   <span className="lightbulb" title={tabHelp["Chat with your agent"]}>💡</span>
                 </div>
-                {providers.length === 0 ? (
+                <label className="providerPicker">
+                  Agent kind
+                  <select
+                    value={settings.chatMode}
+                    onChange={(event) => {
+                      const mode = event.target.value as Settings["chatMode"];
+                      setSettings((previous) => ({ ...previous, chatMode: mode }));
+                      if (mode === "harness") { void checkAgentHealth(); void refreshCheckpoints(); }
+                    }}
+                  >
+                    <option value="direct">Direct API (proposals)</option>
+                    <option value="harness">Harness (OpenCode)</option>
+                  </select>
+                </label>
+                {settings.chatMode === "harness" ? (
+                  <p className="panelText">
+                    {agentHealth || "Harness runs in the agent container. Start it with: docker compose --profile agent up"}
+                    {" "}
+                    <button type="button" onClick={() => { void checkAgentHealth(); void refreshCheckpoints(); }}>Check agent</button>
+                  </p>
+                ) : null}
+                {providers.length === 0 && settings.chatMode === "direct" ? (
                   <div className="chatEmpty">
-                    <p className="panelText">No agent provider yet. Add one in Settings. Local Ollama needs no key; free cloud tiers work too.</p>
+                    <p className="panelText">No agent provider yet. Add one in Settings. Local Ollama needs no key; free cloud tiers work too. Or switch Agent kind to Harness (OpenCode).</p>
                     <button type="button" onClick={() => { setSettingsSaved(false); setSettingsModalOpen(true); }}>Open Settings</button>
                   </div>
                 ) : (
                   <>
+                    {settings.chatMode === "direct" ? (
                     <label className="providerPicker">
                       Provider
                       <select value={activeProvider?.id ?? ""} onChange={(event) => setProviderId(event.target.value)}>
@@ -1677,6 +1869,7 @@ export function App() {
                         ))}
                       </select>
                     </label>
+                    ) : null}
                     <p className="chatContext" title="Context sent with each message">{chatContext().summary}</p>
                     {autoFixNote ? (
                       <div className="autoFixBanner">
@@ -1689,7 +1882,7 @@ export function App() {
                       {chatEntries.length === 0 ? <p className="panelText">Ask about the selected block, or ask for a change. Changes arrive as proposals.</p> : null}
                       {chatEntries.map((entry, entryIndex) => (
                         <div key={entryIndex} className={`chatEntry ${entry.role}`}>
-                          <span className="chatRole">{entry.role === "user" ? "You" : activeProvider?.name ?? "Agent"}</span>
+                          <span className="chatRole">{entry.role === "user" ? "You" : settings.chatMode === "harness" ? "OpenCode" : activeProvider?.name ?? "Agent"}</span>
                           <p>{entry.text}</p>
                           {entry.proposals?.map((proposal, proposalIndex) => (
                             <div key={proposalIndex} className="proposalCard">
@@ -1736,6 +1929,20 @@ export function App() {
                         {chatBusy ? <span className="spinner" /> : null} Send
                       </button>
                     </div>
+                    <div className="checkpointList">
+                      <div className="panelHeading">
+                        <span>Checkpoints</span>
+                        <span className="lightbulb" title="Saved before each harness turn and terminal command. Restore overwrites project files.">💡</span>
+                        <button type="button" className="iconButton" onClick={() => void refreshCheckpoints()}>Refresh</button>
+                      </div>
+                      {checkpoints.length === 0 ? <p className="panelText">No checkpoints yet. They appear before harness turns and terminal commands.</p> : null}
+                      {checkpoints.slice(0, 10).map((checkpoint) => (
+                        <p key={checkpoint.id} className="checkpointRow">
+                          <span>{new Date(checkpoint.at).toLocaleString()} · {checkpoint.kind} · {checkpoint.reason}</span>
+                          <button type="button" onClick={() => void restoreCheckpoint(checkpoint)}>Restore</button>
+                        </p>
+                      ))}
+                    </div>
                   </>
                 )}
               </div>
@@ -1754,6 +1961,20 @@ export function App() {
                     <p key={index} className="consoleLine">{line}</p>
                   ))}
                 </div>
+                <div className="terminalBox">
+                  <span>Terminal (commands) <span className="lightbulb" title="Runs one command in the agent container, in the project folder. No shell: no pipes or redirects. A checkpoint is saved first. Start the agent with: docker compose --profile agent up">💡</span></span>
+                  <div className="chatInputRow">
+                    <input
+                      value={terminalCommand}
+                      placeholder="npm test"
+                      onChange={(event) => setTerminalCommand(event.target.value)}
+                      onKeyDown={(event) => { if (event.key === "Enter") void runTerminalCommand(); }}
+                    />
+                    <button type="button" disabled={terminalBusy || !terminalCommand.trim() || !project} onClick={() => void runTerminalCommand()}>
+                      {terminalBusy ? <span className="spinner" /> : null} Run
+                    </button>
+                  </div>
+                </div>
               </>
             ) : activeTab === "About" ? (
               <>
@@ -1769,7 +1990,7 @@ export function App() {
                   Block descriptions, ports, box positions, rules, and performance history live in .codecelot/project.json inside each
                   project (hidden from the tree). Settings and last session live in this browser for now.
                 </p>
-                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Preview, and Console work. Agent chat uses direct model APIs; keys live outside the workspace in the config volume. Rules are labelled by check strength; none is a proof.</p>
+                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Preview, and Console work. Agent chat uses direct model APIs (proposals) or the OpenCode harness in its own container (checkpoint first, then direct edits). Keys and harness logins live outside the workspace. Rules are labelled by check strength; none is a proof.</p>
               </>
             ) : (
               <>
@@ -2182,6 +2403,7 @@ export function App() {
               Remember last session
             </label>
             
+            <p className="panelText">Harness mode (OpenCode) needs the agent container: docker compose --profile agent up. First login once: docker compose exec agent opencode auth login. Logins stay in the agent-home volume.</p>
             <h3>Agent providers <span className="lightbulb" title="Ways to reach a model. Keys are stored outside the workspace and never shown again. Local Ollama needs no key.">💡</span></h3>
             <div className="presetRow">
               {providerPresets.map((preset) => (

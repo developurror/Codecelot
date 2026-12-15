@@ -411,3 +411,8 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .draftBox { border-top: 1px solid var(--border); padding-bottom: 12px; }
 .draftBox textarea { width: calc(100% - 28px); margin: 0 14px 8px; min-height: 52px; }
 .draftBox > button { margin-left: 14px; }
+
+.checkpointList { border-top: 1px solid var(--border, #333); margin-top: 8px; padding-top: 4px; }
+.checkpointRow { display: flex; justify-content: space-between; gap: 8px; align-items: center; font-size: 12px; }
+.terminalBox { border-top: 1px solid var(--border, #333); margin-top: 8px; padding-top: 8px; display: grid; gap: 6px; }
+.terminalBox input { flex: 1; min-width: 0; }

@@ -6,6 +6,7 @@
 #   docker compose up --build
 #   CODECELOT_WORKSPACE=/path/to/your/workspace docker compose up --build
 #   CODECELOT_PORT=18080 docker compose up --build   # if 8080 is taken
+#   docker compose --profile agent up --build        # + agent container
 #
 # Files the container creates belong to CODECELOT_UID/GID. Set them to your
 # own ids (`id -u` and `id -g`) so workspace files stay yours.
@@ -19,6 +20,10 @@ services:
     environment:
       CODECELOT_WORKSPACE_ROOT: /workspace
       CODECELOT_CONFIG_DIR: /config
+      CODECELOT_AGENT_URL: http://agent:8090
+    networks:
+      - default
+      - agent-net
     volumes:
       - ${CODECELOT_WORKSPACE:-./workspace}:/workspace
       - codecelot-config:/config
@@ -37,6 +42,41 @@ services:
     mem_limit: 1g
     cpus: 2.0
 
+  # Agent container (opt-in): OpenCode harness + sidecar. Free inside this
+  # container, never outside: only the workspace is mounted, plus a private
+  # volume for harness logins. No published ports, no Docker socket, no home
+  # folder, no SSH keys. It can reach the internet for model APIs and the
+  # host only through host.docker.internal (local Ollama).
+  #   docker compose --profile agent up --build
+  # First harness login, once: docker compose exec agent opencode auth login
+  agent:
+    profiles: ["agent"]
+    build:
+      context: .
+      dockerfile: agent/Dockerfile
+    user: "${CODECELOT_UID:-1000}:${CODECELOT_GID:-1000}"
+    environment:
+      CODECELOT_WORKSPACE_ROOT: /workspace
+      AGENT_HOME: /agent-home
+      AGENT_PERMISSION_POLICY: ${AGENT_PERMISSION_POLICY:-workspace}
+    volumes:
+      - ${CODECELOT_WORKSPACE:-./workspace}:/workspace
+      - agent-home:/agent-home
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - agent-net
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 2g
+    cpus: 2.0
+
   # Optional frontend dev server with the source bind-mounted for live edits:
   #   docker compose --profile dev up web-dev
   web-dev:
@@ -53,3 +93,9 @@ services:
 volumes:
   web-dev-node-modules:
   codecelot-config:
+  agent-home:
+
+networks:
+  # Only the codecelot and agent services share this network. The agent
+  # publishes no ports; the browser reaches it only through the server.
+  agent-net:

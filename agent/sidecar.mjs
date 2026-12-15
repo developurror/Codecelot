@@ -1,0 +1,372 @@
+// Codecelot agent sidecar. Runs only inside the agent container, which
+// mounts only the workspace. It speaks HTTP to the Codecelot server on the
+// internal compose network and ACP (JSON-RPC over stdio) to OpenCode.
+// No dependencies: Node standard library only.
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import path from "node:path";
+
+const workspaceRoot = process.env.CODECELOT_WORKSPACE_ROOT || "/workspace";
+const agentHome = process.env.AGENT_HOME || "/agent-home";
+const port = Number(process.env.AGENT_PORT || 8090);
+const opencodeBin = process.env.OPENCODE_BIN || "opencode";
+// Permission policy for ACP requests: "workspace" (default) allows read/edit
+// inside the project and denies the rest; "allow-all" trusts the harness
+// fully inside the container; "deny-all" refuses every request.
+const permissionPolicy = process.env.AGENT_PERMISSION_POLICY || "workspace";
+const maxCheckpointBytes = 50 * 1024 * 1024;
+const maxOutputBytes = 256 * 1024;
+
+// childEnv is the scrubbed environment for harness and command processes:
+// no server secrets, home on the private agent volume.
+function childEnv() {
+  return {
+    PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+    HOME: agentHome,
+    XDG_DATA_HOME: path.join(agentHome, ".local", "share"),
+    XDG_CONFIG_HOME: path.join(agentHome, ".config"),
+    XDG_CACHE_HOME: path.join(agentHome, ".cache"),
+    LANG: process.env.LANG || "C.UTF-8",
+    TERM: "dumb",
+  };
+}
+
+// projectDir validates a project name and returns its folder, refusing
+// anything that is not one plain folder inside the workspace.
+function projectDir(name) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name || "") || name.includes("..")) {
+    throw new Error("bad project name");
+  }
+  const dir = path.join(workspaceRoot, name);
+  if (!existsSync(dir)) throw new Error(`project "${name}" not found`);
+  return dir;
+}
+
+// runCommand runs argv without a shell and collects capped output.
+// Returns { code, stdout, stderr }.
+function runCommand(argv, cwd, timeoutMs = 60000) {
+  return new Promise((resolve) => {
+    const child = spawn(argv[0], argv.slice(1), { cwd, env: childEnv() });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    child.stdout.on("data", (chunk) => { if (stdout.length < maxOutputBytes) stdout += chunk; });
+    child.stderr.on("data", (chunk) => { if (stderr.length < maxOutputBytes) stderr += chunk; });
+    child.on("error", (error) => { clearTimeout(timer); resolve({ code: -1, stdout, stderr: stderr + String(error.message) }); });
+    child.on("close", (code) => { clearTimeout(timer); resolve({ code: code ?? -1, stdout: stdout.slice(0, maxOutputBytes), stderr: stderr.slice(0, maxOutputBytes) }); });
+  });
+}
+
+// --- Checkpoints -----------------------------------------------------------
+// Before the agent may edit, snapshot the project. Git projects get a hidden
+// ref (refs/codecelot/checkpoints/<id>) so branch history is untouched;
+// other projects get a capped file copy on the agent volume.
+
+function checkpointIndexPath(project) {
+  return path.join(agentHome, "checkpoints", project, "index.json");
+}
+
+async function readCheckpointIndex(project) {
+  try {
+    return JSON.parse(await readFile(checkpointIndexPath(project), "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+async function writeCheckpointIndex(project, entries) {
+  await mkdir(path.dirname(checkpointIndexPath(project)), { recursive: true });
+  await writeFile(checkpointIndexPath(project), JSON.stringify(entries, null, 2));
+}
+
+// copyProject copies a project tree, skipping dependency/VCS folders and
+// refusing past the size cap. Returns total bytes copied.
+async function copyProject(fromDir, toDir) {
+  let total = 0;
+  async function walk(from, to) {
+    await mkdir(to, { recursive: true });
+    for (const entry of await readdir(from, { withFileTypes: true })) {
+      if (entry.name === "node_modules" || entry.name === ".git") continue;
+      const fromPath = path.join(from, entry.name);
+      const toPath = path.join(to, entry.name);
+      if (entry.isDirectory()) await walk(fromPath, toPath);
+      else if (entry.isFile()) {
+        total += (await stat(fromPath)).size;
+        if (total > maxCheckpointBytes) throw new Error("project too large for a copy checkpoint (50 MiB cap)");
+        await cp(fromPath, toPath);
+      }
+    }
+  }
+  await walk(fromDir, toDir);
+  return total;
+}
+
+async function makeCheckpoint(project, reason) {
+  const dir = projectDir(project);
+  const id = new Date().toISOString().replace(/[:.]/g, "-");
+  const entry = { id, at: new Date().toISOString(), reason, kind: "copy" };
+  if (existsSync(path.join(dir, ".git"))) {
+    const stash = await runCommand(["git", "stash", "create"], dir);
+    let sha = stash.stdout.trim();
+    if (!sha) {
+      const head = await runCommand(["git", "rev-parse", "HEAD"], dir);
+      sha = head.stdout.trim();
+    }
+    if (sha) {
+      const ref = `refs/codecelot/checkpoints/${id}`;
+      const updated = await runCommand(["git", "update-ref", ref, sha], dir);
+      if (updated.code === 0) Object.assign(entry, { kind: "git", ref, sha });
+    }
+  }
+  if (entry.kind === "copy") {
+    await copyProject(dir, path.join(agentHome, "checkpoints", project, id, "files"));
+  }
+  const entries = await readCheckpointIndex(project);
+  entries.push(entry);
+  await writeCheckpointIndex(project, entries.slice(-50));
+  return entry;
+}
+
+async function restoreCheckpoint(project, id) {
+  const dir = projectDir(project);
+  const entries = await readCheckpointIndex(project);
+  const entry = entries.find((item) => item.id === id);
+  if (!entry) throw new Error("checkpoint not found");
+  if (entry.kind === "git") {
+    // Restore tracked files from the checkpoint commit. Files created after
+    // the checkpoint that git never tracked are left in place.
+    const result = await runCommand(
+      ["git", "restore", `--source=${entry.sha}`, "--staged", "--worktree", "."],
+      dir,
+    );
+    if (result.code !== 0) throw new Error(result.stderr || "git restore failed");
+  } else {
+    const filesDir = path.join(agentHome, "checkpoints", project, id, "files");
+    for (const name of await readdir(dir)) {
+      if (name === ".git" || name === "node_modules") continue;
+      await rm(path.join(dir, name), { recursive: true, force: true });
+    }
+    await copyProject(filesDir, dir);
+  }
+  return entry;
+}
+
+// --- ACP client ------------------------------------------------------------
+// One OpenCode process per prompt: initialize, session/new, session/prompt,
+// streamed session/update notifications, permission requests answered by
+// policy, session/cancel on disconnect or timeout.
+
+function permissionAllowed(params, dir) {
+  if (permissionPolicy === "allow-all") return true;
+  if (permissionPolicy === "deny-all") return false;
+  const toolCall = params.toolCall || {};
+  const kind = toolCall.kind || "";
+  if (kind !== "read" && kind !== "edit" && kind !== "search") return false;
+  const locations = toolCall.locations || [];
+  return locations.every((location) => {
+    const target = path.resolve(dir, location.path || "");
+    return target === dir || target.startsWith(dir + path.sep);
+  });
+}
+
+function pickPermissionOption(options, allowed) {
+  const wanted = allowed ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"];
+  return options.find((option) => wanted.includes(option.kind)) || options[0];
+}
+
+// normalizeUpdate turns one ACP session/update into a Codecelot event.
+function normalizeUpdate(params) {
+  const update = params.update || {};
+  const kind = update.sessionUpdate || "update";
+  if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
+    return { type: "message", text: update.content?.text || "" };
+  }
+  if (kind === "tool_call" || kind === "tool_call_update") {
+    const locations = (update.locations || []).map((location) => location.path);
+    const edited = update.kind === "edit" && update.status === "completed";
+    return {
+      type: edited ? "file-changed" : "tool",
+      title: update.title || update.kind || "tool",
+      status: update.status || "",
+      locations,
+    };
+  }
+  if (kind === "plan") return { type: "tool", title: "plan", status: "", locations: [] };
+  return { type: "update", title: kind, status: "", locations: [] };
+}
+
+async function runAcpPrompt(project, prompt, emit, isGone) {
+  const dir = projectDir(project);
+  const checkpoint = await makeCheckpoint(project, "before agent prompt");
+  emit({ type: "checkpoint", checkpoint });
+  const child = spawn(opencodeBin, ["acp"], { cwd: dir, env: childEnv() });
+  let nextId = 1;
+  const pending = new Map();
+  let buffer = "";
+  let sessionId = "";
+  let finished = false;
+
+  const send = (message) => child.stdin.write(JSON.stringify(message) + "\n");
+  const request = (method, params) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      send({ jsonrpc: "2.0", id, method, params });
+    });
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk;
+    let newline;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      if (!line) continue;
+      let message;
+      try { message = JSON.parse(line); } catch { continue; }
+      if (message.id !== undefined && pending.has(message.id)) {
+        const { resolve, reject } = pending.get(message.id);
+        pending.delete(message.id);
+        if (message.error) reject(new Error(message.error.message || "ACP error"));
+        else resolve(message.result);
+      } else if (message.method === "session/update") {
+        emit(normalizeUpdate(message.params || {}));
+      } else if (message.method === "session/request_permission") {
+        const params = message.params || {};
+        const allowed = permissionAllowed(params, dir);
+        const option = pickPermissionOption(params.options || [], allowed);
+        emit({
+          type: "permission",
+          title: params.toolCall?.title || params.toolCall?.kind || "tool",
+          allowed,
+        });
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { outcome: { outcome: "selected", optionId: option?.optionId } },
+        });
+      } else if (message.method) {
+        // fs/*, terminal/* and friends: not offered; the harness has the
+        // workspace already inside this container.
+        send({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "not offered by Codecelot" } });
+      }
+    }
+  });
+  let stderrText = "";
+  child.stderr.on("data", (chunk) => { if (stderrText.length < maxOutputBytes) stderrText += chunk; });
+
+  const timeoutMs = Number(process.env.AGENT_PROMPT_TIMEOUT_MS || 600000);
+  const timer = setTimeout(() => {
+    if (sessionId) send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+    setTimeout(() => child.kill("SIGKILL"), 5000);
+  }, timeoutMs);
+  const goneTimer = setInterval(() => {
+    if (isGone() && !finished) {
+      if (sessionId) send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+      setTimeout(() => child.kill("SIGKILL"), 2000);
+      clearInterval(goneTimer);
+    }
+  }, 500);
+
+  try {
+    await request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: "codecelot", version: "0.0.1" },
+    });
+    const session = await request("session/new", { cwd: dir, mcpServers: [] });
+    sessionId = session.sessionId;
+    const result = await request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: prompt }],
+    });
+    emit({ type: "turn-done", stopReason: result?.stopReason || "end_turn", checkpoint });
+  } catch (error) {
+    emit({ type: "error", message: String(error.message || error), stderr: stderrText.slice(-2000) });
+  } finally {
+    finished = true;
+    clearTimeout(timer);
+    clearInterval(goneTimer);
+    child.kill("SIGTERM");
+  }
+}
+
+// --- HTTP surface (internal network only, no published port) ---------------
+
+function readBody(request) {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    request.on("data", (chunk) => {
+      body += chunk;
+      if (body.length > 1024 * 1024) reject(new Error("body too large"));
+    });
+    request.on("end", () => {
+      try { resolve(body ? JSON.parse(body) : {}); } catch { reject(new Error("expected JSON")); }
+    });
+    request.on("error", reject);
+  });
+}
+
+function sendJson(response, status, value) {
+  response.writeHead(status, { "Content-Type": "application/json" });
+  response.end(JSON.stringify(value));
+}
+
+const server = createServer(async (request, response) => {
+  const url = new URL(request.url, "http://agent");
+  try {
+    if (request.method === "GET" && url.pathname === "/health") {
+      const version = await runCommand([opencodeBin, "--version"], workspaceRoot, 10000);
+      sendJson(response, 200, {
+        ok: true,
+        opencode: version.code === 0
+          ? { available: true, version: version.stdout.trim().split("\n")[0] }
+          : { available: false, version: "", note: "opencode binary not found in the agent container" },
+        workspace: workspaceRoot,
+        permissionPolicy,
+      });
+    } else if (request.method === "POST" && url.pathname === "/acp/prompt") {
+      const body = await readBody(request);
+      if (!body.project || !body.prompt) throw new Error("project and prompt are required");
+      projectDir(body.project);
+      response.writeHead(200, { "Content-Type": "application/x-ndjson" });
+      let gone = false;
+      request.on("close", () => { gone = true; });
+      const emit = (event) => { if (!gone) response.write(JSON.stringify(event) + "\n"); };
+      await runAcpPrompt(body.project, String(body.prompt), emit, () => gone);
+      response.end();
+    } else if (request.method === "POST" && url.pathname === "/run") {
+      const body = await readBody(request);
+      const argv = body.command;
+      if (!Array.isArray(argv) || argv.length === 0 || argv.length > 32 ||
+          !argv.every((part) => typeof part === "string" && part.length > 0)) {
+        throw new Error("command must be an array of words, like [\"npm\", \"test\"]");
+      }
+      const dir = projectDir(body.project);
+      const checkpoint = await makeCheckpoint(body.project, `before command: ${argv.join(" ")}`);
+      const timeoutMs = Math.min(300000, Math.max(1000, Number(body.timeoutMs || 60000)));
+      const result = await runCommand(argv, dir, timeoutMs);
+      sendJson(response, 200, { ...result, checkpoint });
+    } else if (request.method === "GET" && url.pathname === "/checkpoints") {
+      const project = url.searchParams.get("project") || "";
+      projectDir(project);
+      sendJson(response, 200, { checkpoints: await readCheckpointIndex(project) });
+    } else if (request.method === "POST" && url.pathname === "/checkpoints/restore") {
+      const body = await readBody(request);
+      const entry = await restoreCheckpoint(body.project, body.id);
+      sendJson(response, 200, { restored: entry });
+    } else {
+      sendJson(response, 404, { error: "unknown agent endpoint" });
+    }
+  } catch (error) {
+    if (!response.headersSent) sendJson(response, 400, { error: String(error.message || error) });
+    else response.end();
+  }
+});
+
+await mkdir(agentHome, { recursive: true }).catch(() => {});
+server.listen(port, () => {
+  console.log(`codecelot agent sidecar on :${port}, workspace ${workspaceRoot}, policy ${permissionPolicy}`);
+});
