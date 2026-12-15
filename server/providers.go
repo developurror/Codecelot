@@ -558,6 +558,8 @@ Reply in plain language first. Then, only if you propose changes, end with one f
 ` + "```json" + `
 {"proposals":[{"title":"Short title","file":"main.js","blockName":"validateTitle","newCode":"full replacement code for that block","description":"what it does"}]}
 ` + "```" + `
+Test harness contract: a unit test is exactly test("name", () => { ... }) using only assertEqual(actual, expected), assertTrue(value), and assertThrows(fn). Never use expect().toBe or any jest/vitest API; they do not exist here. Use the real method and property names from the context code. A method that only console.log(...)s returns undefined; to assert its output, capture console.log inside the test and assertEqual the captured text.
+Return only that shape: no bare array, no single object, no "kind" field. Inside newCode use real newlines, escaped as JSON requires (\n in the JSON text), never double-escaped.
 Rules: file is a project-relative path. blockName names the existing block newCode replaces; omit blockName to append newCode to the file (or create it). newCode is complete code, never a diff, never placeholders. For a new unit test, file is the .test.js file and newCode is one test(...) call. For a new rule, file is ".codecelot/rules" and newCode is the rule in plain language. Propose at most 5 changes. If no change is needed, send no json block.`
 
 // draftProposalPrompt makes the proposal contract explicit for draft turns.
@@ -570,8 +572,16 @@ func draftProposalPrompt(expected *expectedProposal) string {
 	if expected.BlockName != "" {
 		target += fmt.Sprintf(", blockName %q", expected.BlockName)
 	}
-	return fmt.Sprintf(`This is a draft turn. Return exactly one proposal in the fenced json block, for %s.
+	prompt := fmt.Sprintf(`This is a draft turn. Return exactly one proposal in the fenced json block, for %s.
+Expected return format, exactly this shape and nothing else:
+{"proposals":[{"title":"...","file":"main.test.js","blockName":"Cat","description":"...","newCode":"..."}]}
+Use the target file and blockName above in place of the example values. No bare array, no single object, no "kind" field. Inside newCode use real newlines, escaped as JSON requires, never double-escaped.
 Put the drafted code only inside that proposal's newCode. Do not put a separate code fence or the drafted code in the reply text. Keep any reply text to one short sentence. For a rule, newCode is the rule in plain language.`, target)
+	if expected.Kind == "test" {
+		prompt += `
+Test harness contract: write exactly test("name", () => { ... }) using only assertEqual(actual, expected), assertTrue(value), and assertThrows(fn). Never use expect().toBe or any jest/vitest API; they do not exist here. Use the real method and property names from the selected block code in context; do not invent methods. A method that only console.log(...)s returns undefined; to assert its output, capture console.log inside the test and assertEqual the captured text.`
+	}
+	return prompt
 }
 
 // validExpectedProposal checks the draft kind and target path.
@@ -689,61 +699,111 @@ func chatReplyText(data []byte) (string, error) {
 	return "", fmt.Errorf("provider reply had no text")
 }
 
-// parseProposals extracts the proposals JSON block defensively: fenced
-// first, then a bare object. Bad proposals are dropped, never guessed at.
-// Returns the reply with the block removed, plus the valid proposals.
+// parseProposals extracts proposals defensively. Accepted shapes, fenced
+// or bare: {"proposals":[...]}, a bare array [...], or one proposal object.
+// Extra fields are ignored. Bad proposals are dropped, never guessed at.
+// Returns the reply with the JSON removed, plus the valid proposals.
 func parseProposals(reply string) (string, []proposal) {
-	candidates := []string{}
-	rest := reply
-	for {
-		start := strings.Index(rest, "```")
-		if start < 0 {
-			break
+	type candidate struct{ text, raw string }
+	candidates := []candidate{}
+	for _, fence := range extractCodeFences(reply) {
+		text := strings.TrimSpace(fence.content)
+		if strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[") {
+			candidates = append(candidates, candidate{text: text, raw: fence.raw})
 		}
-		after := rest[start+3:]
-		end := strings.Index(after, "```")
-		if end < 0 {
-			break
-		}
-		block := strings.TrimSpace(after[:end])
-		block = strings.TrimSpace(strings.TrimPrefix(block, "json"))
-		if strings.Contains(block, "\"proposals\"") {
-			candidates = append(candidates, block)
-		}
-		rest = after[end+3:]
 	}
 	if len(candidates) == 0 {
-		if start := strings.Index(reply, "{\"proposals\""); start >= 0 {
-			if end := strings.LastIndex(reply, "}"); end > start {
-				candidates = append(candidates, reply[start:end+1])
+		// Bare JSON: from the first proposal-looking opener to its closer.
+		for _, opener := range []string{`{"proposals"`, "[{", `{"file"`, `{"title"`} {
+			start := strings.Index(reply, opener)
+			if start < 0 {
+				continue
 			}
+			closer := "}"
+			if strings.HasPrefix(opener, "[") {
+				closer = "]"
+			}
+			if end := strings.LastIndex(reply, closer); end > start {
+				text := reply[start : end+1]
+				candidates = append(candidates, candidate{text: text, raw: text})
+			}
+			break
 		}
 	}
-	for _, candidate := range candidates {
-		var parsed struct {
-			Proposals []proposal `json:"proposals"`
-		}
-		if json.Unmarshal([]byte(candidate), &parsed) != nil {
-			continue
-		}
+	for _, item := range candidates {
 		valid := []proposal{}
-		for _, item := range parsed.Proposals {
-			if clean, ok := cleanProposal(item); ok && len(valid) < 5 {
+		for _, parsed := range decodeProposalShapes(item.text) {
+			if clean, ok := cleanProposal(parsed); ok && len(valid) < 5 {
 				valid = append(valid, clean)
 			}
 		}
-		if len(valid) > 0 {
-			cleanReply := strings.Replace(reply, candidate, "", 1)
-			cleanReply = strings.ReplaceAll(cleanReply, "```json", "")
-			cleanReply = strings.ReplaceAll(cleanReply, "```", "")
-			cleanReply = strings.TrimSpace(cleanReply)
-			if cleanReply == "" {
-				cleanReply = "Proposal ready — not applied yet."
-			}
-			return cleanReply, valid
+		if len(valid) == 0 {
+			continue
 		}
+		cleanReply := strings.TrimSpace(strings.Replace(reply, item.raw, "", 1))
+		if cleanReply == "" {
+			cleanReply = "Proposal ready — not applied yet."
+		}
+		return cleanReply, valid
 	}
 	return strings.TrimSpace(reply), []proposal{}
+}
+
+// decodeProposalShapes reads the three shapes models actually send:
+// {"proposals":[...]}, [...], or a single proposal object.
+func decodeProposalShapes(text string) []proposal {
+	var wrapper struct {
+		Proposals []proposal `json:"proposals"`
+	}
+	if json.Unmarshal([]byte(text), &wrapper) == nil && len(wrapper.Proposals) > 0 {
+		return wrapper.Proposals
+	}
+	var list []proposal
+	if json.Unmarshal([]byte(text), &list) == nil && len(list) > 0 {
+		return list
+	}
+	var single proposal
+	if json.Unmarshal([]byte(text), &single) == nil && single.File != "" {
+		return []proposal{single}
+	}
+	return nil
+}
+
+// unescapeLiteralCode fixes double-escaped code: literal backslash-n/t
+// with no real newlines means the model escaped the JSON string twice.
+func unescapeLiteralCode(code string) string {
+	if strings.Contains(code, "\n") || !strings.Contains(code, `\n`) {
+		return code
+	}
+	var out strings.Builder
+	for i := 0; i < len(code); i++ {
+		if code[i] == '\\' && i+1 < len(code) {
+			switch code[i+1] {
+			case 'n':
+				out.WriteByte('\n')
+				i++
+				continue
+			case 't':
+				out.WriteByte('\t')
+				i++
+				continue
+			case 'r':
+				out.WriteByte('\r')
+				i++
+				continue
+			case '"':
+				out.WriteByte('"')
+				i++
+				continue
+			case '\\':
+				out.WriteByte('\\')
+				i++
+				continue
+			}
+		}
+		out.WriteByte(code[i])
+	}
+	return out.String()
 }
 
 type codeFence struct {
@@ -847,6 +907,7 @@ func cleanProposal(item proposal) (proposal, bool) {
 	item.File = strings.TrimSpace(strings.ReplaceAll(item.File, "\\", "/"))
 	item.BlockName = strings.TrimSpace(item.BlockName)
 	item.Description = strings.TrimSpace(item.Description)
+	item.NewCode = unescapeLiteralCode(item.NewCode)
 	if item.File == "" || strings.TrimSpace(item.NewCode) == "" {
 		return proposal{}, false
 	}

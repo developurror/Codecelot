@@ -91,6 +91,50 @@ func TestParseProposalsFencedBlock(t *testing.T) {
 	}
 }
 
+func TestParseProposalsArrayAndSingleShapes(t *testing.T) {
+	// Screenshot shape: fenced bare array, extra kind field, double-escaped
+	// newCode with literal \n and no real newlines.
+	reply := "```json\n[{\"file\":\"main.test.js\",\"kind\":\"test\",\"newCode\":\"test('cat meows', () => {\\n\\tconst cat = new Cat();\\n\\tassertTrue(cat);\\n});\"}]\n```"
+	clean, proposals := parseProposals(reply)
+	if len(proposals) != 1 || proposals[0].File != "main.test.js" {
+		t.Fatalf("array proposals %+v", proposals)
+	}
+	if !strings.Contains(proposals[0].NewCode, "\n\tconst cat = new Cat();\n") || strings.Contains(proposals[0].NewCode, `\n`) {
+		t.Fatalf("newCode not unescaped: %q", proposals[0].NewCode)
+	}
+	if strings.Contains(clean, "main.test.js") {
+		t.Fatalf("json left in clean reply %q", clean)
+	}
+	// Single object, bare and fenced.
+	for _, single := range []string{
+		`{"file":"main.js","newCode":"const x = 1;"}`,
+		"```json\n{\"title\":\"Add x\",\"file\":\"main.js\",\"kind\":\"node\",\"newCode\":\"const x = 1;\"}\n```",
+		`[{"file":"main.js","newCode":"const x = 1;"}]`,
+	} {
+		_, proposals = parseProposals(single)
+		if len(proposals) != 1 || proposals[0].File != "main.js" {
+			t.Fatalf("single shape %q -> %+v", single, proposals)
+		}
+	}
+	// Real newlines present: literal \n inside a string stays untouched.
+	_, proposals = parseProposals("```json\n{\"proposals\":[{\"file\":\"main.js\",\"newCode\":\"const s = 'a\\\\nb';\\nconst t = 2;\"}]}\n```")
+	if len(proposals) != 1 || !strings.Contains(proposals[0].NewCode, `'a\nb'`) {
+		t.Fatalf("real-newline code mangled: %+v", proposals)
+	}
+}
+
+func TestDraftTestPromptCarriesHarnessContract(t *testing.T) {
+	prompt := draftProposalPrompt(&expectedProposal{Kind: "test", File: "main.test.js", BlockName: "Cat"})
+	for _, want := range []string{"assertEqual(actual, expected)", "assertThrows(fn)", "Never use expect().toBe", "capture console.log", "do not invent methods", "Expected return format", `{"proposals":[{"title":"...","file":"main.test.js","blockName":"Cat"`, "No bare array", `no "kind" field`} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("draft prompt missing %q: %s", want, prompt)
+		}
+	}
+	if !strings.Contains(agentSystemPrompt, "Test harness contract") {
+		t.Fatal("system prompt missing harness contract")
+	}
+}
+
 func TestParseProposalsDropsUnsafeAndBroken(t *testing.T) {
 	reply := "```json\n{\"proposals\":[{\"title\":\"Escape\",\"file\":\"../outside.js\",\"newCode\":\"x\"},{\"title\":\"Empty\",\"file\":\"main.js\",\"newCode\":\"\"}]}\n```"
 	_, proposals := parseProposals(reply)
