@@ -1,0 +1,88 @@
+package main
+
+// Proxy to the agent container. The agent sidecar is only reachable on the
+// internal compose network; the browser never talks to it directly. When
+// the agent profile is not running, every endpoint says so plainly.
+
+import (
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+const agentNotRunning = "agent container not running: start it with docker compose --profile agent up"
+
+// agentURL is where the sidecar lives; compose sets it to the service name.
+func agentURL() string {
+	if url := os.Getenv("CODECELOT_AGENT_URL"); url != "" {
+		return strings.TrimSuffix(url, "/")
+	}
+	return "http://agent:8090"
+}
+
+// proxyAgent forwards one request to the sidecar and streams the reply
+// back, flushing as it arrives so ACP events reach the chat live.
+func (config serverConfig) proxyAgent(response http.ResponseWriter, request *http.Request, agentPath string) {
+	target := agentURL() + agentPath
+	if request.URL.RawQuery != "" {
+		target += "?" + request.URL.RawQuery
+	}
+	upstream, err := http.NewRequestWithContext(request.Context(), request.Method, target, request.Body)
+	if err != nil {
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	upstream.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 15 * time.Minute}
+	reply, err := client.Do(upstream)
+	if err != nil {
+		writeError(response, http.StatusBadGateway, errAgentDown{err})
+		return
+	}
+	defer reply.Body.Close()
+	response.Header().Set("Content-Type", reply.Header.Get("Content-Type"))
+	response.WriteHeader(reply.StatusCode)
+	flusher, _ := response.(http.Flusher)
+	buffer := make([]byte, 4096)
+	for {
+		count, readErr := reply.Body.Read(buffer)
+		if count > 0 {
+			_, _ = response.Write(buffer[:count])
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr == io.EOF {
+			return
+		}
+		if readErr != nil {
+			return
+		}
+	}
+}
+
+type errAgentDown struct{ cause error }
+
+func (err errAgentDown) Error() string { return agentNotRunning }
+
+func (config serverConfig) handleAgentHealth(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/health")
+}
+
+func (config serverConfig) handleAgentPrompt(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/acp/prompt")
+}
+
+func (config serverConfig) handleAgentRun(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/run")
+}
+
+func (config serverConfig) handleAgentCheckpoints(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/checkpoints")
+}
+
+func (config serverConfig) handleAgentCheckpointRestore(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/checkpoints/restore")
+}

@@ -151,3 +151,20 @@ plan, in order:
 
 Until step 1, this repo is the standalone start plus the written plan,
 and the Space version is the living reference.
+
+
+## Agent container and harness
+
+The agent container is opt-in (`docker compose --profile agent up`). It
+mounts only the workspace, plus a private volume for harness logins. It
+publishes no ports; the server reaches its sidecar on a shared internal
+network, and the browser only talks to the server. The sidecar speaks ACP
+to OpenCode over stdio: initialize, session/new in the project folder,
+session/prompt, streamed updates, permission requests answered by policy
+(read/edit inside the project allowed, the rest denied by default).
+Before each harness turn and terminal command it saves a checkpoint: a
+hidden git ref (`refs/codecelot/checkpoints/...`) for git projects, a
+capped file copy otherwise. Terminal (commands) runs one argv command
+without a shell; a real PTY comes later. The agent can reach the internet
+for model APIs and the host only through `host.docker.internal` for a
+local model; it has no Docker socket, home folder, or SSH keys.

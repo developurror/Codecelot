@@ -15,7 +15,13 @@ Early. This repo has:
 - Project menu: new project, open project, Settings
 - a graph of the open file's code blocks, with wires for calls
 - a Project tree; the tree root is the project folder
-- an editor for the whole file, or one block at a time (Ctrl+S)
+- an editor for the whole file, or one block at a time, with syntax
+  colours, find and replace, line tools, and remappable shortcuts
+  (Settings). Linting applies on save: tabs by default, imports first.
+  Nothing is rewritten while you type unless you opt in
+- visual groups, classes you can open, and export/import between files
+  from the Project panel, with relationship wires
+- pop-out windows for the graph, editor, and side panel, kept in sync
 - block descriptions and ports, saved in `.codecelot/project.json`
   inside the project
 - side panel on the right, or the left if you prefer (Settings)
@@ -32,11 +38,14 @@ Early. This repo has:
   proposes changes; you accept or reject each one. Tests and rules are
   rechecked after an accepted change
 - optional auto-fix for errors, off by default
+- optional agent container with the OpenCode harness: it edits inside
+  its container after a checkpoint you can restore; a Terminal
+  (commands) box runs one command there, no shell
 - a small server, and a Docker setup that shares only the workspace folder
 - a small example project in `examples/todo-crud`
 
-Not here yet: terminal, Git, language support, agent harnesses
-(OpenCode and friends).
+Not here yet: a real terminal (PTY), Git panel, language support,
+other harnesses (Claude Code, Codex).
 
 ## Run with Docker
 
@@ -87,6 +96,19 @@ then pick it in the project picker.
 
 Keys are stored outside the workspace, in a Docker volume named
 `codecelot-config`. They are never put in a project and never shown again.
+
+## Add the agent container (optional)
+
+```sh
+docker compose --profile agent up --build
+docker compose exec agent opencode auth login
+```
+
+Then in Chat with your agent, set Agent kind to Harness (OpenCode).
+The agent container sees only the workspace folder. It cannot see your
+home folder, SSH keys, or Docker. A checkpoint is saved before each
+harness turn and each terminal command; restore it from the Chat panel.
+Harness logins live in a Docker volume named `agent-home`.
 Free tiers may train on what you send; use throwaway code there.
 A local provider can reach a model server on your computer
 (`host.docker.internal`); other providers cannot reach your home network.

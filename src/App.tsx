@@ -17,6 +17,24 @@ import {
   type RunResult,
   type TestResult,
 } from "./runner";
+import {
+  defaultLint,
+  defaultShortcuts,
+  deleteLine,
+  duplicateLine,
+  findMatches,
+  formatBinding,
+  indentLines,
+  lintCode,
+  matchesBinding,
+  moveLine,
+  shortcutLabels,
+  tokensByLine,
+  toggleComment,
+  type LintSettings,
+  type ShortcutAction,
+  type TextEdit,
+} from "./editor";
 
 // Standalone parity slice 2: Space-matching layout (graph centre, inspector
 // right by default, editor bottom), a real block graph parsed from the open
@@ -27,17 +45,20 @@ interface FileEntry { path: string; kind: "file" | "folder" }
 interface TreeNode { name: string; path: string; kind: "file" | "folder"; children: TreeNode[] }
 interface BlockMeta { description?: string; inputs?: string; outputs?: string; x?: number; y?: number }
 interface PerfRun { at: string; source: string; timings: Record<string, number> }
+interface VisualGroup { id: string; name: string; color: string; file: string; members: string[] }
 interface ProjectMeta {
   blocks: Record<string, BlockMeta>;
   blockRules: Record<string, Rule[]>;
   projectRules: Rule[];
   performance: { runs: PerfRun[]; baseline: Record<string, number> };
+  groups: VisualGroup[];
 }
 const emptyMeta = (): ProjectMeta => ({
   blocks: {},
   blockRules: {},
   projectRules: [],
   performance: { runs: [], baseline: {} },
+  groups: [],
 });
 interface Provider {
   id: string; name: string; kind: string; baseUrl: string; model: string;
@@ -68,7 +89,12 @@ interface Settings {
   editorHeight: number;
   inspectorCollapsed: boolean;
   editorCollapsed: boolean;
+  chatMode: "direct" | "harness";
+  shortcuts: Record<ShortcutAction, string>;
+  lint: LintSettings;
 }
+
+interface Checkpoint { id: string; at: string; reason: string; kind: string }
 
 const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Chat with your agent", "Console", "About"] as const;
 type InspectorTab = (typeof inspectorTabs)[number];
@@ -79,8 +105,8 @@ const tabHelp: Record<InspectorTab, string> = {
   Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Results say how they were checked; none is a proof.",
   Performance: "Speed numbers from graph and test runs. Slowest block is marked; save a baseline to see changes.",
   Preview: "The running app when the project has one; otherwise run the selected block with JSON input.",
-  "Chat with your agent": "Talk to your agent about the selected block. It only proposes changes; you accept or reject each one.",
-  Console: "Output from runs, tests, rules, and Preview. Latest line at the bottom.",
+  "Chat with your agent": "Talk to your agent about the selected block. Direct API only proposes changes you accept or reject. Harness (OpenCode) edits inside its container after a checkpoint.",
+  Console: "Output from runs, tests, rules, and Preview. Terminal (commands) runs one command in the agent container, no shell.",
   About: "What this version does, and where its settings and metadata live.",
 };
 
@@ -93,6 +119,9 @@ const defaultSettings: Settings = {
   editorHeight: 280,
   inspectorCollapsed: false,
   editorCollapsed: false,
+  chatMode: "direct",
+  shortcuts: defaultShortcuts,
+  lint: defaultLint,
 };
 
 // loadJson reads one localStorage key, falling back when absent or corrupt.
@@ -145,7 +174,16 @@ const isTestFile = (path: string) => path.includes(".test.");
 const metaKey = (filePath: string, blockName: string) => `${filePath}::${blockName}`;
 
 export function App() {
-  const [settings, setSettings] = useState<Settings>(() => loadJson("codecelot.settings", defaultSettings));
+  const [settings, setSettings] = useState<Settings>(() => {
+    const loaded = loadJson("codecelot.settings", defaultSettings);
+    return {
+      ...defaultSettings,
+      ...loaded,
+      shortcuts: { ...defaultShortcuts, ...(loaded.shortcuts ?? {}) },
+      lint: { ...defaultLint, ...(loaded.lint ?? {}) },
+    };
+  });
+  const singleView = useMemo(() => new URLSearchParams(window.location.search).get("view") ?? "", []);
   const savedSession = useMemo(
     () => loadJson("codecelot.session", { project: "", file: "", tab: "Project" as InspectorTab, zoom: 1, panX: 0, panY: 0 }),
     [],
@@ -201,6 +239,27 @@ export function App() {
   const [chatBusy, setChatBusy] = useState(false);
   const [draftInputs, setDraftInputs] = useState<Record<string, string>>({});
   const [autoFixNote, setAutoFixNote] = useState("");
+  const [agentHealth, setAgentHealth] = useState("");
+  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
+  const [terminalCommand, setTerminalCommand] = useState("");
+  const [terminalBusy, setTerminalBusy] = useState(false);
+  const [caretLine, setCaretLine] = useState(1);
+  const [findOpen, setFindOpen] = useState(false);
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  const [findText, setFindText] = useState("");
+  const [replaceText, setReplaceText] = useState("");
+  const [findOptions, setFindOptions] = useState({ caseSensitive: false, wholeWord: false, regex: false });
+  const [findIndex, setFindIndex] = useState(0);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [goToLineText, setGoToLineText] = useState("");
+  const [errorAnnotation, setErrorAnnotation] = useState<{ file: string; blockName: string; message: string } | null>(null);
+  const [newBlockForm, setNewBlockForm] = useState<null | { name: string; kind: "function" | "data" | "class"; description: string; inputs: string; outputs: string }>(null);
+  const [classInside, setClassInside] = useState("");
+  const [selectedGroupId, setSelectedGroupId] = useState("");
+  const [shortcutCapture, setShortcutCapture] = useState<ShortcutAction | "">("");
+  const [titleSlide, setTitleSlide] = useState(0);
+  const highlightRef = useRef<HTMLPreElement>(null);
+  const syncStampRef = useRef(0);
   const autoFixStopRef = useRef(false);
   const autoFixRunningRef = useRef(false);
   const chatBodyRef = useRef<HTMLDivElement>(null);
@@ -215,6 +274,8 @@ export function App() {
     | { kind: "pan"; startX: number; startY: number; originX: number; originY: number }
     | { kind: "inspector"; startX: number; originWidth: number }
     | { kind: "editor"; startY: number; originHeight: number }
+    | { kind: "group"; groupId: string; startX: number; startY: number; origins: Record<string, { x: number; y: number }> }
+    | { kind: "title"; startX: number; originSlide: number }
     | null
   >(null);
 
@@ -257,6 +318,34 @@ export function App() {
       );
     }
   }, [settings.rememberSession, project, currentFile, activeTab, zoom, pan]);
+
+  // Pop-out windows sync project/file/tab through localStorage events.
+  useEffect(() => {
+    if (!project) return;
+    const stamp = Date.now();
+    syncStampRef.current = stamp;
+    localStorage.setItem("codecelot.sync", JSON.stringify({ project, file: currentFile, tab: activeTab, stamp }));
+  }, [project, currentFile, activeTab]);
+  useEffect(() => {
+    function onStorage(event: StorageEvent) {
+      if (event.key !== "codecelot.sync" || !event.newValue) return;
+      try {
+        const sync = JSON.parse(event.newValue) as { project: string; file: string; tab: InspectorTab; stamp: number };
+        if (sync.stamp <= syncStampRef.current) return;
+        syncStampRef.current = sync.stamp;
+        setActiveTab(sync.tab);
+        if (sync.project && sync.project !== project) {
+          void openProject(sync.project, sync.file).catch(() => {});
+        } else if (sync.file && sync.file !== currentFile && !isDirty) {
+          void openFile(project, sync.file).catch(() => {});
+        }
+      } catch {
+        // Ignore malformed sync payloads from other windows.
+      }
+    }
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  });
 
   const loadEntries = useCallback(async (projectName: string) => {
     const result = await apiJson<{ entries: FileEntry[] }>(
@@ -301,6 +390,7 @@ export function App() {
           runs: parsed.performance?.runs ?? [],
           baseline: parsed.performance?.baseline ?? {},
         },
+        groups: parsed.groups ?? [],
       });
     } catch {
       setMetadata(emptyMeta());
@@ -454,41 +544,63 @@ export function App() {
     if (!project || !currentFile || !isDirty) return;
     setBusy("Saving");
     try {
-      let nextFileText = editorText;
+      // Linting applies on save only, unless the user opted into typing mode.
+      const caret = editorRef.current?.selectionStart ?? 0;
+      const caretLineText = editorText.slice(0, caret).split("\n").pop() ?? "";
+      const lintedEditor = lintCode(editorText, settings.lint);
+      let nextFileText = lintedEditor;
       if (editorMode === "block" && selectedBlock) {
         nextFileText =
-          fileText.slice(0, selectedBlock.startOffset) + editorText + fileText.slice(selectedBlock.endOffset);
+          fileText.slice(0, selectedBlock.startOffset) + lintedEditor + fileText.slice(selectedBlock.endOffset);
       }
       await apiJson(
         `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(currentFile)}`,
         { method: "PUT", body: nextFileText },
       );
       setFileText(nextFileText);
-      setSavedEditorText(editorText);
-      log(editorMode === "block" && selectedBlock ? `Saved block ${selectedBlock.name}.` : `Saved ${currentFile}.`);
+      setEditorText(lintedEditor);
+      setSavedEditorText(lintedEditor);
+      setErrorAnnotation(null);
+      log(editorMode === "block" && selectedBlock ? `Saved block ${selectedBlock.name} (linting applied).` : `Saved ${currentFile} (linting applied).`);
       await loadProjectFiles(project);
+      // Caret and view follow the worked-on line if linting moved it.
+      requestAnimationFrame(() => {
+        const area = editorRef.current;
+        if (!area) return;
+        const trimmed = caretLineText.trim();
+        const lines = lintedEditor.split("\n");
+        const found = trimmed ? lines.findIndex((line) => line.trim() === trimmed) : -1;
+        const targetLine = found >= 0 ? found : Math.min(caretLine - 1, lines.length - 1);
+        const offset = lines.slice(0, targetLine).reduce((sum, line) => sum + line.length + 1, 0);
+        area.selectionStart = offset;
+        area.selectionEnd = offset;
+        area.scrollTop = Math.max(0, targetLine * 20 - 60);
+        setCaretLine(targetLine + 1);
+      });
     } catch (error) {
       log(error instanceof Error ? error.message : "could not save");
     } finally {
       setBusy("");
     }
-  }, [project, currentFile, isDirty, editorMode, selectedBlock, editorText, fileText, loadProjectFiles, log]);
+  }, [project, currentFile, isDirty, editorMode, selectedBlock, editorText, fileText, loadProjectFiles, log, settings.lint, caretLine]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+      if (matchesBinding(event, settings.shortcuts.save)) {
         event.preventDefault();
         if (activeTab === "Unit tests" && testEditor) void saveTestEditor();
         else void saveEditor();
       }
-      if (event.key === "Escape") {
+      if (matchesBinding(event, settings.shortcuts.closeDialog)) {
         setProjectModalOpen(false);
         setSettingsModalOpen(false);
+        setFindOpen(false);
+        setHelpOpen(false);
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [saveEditor, activeTab, testEditor, project, loadProjectFiles, log]);
+  }, [saveEditor, activeTab, testEditor, project, loadProjectFiles, log, settings.shortcuts]);
 
   // Shift+scroll zooms the graph; plain scroll keeps its normal meaning.
   useEffect(() => {
@@ -546,6 +658,18 @@ export function App() {
         }));
       } else if (drag.kind === "pan") {
         setPan({ x: drag.originX + event.clientX - drag.startX, y: drag.originY + event.clientY - drag.startY });
+      } else if (drag.kind === "group") {
+        const deltaX = (event.clientX - drag.startX) / zoom;
+        const deltaY = (event.clientY - drag.startY) / zoom;
+        setPositions((previous) => {
+          const next = { ...previous };
+          for (const [blockId, origin] of Object.entries(drag.origins)) {
+            next[blockId] = { x: origin.x + deltaX, y: origin.y + deltaY };
+          }
+          return next;
+        });
+      } else if (drag.kind === "title") {
+        setTitleSlide(Math.max(-320, Math.min(0, drag.originSlide + event.clientX - drag.startX)));
       } else if (drag.kind === "inspector") {
         const delta = event.clientX - drag.startX;
         const width = drag.originWidth + (settings.panelSide === "right" ? -delta : delta);
@@ -558,16 +682,18 @@ export function App() {
     function onUp() {
       const drag = dragRef.current;
       dragRef.current = null;
-      if (drag?.kind === "box") {
-        const block = blocks.find((entry) => entry.id === drag.blockId);
-        const position = positions[drag.blockId];
-        if (block && position) {
-          const key = metaKey(currentFile, block.name);
-          void saveMetadata({
-            ...metadata,
-            blocks: { ...metadata.blocks, [key]: { ...metadata.blocks[key], x: Math.round(position.x), y: Math.round(position.y) } },
-          });
+      if (drag?.kind === "box" || drag?.kind === "group") {
+        const movedIds = drag.kind === "box" ? [drag.blockId] : Object.keys(drag.origins);
+        const nextBlocks = { ...metadata.blocks };
+        for (const blockId of movedIds) {
+          const block = blocks.find((entry) => entry.id === blockId);
+          const position = positions[blockId];
+          if (block && position) {
+            const key = metaKey(currentFile, block.name);
+            nextBlocks[key] = { ...nextBlocks[key], x: Math.round(position.x), y: Math.round(position.y) };
+          }
         }
+        void saveMetadata({ ...metadata, blocks: nextBlocks });
       }
     }
     window.addEventListener("pointermove", onMove);
@@ -651,8 +777,11 @@ export function App() {
   // Caret line in whole-file view amber-highlights its block, no selection.
   function onEditorCaret() {
     const area = editorRef.current;
-    if (!area || editorMode !== "whole") return;
-    const line = editorText.slice(0, area.selectionStart).split("\n").length;
+    if (!area) return;
+    const text = showingTests ? testEditor.text : editorText;
+    const line = text.slice(0, area.selectionStart).split("\n").length;
+    setCaretLine(line);
+    if (editorMode !== "whole") return;
     const block = blocks.find((entry) => line >= entry.startLine && line <= entry.endLine);
     setHighlightBlockId(block?.id ?? "");
   }
@@ -695,6 +824,7 @@ export function App() {
       setBlockResults(byId);
       const failed = results.find((result) => !result.ok);
       setFailedBlockId(failed ? (blocks.find((entry) => entry.name === failed.blockName)?.id ?? "") : "");
+      setErrorAnnotation(failed ? { file: currentFile, blockName: failed.blockName, message: failed.error } : null);
       log(failed ? `Run failed in ${failed.blockName}: ${failed.error}` : `Graph run finished: ${results.length} blocks.`);
       if (failed) maybeAutoFix(`Graph run failed in ${failed.blockName}: ${failed.error}`);
       await recordPerformance("graph", timings);
@@ -729,6 +859,12 @@ export function App() {
           timings[key] = (timings[key] ?? 0) + result.durationMs;
         }
       }
+      const firstFailure = results.find((result) => !result.ok);
+      if (firstFailure?.test.blockName) {
+        setErrorAnnotation({ file: currentFile, blockName: firstFailure.test.blockName, message: firstFailure.error });
+        const failedBlock = blocks.find((entry) => entry.name === firstFailure.test.blockName);
+        if (failedBlock) setFailedBlockId(failedBlock.id);
+      } else if (!firstFailure) setErrorAnnotation(null);
       const passed = results.filter((result) => result.ok).length;
       log(`Unit tests: ${passed}/${results.length} passed.`);
       if (passed < results.length) maybeAutoFix(`Unit tests failing: ${results.filter((result) => !result.ok).map((result) => `${result.test.description}: ${result.error}`).join("; ")}`);
@@ -835,11 +971,12 @@ export function App() {
     if (!project || !testEditor) return;
     setBusy("Saving tests");
     try {
+      const linted = lintCode(testEditor.text, settings.lint);
       await apiJson(
         `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(testEditor.path)}`,
-        { method: "PUT", body: testEditor.text },
+        { method: "PUT", body: linted },
       );
-      setTestEditor({ ...testEditor, saved: testEditor.text });
+      setTestEditor({ ...testEditor, text: linted, saved: linted });
       await loadProjectFiles(project);
       log(`Saved ${testEditor.path}.`);
     } catch (error) {
@@ -861,9 +998,11 @@ export function App() {
     if (block) setBlockResults((previous) => ({ ...previous, [block.id]: result }));
     if (!result.ok) {
       setFailedBlockId(block?.id ?? "");
+      setErrorAnnotation({ file: currentFile, blockName, message: result.error });
       setPreviewError({ block: blockName, message: result.error, stack: result.stack });
     } else {
       setFailedBlockId("");
+      setErrorAnnotation(null);
       setPreviewError(null);
     }
     return result;
@@ -971,6 +1110,10 @@ export function App() {
   async function sendChat(text: string): Promise<Proposal[]> {
     const trimmed = text.trim();
     if (!trimmed || chatBusy) return [];
+    if (settings.chatMode === "harness") {
+      await sendHarnessChat(trimmed);
+      return [];
+    }
     if (!activeProvider) {
       setActiveTab("Chat with your agent");
       log("No agent provider yet. Add one in Project ▸ Settings ▸ Agent providers. Local Ollama needs no key.");
@@ -1002,6 +1145,164 @@ export function App() {
       return [];
     } finally {
       setChatBusy(false);
+    }
+  }
+
+
+  // --- Agent harness (OpenCode in its container, over ACP) ---
+
+  async function refreshCheckpoints() {
+    if (!project) return;
+    try {
+      const result = await apiJson<{ checkpoints: Checkpoint[] }>(
+        `/api/agent/checkpoints?project=${encodeURIComponent(project)}`,
+      );
+      setCheckpoints([...result.checkpoints].reverse());
+    } catch {
+      setCheckpoints([]);
+    }
+  }
+
+  async function checkAgentHealth() {
+    setAgentHealth("Checking agent container…");
+    try {
+      const result = await apiJson<{ opencode: { available: boolean; version: string; note?: string }; permissionPolicy: string }>(
+        "/api/agent/health",
+      );
+      setAgentHealth(
+        result.opencode.available
+          ? `Agent container up. OpenCode ${result.opencode.version}. Permission policy: ${result.permissionPolicy}.`
+          : `Agent container up, but ${result.opencode.note ?? "opencode is missing"}.`,
+      );
+    } catch (error) {
+      setAgentHealth(error instanceof Error ? error.message : "agent container not reachable");
+    }
+  }
+
+  // sendHarnessChat streams ACP events into one assistant entry, then
+  // refreshes files and rechecks tests/rules: the harness edits directly,
+  // inside its container, after a checkpoint.
+  async function sendHarnessChat(text: string): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed || chatBusy || !project) return;
+    const history: ChatEntry[] = [...chatEntriesRef.current, { role: "user", text: trimmed }];
+    chatEntriesRef.current = [...history, { role: "assistant", text: "" }];
+    setChatEntries(chatEntriesRef.current);
+    setChatBusy(true);
+    const appendLine = (line: string) => {
+      const entries = [...chatEntriesRef.current];
+      const last = entries[entries.length - 1];
+      entries[entries.length - 1] = { ...last, text: last.text ? `${last.text}\n${line}` : line };
+      chatEntriesRef.current = entries;
+      setChatEntries(entries);
+    };
+    try {
+      const response = await fetch("/api/agent/prompt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project,
+          prompt: `${trimmed}\n\nContext:\n${chatContext().detail}`,
+        }),
+      });
+      if (!response.ok || !response.body) {
+        const body = (await response.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `agent request failed (${response.status})`);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let newline = buffer.indexOf("\n");
+        while (newline >= 0) {
+          const line = buffer.slice(0, newline).trim();
+          buffer = buffer.slice(newline + 1);
+          newline = buffer.indexOf("\n");
+          if (!line) continue;
+          const event = JSON.parse(line) as {
+            type: string; text?: string; title?: string; status?: string;
+            locations?: string[]; allowed?: boolean; message?: string;
+            checkpoint?: Checkpoint; stopReason?: string;
+          };
+          if (event.type === "message" && event.text) {
+            const entries = [...chatEntriesRef.current];
+            const last = entries[entries.length - 1];
+            entries[entries.length - 1] = { ...last, text: last.text + event.text };
+            chatEntriesRef.current = entries;
+            setChatEntries(entries);
+          } else if (event.type === "checkpoint") {
+            appendLine(`Checkpoint saved (${event.checkpoint?.kind ?? "copy"}). Restore it below if needed.`);
+          } else if (event.type === "tool" || event.type === "file-changed") {
+            appendLine(`${event.type === "file-changed" ? "Edited" : "Tool"}: ${event.title}${event.locations?.length ? ` (${event.locations.join(", ")})` : ""}${event.status ? ` · ${event.status}` : ""}`);
+          } else if (event.type === "permission") {
+            appendLine(`Permission ${event.allowed ? "allowed" : "denied"}: ${event.title}`);
+          } else if (event.type === "error") {
+            appendLine(`Agent error: ${event.message}`);
+          } else if (event.type === "turn-done") {
+            appendLine(`Turn done (${event.stopReason ?? "end_turn"}). Rechecking tests and rules…`);
+          }
+        }
+      }
+      await loadEntries(project);
+      const loaded = await loadProjectFiles(project);
+      if (currentFile && !isDirty) await openFile(project, currentFile).catch(() => {});
+      const outcome = await recheckAfterApply(loaded);
+      appendLine(outcome.summary);
+      await refreshCheckpoints();
+    } catch (error) {
+      appendLine(error instanceof Error ? error.message : "agent harness failed");
+    } finally {
+      setChatBusy(false);
+    }
+  }
+
+  async function restoreCheckpoint(checkpoint: Checkpoint) {
+    if (!project) return;
+    if (!window.confirm(`Restore checkpoint from ${checkpoint.at} (${checkpoint.reason})? Project files will be overwritten.`)) return;
+    try {
+      await apiJson("/api/agent/checkpoints/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, id: checkpoint.id }),
+      });
+      await loadEntries(project);
+      await loadProjectFiles(project);
+      if (currentFile) await openFile(project, currentFile).catch(() => {});
+      log(`Checkpoint restored: ${checkpoint.at}`);
+      await refreshCheckpoints();
+    } catch (error) {
+      log(error instanceof Error ? error.message : "could not restore checkpoint");
+    }
+  }
+
+  // Terminal (commands): one argv command in the agent container, no shell,
+  // so no pipes or redirects. A real PTY/xterm comes later.
+  async function runTerminalCommand() {
+    const words = terminalCommand.match(/"([^"]*)"|'([^']*)'|\S+/g)?.map((word) =>
+      word.replace(/^["']|["']$/g, ""),
+    ) ?? [];
+    if (words.length === 0 || !project || terminalBusy) return;
+    setTerminalBusy(true);
+    consoleSink(`$ ${terminalCommand}`);
+    try {
+      const result = await apiJson<{ code: number; stdout: string; stderr: string }>("/api/agent/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, command: words }),
+      });
+      if (result.stdout) result.stdout.trimEnd().split("\n").forEach(consoleSink);
+      if (result.stderr) result.stderr.trimEnd().split("\n").forEach((line) => consoleSink(`stderr: ${line}`));
+      consoleSink(`exit code ${result.code}`);
+      await loadEntries(project);
+      await loadProjectFiles(project);
+      await refreshCheckpoints();
+    } catch (error) {
+      consoleSink(error instanceof Error ? error.message : "command failed");
+    } finally {
+      setTerminalBusy(false);
     }
   }
 
@@ -1287,6 +1588,260 @@ export function App() {
     );
   }
 
+  // --- Editor parity helpers ---
+  const setDisplayText = (text: string) => {
+    if (showingTests) setTestEditor({ ...testEditor, text });
+    else setEditorText(text);
+  };
+  const applyTextEdit = (edit: TextEdit) => {
+    setDisplayText(edit.text);
+    requestAnimationFrame(() => {
+      const area = editorRef.current;
+      if (!area) return;
+      area.focus();
+      area.selectionStart = edit.selectionStart;
+      area.selectionEnd = edit.selectionEnd;
+      setCaretLine(edit.text.slice(0, edit.selectionStart).split("\n").length);
+    });
+  };
+  const editorSelection = () => {
+    const area = editorRef.current;
+    return { start: area?.selectionStart ?? 0, end: area?.selectionEnd ?? 0 };
+  };
+  const lineOp = (op: (text: string, start: number, end: number) => TextEdit) => {
+    const { start, end } = editorSelection();
+    applyTextEdit(op(displayText, start, end));
+  };
+  const matches = useMemo(
+    () => (findOpen ? findMatches(displayText, findText, findOptions) : []),
+    [findOpen, displayText, findText, findOptions],
+  );
+  const goToMatch = (index: number) => {
+    if (matches.length === 0) return;
+    const wrapped = ((index % matches.length) + matches.length) % matches.length;
+    setFindIndex(wrapped);
+    const match = matches[wrapped];
+    requestAnimationFrame(() => {
+      const area = editorRef.current;
+      if (!area) return;
+      area.focus();
+      area.selectionStart = match.start;
+      area.selectionEnd = match.end;
+      const line = displayText.slice(0, match.start).split("\n").length;
+      area.scrollTop = Math.max(0, (line - 3) * 20);
+      setCaretLine(line);
+    });
+  };
+  const replaceCurrent = () => {
+    const match = matches[findIndex];
+    if (!match) return;
+    setDisplayText(displayText.slice(0, match.start) + replaceText + displayText.slice(match.end));
+    log("Replaced 1 match.");
+  };
+  const replaceAll = () => {
+    if (matches.length === 0) return;
+    let next = displayText;
+    for (const match of [...matches].reverse()) {
+      next = next.slice(0, match.start) + replaceText + next.slice(match.end);
+    }
+    setDisplayText(next);
+    log(`Replaced ${matches.length} matches.`);
+  };
+  const goToLine = () => {
+    const wanted = Math.max(1, Number(goToLineText) || 1);
+    const lines = displayText.split("\n");
+    const line = Math.min(wanted, lines.length);
+    const offset = lines.slice(0, line - 1).reduce((sum, entry) => sum + entry.length + 1, 0);
+    applyTextEdit({ text: displayText, selectionStart: offset, selectionEnd: offset });
+    requestAnimationFrame(() => {
+      if (editorRef.current) editorRef.current.scrollTop = Math.max(0, (line - 3) * 20);
+    });
+  };
+  const openPopOut = (view: string) => {
+    const target = `${window.location.pathname}?view=${encodeURIComponent(view)}`;
+    window.open(target, `codecelot-${view}`, "width=1100,height=800");
+  };
+  const popOutButton = (view: string, label: string) => (
+    <button type="button" className="iconButton popOutButton" title={`Open ${label} in its own window`} onClick={() => openPopOut(view)}>
+      ⧉
+    </button>
+  );
+
+  // Apply-while-typing lint is opt-in; default never touches typed text.
+  useEffect(() => {
+    if (!settings.lint.applyWhileTyping || !displayDirty || showingTests) return;
+    const timer = window.setTimeout(() => {
+      const linted = lintCode(editorText, settings.lint);
+      if (linted !== editorText) setEditorText(linted);
+    }, 900);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editorText, settings.lint.applyWhileTyping]);
+
+  // --- Side view parity: relationships, export/import, blocks, groups ---
+  const allBlocksByFile = useMemo(
+    () => projectFiles.map((file) => ({ file: file.path, blocks: parseBlocks(file.text) })),
+    [projectFiles],
+  );
+  const relationships = useMemo(() => {
+    const rows: { key: string; label: string; kind: "export" | "test" }[] = [];
+    for (const { file, blocks: fileBlocks } of allBlocksByFile) {
+      if (isTestFile(file)) {
+        const tested = [...new Set(collectedTests.filter((test) => test.file === file).map((test) => test.blockName).filter(Boolean))];
+        for (const name of tested) rows.push({ key: `test-${file}-${name}`, label: `${file} → tests ${name}`, kind: "test" });
+        continue;
+      }
+      for (const block of fileBlocks) {
+        if (!block.exported) continue;
+        for (const other of projectFiles) {
+          if (other.path === file || isTestFile(other.path)) continue;
+          const imports = parseBlocks(other.text).filter((entry) => entry.kind === "import");
+          if (imports.some((entry) => entry.members.includes(block.name))) {
+            rows.push({ key: `exp-${file}-${block.name}-${other.path}`, label: `${block.name} (${file}) → imported by ${other.path}`, kind: "export" });
+          }
+        }
+      }
+    }
+    return rows;
+  }, [allBlocksByFile, projectFiles, collectedTests]);
+
+  const writeProjectFile = async (path: string, text: string) => {
+    await apiJson(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}`, { method: "PUT", body: text });
+    await loadProjectFiles(project);
+    if (path === currentFile) {
+      setFileText(text);
+      if (!isDirty) { setEditorText(text); setSavedEditorText(text); }
+    }
+  };
+
+  const toggleExport = async (filePath: string, block: CodeBlock) => {
+    const file = projectFiles.find((entry) => entry.path === filePath);
+    if (!file) return;
+    let next = file.text;
+    if (block.exported) {
+      next = next.replace(new RegExp(`export\\s*\\{([^}]*)\\}\\s*;?`), (whole, inner: string) => {
+        const names = inner.split(",").map((part) => part.trim()).filter((part) => part && part.split(/\s+as\s+/)[0].trim() !== block.name);
+        return names.length ? `export { ${names.join(", ")} };` : "";
+      });
+      next = next.replace(new RegExp(`^export\\s+(?=(?:async\\s+)?function\\s+${block.name}\\b|class\\s+${block.name}\\b|(?:const|let|var)\\s+${block.name}\\b)`, "m"), "");
+    } else {
+      const listMatch = next.match(/export\s*\{([^}]*)\}\s*;?/);
+      if (listMatch) {
+        const names = listMatch[1].split(",").map((part) => part.trim()).filter(Boolean);
+        next = next.replace(listMatch[0], `export { ${[...names, block.name].join(", ")} };`);
+      } else {
+        next = `${next.replace(/\n*$/, "\n")}\nexport { ${block.name} };\n`;
+      }
+    }
+    await writeProjectFile(filePath, next);
+    log(block.exported ? `${block.name} is no longer exported from ${filePath}.` : `${block.name} exported from ${filePath}.`);
+  };
+
+  const relativeImportPath = (fromFile: string, toFile: string) => {
+    const fromParts = fromFile.split("/").slice(0, -1);
+    const toParts = toFile.split("/");
+    let common = 0;
+    while (common < fromParts.length && fromParts[common] === toParts[common]) common += 1;
+    const ups = fromParts.length - common;
+    const rest = toParts.slice(common).join("/");
+    return ups > 0 ? `${"../".repeat(ups)}${rest}` : `./${rest}`;
+  };
+
+  const importBlock = async (sourceFile: string, block: CodeBlock) => {
+    if (!currentFile || currentFile === sourceFile) return;
+    const file = projectFiles.find((entry) => entry.path === currentFile);
+    if (!file) return;
+    if (parseBlocks(file.text).some((entry) => entry.kind === "import" && entry.members.includes(block.name))) {
+      log(`${block.name} is already imported in ${currentFile}.`);
+      return;
+    }
+    const statement = `import { ${block.name} } from "${relativeImportPath(currentFile, sourceFile)}";`;
+    await writeProjectFile(currentFile, `${statement}\n${file.text}`);
+    log(`Imported ${block.name} into ${currentFile}.`);
+  };
+
+  const createBlockFromForm = async () => {
+    if (!newBlockForm || !currentFile) return;
+    const name = newBlockForm.name.trim();
+    if (!/^[A-Za-z_$][\w$]*$/.test(name)) { log("Block name must be a valid identifier."); return; }
+    if (blocks.some((block) => block.name === name)) { log(`A block named ${name} already exists in ${currentFile}.`); return; }
+    const inputs = newBlockForm.inputs.trim() || "input";
+    const code =
+      newBlockForm.kind === "class"
+        ? `class ${name} {\n\tconstructor(${inputs}) {\n\t\tthis.${inputs.split(",")[0].trim().split("=")[0].trim()} = ${inputs.split(",")[0].trim().split("=")[0].trim()};\n\t}\n\tdescribe() {\n\t\treturn "${name}";\n\t}\n}\n`
+        : newBlockForm.kind === "data"
+          ? `const ${name} = null;\n`
+          : `function ${name}(${inputs}) {\n\treturn { ${newBlockForm.outputs.trim() || "result"}: null };\n}\n`;
+    const file = projectFiles.find((entry) => entry.path === currentFile);
+    const base = file?.text ?? fileText;
+    await writeProjectFile(currentFile, `${base.replace(/\n*$/, "\n")}\n${code}`);
+    const key = metaKey(currentFile, name);
+    await saveMetadata({
+      ...metadata,
+      blocks: { ...metadata.blocks, [key]: { ...metadata.blocks[key], description: newBlockForm.description, inputs: newBlockForm.inputs, outputs: newBlockForm.outputs } },
+    });
+    setNewBlockForm(null);
+    log(`New code block ${name} added to ${currentFile}.`);
+  };
+
+  const createGroup = async () => {
+    const members = selectedBlock ? [selectedBlock.name] : blocks.filter((block) => block.kind !== "import").map((block) => block.name);
+    if (members.length === 0) { log("No blocks to group in this file yet."); return; }
+    const colors = ["#8b7cf6", "#57c98a", "#e0a83e", "#d657c8", "#5aa9e6"];
+    const group: VisualGroup = {
+      id: `group-${Date.now()}`,
+      name: `Group ${metadata.groups.length + 1}`,
+      color: colors[metadata.groups.length % colors.length],
+      file: currentFile,
+      members,
+    };
+    await saveMetadata({ ...metadata, groups: [...metadata.groups, group] });
+    setSelectedGroupId(group.id);
+    log(`Visual group created around ${members.join(", ")}. Drag its header to move the blocks.`);
+  };
+
+  const updateGroup = async (group: VisualGroup) => {
+    await saveMetadata({ ...metadata, groups: metadata.groups.map((entry) => (entry.id === group.id ? group : entry)) });
+  };
+
+  const renameSelectedBlock = async (newName: string) => {
+    if (!selectedBlock || !/^[A-Za-z_$][\w$]*$/.test(newName) || newName === selectedBlock.name) return;
+    const renamedCode = selectedBlock.code.replace(new RegExp(`\\b${selectedBlock.name}\\b`), newName);
+    const next = fileText.slice(0, selectedBlock.startOffset) + renamedCode + fileText.slice(selectedBlock.endOffset);
+    await writeProjectFile(currentFile, next);
+    const oldKey = metaKey(currentFile, selectedBlock.name);
+    const nextBlocks = { ...metadata.blocks, [metaKey(currentFile, newName)]: metadata.blocks[oldKey] ?? {} };
+    delete nextBlocks[oldKey];
+    await saveMetadata({ ...metadata, blocks: nextBlocks });
+    setSelectedBlockId("");
+    showWholeFile();
+    log(`Renamed ${selectedBlock.name} to ${newName}. Call sites were not changed.`);
+  };
+
+  const moveSelectedBlock = async (targetFile: string) => {
+    if (!selectedBlock || !targetFile || targetFile === currentFile) return;
+    const target = projectFiles.find((entry) => entry.path === targetFile);
+    if (!target) return;
+    await writeProjectFile(targetFile, `${target.text.replace(/\n*$/, "\n")}\n${selectedBlock.code}\n`);
+    const remaining = (fileText.slice(0, selectedBlock.startOffset) + fileText.slice(selectedBlock.endOffset)).replace(/\n{3,}/g, "\n\n");
+    await writeProjectFile(currentFile, remaining);
+    setSelectedBlockId("");
+    log(`Moved ${selectedBlock.name} to ${targetFile}.`);
+  };
+
+  const assignSelectedToGroup = async (groupId: string) => {
+    if (!selectedBlock) return;
+    const groups = metadata.groups.map((group) => ({
+      ...group,
+      members: group.id === groupId
+        ? [...new Set([...group.members, selectedBlock.name])]
+        : group.file === currentFile
+          ? group.members.filter((member) => member !== selectedBlock.name)
+          : group.members,
+    }));
+    await saveMetadata({ ...metadata, groups });
+  };
+
   const draftBox = (kind: "node" | "test" | "rule", label: string, placeholder: string) => (
     <div className="draftBox">
       <div className="panelHeading"><span>{label}</span><span className="lightbulb" title="Ask your agent to draft this. It arrives as a proposal in Chat; nothing is applied until you accept.">💡</span></div>
@@ -1330,6 +1885,7 @@ export function App() {
                 {tab}
               </button>
             ))}
+            {popOutButton("inspector", "the side panel")}
             <button
               type="button"
               className="iconButton"
@@ -1392,6 +1948,90 @@ export function App() {
                     </button>
                   </div>
                 ) : null}
+                {relationships.length > 0 ? (
+                  <div className="relationships">
+                    <div className="panelHeading"><span>Relationships</span><span className="lightbulb" title="Angular wires: exported blocks to the files importing them, and test files to the blocks they test (magenta).">💡</span></div>
+                    {relationships.map((row) => (
+                      <div key={row.key} className={`relationshipRow ${row.kind}`}>
+                        <span className="angularWire" aria-hidden="true" />
+                        <span>{row.label}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                <div className="blockRows">
+                  <div className="panelHeading"><span>Blocks</span><span className="lightbulb" title="Every code block by file. Export shares a block with other files; import brings another file's exported block into the open file.">💡</span></div>
+                  {allBlocksByFile.filter(({ file }) => !isTestFile(file)).map(({ file, blocks: fileBlocks }) => (
+                    <div key={file}>
+                      <p className="blockRowFile">{file}</p>
+                      {fileBlocks.map((block) => (
+                        <div key={block.id} className="blockRow">
+                          <button
+                            type="button"
+                            className="blockRowName"
+                            title={`Open ${block.name} in ${file}`}
+                            onClick={() => {
+                              void openFile(project, file).then(() => {
+                                const opened = parseBlocks(projectFiles.find((entry) => entry.path === file)?.text ?? "").find((entry) => entry.name === block.name);
+                                if (opened) selectBlock(opened);
+                              }).catch((error) => log(String(error)));
+                            }}
+                          >
+                            {block.name} <span className="blockKind">{block.kind}{block.exported ? " · exported" : ""}</span>
+                          </button>
+                          {block.kind !== "import" ? (
+                            <button type="button" className="iconButton" title={block.exported ? `Stop exporting ${block.name}` : `Export ${block.name} from ${file}`} onClick={() => void toggleExport(file, block)}>
+                              {block.exported ? "×" : "⬆"}
+                            </button>
+                          ) : null}
+                          {block.exported && file !== currentFile ? (
+                            <button type="button" className="iconButton" title={`Import ${block.name} into ${currentFile || "the open file"}`} disabled={!currentFile} onClick={() => void importBlock(file, block)}>
+                              ⬇
+                            </button>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+                {newBlockForm ? (
+                  <div className="properties newBlockForm">
+                    <div className="panelHeading"><span>New code block</span><span className="lightbulb" title="Creates a real block in the open file. Draft current new node below asks your agent instead.">💡</span></div>
+                    <label>
+                      Kind
+                      <select value={newBlockForm.kind} onChange={(event) => setNewBlockForm({ ...newBlockForm, kind: event.target.value as typeof newBlockForm.kind })}>
+                        <option value="function">function</option>
+                        <option value="data">data</option>
+                        <option value="class">class</option>
+                      </select>
+                    </label>
+                    <label>
+                      {newBlockForm.kind === "data" ? "Variable name" : newBlockForm.kind === "class" ? "Class name" : "Function name"}
+                      <input value={newBlockForm.name} placeholder="newBlock" onChange={(event) => setNewBlockForm({ ...newBlockForm, name: event.target.value })} />
+                    </label>
+                    <label>
+                      Description
+                      <textarea value={newBlockForm.description} placeholder="Describe what this block of code does in plain language" onChange={(event) => setNewBlockForm({ ...newBlockForm, description: event.target.value })} />
+                    </label>
+                    <label>Inputs<input value={newBlockForm.inputs} placeholder="input" onChange={(event) => setNewBlockForm({ ...newBlockForm, inputs: event.target.value })} /></label>
+                    <label>Outputs<input value={newBlockForm.outputs} placeholder="result" onChange={(event) => setNewBlockForm({ ...newBlockForm, outputs: event.target.value })} /></label>
+                    <div className="panelActions">
+                      <button type="button" disabled={!currentFile || !newBlockForm.name.trim()} onClick={() => void createBlockFromForm()}>Create block</button>
+                      <button type="button" onClick={() => setNewBlockForm(null)}>Cancel</button>
+                    </div>
+                  </div>
+                ) : null}
+                {metadata.groups.filter((group) => group.file === currentFile).map((group) => (
+                  <div key={group.id} className="properties groupEditor">
+                    <div className="panelHeading">
+                      <span style={{ color: group.color }}>▦ {group.name}</span>
+                      <button type="button" className="iconButton" title="Remove this visual group. Blocks stay." onClick={() => void saveMetadata({ ...metadata, groups: metadata.groups.filter((entry) => entry.id !== group.id) })}>×</button>
+                    </div>
+                    <label>Name<input value={group.name} onChange={(event) => void updateGroup({ ...group, name: event.target.value })} /></label>
+                    <label>Colour<input type="color" value={group.color} onChange={(event) => void updateGroup({ ...group, color: event.target.value })} /></label>
+                    <p className="panelText">Members: {group.members.join(", ") || "none"}. Drag the group header in the graph to move them together.</p>
+                  </div>
+                ))}
                 {selectedBlock ? (
                   <div className="properties">
                     <div className="panelHeading">
@@ -1425,6 +2065,46 @@ export function App() {
                     <button type="button" onClick={() => void saveProperties()}>
                       Save properties
                     </button>
+                    <label>
+                      Rename block
+                      <span className="inlineRow">
+                        <input id="renameBlockInput" defaultValue={selectedBlock.name} key={selectedBlock.id} />
+                        <button type="button" onClick={() => void renameSelectedBlock((document.getElementById("renameBlockInput") as HTMLInputElement | null)?.value.trim() ?? "")}>Rename</button>
+                      </span>
+                    </label>
+                    <label>
+                      Kind
+                      <select value={selectedBlock.kind} disabled title="Kind follows the code. Rewrite the declaration to change it.">
+                        <option value="function">function</option>
+                        <option value="data">data</option>
+                        <option value="class">class</option>
+                        <option value="import">import</option>
+                      </select>
+                    </label>
+                    <label>
+                      Move to file
+                      <select value="" onChange={(event) => void moveSelectedBlock(event.target.value)}>
+                        <option value="">Choose a file…</option>
+                        {fileTabs.filter((entry) => entry.path !== currentFile && !isTestFile(entry.path)).map((entry) => (
+                          <option key={entry.path} value={entry.path}>{entry.path}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Visual group
+                      <select
+                        value={metadata.groups.find((group) => group.file === currentFile && group.members.includes(selectedBlock.name))?.id ?? ""}
+                        onChange={(event) => void assignSelectedToGroup(event.target.value)}
+                      >
+                        <option value="">No group</option>
+                        {metadata.groups.filter((group) => group.file === currentFile).map((group) => (
+                          <option key={group.id} value={group.id}>{group.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                    {selectedBlock.kind === "class" ? (
+                      <button type="button" onClick={() => setClassInside(selectedBlock.name)}>Open class inside</button>
+                    ) : null}
                   </div>
                 ) : (
                   <p className="panelText">Select a block in the graph to edit its description and ports.</p>
@@ -1660,13 +2340,35 @@ export function App() {
                   <span>Chat with your agent</span>
                   <span className="lightbulb" title={tabHelp["Chat with your agent"]}>💡</span>
                 </div>
-                {providers.length === 0 ? (
+                <label className="providerPicker">
+                  Agent kind
+                  <select
+                    value={settings.chatMode}
+                    onChange={(event) => {
+                      const mode = event.target.value as Settings["chatMode"];
+                      setSettings((previous) => ({ ...previous, chatMode: mode }));
+                      if (mode === "harness") { void checkAgentHealth(); void refreshCheckpoints(); }
+                    }}
+                  >
+                    <option value="direct">Direct API (proposals)</option>
+                    <option value="harness">Harness (OpenCode)</option>
+                  </select>
+                </label>
+                {settings.chatMode === "harness" ? (
+                  <p className="panelText">
+                    {agentHealth || "Harness runs in the agent container. Start it with: docker compose --profile agent up"}
+                    {" "}
+                    <button type="button" onClick={() => { void checkAgentHealth(); void refreshCheckpoints(); }}>Check agent</button>
+                  </p>
+                ) : null}
+                {providers.length === 0 && settings.chatMode === "direct" ? (
                   <div className="chatEmpty">
-                    <p className="panelText">No agent provider yet. Add one in Settings. Local Ollama needs no key; free cloud tiers work too.</p>
+                    <p className="panelText">No agent provider yet. Add one in Settings. Local Ollama needs no key; free cloud tiers work too. Or switch Agent kind to Harness (OpenCode).</p>
                     <button type="button" onClick={() => { setSettingsSaved(false); setSettingsModalOpen(true); }}>Open Settings</button>
                   </div>
                 ) : (
                   <>
+                    {settings.chatMode === "direct" ? (
                     <label className="providerPicker">
                       Provider
                       <select value={activeProvider?.id ?? ""} onChange={(event) => setProviderId(event.target.value)}>
@@ -1677,6 +2379,7 @@ export function App() {
                         ))}
                       </select>
                     </label>
+                    ) : null}
                     <p className="chatContext" title="Context sent with each message">{chatContext().summary}</p>
                     {autoFixNote ? (
                       <div className="autoFixBanner">
@@ -1689,7 +2392,7 @@ export function App() {
                       {chatEntries.length === 0 ? <p className="panelText">Ask about the selected block, or ask for a change. Changes arrive as proposals.</p> : null}
                       {chatEntries.map((entry, entryIndex) => (
                         <div key={entryIndex} className={`chatEntry ${entry.role}`}>
-                          <span className="chatRole">{entry.role === "user" ? "You" : activeProvider?.name ?? "Agent"}</span>
+                          <span className="chatRole">{entry.role === "user" ? "You" : settings.chatMode === "harness" ? "OpenCode" : activeProvider?.name ?? "Agent"}</span>
                           <p>{entry.text}</p>
                           {entry.proposals?.map((proposal, proposalIndex) => (
                             <div key={proposalIndex} className="proposalCard">
@@ -1736,6 +2439,20 @@ export function App() {
                         {chatBusy ? <span className="spinner" /> : null} Send
                       </button>
                     </div>
+                    <div className="checkpointList">
+                      <div className="panelHeading">
+                        <span>Checkpoints</span>
+                        <span className="lightbulb" title="Saved before each harness turn and terminal command. Restore overwrites project files.">💡</span>
+                        <button type="button" className="iconButton" onClick={() => void refreshCheckpoints()}>Refresh</button>
+                      </div>
+                      {checkpoints.length === 0 ? <p className="panelText">No checkpoints yet. They appear before harness turns and terminal commands.</p> : null}
+                      {checkpoints.slice(0, 10).map((checkpoint) => (
+                        <p key={checkpoint.id} className="checkpointRow">
+                          <span>{new Date(checkpoint.at).toLocaleString()} · {checkpoint.kind} · {checkpoint.reason}</span>
+                          <button type="button" onClick={() => void restoreCheckpoint(checkpoint)}>Restore</button>
+                        </p>
+                      ))}
+                    </div>
                   </>
                 )}
               </div>
@@ -1754,6 +2471,20 @@ export function App() {
                     <p key={index} className="consoleLine">{line}</p>
                   ))}
                 </div>
+                <div className="terminalBox">
+                  <span>Terminal (commands) <span className="lightbulb" title="Runs one command in the agent container, in the project folder. No shell: no pipes or redirects. A checkpoint is saved first. Start the agent with: docker compose --profile agent up">💡</span></span>
+                  <div className="chatInputRow">
+                    <input
+                      value={terminalCommand}
+                      placeholder="npm test"
+                      onChange={(event) => setTerminalCommand(event.target.value)}
+                      onKeyDown={(event) => { if (event.key === "Enter") void runTerminalCommand(); }}
+                    />
+                    <button type="button" disabled={terminalBusy || !terminalCommand.trim() || !project} onClick={() => void runTerminalCommand()}>
+                      {terminalBusy ? <span className="spinner" /> : null} Run
+                    </button>
+                  </div>
+                </div>
               </>
             ) : activeTab === "About" ? (
               <>
@@ -1769,7 +2500,7 @@ export function App() {
                   Block descriptions, ports, box positions, rules, and performance history live in .codecelot/project.json inside each
                   project (hidden from the tree). Settings and last session live in this browser for now.
                 </p>
-                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Preview, and Console work. Agent chat uses direct model APIs; keys live outside the workspace in the config volume. Rules are labelled by check strength; none is a proof.</p>
+                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Preview, and Console work. Agent chat uses direct model APIs (proposals) or the OpenCode harness in its own container (checkpoint first, then direct edits). Keys and harness logins live outside the workspace. Rules are labelled by check strength; none is a proof.</p>
               </>
             ) : (
               <>
@@ -1827,14 +2558,16 @@ export function App() {
         </span>
       </header>
 
+      {singleView !== "editor" ? (
       <main className="workspace">
-        {settings.panelSide === "left" ? (
+        {singleView !== "graph" && settings.panelSide === "left" ? (
           <>
             {inspector}
             {inspectorResize}
           </>
         ) : null}
 
+        {singleView !== "inspector" ? (
         <section className="graphPane" aria-label="Graph">
           <div className="graphBar">
             <div className="fileTabs">
@@ -1855,6 +2588,12 @@ export function App() {
                 </button>
               ))}
               {fileTabs.length === 0 ? <span className="muted">no files yet</span> : null}
+            </div>
+            <div className="graphCreate">
+              <button type="button" title="Add a new code block to the open file" disabled={!currentFile} onClick={() => { setActiveTab("Project"); setNewBlockForm({ name: "", kind: "function", description: "", inputs: "input", outputs: "result" }); }}>+ Node</button>
+              <button type="button" title="Add a class with constructor and method to the open file" disabled={!currentFile} onClick={() => { setActiveTab("Project"); setNewBlockForm({ name: "NewClass", kind: "class", description: "", inputs: "name", outputs: "instance" }); }}>+ Class</button>
+              <button type="button" title="Draw a visual group around the selected block, or every block when none is selected" disabled={blocks.length === 0} onClick={() => void createGroup()}>+ Group</button>
+              {classInside ? <button type="button" title="Back to the whole file graph" onClick={() => setClassInside("")}>← {classInside} inside</button> : null}
             </div>
             <span className="lightbulb" title="Graph of the open file's code blocks. Click a box to edit it, drag to move it, right-drag to pan, Shift+scroll to zoom.">
               💡
@@ -1906,6 +2645,67 @@ export function App() {
                   );
                 })}
               </svg>
+              {metadata.groups.filter((group) => group.file === currentFile).map((group) => {
+                const memberBlocks = blocks.filter((block) => group.members.includes(block.name));
+                if (memberBlocks.length === 0) return null;
+                const points = memberBlocks.map((block) => positions[block.id] ?? { x: 40, y: 40 });
+                const minX = Math.min(...points.map((point) => point.x)) - 16;
+                const minY = Math.min(...points.map((point) => point.y)) - 44;
+                const maxX = Math.max(...points.map((point) => point.x + 300)) + 16;
+                const maxY = Math.max(...points.map((point) => point.y + 260)) + 16;
+                return (
+                  <div
+                    key={group.id}
+                    className="visualGroup"
+                    style={{ left: minX, top: minY, width: maxX - minX, height: maxY - minY, borderColor: group.color }}
+                  >
+                    <div
+                      className="visualGroupHeader"
+                      style={{ color: group.color }}
+                      title="Drag to move every block in this group"
+                      onPointerDown={(event) => {
+                        if (event.button !== 0) return;
+                        event.stopPropagation();
+                        setSelectedGroupId(group.id);
+                        const origins: Record<string, { x: number; y: number }> = {};
+                        for (const block of memberBlocks) origins[block.id] = positions[block.id] ?? { x: 40, y: 40 };
+                        dragRef.current = { kind: "group", groupId: group.id, startX: event.clientX, startY: event.clientY, origins };
+                      }}
+                    >
+                      ▦ {group.name}
+                    </div>
+                  </div>
+                );
+              })}
+              {classInside ? (() => {
+                const classBlock = blocks.find((block) => block.name === classInside && block.kind === "class");
+                if (!classBlock) return null;
+                return (
+                  <div className="classInside">
+                    <div className="panelHeading">
+                      <span>{classBlock.name} inside</span>
+                      <span className="blockKind">API out: instance{classBlock.members.length ? `, ${classBlock.members.join(", ")}` : ""}</span>
+                      <button type="button" className="iconButton" onClick={() => setClassInside("")}>← File</button>
+                    </div>
+                    <div className="classMembers">
+                      {classBlock.members.map((member, index) => (
+                        <article
+                          key={member}
+                          className="block classMember"
+                          style={{ left: 40 + index * 340, top: 90 }}
+                          onPointerDown={(event) => { event.stopPropagation(); selectBlock(classBlock); }}
+                        >
+                          <header className="blockHeader"><span>{member}</span><span className="blockKind">{member === "constructor" ? "constructor" : "method"}</span></header>
+                          <p className="blockDescription">{member === "constructor" ? `Receives what ${classBlock.name} receives; its outputs feed the methods.` : `Part of the ${classBlock.name} API.`}</p>
+                          <div className="blockPorts"><span>in: {member === "constructor" ? (classBlock.inputs.join(", ") || "—") : "—"}</span><span>out: {member}</span></div>
+                          <div className="blockStatus"><span>inside {classBlock.name}</span><span>lines {classBlock.startLine}–{classBlock.endLine}</span><span>click to edit the class</span></div>
+                        </article>
+                      ))}
+                      {classBlock.members.length === 0 ? <p className="graphEmpty">No constructor or methods found in {classBlock.name} yet.</p> : null}
+                    </div>
+                  </div>
+                );
+              })() : null}
               {blocks.map((block) => {
                 const position = positions[block.id] ?? { x: 40, y: 40 };
                 const saved = metadata.blocks[metaKey(currentFile, block.name)];
@@ -1990,20 +2790,23 @@ export function App() {
               >
                 Fit view{fitOn ? " ✓" : ""}
               </button>
+              {popOutButton("graph", "the graph")}
             </div>
             <span className="graphHint">Right-drag to pan · Shift+scroll to zoom</span>
           </div>
         </section>
+        ) : null}
 
-        {settings.panelSide === "right" ? (
+        {singleView !== "graph" && settings.panelSide === "right" ? (
           <>
             {inspectorResize}
             {inspector}
           </>
         ) : null}
       </main>
+      ) : null}
 
-      {!settings.editorCollapsed ? (
+      {singleView !== "graph" && singleView !== "inspector" && !settings.editorCollapsed ? (
         <div
           className="resizeHandle horizontal"
           title="Drag to resize the editor"
@@ -2012,25 +2815,33 @@ export function App() {
           }}
         />
       ) : null}
+      {singleView !== "graph" && singleView !== "inspector" ? (
       <section
         className="editorPane"
         aria-label="Editor"
         style={settings.editorCollapsed ? undefined : { height: settings.editorHeight }}
       >
         <div className="editorBar">
-          <span className="editorTitle" title={showingTests ? testEditor.path : currentFile}>
-            {showingTests
-              ? testEditor.path
-              : currentFile
-                ? editorMode === "block" && selectedBlock
-                  ? `${currentFile} · ${selectedBlock.name}`
-                  : currentFile
-                : "no file open"}
-            {displayDirty ? " · unsaved" : ""}
+          <span
+            className="editorTitle"
+            title="Drag left or right to slide the title"
+            onPointerDown={(event) => { dragRef.current = { kind: "title", startX: event.clientX, originSlide: titleSlide }; }}
+            onDoubleClick={() => setTitleSlide(0)}
+          >
+            <span className="editorTitleInner" style={{ transform: `translateX(${titleSlide}px)` }}>
+              {showingTests
+                ? testEditor.path
+                : currentFile
+                  ? editorMode === "block" && selectedBlock
+                    ? `${currentFile} · ${selectedBlock.name}`
+                    : currentFile
+                  : "no file open"}
+              {displayDirty ? " · unsaved — graph and linting update on Save file" : ""}
+              {highlightBlockId && editorMode === "whole" ? ` · graph highlight: ${blocks.find((block) => block.id === highlightBlockId)?.name ?? ""}` : ""}
+            </span>
           </span>
-          <span className="lightbulb" title="Text editor. Whole file by default; selecting a box shows only its block. Ctrl+S saves. Nothing is rewritten while you type.">
-            💡
-          </span>
+          <span className="lightbulb" title="Text editor. Whole file by default; selecting a box shows only its block. Nothing is rewritten while you type; linting applies on save.">💡</span>
+          {popOutButton("editor", "the text editor")}
           <button
             type="button"
             className={showingTests ? "magentaButton" : ""}
@@ -2038,7 +2849,7 @@ export function App() {
             onClick={() => void (showingTests ? saveTestEditor() : saveEditor())}
           >
             {busy === "Saving" || busy === "Saving tests" ? <span className="spinner" /> : null}
-            {showingTests ? "Save tests (Ctrl+S)" : editorMode === "block" ? "Save block (Ctrl+S)" : "Save file (Ctrl+S)"}
+            {showingTests ? `Save tests (${formatBinding(settings.shortcuts.save)})` : editorMode === "block" ? `Save block (${formatBinding(settings.shortcuts.save)})` : `Save file (${formatBinding(settings.shortcuts.save)})`}
           </button>
           <button
             type="button"
@@ -2050,47 +2861,160 @@ export function App() {
           </button>
         </div>
         {!settings.editorCollapsed ? (
-          <div className="editorBody">
-            <div className="lineNumbers" ref={gutterRef} aria-hidden="true">
-              {displayText.split("\n").map((_, index) => (
-                <span key={index}>{index + 1}</span>
-              ))}
+          <>
+            <div className="editorToolbar" aria-label="Editor tools">
+              <button type="button" className="iconButton" title={`Find (${formatBinding(settings.shortcuts.find)})`} onClick={() => { setFindOpen(!findOpen); setReplaceOpen(false); }}>⌕</button>
+              <button type="button" className="iconButton" title={`Find and replace (${formatBinding(settings.shortcuts.replace)})`} onClick={() => { setFindOpen(true); setReplaceOpen(!replaceOpen); }}>⇄</button>
+              <button type="button" className="iconButton" title={`Duplicate line (${formatBinding(settings.shortcuts.duplicateLine)})`} onClick={() => lineOp(duplicateLine)}>⧉</button>
+              <button type="button" className="iconButton" title={`Move line up (${formatBinding(settings.shortcuts.moveLineUp)})`} onClick={() => lineOp((text, start, end) => moveLine(text, start, end, -1))}>↑</button>
+              <button type="button" className="iconButton" title={`Move line down (${formatBinding(settings.shortcuts.moveLineDown)})`} onClick={() => lineOp((text, start, end) => moveLine(text, start, end, 1))}>↓</button>
+              <button type="button" className="iconButton" title={`Delete line (${formatBinding(settings.shortcuts.deleteLine)})`} onClick={() => lineOp(deleteLine)}>🗑</button>
+              <button type="button" className="iconButton" title={`Toggle comment (${formatBinding(settings.shortcuts.comment)})`} onClick={() => lineOp(toggleComment)}>//</button>
+              <button type="button" className="iconButton" title={`Indent (${formatBinding(settings.shortcuts.indent)})`} onClick={() => lineOp((text, start, end) => indentLines(text, start, end, 1, settings.lint))}>⇥</button>
+              <button type="button" className="iconButton" title={`Outdent (${formatBinding(settings.shortcuts.outdent)})`} onClick={() => lineOp((text, start, end) => indentLines(text, start, end, -1, settings.lint))}>⇤</button>
+              <span className="goToLine">
+                <input value={goToLineText} placeholder="line" title={`Go to line (${formatBinding(settings.shortcuts.goToLine)})`} onChange={(event) => setGoToLineText(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") goToLine(); }} />
+                <button type="button" className="iconButton" title="Go to line" onClick={goToLine}>↵</button>
+              </span>
+              <button type="button" className="iconButton" title="Editor shortcuts" onClick={() => setHelpOpen(!helpOpen)}>💡</button>
             </div>
-            <textarea
-              ref={editorRef}
-              className="editor"
-              value={displayText}
-              disabled={!currentFile && !showingTests}
-              spellCheck={false}
-              placeholder={currentFile ? "" : "Open a file from the Project tree."}
-              onChange={(event) =>
-                showingTests
-                  ? setTestEditor({ ...testEditor, text: event.target.value })
-                  : setEditorText(event.target.value)
-              }
-              onClick={onEditorCaret}
-              onKeyUp={onEditorCaret}
-              onScroll={(event) => {
-                if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Tab") {
-                  event.preventDefault();
-                  const area = event.currentTarget;
-                  const start = area.selectionStart;
-                  const nextText = displayText.slice(0, start) + "\t" + displayText.slice(area.selectionEnd);
-                  if (showingTests) setTestEditor({ ...testEditor, text: nextText });
-                  else setEditorText(nextText);
-                  requestAnimationFrame(() => {
-                    area.selectionStart = start + 1;
-                    area.selectionEnd = start + 1;
-                  });
-                }
-              }}
-            />
-          </div>
+            {helpOpen ? (
+              <div className="editorHelp">
+                {(Object.keys(shortcutLabels) as ShortcutAction[]).map((action) => (
+                  <span key={action}>{shortcutLabels[action]}: <strong>{formatBinding(settings.shortcuts[action])}</strong></span>
+                ))}
+                <span>Enter keeps indentation · brackets close themselves · Home goes to first text</span>
+                <span>Remap shortcuts in Project ▸ Settings ▸ Shortcuts.</span>
+              </div>
+            ) : null}
+            {findOpen ? (
+              <div className="findBar">
+                <input autoFocus value={findText} placeholder="Find" onChange={(event) => { setFindText(event.target.value); setFindIndex(0); }} onKeyDown={(event) => { if (event.key === "Enter") goToMatch(findIndex + (event.shiftKey ? -1 : 1)); }} />
+                <span className="findCount">{matches.length ? `${Math.min(findIndex + 1, matches.length)}/${matches.length}` : "0/0"}</span>
+                <button type="button" className="iconButton" title="Previous match" onClick={() => goToMatch(findIndex - 1)}>↑</button>
+                <button type="button" className="iconButton" title="Next match" onClick={() => goToMatch(findIndex + 1)}>↓</button>
+                <label title="Match case"><input type="checkbox" checked={findOptions.caseSensitive} onChange={(event) => setFindOptions({ ...findOptions, caseSensitive: event.target.checked })} /> Aa</label>
+                <label title="Whole word"><input type="checkbox" checked={findOptions.wholeWord} onChange={(event) => setFindOptions({ ...findOptions, wholeWord: event.target.checked })} /> word</label>
+                <label title="Regular expression"><input type="checkbox" checked={findOptions.regex} onChange={(event) => setFindOptions({ ...findOptions, regex: event.target.checked })} /> .*</label>
+                {replaceOpen ? (
+                  <>
+                    <input value={replaceText} placeholder="Replace with" onChange={(event) => setReplaceText(event.target.value)} />
+                    <button type="button" disabled={matches.length === 0} onClick={replaceCurrent}>Replace</button>
+                    <button type="button" disabled={matches.length === 0} onClick={replaceAll}>Replace all</button>
+                  </>
+                ) : null}
+                <button type="button" className="iconButton" title="Close find" onClick={() => setFindOpen(false)}>×</button>
+              </div>
+            ) : null}
+            <div className="editorBody">
+              <div className="lineNumbers" ref={gutterRef} aria-hidden="true">
+                {displayText.split("\n").map((_, index) => (
+                  <span key={index} className={index + 1 === caretLine ? "currentLineNumber" : ""}>{index + 1}</span>
+                ))}
+              </div>
+              <div className="editorStack">
+                <pre className="editorHighlight" ref={highlightRef} aria-hidden="true">
+                  {findOpen && findText && matches.length > 0 ? (
+                    <span className="codeLine">
+                      {(() => {
+                        const parts: React.ReactNode[] = [];
+                        let cursor = 0;
+                        matches.forEach((match, matchIndex) => {
+                          parts.push(displayText.slice(cursor, match.start));
+                          parts.push(<mark key={matchIndex} className={matchIndex === findIndex ? "findMatch current" : "findMatch"}>{displayText.slice(match.start, match.end)}</mark>);
+                          cursor = match.end;
+                        });
+                        parts.push(displayText.slice(cursor));
+                        return parts;
+                      })()}
+                    </span>
+                  ) : tokensByLine(displayText).map((lineTokens, lineIndex) => {
+                    const annotationLine = errorAnnotation && errorAnnotation.file === currentFile && !showingTests
+                      ? editorMode === "block" && selectedBlock?.name === errorAnnotation.blockName
+                        ? 1
+                        : blocks.find((block) => block.name === errorAnnotation.blockName)?.startLine ?? -1
+                      : -1;
+                    return (
+                      <span key={lineIndex} className={`codeLine${lineIndex + 1 === caretLine ? " currentLine" : ""}${lineIndex + 1 === annotationLine ? " errorLine" : ""}`}>
+                        {lineTokens.length ? lineTokens.map((token, tokenIndex) => (
+                          <span key={tokenIndex} className={token.className}>{token.text}</span>
+                        )) : " "}
+                        {lineIndex + 1 === annotationLine && errorAnnotation ? (
+                          <span className="errorAnnotation">✕ {errorAnnotation.blockName}: {errorAnnotation.message}</span>
+                        ) : null}
+                      </span>
+                    );
+                  })}
+                </pre>
+                <textarea
+                  ref={editorRef}
+                  className="editor"
+                  value={displayText}
+                  disabled={!currentFile && !showingTests}
+                  spellCheck={false}
+                  placeholder={currentFile ? "" : "Open a file from the Project tree."}
+                  onChange={(event) => setDisplayText(event.target.value)}
+                  onClick={onEditorCaret}
+                  onKeyUp={onEditorCaret}
+                  onScroll={(event) => {
+                    const area = event.currentTarget;
+                    if (gutterRef.current) gutterRef.current.scrollTop = area.scrollTop;
+                    if (highlightRef.current) {
+                      highlightRef.current.scrollTop = area.scrollTop;
+                      highlightRef.current.scrollLeft = area.scrollLeft;
+                    }
+                  }}
+                  onKeyDown={(event) => {
+                    const area = event.currentTarget;
+                    const { start, end } = { start: area.selectionStart, end: area.selectionEnd };
+                    const shortcuts = settings.shortcuts;
+                    const run = (edit: TextEdit) => { event.preventDefault(); applyTextEdit(edit); };
+                    if (matchesBinding(event, shortcuts.find)) { event.preventDefault(); setFindOpen(true); setReplaceOpen(false); return; }
+                    if (matchesBinding(event, shortcuts.replace)) { event.preventDefault(); setFindOpen(true); setReplaceOpen(true); return; }
+                    if (matchesBinding(event, shortcuts.comment)) return run(toggleComment(displayText, start, end));
+                    if (matchesBinding(event, shortcuts.duplicateLine)) return run(duplicateLine(displayText, start, end));
+                    if (matchesBinding(event, shortcuts.moveLineUp)) return run(moveLine(displayText, start, end, -1));
+                    if (matchesBinding(event, shortcuts.moveLineDown)) return run(moveLine(displayText, start, end, 1));
+                    if (matchesBinding(event, shortcuts.deleteLine)) return run(deleteLine(displayText, start, end));
+                    if (matchesBinding(event, shortcuts.goToLine)) { event.preventDefault(); setGoToLineText(String(caretLine)); return; }
+                    if (event.key === "Tab") {
+                      if (start === end && !event.shiftKey) {
+                        const unit = settings.lint.indentStyle === "tabs" ? "\t" : " ".repeat(settings.lint.indentWidth);
+                        return run({ text: displayText.slice(0, start) + unit + displayText.slice(end), selectionStart: start + unit.length, selectionEnd: start + unit.length });
+                      }
+                      return run(indentLines(displayText, start, end, event.shiftKey ? -1 : 1, settings.lint));
+                    }
+                    if (event.key === "Enter") {
+                      const before = displayText.slice(0, start);
+                      const lineStart = before.lastIndexOf("\n") + 1;
+                      const indent = before.slice(lineStart).match(/^[ \t]*/)?.[0] ?? "";
+                      const opens = /[{[(]\s*$/.test(before);
+                      const unit = settings.lint.indentStyle === "tabs" ? "\t" : " ".repeat(settings.lint.indentWidth);
+                      const insert = `\n${indent}${opens ? unit : ""}`;
+                      return run({ text: displayText.slice(0, start) + insert + displayText.slice(end), selectionStart: start + insert.length, selectionEnd: start + insert.length });
+                    }
+                    if (event.key === "Home") {
+                      event.preventDefault();
+                      const lineStart = displayText.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+                      const firstText = lineStart + (displayText.slice(lineStart).match(/^[ \t]*/)?.[0].length ?? 0);
+                      const target = start === firstText ? lineStart : firstText;
+                      area.selectionStart = target;
+                      area.selectionEnd = target;
+                      return;
+                    }
+                    const pairs: Record<string, string> = { "(": ")", "[": "]", "{": "}", '"': '"', "'": "'", "`": "`" };
+                    if (pairs[event.key] && start === end) {
+                      const insert = event.key + pairs[event.key];
+                      return run({ text: displayText.slice(0, start) + insert + displayText.slice(end), selectionStart: start + 1, selectionEnd: start + 1 });
+                    }
+                  }}
+                />
+              </div>
+            </div>
+          </>
         ) : null}
       </section>
+      ) : null}
 
       {notice ? <footer className="notice">{notice}</footer> : null}
 
@@ -2182,6 +3106,7 @@ export function App() {
               Remember last session
             </label>
             
+            <p className="panelText">Harness mode (OpenCode) needs the agent container: docker compose --profile agent up. First login once: docker compose exec agent opencode auth login. Logins stay in the agent-home volume.</p>
             <h3>Agent providers <span className="lightbulb" title="Ways to reach a model. Keys are stored outside the workspace and never shown again. Local Ollama needs no key.">💡</span></h3>
             <div className="presetRow">
               {providerPresets.map((preset) => (
@@ -2227,6 +3152,79 @@ export function App() {
             <div className="panelActions">
               <button type="button" onClick={() => void saveProviders()}>Save providers</button>
             </div>
+            <h3>Shortcuts <span className="lightbulb" title="Click a binding, then press the new keys. Conflicts are refused. Saved in this browser.">💡</span></h3>
+            <div className="shortcutList">
+              {(Object.keys(shortcutLabels) as ShortcutAction[]).map((action) => (
+                <div key={action} className="shortcutRow">
+                  <span>{shortcutLabels[action]}</span>
+                  <button
+                    type="button"
+                    className={shortcutCapture === action ? "active" : ""}
+                    title="Click, then press the new shortcut"
+                    onKeyDown={(event) => {
+                      if (shortcutCapture !== action) return;
+                      event.preventDefault();
+                      if (event.key === "Escape") { setShortcutCapture(""); return; }
+                      if (["Control", "Shift", "Alt", "Meta"].includes(event.key)) return;
+                      const parts: string[] = [];
+                      if (event.ctrlKey || event.metaKey) parts.push("ctrl");
+                      if (event.altKey) parts.push("alt");
+                      if (event.shiftKey) parts.push("shift");
+                      parts.push(event.key.toLowerCase());
+                      const binding = parts.join("+");
+                      const conflict = (Object.keys(shortcutLabels) as ShortcutAction[]).find(
+                        (other) => other !== action && settings.shortcuts[other] === binding,
+                      );
+                      if (conflict) {
+                        log(`Shortcut ${formatBinding(binding)} already does: ${shortcutLabels[conflict]}. Not saved.`);
+                      } else {
+                        setSettings((previous) => ({ ...previous, shortcuts: { ...previous.shortcuts, [action]: binding } }));
+                        log(`${shortcutLabels[action]} is now ${formatBinding(binding)}.`);
+                      }
+                      setShortcutCapture("");
+                    }}
+                    onClick={() => setShortcutCapture(action)}
+                  >
+                    {shortcutCapture === action ? "press keys…" : formatBinding(settings.shortcuts[action])}
+                  </button>
+                  <button type="button" className="iconButton" title="Unbind" onClick={() => setSettings((previous) => ({ ...previous, shortcuts: { ...previous.shortcuts, [action]: "" } }))}>×</button>
+                </div>
+              ))}
+            </div>
+            <div className="panelActions">
+              <button type="button" onClick={() => setSettings((previous) => ({ ...previous, shortcuts: defaultShortcuts }))}>Reset shortcuts</button>
+            </div>
+            <p className="panelText">Fixed typing behaviour, not remappable: Enter keeps indentation, brackets close themselves, Home goes to first text.</p>
+            <h3>Linting <span className="lightbulb" title="Applied when you Save file, never while you type unless you opt in. Blocks keep the position they were written in.">💡</span></h3>
+            <label>
+              Indentation
+              <select
+                value={settings.lint.indentStyle}
+                onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, indentStyle: event.target.value as LintSettings["indentStyle"] } }))}
+              >
+                <option value="tabs">Tabs</option>
+                <option value="spaces">Spaces</option>
+              </select>
+            </label>
+            <label>
+              Indent width
+              <input
+                type="number" min={1} max={8} value={settings.lint.indentWidth}
+                onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, indentWidth: Math.min(8, Math.max(1, Number(event.target.value) || 2)) } }))}
+              />
+            </label>
+            <label className="checkRow">
+              <input type="checkbox" checked={settings.lint.importsFirst} onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, importsFirst: event.target.checked } }))} />
+              Imports first
+            </label>
+            <label className="checkRow">
+              <input type="checkbox" checked={settings.lint.trimTrailing} onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, trimTrailing: event.target.checked } }))} />
+              Trim trailing whitespace
+            </label>
+            <label className="checkRow">
+              <input type="checkbox" checked={settings.lint.applyWhileTyping} onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, applyWhileTyping: event.target.checked } }))} />
+              Apply while typing (off by default; the editor should not yank control)
+            </label>
             <h3>Auto-fix</h3>
             <label className="checkRow">
               <input
