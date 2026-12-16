@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchedAgeLabel, filterModelRows, isLocalProvider, migrateSavedProvider, overlayModels, providerCategoryOf, tierDefaultsFor } from "./modelCatalog.ts";
+import { fetchedAgeLabel, filterModelRows, harnessModelOptions, isLocalProvider, migrateSavedProvider, modelPickerOptions, overlayModels, providerCategoryOf, resolveAgentTierChoices, sanitizeAgentTierChoices, sanitizeHarnessTierModels, tierDefaultsFor } from "./modelCatalog.ts";
 
 const gemini = { id: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" };
 
@@ -50,4 +50,34 @@ test("saved providers migrate to company names and categories", () => {
   assert.equal(isLocalProvider({ category: "local" }), true);
   const rows = overlayModels({ id: "lm-studio", baseUrl: "http://host.docker.internal:1234/v1", category: "local" }, [{ id: "qwen" }]);
   assert.equal(rows[0].billing, "local");
+});
+
+test("agent picker options merge fetched and known models", () => {
+  const options = modelPickerOptions({ ...gemini, model: "gemini-3.8-flash", models: ["gemini-3.8-flash", "mystery-1"] });
+  assert.equal(options.find((option) => option.id === "gemini-3.8-flash").available, true);
+  assert.match(options.find((option) => option.id === "gemini-4-hydrogen").label, /not listed for this key/);
+  assert.match(options.find((option) => option.id === "mystery-1").label, /unknown/);
+  assert.ok(harnessModelOptions.some((option) => option.id === "opencode/muse-ember-1.1-free"));
+  assert.ok(harnessModelOptions.some((option) => option.id === "opencode/muse-spark-1.3"));
+});
+
+test("agent tier choices sanitize, default, and keep free text", () => {
+  const providers = [
+    { ...gemini, model: "gemini-3.8-flash" },
+    { id: "ollama", baseUrl: "http://host.docker.internal:11434/v1", model: "qwen3-coder", category: "local" },
+  ];
+  const saved = sanitizeAgentTierChoices({
+    light: { providerId: "ollama", model: "my-local-model" },
+    standard: { providerId: "gone", model: "old" },
+    heavy: "nope",
+  });
+  assert.deepEqual(resolveAgentTierChoices(providers, saved, "gemini"), {
+    light: { providerId: "ollama", model: "my-local-model" },
+    standard: { providerId: "gemini", model: "gemini-3.8-flash" },
+    heavy: { providerId: "gemini", model: "gemini-4-hydrogen" },
+  });
+  assert.deepEqual(
+    sanitizeHarnessTierModels({ light: "opencode/muse-ember-1.1-free", heavy: 3 }),
+    { light: "opencode/muse-ember-1.1-free", standard: "", heavy: "" },
+  );
 });

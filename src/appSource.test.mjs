@@ -236,3 +236,20 @@ test("provider cards and model overlay are wired", () => {
   assert.doesNotMatch(app, /Local provider \(this computer/);
   assert.match(app, /migrateSavedProvider\(provider\)/);
 });
+
+test("agent settings picker is wired and persisted", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /Agent route/);
+  assert.match(app, /Direct API \(proposals\)/);
+  assert.match(app, /Harness \(OpenCode\)/);
+  assert.match(app, /renderProviderOptions\(\)/);
+  assert.match(app, /modelPickerOptions\(savedProviderWithModels\(provider\)\)/);
+  assert.match(app, /Model by job size/);
+  assert.match(app, /tierJobLabels\[tier\]/);
+  assert.match(app, /harnessModelOptions\.map/);
+  assert.match(app, /agentProviderId: typeof loaded\.agentProviderId/);
+  assert.match(app, /sanitizeAgentTierChoices\(loaded\.agentTiers\)/);
+  assert.match(app, /localStorage\.setItem\("codecelot\.settings", JSON\.stringify\(settings\)\)/);
+  assert.match(app, /model: choice\.model/);
+  assert.match(app, /"heavy",\n        \);/);
+});

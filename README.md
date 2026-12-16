@@ -101,14 +101,16 @@ then pick it in the project picker.
 
 ## Add an agent (optional)
 
-1. Open Project ▸ Settings ▸ Agent providers.
+1. Open Settings ▸ Providers.
 2. Add a cloud provider (Google AI Studio, OpenRouter, Groq, Meta, or
    Custom cloud) or a local one (Ollama, llama.cpp, LM Studio). Add more
    than one to compare models.
 3. Paste the API key once, or name an environment variable that holds it.
    Local providers need no key.
 4. Test connection, then Save providers.
-5. Open Chat with your agent and ask. Draft and fix replies use structured
+5. Open Settings ▸ Agent. Pick Direct API, a saved provider, and a model.
+   Light, Standard, and Heavy jobs can each use a different provider/model.
+6. Open Chat with your agent and ask. Draft and fix replies use structured
    output when the provider supports it (Settings per provider: Auto/On/Off).
    Most providers use API style "Chat completions"; pick "Responses"
    only when a provider asks for the newer OpenAI style. Muse Spark is
@@ -124,8 +126,8 @@ docker compose --profile agent up --build
 docker compose exec agent opencode auth login
 ```
 
-Then in Chat with your agent, set Agent kind to Harness (OpenCode).
-Settings ▸ Harness model picks the model (default
+Then open Settings ▸ Agent, set Route to Harness (OpenCode), and pick a
+harness model (default
 `opencode/muse-ember-1.1-free`, a free model). Muse Spark 1.3
 (`opencode/muse-spark-1.3`) is billed from your OpenCode balance or
 needs a Go subscription; with an empty balance it refuses. Free models

@@ -5,10 +5,11 @@ import { applyProposalToText, proposalActionLabel, type ProposalMode } from "./p
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
 import { applyChainClick, chainCandidates } from "./chain.ts";
 import {
-  dataUseLabels, fetchedAgeLabel, filterModelRows, isLocalProvider, knownModelFor,
-  migrateSavedProvider, overlayModels, providerCategoryOf, providerHost,
-  tierDefaultsFor, tierLabels, yesNoUnknown,
-  type DataUse, type FetchedModel, type ModelLimits, type ProviderCategory, type TaskTier,
+  dataUseLabels, defaultTierModel, fetchedAgeLabel, filterModelRows, harnessModelOptions,
+  isLocalProvider, knownModelFor, migrateSavedProvider, modelPickerOptions, overlayModels,
+  providerCategoryOf, providerHost, resolveAgentTierChoices, sanitizeAgentTierChoices,
+  sanitizeHarnessTierModels, tierDefaultsFor, tierJobLabels, tierLabels, yesNoUnknown,
+  type AgentTierChoices, type DataUse, type FetchedModel, type ModelLimits, type ProviderCategory, type TaskTier,
 } from "./modelCatalog.ts";
 import {
   closeTab as closeFileTab,
@@ -234,7 +235,11 @@ interface Settings {
   editorCollapsed: boolean;
   captureLiveBodies: boolean;
   chatMode: "direct" | "harness";
+  agentProviderId: string;
+  agentModel: string;
+  agentTiers: AgentTierChoices;
   harnessModel: string;
+  harnessTierModels: Record<TaskTier, string>;
   loadProjectSkills: boolean;
   shortcuts: Record<ShortcutAction, string>;
   lint: LintSettings;
@@ -294,7 +299,15 @@ const defaultSettings: Settings = {
   editorCollapsed: false,
   captureLiveBodies: false,
   chatMode: "direct",
+  agentProviderId: "",
+  agentModel: "",
+  agentTiers: {
+    light: { providerId: "", model: "" },
+    standard: { providerId: "", model: "" },
+    heavy: { providerId: "", model: "" },
+  },
   harnessModel: "opencode/muse-ember-1.1-free",
+  harnessTierModels: { light: "", standard: "", heavy: "" },
   loadProjectSkills: true,
   shortcuts: defaultShortcuts,
   lint: defaultLint,
@@ -358,6 +371,10 @@ export function App() {
       // The old default model id is not offered by OpenCode logins; move
       // only that exact saved value to the working free default.
       harnessModel: loaded.harnessModel === undefined || loaded.harnessModel === "opencode/muse-spark-1.3-contributor-free" ? defaultSettings.harnessModel : loaded.harnessModel,
+      agentProviderId: typeof loaded.agentProviderId === "string" ? loaded.agentProviderId : "",
+      agentModel: typeof loaded.agentModel === "string" ? loaded.agentModel : "",
+      agentTiers: sanitizeAgentTierChoices(loaded.agentTiers),
+      harnessTierModels: sanitizeHarnessTierModels(loaded.harnessTierModels),
       shortcuts: { ...defaultShortcuts, ...(loaded.shortcuts ?? {}) },
       lint: { ...defaultLint, ...(loaded.lint ?? {}) },
     };
@@ -510,7 +527,7 @@ export function App() {
   const chainFieldKeyRef = useRef("");
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerForms, setProviderForms] = useState<ProviderForm[]>([]);
-  const [providerId, setProviderId] = useState("");
+  const [providerId, setProviderId] = useState(settings.agentProviderId);
   const [modelLimits, setModelLimits] = useState<Record<string, Record<string, ModelLimits>>>(() =>
     loadJson("codecelot.modelLimits", {}));
   const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
@@ -1043,7 +1060,16 @@ export function App() {
         setProviderForms(
           savedProviders.map((provider) => ({ ...provider, apiKey: "", ...(savedModels[provider.id] ?? {}) })),
         );
-        setProviderId(savedProviders[0]?.id ?? "");
+        const preferredProvider = savedProviders.find((provider) => provider.id === settings.agentProviderId) ?? savedProviders[0];
+        setProviderId(preferredProvider?.id ?? "");
+        if (preferredProvider) {
+          setSettings((previous) => ({
+            ...previous,
+            agentProviderId: preferredProvider.id,
+            agentModel: previous.agentModel.trim() || defaultTierModel(preferredProvider, "standard"),
+            agentTiers: resolveAgentTierChoices(savedProviders, previous.agentTiers, preferredProvider.id),
+          }));
+        }
         const result = await apiJson<{ projects: ProjectInfo[] }>("/api/projects");
         if (cancelled) return;
         setProjects(result.projects);
@@ -3914,7 +3940,27 @@ export function App() {
 
   // --- Agent connection (direct API): model proposes, user accepts. ---
 
-  const activeProvider = providers.find((provider) => provider.id === providerId) ?? providers[0] ?? null;
+  const activeProvider = providers.find((provider) => provider.id === providerId)
+    ?? providers.find((provider) => provider.id === settings.agentProviderId)
+    ?? providers[0] ?? null;
+
+  // agentChoiceForTier resolves one job size to a saved provider + model.
+  // Tier choices win; the main provider/model is the standard fallback.
+  function agentChoiceForTier(tier: TaskTier): { provider: Provider; model: string } | null {
+    const choice = settings.agentTiers[tier];
+    const provider = providers.find((entry) => entry.id === choice.providerId) ?? activeProvider;
+    if (!provider) return null;
+    const model = choice.model.trim()
+      || (tier === "standard" ? settings.agentModel.trim() : "")
+      || defaultTierModel(provider, tier);
+    return { provider, model };
+  }
+
+  function harnessModelForTier(tier: TaskTier): string {
+    return settings.harnessTierModels[tier].trim()
+      || (tier === "standard" ? settings.harnessModel.trim() : "")
+      || settings.harnessModel.trim();
+  }
 
   // chatContext is the one-line summary plus the detail sent to the model.
   function chatContext(): { summary: string; detail: string } {
@@ -3944,16 +3990,22 @@ export function App() {
   }
 
   // sendChat posts one turn; proposals land under the reply, unapplied.
-  async function sendChat(text: string, expectedProposal?: ExpectedProposal, structured = false): Promise<Proposal[]> {
+  async function sendChat(
+    text: string,
+    expectedProposal?: ExpectedProposal,
+    structured = false,
+    tier: TaskTier = expectedProposal && expectedProposal.kind !== "node" ? "light" : "standard",
+  ): Promise<Proposal[]> {
     const trimmed = text.trim();
     if (!trimmed || chatBusy) return [];
     if (settings.chatMode === "harness") {
-      await sendHarnessChat(trimmed);
+      await sendHarnessChat(trimmed, tier);
       return [];
     }
-    if (!activeProvider) {
+    const choice = agentChoiceForTier(tier);
+    if (!choice) {
       setActiveTab("Chat with your agent");
-      log("No agent provider yet. Add one in Settings ▸ Agent providers. Local providers need no key.");
+      log("No agent provider yet. Add one in Settings ▸ Providers, then pick it in Settings ▸ Agent. Local providers need no key.");
       return [];
     }
     const history: ChatEntry[] = [...chatEntriesRef.current, { role: "user", text: trimmed }];
@@ -3965,7 +4017,8 @@ export function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          providerId: activeProvider.id,
+          providerId: choice.provider.id,
+          model: choice.model,
           project,
           loadSkills: settings.loadProjectSkills,
           messages: history.map((entry) => ({ role: entry.role, content: entry.text })),
@@ -3992,7 +4045,7 @@ export function App() {
       ];
       setChatEntries(chatEntriesRef.current);
       if (result.structuredFallback) {
-        log(`${activeProvider.name} rejected structured output; retried without it and will skip it this session.`);
+        log(`${choice.provider.name} rejected structured output; retried without it and will skip it this session.`);
       }
       if (result.skillFiles && result.skillFiles.length > 0) {
         log(`Loaded project skills: ${result.skillFiles.join(", ")}${result.skillsTruncated ? " (trimmed at 32 KiB)" : ""}.`);
@@ -4000,7 +4053,7 @@ export function App() {
       return proposals;
     } catch (error) {
       const message = error instanceof Error ? error.message : "agent request failed";
-      chatEntriesRef.current = [...history, { role: "assistant", text: `Could not reach ${activeProvider.name}: ${message}` }];
+      chatEntriesRef.current = [...history, { role: "assistant", text: `Could not reach ${choice.provider.name}: ${message}` }];
       setChatEntries(chatEntriesRef.current);
       log(message);
       return [];
@@ -4058,7 +4111,7 @@ export function App() {
   // sendHarnessChat streams ACP events into one assistant entry, then
   // refreshes files and rechecks tests/rules: the harness edits directly,
   // inside its container, after a checkpoint.
-  async function sendHarnessChat(text: string): Promise<void> {
+  async function sendHarnessChat(text: string, tier: TaskTier = "standard"): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed || chatBusy || !project) return;
     const history: ChatEntry[] = [...chatEntriesRef.current, { role: "user", text: trimmed }];
@@ -4082,7 +4135,7 @@ export function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           project,
-          model: settings.harnessModel.trim(),
+          model: harnessModelForTier(tier),
           prompt: `${settings.loadProjectSkills ? "Before starting, read SKILLS.md in the project root and any skills/*.md files if present, and follow them.\n\n" : ""}${trimmed}\n\nContext:\n${chatContext().detail}`,
         }),
       });
@@ -4335,7 +4388,8 @@ export function App() {
   // Auto-fix: opt-in, off by default. Attempts count per error; a different
   // error after a successful fix starts a fresh count.
   async function autoFixLoop(firstError: string) {
-    if (!settings.autoFixEnabled || autoFixRunningRef.current || !activeProvider) return;
+    if (!settings.autoFixEnabled || autoFixRunningRef.current) return;
+    if (settings.chatMode === "direct" && !agentChoiceForTier("heavy")) return;
     autoFixRunningRef.current = true;
     autoFixStopRef.current = false;
     let errorText = firstError;
@@ -4355,6 +4409,7 @@ export function App() {
           `This error happened: ${errorText}. Explain it briefly and propose a fix.`,
           undefined,
           true,
+          "heavy",
         );
         if (autoFixStopRef.current) break;
         if (proposals.length === 0) {
@@ -4416,9 +4471,20 @@ export function App() {
         const previous = providerForms.find((form) => form.id === provider.id);
         return { ...provider, apiKey: "", models: provider.models ?? previous?.models, modelEntries: provider.modelEntries ?? previous?.modelEntries, modelCount: provider.modelCount ?? previous?.modelCount, modelsFetchedAt: provider.modelsFetchedAt ?? previous?.modelsFetchedAt, testNote: previous?.testNote };
       }));
-      if (!result.providers.some((provider) => provider.id === providerId)) {
-        setProviderId(result.providers[0]?.id ?? "");
-      }
+      const preferredProvider = result.providers.find((provider) => provider.id === settings.agentProviderId)
+        ?? result.providers.find((provider) => provider.id === providerId)
+        ?? result.providers[0];
+      setProviderId(preferredProvider?.id ?? "");
+      setSettings((previous) => ({
+        ...previous,
+        agentProviderId: preferredProvider?.id ?? "",
+        agentModel: preferredProvider
+          ? (previous.agentProviderId === preferredProvider.id && previous.agentModel.trim()
+            ? previous.agentModel
+            : defaultTierModel(preferredProvider, "standard"))
+          : "",
+        agentTiers: resolveAgentTierChoices(result.providers, previous.agentTiers, preferredProvider?.id ?? ""),
+      }));
       setSettingsSaved(true);
       log("Agent providers saved. Keys stay outside the workspace.");
     } catch (error) {
@@ -4492,6 +4558,126 @@ export function App() {
       try { localStorage.setItem("codecelot.modelLimits", JSON.stringify(next)); } catch { /* convenience only */ }
       return next;
     });
+  }
+
+  // Agent picker: saved providers only. Fresh model lists from an unsaved
+  // provider form still show, because Test refreshes them before Save.
+  function savedProviderWithModels(provider: Provider): Provider {
+    const form = providerForms.find((entry) => entry.id === provider.id);
+    if (!form) return provider;
+    return {
+      ...provider,
+      models: form.models ?? provider.models,
+      modelEntries: form.modelEntries ?? provider.modelEntries,
+      modelCount: form.modelCount ?? provider.modelCount,
+      modelsFetchedAt: form.modelsFetchedAt ?? provider.modelsFetchedAt,
+    };
+  }
+
+  function selectAgentProvider(providerIdValue: string) {
+    const provider = providers.find((entry) => entry.id === providerIdValue);
+    setProviderId(providerIdValue);
+    setSettings((previous) => ({
+      ...previous,
+      agentProviderId: providerIdValue,
+      agentModel: provider ? defaultTierModel(provider, "standard") : previous.agentModel,
+      agentTiers: provider
+        ? {
+          ...resolveAgentTierChoices(providers, previous.agentTiers, provider.id),
+          standard: { providerId: provider.id, model: defaultTierModel(provider, "standard") },
+        }
+        : previous.agentTiers,
+    }));
+  }
+
+  function selectAgentModel(model: string) {
+    setSettings((previous) => ({
+      ...previous,
+      agentModel: model,
+      agentTiers: {
+        ...previous.agentTiers,
+        standard: { providerId: previous.agentProviderId || activeProvider?.id || "", model },
+      },
+    }));
+  }
+
+  function selectTierProvider(tier: TaskTier, providerIdValue: string) {
+    const provider = providers.find((entry) => entry.id === providerIdValue);
+    setSettings((previous) => ({
+      ...previous,
+      agentTiers: {
+        ...previous.agentTiers,
+        [tier]: { providerId: providerIdValue, model: provider ? defaultTierModel(provider, tier) : "" },
+      },
+      ...(tier === "standard" && provider
+        ? { agentProviderId: provider.id, agentModel: defaultTierModel(provider, "standard") }
+        : {}),
+    }));
+    if (tier === "standard") setProviderId(providerIdValue);
+  }
+
+  function selectTierModel(tier: TaskTier, model: string) {
+    setSettings((previous) => ({
+      ...previous,
+      agentTiers: {
+        ...previous.agentTiers,
+        [tier]: { ...previous.agentTiers[tier], model },
+      },
+      ...(tier === "standard" ? { agentModel: model } : {}),
+    }));
+  }
+
+  function selectHarnessModel(model: string) {
+    setSettings((previous) => ({
+      ...previous,
+      harnessModel: model,
+      harnessTierModels: { ...previous.harnessTierModels, standard: model },
+    }));
+  }
+
+  function selectHarnessTierModel(tier: TaskTier, model: string) {
+    setSettings((previous) => ({
+      ...previous,
+      harnessTierModels: { ...previous.harnessTierModels, [tier]: model },
+      ...(tier === "standard" ? { harnessModel: model } : {}),
+    }));
+  }
+
+  function renderProviderOptions() {
+    return (["cloud", "local"] as ProviderCategory[]).map((category) => {
+      const group = providers.filter((provider) => providerCategoryOf(provider) === category);
+      if (group.length === 0) return null;
+      return (
+        <optgroup key={category} label={category === "cloud" ? "Cloud providers" : "Local providers"}>
+          {group.map((provider) => (
+            <option key={provider.id} value={provider.id}>
+              {provider.name}{provider.hasKey ? "" : isLocalProvider(provider) ? " · no key needed" : " · no key set"}
+            </option>
+          ))}
+        </optgroup>
+      );
+    });
+  }
+
+  function renderModelDatalist(id: string, provider: Provider | null) {
+    if (!provider) return null;
+    return (
+      <datalist id={id}>
+        {modelPickerOptions(savedProviderWithModels(provider)).map((option) => (
+          <option key={option.id} value={option.id} label={option.label} />
+        ))}
+      </datalist>
+    );
+  }
+
+  function renderHarnessModelDatalist(id: string) {
+    return (
+      <datalist id={id}>
+        {harnessModelOptions.map((option) => (
+          <option key={option.id} value={option.id} label={option.label} />
+        ))}
+      </datalist>
+    );
   }
 
   useEffect(() => {
@@ -5722,14 +5908,11 @@ export function App() {
                   <>
                     {settings.chatMode === "direct" ? (
                     <label className="providerPicker">
-                      Model
-                      <select value={activeProvider?.id ?? ""} onChange={(event) => setProviderId(event.target.value)}>
-                        {providers.map((provider) => (
-                          <option key={provider.id} value={provider.id}>
-                            {provider.name} · {provider.model}{provider.hasKey ? "" : isLocalProvider(provider) ? " · no key needed" : " · no key set"}
-                          </option>
-                        ))}
+                      Provider
+                      <select value={activeProvider?.id ?? ""} onChange={(event) => selectAgentProvider(event.target.value)}>
+                        {renderProviderOptions()}
                       </select>
+                      <span>Standard model: {agentChoiceForTier("standard")?.model || "not set"} · tiers in Settings ▸ Agent</span>
                     </label>
                     ) : null}
                     <p className="chatContext" title="Context sent with each message">{chatContext().summary}</p>
@@ -6703,22 +6886,112 @@ export function App() {
               </>
             ) : null}
             {settingsTab === "Agent" ? (
-              <>
+              <div className="agentSettings">
+            <h3>Agent route <span className="lightbulb" title="Direct API talks to a saved provider and only proposes changes. Harness runs OpenCode in the agent container and edits after a checkpoint."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <label>
-              Harness model <span className="lightbulb" title="Model the OpenCode harness uses, as provider/model. Default is a free model. Muse Spark 1.3 is billed from your OpenCode balance or needs a Go subscription. Free models end in -free. List yours with: docker compose exec agent opencode models opencode. Empty uses the container AGENT_MODEL or harness default."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
-              <input
-                value={settings.harnessModel}
-                list="harnessModels"
-                placeholder="opencode/muse-ember-1.1-free"
-                onChange={(event) => setSettings((previous) => ({ ...previous, harnessModel: event.target.value }))}
-              />
-              <datalist id="harnessModels">
-                <option value="opencode/muse-ember-1.1-free" />
-                <option value="opencode/deepseek-v4.1-flash-free" />
-                <option value="opencode/muse-spark-1.3" />
-              </datalist>
+              Route
+              <select
+                value={settings.chatMode}
+                onChange={(event) => {
+                  const mode = event.target.value as Settings["chatMode"];
+                  setSettings((previous) => ({ ...previous, chatMode: mode }));
+                  if (mode === "harness") { void checkAgentHealth(); void refreshCheckpoints(); }
+                }}
+              >
+                <option value="direct">Direct API (proposals)</option>
+                <option value="harness">Harness (OpenCode)</option>
+              </select>
             </label>
+            {settings.chatMode === "direct" ? (
+              <>
+                {providers.length === 0 ? (
+                  <div className="chatEmpty">
+                    <p className="panelText">No saved provider yet. Add and save one in Providers, then pick it here.</p>
+                    <button type="button" onClick={() => setSettingsTab("Providers")}>Open Providers</button>
+                  </div>
+                ) : (
+                  <>
+                    <label>
+                      Provider
+                      <select value={activeProvider?.id ?? ""} onChange={(event) => selectAgentProvider(event.target.value)}>
+                        {renderProviderOptions()}
+                      </select>
+                    </label>
+                    <label>
+                      Model <span className="lightbulb" title="Pick a fetched or known model, or type any model id your key can use. This is the Standard tier model."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                      <input
+                        value={settings.agentModel}
+                        list="agent-models"
+                        placeholder={activeProvider?.model || "model name"}
+                        onChange={(event) => selectAgentModel(event.target.value)}
+                      />
+                      {renderModelDatalist("agent-models", activeProvider)}
+                    </label>
+                    {activeProvider ? (
+                      <p className="panelText">
+                        {activeProvider.name} · {(savedProviderWithModels(activeProvider).modelCount ?? modelPickerOptions(savedProviderWithModels(activeProvider)).length)} models · {fetchedAgeLabel(savedProviderWithModels(activeProvider).modelsFetchedAt)} · {dataUseLabels[activeProvider.dataUse ?? "unknown"]}
+                      </p>
+                    ) : null}
+                    <h3>Model by job size</h3>
+                    <p className="panelText">Small jobs spend small models. Each tier can use a different saved provider.</p>
+                    {(Object.keys(tierLabels) as TaskTier[]).map((tier) => {
+                      const choice = settings.agentTiers[tier];
+                      const tierProvider = providers.find((provider) => provider.id === choice.providerId) ?? activeProvider;
+                      return (
+                        <fieldset key={tier} className="agentTier">
+                          <legend>{tierLabels[tier]}</legend>
+                          <p className="panelText">{tierJobLabels[tier]}</p>
+                          <label>
+                            Provider
+                            <select value={tierProvider?.id ?? ""} onChange={(event) => selectTierProvider(tier, event.target.value)}>
+                              {renderProviderOptions()}
+                            </select>
+                          </label>
+                          <label>
+                            Model
+                            <input
+                              value={choice.model}
+                              list={`agent-tier-models-${tier}`}
+                              placeholder={tierProvider ? defaultTierModel(tierProvider, tier) : "model name"}
+                              onChange={(event) => selectTierModel(tier, event.target.value)}
+                            />
+                            {renderModelDatalist(`agent-tier-models-${tier}`, tierProvider)}
+                          </label>
+                        </fieldset>
+                      );
+                    })}
+                  </>
+                )}
               </>
+            ) : (
+              <>
+                <label>
+                  Harness model <span className="lightbulb" title="Model the OpenCode harness uses, as provider/model. Pick a known model or type any model your login offers. Muse Spark is billed from your OpenCode balance or needs a Go subscription. Empty uses the container AGENT_MODEL or harness default. List yours with: docker compose exec agent opencode models opencode."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                  <input
+                    value={settings.harnessModel}
+                    list="harnessModels"
+                    placeholder="opencode/muse-ember-1.1-free"
+                    onChange={(event) => selectHarnessModel(event.target.value)}
+                  />
+                  {renderHarnessModelDatalist("harnessModels")}
+                </label>
+                <h3>Harness model by job size</h3>
+                <p className="panelText">Leave a tier empty to use the harness model above.</p>
+                {(Object.keys(tierLabels) as TaskTier[]).map((tier) => (
+                  <label key={tier}>
+                    {tierLabels[tier]} — {tierJobLabels[tier]}
+                    <input
+                      value={settings.harnessTierModels[tier]}
+                      list={`harness-tier-models-${tier}`}
+                      placeholder={settings.harnessModel || "opencode/muse-ember-1.1-free"}
+                      onChange={(event) => selectHarnessTierModel(tier, event.target.value)}
+                    />
+                    {renderHarnessModelDatalist(`harness-tier-models-${tier}`)}
+                  </label>
+                ))}
+              </>
+            )}
+              </div>
             ) : null}
             {settingsTab === "Providers" ? (
               <>
