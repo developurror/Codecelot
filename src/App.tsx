@@ -62,6 +62,18 @@ import {
   type TestResult,
 } from "./runner.ts";
 import type { StepRun } from "./runner.ts";
+import { detectRunConfigs, isRunConfigPath, type RunConfig } from "./projectRun.ts";
+
+interface AgentProcess {
+  id: number;
+  project: string;
+  script: string;
+  dir: string;
+  status: string;
+  startedAt: string;
+  exitCode: number | null;
+  logs: string;
+}
 import {
   appendSpecTest,
   deleteSpecTest,
@@ -349,6 +361,14 @@ export function App() {
   const [renamingTodo, setRenamingTodo] = useState<{ id: number; title: string } | null>(null);
   const [stepState, setStepState] = useState<{ index: number; total: number; currentId: string } | null>(null);
   const [previewOutput, setPreviewOutput] = useState("");
+  // Project run/monitor: configs detected from package.json/compose/
+  // Dockerfile, localhost health, agent-container script processes.
+  const [runConfigs, setRunConfigs] = useState<RunConfig[]>([]);
+  const [monitorUrl, setMonitorUrl] = useState("");
+  const [monitorHealth, setMonitorHealth] = useState<{ up: boolean; status?: number; latencyMs?: number; error?: string } | null>(null);
+  const [monitorFrame, setMonitorFrame] = useState(false);
+  const [agentProcesses, setAgentProcesses] = useState<AgentProcess[]>([]);
+  const [processBusy, setProcessBusy] = useState(false);
   // Run panel: one example for the selected block, fields per parameter.
   const [runMethod, setRunMethod] = useState("");
   const [runFieldTexts, setRunFieldTexts] = useState<Record<string, string>>({});
@@ -2170,6 +2190,177 @@ export function App() {
     );
   }
 
+
+  // Load run configs whenever the project file list changes.
+  useEffect(() => {
+    if (!project) { setRunConfigs([]); return; }
+    let cancelled = false;
+    void (async () => {
+      const paths = entries.filter((entry) => entry.kind === "file" && isRunConfigPath(entry.path)).map((entry) => entry.path);
+      const files = [];
+      for (const path of paths.slice(0, 40)) {
+        const response = await fetch(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}`);
+        if (response.ok) files.push({ path, text: await response.text() });
+      }
+      if (cancelled) return;
+      const configs = detectRunConfigs(project, files);
+      setRunConfigs(configs);
+      const saved = localStorage.getItem(`codecelot.monitorUrl.${project}`) ?? "";
+      setMonitorUrl(saved || configs.find((config) => config.url)?.url || "");
+    })();
+    return () => { cancelled = true; };
+  }, [project, entries]);
+
+  // Poll monitor health and agent processes while Preview is open.
+  useEffect(() => {
+    if (activeTab !== "Preview" || !project) return;
+    let cancelled = false;
+    const poll = async () => {
+      if (monitorUrl.trim()) {
+        try {
+          const health = await apiJson<{ up: boolean; status?: number; latencyMs?: number; error?: string }>(
+            `/api/project-health?url=${encodeURIComponent(monitorUrl.trim())}`,
+          );
+          if (!cancelled) setMonitorHealth(health);
+        } catch (error) {
+          if (!cancelled) setMonitorHealth({ up: false, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      try {
+        const listed = await apiJson<{ processes: AgentProcess[] }>(`/api/agent/process?project=${encodeURIComponent(project)}`);
+        if (!cancelled) setAgentProcesses(listed.processes);
+      } catch { /* agent profile off; section says so on start */ }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 5000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [activeTab, project, monitorUrl]);
+
+  async function copyHostCommand(command: string) {
+    try {
+      await navigator.clipboard.writeText(command);
+      log(`Copied host command: ${command}`);
+    } catch {
+      log(`Run on your host: ${command}`);
+    }
+  }
+
+  async function startAgentScript(config: RunConfig) {
+    setProcessBusy(true);
+    try {
+      const result = await apiJson<{ process: AgentProcess }>("/api/agent/process/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, dir: config.dir, script: config.script }),
+      });
+      setAgentProcesses((previous) => [...previous.filter((entry) => entry.id !== result.process.id), result.process]);
+      log(`Started ${config.label} in the agent container (checkpoint saved). Its port stays on the agent network; monitor a host-run app for the browser view.`);
+    } catch (error) {
+      log(error instanceof Error ? error.message : String(error));
+    } finally {
+      setProcessBusy(false);
+    }
+  }
+
+  async function stopAgentScript(id: number) {
+    setProcessBusy(true);
+    try {
+      const result = await apiJson<{ process: AgentProcess }>("/api/agent/process/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      setAgentProcesses((previous) => previous.map((entry) => (entry.id === id ? result.process : entry)));
+    } catch (error) {
+      log(error instanceof Error ? error.message : String(error));
+    } finally {
+      setProcessBusy(false);
+    }
+  }
+
+  // renderProjectRun lists detected run configs, the localhost monitor,
+  // and agent-container script processes. Docker configs are host
+  // commands to copy: Codecelot has no Docker socket, by design.
+  function renderProjectRun() {
+    if (!project) return null;
+    return (
+      <div className="projectRun">
+        <div className="panelHeading">
+          <span>Project run</span>
+          <span className="lightbulb" title="Ways this project says it can run. Package scripts can start in the agent container; compose and Dockerfile commands run on your host, then the monitor watches the localhost address."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+        </div>
+        {runConfigs.length === 0 ? (
+          <p className="panelText">No package.json script, compose file, or Dockerfile found in this project.</p>
+        ) : runConfigs.map((config) => {
+          const running = agentProcesses.find((entry) => entry.status === "running" && entry.script === config.script && entry.dir === config.dir);
+          return (
+            <div className="runConfig" key={config.id}>
+              <div className="runConfigHead">
+                <strong>{config.label}</strong>
+                <span className="runConfigKind">{config.kind}</span>
+              </div>
+              <p className="panelText runConfigDetail">{config.detail}</p>
+              <div className="panelActions runConfigActions">
+                {config.kind === "package" ? (
+                  running ? (
+                    <button type="button" disabled={processBusy} onClick={() => void stopAgentScript(running.id)}>Stop in agent</button>
+                  ) : (
+                    <button type="button" disabled={processBusy} title="Start in the agent container. Checkpoint first; its port is not published to your host." onClick={() => void startAgentScript(config)}>
+                      {processBusy ? <span className="spinner" /> : null} Start in agent
+                    </button>
+                  )
+                ) : null}
+                <button type="button" title="Copy the exact command to run on your host" onClick={() => void copyHostCommand(config.hostCommand)}>Copy host command</button>
+                {config.url ? (
+                  <button type="button" onClick={() => { setMonitorUrl(config.url); localStorage.setItem(`codecelot.monitorUrl.${project}`, config.url); }}>Monitor {config.url}</button>
+                ) : null}
+              </div>
+              <code className="hostCommand">{config.hostCommand}</code>
+            </div>
+          );
+        })}
+        {agentProcesses.length > 0 ? (
+          <div className="agentProcesses">
+            {agentProcesses.map((entry) => (
+              <details key={entry.id} open={entry.status === "running"}>
+                <summary>{entry.dir ? `${entry.dir}/` : ""}npm run {entry.script} · {entry.status}{entry.exitCode !== null ? ` · exit ${entry.exitCode}` : ""}</summary>
+                <pre className="previewOutput processLogs">{entry.logs || "(no output yet)"}</pre>
+              </details>
+            ))}
+          </div>
+        ) : null}
+        <div className="panelHeading">
+          <span>Monitor</span>
+          <span className="lightbulb" title="Watches a localhost address where your app runs on the host. The server polls it; only localhost addresses are allowed."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+        </div>
+        <div className="entryForm monitorForm">
+          <input
+            value={monitorUrl}
+            placeholder="http://localhost:5173"
+            aria-label="Monitor URL"
+            onChange={(event) => { setMonitorUrl(event.target.value); localStorage.setItem(`codecelot.monitorUrl.${project}`, event.target.value); }}
+          />
+          <span className={`monitorStatus ${monitorHealth?.up ? "up" : "down"}`}>
+            {!monitorUrl.trim() ? "no address" : !monitorHealth ? "checking…" : monitorHealth.up
+              ? `up · HTTP ${monitorHealth.status} · ${monitorHealth.latencyMs} ms`
+              : "down"}
+          </span>
+        </div>
+        {monitorHealth && !monitorHealth.up && monitorHealth.error ? <p className="panelText">{monitorHealth.error}</p> : null}
+        <div className="panelActions">
+          <button type="button" disabled={!monitorUrl.trim()} onClick={() => window.open(monitorUrl.trim(), "_blank", "noopener")}>Open in new tab</button>
+          <button type="button" disabled={!monitorUrl.trim()} onClick={() => setMonitorFrame(!monitorFrame)}>{monitorFrame ? "Hide embedded view" : "Embed here"}</button>
+        </div>
+        {monitorFrame && monitorUrl.trim() ? (
+          <>
+            <iframe className="monitorFrame" title="Project app" src={monitorUrl.trim()} />
+            <p className="panelText">Blank frame usually means the app sends X-Frame-Options or frame-ancestors; use Open in new tab then.</p>
+          </>
+        ) : null}
+      </div>
+    );
+  }
+
   // renderRunPanel is the kind-aware example runner in the Preview tab.
   function renderRunPanel() {
     if (!selectedBlock) {
@@ -3768,6 +3959,7 @@ export function App() {
                     ) : null}
                   </div>
                 ) : null}
+                {renderProjectRun()}
                 {renderRunPanel()}
               </div>
                         ) : activeTab === "Chat with your agent" ? (

@@ -1,0 +1,193 @@
+// Detect how a project runs: package.json scripts, compose services,
+// Dockerfile. Pure parsing, no execution. Codecelot never runs Docker:
+// compose/Dockerfile configs produce a host command to copy, and the
+// monitor watches the exposed localhost address.
+
+export interface RunConfigFile {
+  path: string;
+  text: string;
+}
+
+export interface RunConfig {
+  id: string;
+  kind: "package" | "compose" | "dockerfile";
+  path: string; // config file, project-relative
+  dir: string; // folder holding it, "" for project root
+  label: string;
+  detail: string;
+  script?: string; // package kind: npm script name
+  service?: string; // compose kind: service name
+  ports: number[]; // host ports the app should answer on
+  url: string; // suggested monitor URL, "" when no port known
+  hostCommand: string; // exact command to run on the host
+}
+
+// isRunConfigPath says whether a project file can describe how to run.
+export function isRunConfigPath(path: string): boolean {
+  const base = path.split("/").pop() ?? "";
+  return (
+    base === "package.json" ||
+    /(^|\.)(docker-)?compose(\.[\w-]+)?\.ya?ml$/.test(base) ||
+    base === "Dockerfile" ||
+    base.startsWith("Dockerfile.")
+  );
+}
+
+function dirOf(path: string): string {
+  const slash = path.lastIndexOf("/");
+  return slash < 0 ? "" : path.slice(0, slash);
+}
+
+// hostDir is the folder a host command should run in, relative to the
+// Codecelot folder the user cloned. Workspace folder name is assumed
+// "workspace" (the compose default); the command says so plainly.
+function hostDir(project: string, dir: string): string {
+  return dir ? `workspace/${project}/${dir}` : `workspace/${project}`;
+}
+
+function urlForPort(port: number | undefined): string {
+  return port ? `http://localhost:${port}` : "";
+}
+
+// scriptPort guesses the port a package script serves on: explicit
+// --port / PORT= wins, then well-known dev servers by name.
+export function scriptPort(script: string): number | undefined {
+  const explicit = script.match(/--port[= ](\d{2,5})/) ?? script.match(/\bPORT=(\d{2,5})\b/);
+  if (explicit) return Number(explicit[1]);
+  if (/\bvite\b/.test(script)) return 5173;
+  if (/\bnext\b/.test(script)) return 3000;
+  if (/\bnuxt\b/.test(script)) return 3000;
+  if (/\bng serve\b/.test(script)) return 4200;
+  if (/\breact-scripts\b/.test(script)) return 3000;
+  if (/\bastro\b/.test(script)) return 4321;
+  return undefined;
+}
+
+function packageConfigs(project: string, file: RunConfigFile): RunConfig[] {
+  let parsed: { name?: string; scripts?: Record<string, string> };
+  try {
+    parsed = JSON.parse(file.text) as typeof parsed;
+  } catch {
+    return [];
+  }
+  const scripts = parsed.scripts ?? {};
+  const dir = dirOf(file.path);
+  const configs: RunConfig[] = [];
+  for (const name of ["dev", "start", "preview", "serve"]) {
+    const command = scripts[name];
+    if (!command) continue;
+    const port = scriptPort(command);
+    configs.push({
+      id: `package:${file.path}:${name}`,
+      kind: "package",
+      path: file.path,
+      dir,
+      label: `${dir ? `${dir}/` : ""}npm run ${name}`,
+      detail: command,
+      script: name,
+      ports: port ? [port] : [],
+      url: urlForPort(port),
+      hostCommand: `cd ${hostDir(project, dir)} && npm run ${name}`,
+    });
+  }
+  return configs;
+}
+
+// composeServices parses just enough YAML: service names under
+// "services:" and their published host ports ("8080:80", "127.0.0.1:8080:80",
+// long syntax published:). Not a YAML parser; unknown shapes are skipped.
+export function composeServices(text: string): { name: string; ports: number[] }[] {
+  const services: { name: string; ports: number[] }[] = [];
+  let inServices = false;
+  let current: { name: string; ports: number[] } | null = null;
+  let inPorts = false;
+  for (const line of text.split("\n")) {
+    if (/^services:\s*$/.test(line)) { inServices = true; continue; }
+    if (inServices && /^\S/.test(line)) break; // next top-level key
+    if (!inServices) continue;
+    const service = line.match(/^ {2}([\w.-]+):\s*$/);
+    if (service) {
+      current = { name: service[1], ports: [] };
+      services.push(current);
+      inPorts = false;
+      continue;
+    }
+    if (!current) continue;
+    if (/^ {4}ports:\s*$/.test(line)) { inPorts = true; continue; }
+    if (/^ {4}\S/.test(line)) inPorts = false;
+    if (!inPorts) continue;
+    const published = line.match(/published:\s*"?(\d{2,5})"?/);
+    if (published) { current.ports.push(Number(published[1])); continue; }
+    const mapping = line.match(/-\s*"?([\d.]+:)?(\d{2,5}):\d{2,5}/);
+    if (mapping) current.ports.push(Number(mapping[2]));
+  }
+  return services;
+}
+
+function composeConfigs(project: string, file: RunConfigFile): RunConfig[] {
+  const dir = dirOf(file.path);
+  const base = file.path.split("/").pop() ?? file.path;
+  return composeServices(file.text).map((service) => ({
+    id: `compose:${file.path}:${service.name}`,
+    kind: "compose" as const,
+    path: file.path,
+    dir,
+    label: `${dir ? `${dir}/` : ""}${base} · ${service.name}`,
+    detail: service.ports.length
+      ? `publishes localhost:${service.ports.join(", localhost:")}`
+      : "no published port found",
+    service: service.name,
+    ports: service.ports,
+    url: urlForPort(service.ports[0]),
+    hostCommand: `cd ${hostDir(project, dir)} && docker compose -f ${base} up ${service.name}`,
+  }));
+}
+
+function dockerfileConfig(project: string, file: RunConfigFile): RunConfig[] {
+  const dir = dirOf(file.path);
+  const base = file.path.split("/").pop() ?? file.path;
+  const ports: number[] = [];
+  let command = "";
+  for (const line of file.text.split("\n")) {
+    const expose = line.match(/^\s*EXPOSE\s+(.+)$/i);
+    if (expose) {
+      for (const token of expose[1].split(/\s+/)) {
+        const port = Number(token.split("/")[0]);
+        if (port > 0 && port < 65536) ports.push(port);
+      }
+    }
+    const cmd = line.match(/^\s*(CMD|ENTRYPOINT)\s+(.+)$/i);
+    if (cmd) command = cmd[2].trim();
+  }
+  const image = `${project}-${(dir || "app").replace(/[^\w.-]+/g, "-")}`.toLowerCase();
+  const publish = ports.length ? ` -p ${ports[0]}:${ports[0]}` : "";
+  return [{
+    id: `dockerfile:${file.path}`,
+    kind: "dockerfile",
+    path: file.path,
+    dir,
+    label: `${dir ? `${dir}/` : ""}${base}`,
+    detail: command ? `CMD ${command}` : "no CMD found",
+    ports,
+    url: urlForPort(ports[0]),
+    hostCommand: `cd ${hostDir(project, dir)} && docker build -f ${base} -t ${image} . && docker run --rm${publish} ${image}`,
+  }];
+}
+
+// detectRunConfigs lists every way the project says it can run,
+// package scripts first (runnable in the agent container), then compose,
+// then Dockerfiles (host commands only, Codecelot has no Docker socket).
+export function detectRunConfigs(project: string, files: RunConfigFile[]): RunConfig[] {
+  const usable = files.filter((file) => isRunConfigPath(file.path) && !file.path.includes("node_modules/"));
+  const byKind = (kind: RunConfig["kind"]) =>
+    usable.flatMap((file) =>
+      kind === "package" && file.path.endsWith("package.json")
+        ? packageConfigs(project, file)
+        : kind === "compose" && /(^|\/)([\w.-]*\.)?(docker-)?compose(\.[\w-]+)?\.ya?ml$/.test(file.path)
+          ? composeConfigs(project, file)
+          : kind === "dockerfile" && /(^|\/)Dockerfile/.test(file.path)
+            ? dockerfileConfig(project, file)
+            : [],
+    );
+  return [...byKind("package"), ...byKind("compose"), ...byKind("dockerfile")];
+}

@@ -86,3 +86,15 @@ func (config serverConfig) handleAgentCheckpoints(response http.ResponseWriter, 
 func (config serverConfig) handleAgentCheckpointRestore(response http.ResponseWriter, request *http.Request) {
 	config.proxyAgent(response, request, "/checkpoints/restore")
 }
+
+func (config serverConfig) handleAgentProcessStart(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/process/start")
+}
+
+func (config serverConfig) handleAgentProcessStop(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/process/stop")
+}
+
+func (config serverConfig) handleAgentProcessList(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/process")
+}
