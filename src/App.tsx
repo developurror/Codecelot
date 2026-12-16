@@ -465,7 +465,7 @@ export function App() {
   >(null);
 
   const blocks = useMemo(
-    () => (currentFile && /\.(js|jsx|ts|tsx|mjs|cjs)$/.test(currentFile) ? parseBlocks(fileText) : []),
+    () => (currentFile && /\.(js|jsx|ts|tsx|mjs|cjs|vue)$/.test(currentFile) ? parseBlocks(fileText, currentFile) : []),
     [currentFile, fileText],
   );
   const selectedBlock = blocks.find((block) => block.id === selectedBlockId) ?? null;
@@ -513,7 +513,7 @@ export function App() {
       ? visibleEntries.filter((entry) => {
           if (entry.path.toLowerCase().includes(query)) return true;
           const file = projectFiles.find((candidate) => candidate.path === entry.path);
-          return file ? parseBlocks(file.text).some((block) => block.name.toLowerCase().includes(query) || block.kind.includes(query)) : false;
+          return file ? parseBlocks(file.text, file.path).some((block) => block.name.toLowerCase().includes(query) || block.kind.includes(query)) : false;
         })
       : visibleEntries;
     return buildTree(filtered);
@@ -1708,7 +1708,7 @@ export function App() {
       const blocksByFile = projectFiles
         .filter((file) => !file.path.includes(".test."))
         .map((file) => {
-          const parsed = parseBlocks(file.text);
+          const parsed = parseBlocks(file.text, file.path);
           const memberBlocks = parsed.flatMap((block) =>
             block.memberBlocks.map((member) => ({
               ...block,
@@ -1781,7 +1781,7 @@ export function App() {
 
   // Preview: Todo CRUD when the project has those blocks, else generic run.
   const hasTodoPreview = ["validateTitle", "createTodo", "listTodos", "toggleTodo", "renameTodo", "deleteTodo"].every(
-    (name) => projectFiles.some((file) => parseBlocks(file.text).some((block) => block.name === name)),
+    (name) => projectFiles.some((file) => parseBlocks(file.text, file.path).some((block) => block.name === name)),
   );
 
   async function previewCall(blockName: string, input: unknown): Promise<RunResult> {
@@ -3120,7 +3120,7 @@ export function App() {
     setTestResults(testOutcome);
     const blocksByFile = loaded
       .filter((file) => !file.path.includes(".test."))
-      .map((file) => ({ file: file.path, blocks: parseBlocks(file.text) }));
+      .map((file) => ({ file: file.path, blocks: parseBlocks(file.text, file.path) }));
     const input = (() => { try { return JSON.parse(runInputText) as unknown; } catch { return {}; } })();
     const ruleOutcome = await checkRules(loaded, blocksByFile, metadata.blockRules, metadata.projectRules, input, consoleSink);
     setRuleResults(ruleOutcome);
@@ -3184,10 +3184,10 @@ export function App() {
       setFileText(nextText);
       if (!isDirty) {
         setEditorText(editorMode === "block" && selectedBlock
-          ? (parseBlocks(nextText).find((block) => block.name === selectedBlock.name)?.code ?? nextText)
+          ? (parseBlocks(nextText, proposal.file).find((block) => block.name === selectedBlock.name)?.code ?? nextText)
           : nextText);
         setSavedEditorText(editorMode === "block" && selectedBlock
-          ? (parseBlocks(nextText).find((block) => block.name === selectedBlock.name)?.code ?? nextText)
+          ? (parseBlocks(nextText, proposal.file).find((block) => block.name === selectedBlock.name)?.code ?? nextText)
           : nextText);
       }
     }
@@ -3521,7 +3521,7 @@ export function App() {
 
   // --- Side view parity: relationships, export/import, blocks, groups ---
   const allBlocksByFile = useMemo(
-    () => projectFiles.map((file) => ({ file: file.path, blocks: parseBlocks(file.text) })),
+    () => projectFiles.map((file) => ({ file: file.path, blocks: parseBlocks(file.text, file.path) })),
     [projectFiles],
   );
   const testCounts = useMemo(() => {
@@ -3616,7 +3616,7 @@ export function App() {
         if (!block.exported) continue;
         for (const other of projectFiles) {
           if (other.path === file || isTestFile(other.path)) continue;
-          const imports = parseBlocks(other.text).filter((entry) => entry.kind === "import");
+          const imports = parseBlocks(other.text, other.path).filter((entry) => entry.kind === "import");
           if (imports.some((entry) => entry.members.includes(block.name))) {
             rows.push({ key: `exp-${file}-${block.name}-${other.path}`, label: `${block.name} (${file}) → imported by ${other.path}`, kind: "export" });
           }
@@ -3690,7 +3690,7 @@ export function App() {
     if (!currentFile || currentFile === sourceFile) return;
     const file = projectFiles.find((entry) => entry.path === currentFile);
     if (!file) return;
-    if (parseBlocks(file.text).some((entry) => entry.kind === "import" && entry.members.includes(block.name))) {
+    if (parseBlocks(file.text, file.path).some((entry) => entry.kind === "import" && entry.members.includes(block.name))) {
       log(`${block.name} is already imported in ${currentFile}.`);
       return;
     }
@@ -3912,7 +3912,7 @@ export function App() {
                         onOpenBlock={(file, block) => {
                           setSelectedTreePath(file);
                           void openFile(project, file, "preview").then(() => {
-                            const opened = parseBlocks(projectFiles.find((entry) => entry.path === file)?.text ?? "").find((entry) => entry.name === block.name);
+                            const opened = parseBlocks(projectFiles.find((entry) => entry.path === file)?.text ?? "", file).find((entry) => entry.name === block.name);
                             if (opened) selectBlock(opened);
                           }).catch((error) => log(String(error)));
                         }}
