@@ -1,4 +1,4 @@
-// Pure chain-selection and value-mapping logic for Preview chain runs.
+// Pure chain-selection and value-mapping logic for Debugger graph chain runs.
 // A wire points from the block that produces a value to the block that
 // calls it, so chain candidates are the outgoing wires of the last block.
 

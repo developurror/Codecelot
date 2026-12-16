@@ -593,6 +593,14 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .inspectorTabButton:hover { background: var(--surfaceRaised); color: var(--text); }
 .inspectorTabButton.active { background: var(--accent); border-color: var(--accent); color: #fff; }
 .inspectorTabsSpacer { flex: 1; }
+/* Run-and-debug tab mark: bug with a small play triangle, VS Code style. */
+.debuggerTabIcon { position: relative; display: inline-flex; line-height: 1; }
+.debuggerTabPlay {
+  position: absolute; right: -6px; bottom: -4px; font-size: 8px;
+  filter: drop-shadow(0 0 2px var(--background)) drop-shadow(0 0 1px var(--background));
+}
+.captureDetails { margin-top: 4px; }
+.captureDetails summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .inspectorTabs .popOutButton {
   width: 32px; height: 32px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
   background: transparent; border-color: transparent; color: var(--muted); font-size: 13px;
@@ -740,7 +748,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .sampleInputPanel label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
 .sampleInputPanel .runInput { width: 100%; box-sizing: border-box; resize: vertical; }
 
-/* Project run/monitor in Preview */
+/* Project run/monitor in Run project */
 .projectRun { border-bottom: 1px solid var(--border); padding-bottom: 10px; }
 .runConfig { margin: 6px 14px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; }
 .runConfigHead { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
@@ -877,7 +885,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .layoutRow { display: grid; grid-template-columns: 1fr 190px; align-items: center; gap: 10px; }
 .layoutChoices { flex-wrap: wrap; justify-content: flex-start; }
 
-/* Preview chain selection and run */
+/* Debugger graph chain selection and run */
 .block.inChain { border-color: var(--amber); box-shadow: 0 0 0 1px var(--amber); }
 .block.chainCandidate { border-color: var(--okGreen); box-shadow: 0 0 0 2px rgba(87, 201, 138, 0.55); }
 .wire.chainWire { stroke: var(--amber); stroke-width: 3.5; opacity: 1; }
@@ -913,7 +921,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .chainStepMain .runResultOk, .chainStepMain .runResultFailed { margin: 0; }
 .chainStepFailed .chainBadge { background: #e06c6c; color: #fff; }
 
-/* Isolated-run mocks + input source (Preview) */
+/* Isolated-run mocks + input source (Debugger) */
 .inputSource { margin-top: 8px; }
 .mocksPanel { margin: 10px 14px 0; }
 .mocksPanel summary { cursor: pointer; font-weight: 600; }
@@ -921,7 +929,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .mockHead { display: flex; gap: 8px; align-items: baseline; margin: 0 0 2px; }
 .mockRow .previewOutput { margin: 4px 0; max-height: 140px; }
 
-/* Live capture diagnostics (Preview + Run project Monitor) */
+/* Live capture diagnostics (Debugger + Run project Monitor) */
 .captureStatus { margin: 8px 14px 0; }
 .captureStatus .panelText { margin-left: 0; margin-right: 0; }
 .captureEventList { list-style: none; margin: 4px 0 8px; padding: 0; display: flex; flex-direction: column; gap: 3px; font-size: 12px; }

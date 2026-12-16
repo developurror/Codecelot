@@ -303,13 +303,13 @@ export interface PreviewRegistry {
   specs: MockSpec[];
 }
 
-// loadPreviewRegistry builds the isolated-run registry for Preview: real
+// loadPreviewRegistry builds the isolated-run registry for Debugger: real
 // JS blocks from loadRegistry when they load, overlaid with the open
 // file's blocks evaluated against generated mocks. That is what lets a
 // Vue component (Feed) and its script-setup functions (loadFeed) run
 // without the project running: imports become api/store/router stubs,
 // sibling refs keep shared { value } state, and every mock is described
-// in specs for the Preview step log. Overrides replace mock values by
+// in specs for the Debugger step log. Overrides replace mock values by
 // name; realResponse makes api mocks return a captured live response;
 // realBlockValues replaces a block's value with captured real data.
 export function loadPreviewRegistry(
@@ -656,7 +656,7 @@ export async function runExample(
   }
 }
 
-// ChainStepResult is one block in a Preview chain run, with the exact
+// ChainStepResult is one block in a Debugger graph chain run, with the exact
 // parameter values it received so state changes stay visible per step.
 export interface ChainStepResult {
   block: CodeBlock;
@@ -669,6 +669,14 @@ export interface ChainStepResult {
 // firstValues; each output feeds the next block's parameters by name,
 // with Sample input filling gaps. Stops at the first error. onStep is
 // awaited after every block so the UI can update graph boxes in step.
+export interface RunChainOptions {
+  // When the first block is a class, construct it, then call this method.
+  // Its return value (or the instance state for constructor only) feeds
+  // the next block, exactly like a one-block chain.
+  firstMethodName?: string;
+  firstMethodValues?: Record<string, unknown>;
+}
+
 export async function runChain(
   registry: Registry,
   blocks: CodeBlock[],
@@ -676,11 +684,16 @@ export async function runChain(
   sampleInput: unknown,
   file = "",
   onStep?: (step: ChainStepResult, index: number) => void | Promise<void>,
+  options: RunChainOptions = {},
 ): Promise<ChainStepResult[]> {
   const steps: ChainStepResult[] = [];
   let values = firstValues;
   for (const [index, block] of blocks.entries()) {
-    const result = await runExample(registry, block, { values }, file);
+    const result = await runExample(registry, block, {
+      values,
+      methodName: index === 0 ? options.firstMethodName : undefined,
+      methodValues: index === 0 ? options.firstMethodValues : undefined,
+    }, file);
     const step = { block, inputValues: values, result, mocksUsed: result.mocksUsed ?? [] };
     steps.push(step);
     await onStep?.(step, index);

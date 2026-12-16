@@ -1,7 +1,7 @@
 // Input mocks for isolated block/chain runs. Pure helpers: block code and
 // file blocks in, mock values plus plain descriptions out. A mock is a
 // guess from how the code uses a name (api.feed(...).posts, loading.value,
-// notify(...)); the Preview panel shows every mock and lets the user
+// notify(...)); the Debugger panel shows every mock and lets the user
 // override it with JSON. Real captured inputs can replace a mock's value
 // and are labelled "real" instead of "mock".
 

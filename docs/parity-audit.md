@@ -14,7 +14,7 @@ scope this round.
   (`createStepRun` in `src/runner.ts`, shared with Run graph.)
 - **Exact stack-line error annotation.** Module stripping now preserves
   line numbers, and `locateInStack` maps the first generated-code frame
-  back to project file + line. Run graph, unit tests, Preview, and stepping
+  back to project file + line. Run graph, unit tests, Debugger, and stepping
   annotate the real failing line in the editor (no stack in the editor;
   stack stays in the side panels). V8/Chromium frame format; other engines
   fall back to the block's first line.
@@ -36,9 +36,9 @@ scope this round.
   storage events. The unsent chat draft is remembered too.
 - **Model list persisted.** Test connection results (model list, count,
   note) survive reload; testing again refreshes them.
-- **Preview rename inline.** Rename edits in place (Enter/Save, Escape/
+- **Todo preview rename inline.** Rename edits in place (Enter/Save, Escape/
   Cancel) instead of `window.prompt`.
-- **Preview toast duration/status from the node.** `durationMs` and
+- **Todo preview toast duration/status from the node.** `durationMs` and
   `status` from `crudConfirmation`/`showCrudToast` output are honoured
   (clamped 0.5–15 s, error status shown red) instead of a fixed 3 s.
 - **Duplicate block names warned.** A warning names both files and which
@@ -72,7 +72,7 @@ scope this round.
   project/file, then Run graph / Step / Run unit tests / Check rules.
   The JSON input box later moved again (see below) to a closed
   **Sample input** collapsible by the graph actions; Run graph, Step,
-  runtime rules, and Preview still read the same stored value.
+  runtime rules, and Debugger still read the same stored value.
 - **Class members are separate editable blocks.** The parser records
   member ranges; clicking a method inside a class edits just that
   method (Save method splices its range). Members carry their own
@@ -82,7 +82,7 @@ scope this round.
   method reference, not a callable, and constructors needing arguments
   are constructed with none for member tests.
 - **Pop-out run-state sync.** Block results, failed block, test/rule
-  results, step state, Preview todos/error/output, error annotation,
+  results, step state, Debugger todos/error/output, error annotation,
   and recent console lines sync through localStorage with a stamp and
   echo guard. Outputs are JSON copies; live objects do not cross.
 - **Exact line for load-time syntax errors.** Each file is compiled
@@ -197,8 +197,8 @@ Space screenshot vs standalone, item by item:
 
 ## Run panel round (2026-12-15, later)
 
-- **Run selected block is kind-aware** (Preview tab, under the Todo app
-  when present). A function gets one JSON field per parameter, prefilled
+- **Graph chain first block is kind-aware** (Debugger tab, under the Todo
+  app when present; a selected block is a chain of one). A function gets one JSON field per parameter, prefilled
   from Sample input by name (a generic `input` parameter gets the whole
   sample). A class gets constructor fields plus a method picker
   (Constructor only, or each method); picking a method shows its
@@ -211,7 +211,7 @@ Space screenshot vs standalone, item by item:
 
 ## Data used-by trace round (2026-12-15, later)
 
-- **Data blocks trace where the value goes** (Preview Run panel, under
+- **Data blocks trace where the value goes** (Debugger graph chain panel, under
   the value). **Used by** lists blocks that reference the data directly
   or receive it as a call argument (`greet(bob)` makes `greet` a
   consumer via `useBob`), class members separately, and test files
@@ -228,7 +228,7 @@ Space screenshot vs standalone, item by item:
   (`findImporters`.)
 - **Group selected lists members** with kind and file; **test file
   open lists its tests** with a Run tests in this file button and
-  pass/fail results, both in the Preview panel.
+  pass/fail results, both in the Debugger panel.
 - Verification: node suite 46/46 pass, including a synthetic `bob`
   trace through `greet`/`useBob`/`announce`, a data consumer, a class
   member, a test file, shadowed-parameter and string-mention

@@ -104,7 +104,7 @@ behind the same event shapes: message, proposal, turn-done.
 The standalone screen now matches the Space layout: graph in the centre,
 inspector panel on the right (Settings can move it left), editor at the
 bottom. File tabs sit in the graph bar; the inspector holds Project,
-Unit tests, Rules, Performance, Preview, Chat with your agent, Console,
+Unit tests, Rules, Performance, Debugger, Run project, Chat with your agent, Console,
 and About. All do real work now, Chat included.
 
 `src/runner.ts` runs project JavaScript in the browser, like the Space:
@@ -120,9 +120,10 @@ must not contain, runs without throwing, generated inputs) and labelled
 by how they were checked — never "proven", because no proof checker
 exists yet. Graph and test runs record per-block timings (last 50 runs);
 the Performance panel marks the slowest block and compares against a
-saved baseline. Preview runs the Todo blocks as a small app when a
-project has them, with the toast hook when present, and otherwise runs
-the selected block with JSON input.
+saved baseline. Debugger runs the Todo blocks as a small app when a
+project has them, with the toast hook when present. Its graph chain
+panel runs one selected block as a chain of one, or several connected
+blocks picked with Shift-click, each output feeding the next.
 
 The graph is parsed from the open file by `src/blocks.ts`: top-level
 functions, data, classes, and imports become boxes, and a box that calls
@@ -172,17 +173,18 @@ local model; it has no Docker socket, home folder, or SSH keys.
 ## Project install, run, and monitor
 
 Project install, Project run, manual commands, Monitor, and agent
-preview live in their own **Run project** Tool tab. Preview stays for
-running selected blocks by hand, including Shift-click chains along
-graph wires where each output feeds the next block. Isolated runs build
+preview live in their own **Run project** Tool tab. **Debugger** is
+the visual debugger: one graph chain panel (a selected block is a chain
+of one; Shift-click connected blocks to extend it) plus compact live
+capture status. Isolated runs build
 input mocks from how the code uses each name (`api.feed()` returns the
 fields read off its result, refs keep shared `{ value }` state, router
-and store stubs, primitives by name); Preview lists every mock with a
+and store stubs, primitives by name); Debugger lists every mock with a
 JSON override field, and each step log names the mocks it touched, so a
 Vue component and its script-setup functions run without the project
 running. With opt-in live body capture (Settings, off by default;
 16 KiB JSON bodies, memory only), the preview interceptor also reports
-request/response bodies, and Preview can feed the latest captured real
+request/response bodies, and Debugger can feed the latest captured real
 input matching the block instead, labelled real versus mock.
 
 Above Project run, **Project install** lists one card per `package.json`
