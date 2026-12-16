@@ -5,13 +5,17 @@ import { parseBlocks } from "./blocks.ts";
 import {
   callBlock,
   collectTests,
+  consumerExampleValues,
   createStepRun,
   duplicateBlocks,
   exampleFieldTexts,
+  findDataConsumers,
+  findImporters,
   loadRegistry,
   locateInStack,
   locateSyntaxError,
   parseExampleFields,
+  runDataConsumers,
   runExample,
   runGraph,
   stripModuleSyntax,
@@ -223,4 +227,98 @@ test("run example: function fields, Cat method pick, data value", async () => {
   const shown = await runExample(registry, answer, { values: {} });
   assert.equal(shown.ok, true);
   assert.equal(shown.output, 42);
+});
+
+test("data used-by trace: bob through greet, useBob, members, tests", async () => {
+  const files = [
+    {
+      path: "main.js",
+      text: [
+        'export const bob = { name: "Bob", age: 3 };',
+        'function greet(person) { return `Hi ${person.name}`; }',
+        "function useBob() { return greet(bob); }",
+        "const label = bob.name;",
+        'function shout(text) { return `${text}!`; }',
+        "function announce() { return shout(greet(bob)); }",
+        'function shadowed(bob) { return bob.name; }',
+        'const notAUse = "bob";',
+      ].join("\n"),
+    },
+    {
+      path: "other.js",
+      text: [
+        'import { bob } from "./main.js";',
+        "function showBob() { return bob.age; }",
+        "class Greeter {",
+        "\tdescribe() { return bob.name; }",
+        "}",
+      ].join("\n"),
+    },
+    {
+      path: "main.test.js",
+      text: 'test("bob greets", () => { assertEqual(greet(bob), "Hi Bob"); });\n',
+    },
+  ];
+
+  const consumers = findDataConsumers(files, "bob", "main.js");
+  const labels = consumers.map((consumer) => consumer.label);
+  assert.ok(labels.includes("greet"), labels.join(", "));
+  assert.ok(labels.includes("useBob"));
+  assert.ok(labels.includes("label"));
+  assert.ok(labels.includes("showBob"));
+  assert.ok(labels.includes("Greeter.describe"));
+  assert.ok(!labels.includes("shadowed"), "parameter named bob shadows the data");
+  assert.ok(!labels.includes("notAUse"), "string mention is not a use");
+  assert.ok(!labels.includes("bob"), "declaration is not a consumer");
+
+  const greet = consumers.find((consumer) => consumer.label === "greet");
+  assert.equal(greet.reference, "call argument");
+  assert.equal(greet.via, "useBob");
+  assert.ok(greet.leadsTo.includes("useBob"), greet.leadsTo.join(", "));
+  assert.ok(greet.leadsTo.includes("announce"));
+  assert.ok(labels.indexOf("greet") < labels.indexOf("useBob"), "dependency order");
+  assert.ok(labels.indexOf("greet") < labels.indexOf("announce"));
+
+  const testConsumer = consumers.find((consumer) => consumer.isTest);
+  assert.equal(testConsumer.file, "main.test.js");
+  assert.equal(testConsumer.runnable, false);
+
+  const bobBlock = parseBlocks(files[0].text).find((block) => block.name === "bob");
+  const results = await runDataConsumers(files, bobBlock, "main.js", {}, sink);
+  const outputByLabel = new Map(results.map((entry) => [entry.consumer.label, entry.result]));
+  assert.equal(outputByLabel.get("greet").output, "Hi Bob");
+  assert.equal(outputByLabel.get("useBob").output, "Hi Bob");
+  assert.equal(outputByLabel.get("announce").output, "Hi Bob!");
+  assert.equal(outputByLabel.get("label").output, "Bob");
+  assert.equal(outputByLabel.get("showBob").output, 3);
+  assert.equal(outputByLabel.get("Greeter.describe").output, "Bob");
+  assert.ok(results.every((entry) => entry.result.ok));
+  assert.ok(!outputByLabel.has("tests"), "test consumers are listed, not run here");
+});
+
+test("consumer values map data by name, fields, generic, and sample", () => {
+  const bob = { name: "Bob", age: 3 };
+  assert.deepEqual(consumerExampleValues(["bob"], "bob", bob, {}), { bob });
+  assert.deepEqual(consumerExampleValues(["person"], "bob", bob, { person: "sample" }, true), { person: bob });
+  assert.deepEqual(consumerExampleValues(["input"], "bob", bob, {}), { input: bob });
+  assert.deepEqual(consumerExampleValues(["name", "age"], "bob", bob, {}), { name: "Bob", age: 3 });
+  assert.deepEqual(
+    consumerExampleValues(["person", "punctuation"], "bob", bob, { punctuation: "!" }),
+    { person: bob, punctuation: "!" },
+  );
+});
+
+test("findImporters lists files importing the same module", () => {
+  const files = [
+    { path: "src/main.js", text: 'import { bob } from "./data.js";\nfunction useIt() { return bob; }\n' },
+    { path: "src/other.js", text: 'import { bob, label } from "./data";\n' },
+    { path: "src/deep/nested.js", text: 'import { label } from "../data.js";\n' },
+    { path: "src/main.test.js", text: 'import { bob } from "./data.js";\n' },
+    { path: "src/unrelated.js", text: 'import { thing } from "./thing.js";\n' },
+  ];
+  const importBlock = parseBlocks(files[0].text).find((block) => block.kind === "import");
+  const importers = findImporters(files, "src/main.js", importBlock);
+  assert.deepEqual(importers.map((entry) => entry.file), ["src/other.js", "src/deep/nested.js", "src/main.test.js"]);
+  assert.deepEqual(importers[0].names, ["bob", "label"]);
+  assert.equal(importers[2].isTest, true);
 });

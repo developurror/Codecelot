@@ -390,6 +390,13 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .runFieldError { margin: 8px 14px 0; color: #e06c6c; font-size: 12px; }
 .runResultOk { margin: 4px 14px; color: var(--okGreen); font-size: 13px; }
 .runResultFailed { margin: 4px 14px; color: #e06c6c; font-size: 13px; }
+.usedBy { border-top: 1px solid var(--border); margin-top: 10px; padding-bottom: 4px; }
+.usedByList { list-style: none; margin: 0; padding: 0 14px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.usedByList li { display: flex; flex-direction: column; gap: 2px; }
+.usedByList .testBadge { margin-left: 6px; }
+.usedByFile { color: var(--muted); font-family: ui-monospace, monospace; font-size: 11px; }
+.consumerResults .previewOutput { margin: 2px 0 4px; }
+.consumerResults .runResultOk, .consumerResults .runResultFailed { margin: 0; }
 .consoleBody { min-height: 4.5em; max-height: 60vh; overflow: auto; padding-bottom: 10px; }
 .block.failed { border-color: #e06c6c; box-shadow: 0 0 0 1px #e06c6c; }
 .block.failed .blockHeader { color: #e06c6c; }

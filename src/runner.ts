@@ -438,6 +438,501 @@ export async function runExample(
   }
 }
 
+// DataConsumer is one block that uses a selected data value: directly in
+// its code, or because another block passes the value to it as an argument.
+export interface DataConsumer {
+  id: string;
+  label: string; // "greet", "Cat.describe", or a test file label
+  name: string;
+  file: string;
+  kind: CodeBlock["kind"] | "test";
+  memberName: string;
+  isTest: boolean;
+  runnable: boolean;
+  reference: string; // "direct use", "call argument", or both
+  via: string; // block that passes the value in, when known
+  leadsTo: string[]; // listed consumers this one's result flows into
+  feedData: boolean; // the value was seen passed to this consumer
+  block?: CodeBlock;
+}
+
+interface ConsumerCandidate extends DataConsumer {
+  code: string;
+  sortKey: number;
+  references: Set<string>;
+  viaId: string;
+}
+
+const isCodePath = (path: string) => /\.(js|jsx|ts|tsx|mjs|cjs)$/.test(path);
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// blankCodeNoise blanks strings and comments, keeping offsets and template
+// ${...} expressions, so name searches only see real code references.
+function blankCodeNoise(code: string): string {
+  const chars = [...code];
+  const blank = (index: number) => { if (chars[index] !== "\n") chars[index] = " "; };
+  let index = 0;
+  let templateDepth: number[] = [];
+  while (index < code.length) {
+    const pair = code.slice(index, index + 2);
+    if (templateDepth.length && code[index] === "}" && templateDepth[templateDepth.length - 1] === 0) {
+      templateDepth.pop();
+      blank(index);
+      index += 1;
+      // Resume blanking the rest of the template literal.
+      while (index < code.length) {
+        if (code[index] === "\\") { blank(index); blank(index + 1); index += 2; continue; }
+        if (code[index] === "`") { blank(index); index += 1; break; }
+        if (code.slice(index, index + 2) === "${") {
+          blank(index); blank(index + 1); index += 2;
+          templateDepth.push(0);
+          break;
+        }
+        blank(index);
+        index += 1;
+      }
+      continue;
+    }
+    if (templateDepth.length && code[index] === "{") templateDepth[templateDepth.length - 1] += 1;
+    if (templateDepth.length && code[index] === "}") templateDepth[templateDepth.length - 1] -= 1;
+    if (pair === "//") {
+      while (index < code.length && code[index] !== "\n") { blank(index); index += 1; }
+    } else if (pair === "/*") {
+      blank(index); blank(index + 1); index += 2;
+      while (index < code.length && code.slice(index, index + 2) !== "*/") { blank(index); index += 1; }
+      if (index < code.length) { blank(index); blank(index + 1); index += 2; }
+    } else if (code[index] === '"' || code[index] === "'") {
+      const quote = code[index];
+      blank(index); index += 1;
+      while (index < code.length && code[index] !== quote && code[index] !== "\n") {
+        if (code[index] === "\\") { blank(index); blank(index + 1); index += 2; }
+        else { blank(index); index += 1; }
+      }
+      if (code[index] === quote) { blank(index); index += 1; }
+    } else if (code[index] === "`") {
+      blank(index); index += 1;
+      while (index < code.length) {
+        if (code[index] === "\\") { blank(index); blank(index + 1); index += 2; continue; }
+        if (code[index] === "`") { blank(index); index += 1; break; }
+        if (code.slice(index, index + 2) === "${") {
+          blank(index); blank(index + 1); index += 2;
+          templateDepth.push(0);
+          break;
+        }
+        blank(index);
+        index += 1;
+      }
+    } else {
+      index += 1;
+    }
+  }
+  return chars.join("");
+}
+
+// referenceIndexes finds real uses of a name: not property names, object
+// keys, or the declaration/parameter that introduces the name.
+function referenceIndexes(code: string, name: string): number[] {
+  const clean = blankCodeNoise(code);
+  const indexes: number[] = [];
+  for (const match of clean.matchAll(new RegExp(`\\b${escapeRegExp(name)}\\b`, "g"))) {
+    const index = match.index;
+    const before = clean.slice(0, index).trimEnd();
+    const after = clean.slice(index + name.length).trimStart();
+    if (before.endsWith(".") || before.endsWith("?.")) continue;
+    if ((before.endsWith("{") || before.endsWith(",")) && after.startsWith(":")) continue;
+    if (/\b(?:const|let|var|function|class)$/.test(before)) continue;
+    indexes.push(index);
+  }
+  return indexes;
+}
+
+// matchingParen returns the close paren for an open paren in clean code.
+function matchingParen(clean: string, openIndex: number): number {
+  let depth = 0;
+  for (let index = openIndex; index < clean.length; index += 1) {
+    if (clean[index] === "(") depth += 1;
+    if (clean[index] === ")") {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return clean.length - 1;
+}
+
+interface CallSite { name: string; openIndex: number; closeIndex: number; index: number }
+
+// callSites lists plain calls name(...) in code, with argument ranges.
+function callSites(code: string): CallSite[] {
+  const clean = blankCodeNoise(code);
+  const calls: CallSite[] = [];
+  const keywords = new Set(["if", "for", "while", "switch", "catch", "function", "return", "typeof", "new"]);
+  for (const match of clean.matchAll(/\b([A-Za-z_$][\w$]*)\s*\(/g)) {
+    const name = match[1];
+    if (keywords.has(name)) continue;
+    const before = clean.slice(0, match.index).trimEnd();
+    if (before.endsWith(".") || before.endsWith("?.") || /\bfunction$/.test(before)) continue;
+    const openIndex = match.index + match[0].lastIndexOf("(");
+    calls.push({ name, openIndex, closeIndex: matchingParen(clean, openIndex), index: match.index });
+  }
+  return calls;
+}
+
+// bodyStartIndex finds where a function/member body begins, so parameter
+// defaults count as references but a same-named parameter shadows the body.
+function bodyStartIndex(code: string): number {
+  const clean = blankCodeNoise(code);
+  const openIndex = clean.indexOf("(");
+  if (openIndex < 0) return clean.indexOf("{");
+  const closeIndex = matchingParen(clean, openIndex);
+  const arrowIndex = clean.indexOf("=>", closeIndex);
+  const braceIndex = clean.indexOf("{", closeIndex);
+  if (arrowIndex >= 0 && (braceIndex < 0 || arrowIndex < braceIndex)) return arrowIndex + 2;
+  return braceIndex >= 0 ? braceIndex : clean.length;
+}
+
+// isDefaultReference reports whether a header occurrence sits in a
+// parameter default (person = bob), not the parameter name itself.
+function isDefaultReference(code: string, index: number): boolean {
+  const header = blankCodeNoise(code).slice(0, index);
+  const segment = header.slice(Math.max(header.lastIndexOf("("), header.lastIndexOf(",")) + 1);
+  return segment.includes("=");
+}
+
+// referenceKinds labels occurrences as direct use and/or call argument.
+function referenceKinds(code: string, indexes: number[]): Set<string> {
+  const kinds = new Set<string>();
+  const calls = callSites(code);
+  const bodyStart = bodyStartIndex(code);
+  for (const index of indexes) {
+    const inCall = index > bodyStart && calls.some((call) => index > call.openIndex && index < call.closeIndex);
+    kinds.add(inCall ? "call argument" : "direct use");
+  }
+  return kinds;
+}
+
+// findDataConsumers traces where a data value goes: blocks referencing it,
+// blocks it is passed to, and test files using it (labelled, not run).
+// Order is dependency order first, then project file/block order.
+export function findDataConsumers(files: ProjectFile[], dataName: string, dataFile = ""): DataConsumer[] {
+  const codeFiles = files.filter((file) => isCodePath(file.path));
+  const parsed = codeFiles.map((file, fileIndex) => ({ file, fileIndex, blocks: parseBlocks(file.text) }));
+  const candidates = new Map<string, ConsumerCandidate>();
+
+  const addCandidate = (fields: {
+    file: string; fileIndex: number; blockIndex: number; block?: CodeBlock;
+    label: string; name: string; kind: DataConsumer["kind"]; memberName?: string;
+    code: string; references: Set<string>; via?: string; viaId?: string; feedData?: boolean;
+  }) => {
+    const id = `${fields.file}::${fields.label}`;
+    const existing = candidates.get(id);
+    if (existing) {
+      fields.references.forEach((reference) => existing.references.add(reference));
+      if (fields.via && !existing.via) { existing.via = fields.via; existing.viaId = fields.viaId ?? ""; }
+      existing.feedData = existing.feedData || Boolean(fields.feedData);
+      return existing;
+    }
+    const isTest = isTestPath(fields.file);
+    const candidate: ConsumerCandidate = {
+      id,
+      label: fields.label,
+      name: fields.name,
+      file: fields.file,
+      kind: fields.kind,
+      memberName: fields.memberName ?? "",
+      isTest,
+      runnable: !isTest && isScriptPath(fields.file) && fields.kind !== "test",
+      reference: "",
+      via: fields.via ?? "",
+      leadsTo: [],
+      feedData: Boolean(fields.feedData),
+      block: fields.block,
+      code: fields.code,
+      sortKey: fields.fileIndex * 100000 + fields.blockIndex * 100,
+      references: new Set(fields.references),
+      viaId: fields.viaId ?? "",
+    };
+    candidates.set(id, candidate);
+    return candidate;
+  };
+
+  // Direct references inside each block (class members separately).
+  for (const { file, fileIndex, blocks } of parsed) {
+    blocks.forEach((block, blockIndex) => {
+      if (block.kind === "import") return;
+      if (block.name === dataName && (block.kind === "data" || file.path === dataFile)) return;
+      if (block.kind === "class") {
+        for (const member of block.memberBlocks) {
+          const indexes = referenceIndexes(member.code, dataName)
+            .filter((index) => !member.inputs.includes(dataName)
+              || (index < bodyStartIndex(member.code) && isDefaultReference(member.code, index)));
+          if (indexes.length) {
+            addCandidate({
+              file: file.path, fileIndex, blockIndex, block,
+              label: `${block.name}.${member.name}`, name: block.name, kind: "class",
+              memberName: member.name, code: member.code,
+              references: referenceKinds(member.code, indexes),
+            });
+          }
+        }
+        // Class-level code outside members (field initializers, static blocks).
+        const chars = [...block.code];
+        for (const member of block.memberBlocks) {
+          const start = member.startOffset - block.startOffset;
+          const end = member.endOffset - block.startOffset;
+          for (let index = Math.max(0, start); index < Math.min(chars.length, end); index += 1) {
+            if (chars[index] !== "\n") chars[index] = " ";
+          }
+        }
+        const outside = chars.join("");
+        const indexes = referenceIndexes(outside, dataName);
+        if (indexes.length) {
+          addCandidate({
+            file: file.path, fileIndex, blockIndex, block,
+            label: block.name, name: block.name, kind: "class", code: outside,
+            references: referenceKinds(outside, indexes),
+          });
+        }
+        return;
+      }
+      const shadowed = block.kind === "function" && block.inputs.includes(dataName);
+      const localShadow = block.kind === "function"
+        && new RegExp(`\\b(?:const|let|var|function|class)\\s+${escapeRegExp(dataName)}\\b`).test(blankCodeNoise(block.code));
+      const indexes = referenceIndexes(block.code, dataName)
+        .filter((index) => !(shadowed || localShadow)
+          || (index < bodyStartIndex(block.code) && isDefaultReference(block.code, index)));
+      if (indexes.length) {
+        addCandidate({
+          file: file.path, fileIndex, blockIndex, block,
+          label: block.name, name: block.name, kind: block.kind, code: block.code,
+          references: referenceKinds(block.code, indexes),
+        });
+      }
+    });
+  }
+
+  // Call-argument targets: greet(bob) makes greet a consumer even though
+  // greet's own code only sees its parameter name.
+  const definitions = new Map<string, { file: string; fileIndex: number; blockIndex: number; block: CodeBlock }[]>();
+  for (const { file, fileIndex, blocks } of parsed) {
+    blocks.forEach((block, blockIndex) => {
+      if (block.kind !== "function" && block.kind !== "class") return;
+      definitions.set(block.name, [...(definitions.get(block.name) ?? []), { file: file.path, fileIndex, blockIndex, block }]);
+    });
+  }
+  for (const { file, blocks } of parsed) {
+    for (const call of callSites(file.text)) {
+      if (call.name === dataName) continue;
+      const argumentText = file.text.slice(call.openIndex + 1, call.closeIndex);
+      if (!referenceIndexes(argumentText, dataName).length) continue;
+      const options = definitions.get(call.name) ?? [];
+      if (!options.length) continue;
+      const target = options.find((option) => option.file === file.path)
+        ?? [...options].reverse().find((option) => !isTestPath(option.file))
+        ?? options[options.length - 1];
+      const enclosing = blocks.find((block) => call.index >= block.startOffset && call.index < block.endOffset);
+      if (enclosing && enclosing.name === call.name && enclosing.kind !== "data") continue;
+      if (enclosing?.name === dataName) continue;
+      const member = enclosing?.kind === "class"
+        ? enclosing.memberBlocks.find((entry) => call.index >= entry.startOffset && call.index < entry.endOffset)
+        : undefined;
+      const via = enclosing ? (member ? `${enclosing.name}.${member.name}` : enclosing.name) : "top-level";
+      addCandidate({
+        file: target.file, fileIndex: target.fileIndex, blockIndex: target.blockIndex, block: target.block,
+        label: target.block.name, name: target.block.name, kind: target.block.kind, code: target.block.code,
+        references: new Set(["call argument"]), via,
+        viaId: enclosing ? `${file.path}::${via}` : "",
+        feedData: true,
+      });
+    }
+  }
+
+  // Test files using the value, when no block inside them already says so.
+  for (const { file, fileIndex } of parsed) {
+    if (!isTestPath(file.path)) continue;
+    if ([...candidates.values()].some((candidate) => candidate.file === file.path)) continue;
+    const indexes = referenceIndexes(file.text, dataName);
+    if (!indexes.length) continue;
+    addCandidate({
+      file: file.path, fileIndex, blockIndex: 999, label: "tests", name: "tests", kind: "test",
+      code: file.text, references: referenceKinds(file.text, indexes),
+    });
+  }
+
+  const list = [...candidates.values()].sort((left, right) => left.sortKey - right.sortKey);
+  // Dependencies: a consumer runs after listed consumers it references or
+  // calls, and after a call-argument target it passes the value into.
+  const dependencies = new Map<string, Set<string>>();
+  for (const candidate of list) {
+    const depends = new Set<string>();
+    for (const other of list) {
+      if (other.id === candidate.id) continue;
+      if (referenceIndexes(candidate.code, other.name).length) depends.add(other.id);
+      if (other.memberName && new RegExp(`\\.${escapeRegExp(other.memberName)}\\s*\\(`).test(blankCodeNoise(candidate.code))) {
+        depends.add(other.id);
+      }
+    }
+    dependencies.set(candidate.id, depends);
+  }
+  for (const candidate of list) {
+    if (candidate.viaId && dependencies.has(candidate.viaId)) dependencies.get(candidate.viaId)?.add(candidate.id);
+  }
+  const ordered: ConsumerCandidate[] = [];
+  const state = new Map<string, "visiting" | "done">();
+  const visit = (candidate: ConsumerCandidate) => {
+    if (state.get(candidate.id)) return;
+    state.set(candidate.id, "visiting");
+    for (const dependencyId of dependencies.get(candidate.id) ?? []) {
+      const dependency = list.find((entry) => entry.id === dependencyId);
+      if (dependency) visit(dependency);
+    }
+    state.set(candidate.id, "done");
+    ordered.push(candidate);
+  };
+  list.forEach(visit);
+  for (const candidate of ordered) {
+    candidate.reference = [...candidate.references].sort().join(" + ");
+    candidate.leadsTo = ordered
+      .filter((other) => dependencies.get(other.id)?.has(candidate.id))
+      .map((other) => other.label);
+  }
+  return ordered.map(({ code: _code, sortKey: _sortKey, references: _references, viaId: _viaId, ...consumer }) => consumer);
+}
+
+// sampleValues maps Sample input onto parameters by name, like the fields.
+function sampleValues(parameters: string[], sampleInput: unknown): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
+  const sample = sampleInput && typeof sampleInput === "object" && !Array.isArray(sampleInput)
+    ? (sampleInput as Record<string, unknown>)
+    : null;
+  for (const name of parameters) {
+    if (parameters.length === 1 && ["input", "data", "options", "props"].includes(name)) values[name] = sampleInput;
+    else values[name] = sample && name in sample ? sample[name] : undefined;
+  }
+  return values;
+}
+
+// consumerExampleValues feeds the data value into a consumer: a parameter
+// named after the data, a generic input parameter, the single parameter,
+// or fields of the value when parameters match them. Sample input fills
+// the rest; feedData (seen passed in) wins over a sample field.
+export function consumerExampleValues(
+  parameters: string[],
+  dataName: string,
+  dataValue: unknown,
+  sampleInput: unknown,
+  feedData = false,
+): Record<string, unknown> {
+  const values = sampleValues(parameters, sampleInput);
+  if (!parameters.length) return values;
+  const dataFields = dataValue && typeof dataValue === "object" && !Array.isArray(dataValue)
+    ? (dataValue as Record<string, unknown>)
+    : null;
+  const matchingFields = dataFields ? parameters.filter((name) => name in dataFields) : [];
+  let assigned = false;
+  for (const name of parameters) {
+    if (name === dataName || ["input", "data", "options", "props"].includes(name)) {
+      values[name] = dataValue;
+      assigned = true;
+    }
+  }
+  if (!assigned && matchingFields.length && parameters.length > 1) {
+    for (const name of matchingFields) values[name] = dataFields?.[name];
+    assigned = true;
+  }
+  if (!assigned && (feedData || parameters.length === 1)) {
+    values[parameters[0]] = dataValue;
+    assigned = true;
+  }
+  if (!assigned) {
+    const uncovered = parameters.find((name) => values[name] === undefined);
+    if (uncovered && parameters.some((name) => values[name] !== undefined)) values[uncovered] = dataValue;
+  }
+  return values;
+}
+
+export interface ConsumerRunResult {
+  consumer: DataConsumer;
+  result: ExampleRunResult;
+}
+
+// runDataConsumers runs each runnable consumer in trace order, feeding the
+// data value in, and reports output or error per consumer in sequence.
+export async function runDataConsumers(
+  files: ProjectFile[],
+  dataBlock: CodeBlock,
+  dataFile: string,
+  sampleInput: unknown,
+  sink: ConsoleSink,
+): Promise<ConsumerRunResult[]> {
+  const consumers = findDataConsumers(files, dataBlock.name, dataFile);
+  const registry = loadRegistry(files, sink);
+  const dataValue = registry[dataBlock.name];
+  const results: ConsumerRunResult[] = [];
+  for (const consumer of consumers) {
+    if (!consumer.runnable || !consumer.block) continue;
+    const block = consumer.block;
+    const member = consumer.memberName
+      ? block.memberBlocks.find((entry) => entry.name === consumer.memberName)
+      : undefined;
+    const values = member
+      ? sampleValues(block.inputs, sampleInput)
+      : consumerExampleValues(block.inputs, dataBlock.name, dataValue, sampleInput, consumer.feedData);
+    const methodValues = member
+      ? consumerExampleValues(member.inputs, dataBlock.name, dataValue, sampleInput, true)
+      : {};
+    const result = await runExample(
+      registry,
+      block,
+      { methodName: consumer.memberName, values, methodValues },
+      consumer.file,
+    );
+    results.push({ consumer, result });
+    sink(
+      result.ok
+        ? `${consumer.label}(${dataBlock.name}) -> ${safeJson(result.output)}${consumer.leadsTo.length ? ` · leads to ${consumer.leadsTo.join(", ")}` : ""}`
+        : `${consumer.label}(${dataBlock.name}) failed: ${result.error}`,
+    );
+  }
+  return results;
+}
+
+export interface ImporterEntry {
+  file: string;
+  names: string[];
+  source: string;
+  isTest: boolean;
+}
+
+// resolveImportTarget normalizes a relative import source to a project
+// path without extension, so ./util.js and ../util match one target.
+function resolveImportTarget(fromFile: string, source: string): string {
+  if (!source.startsWith(".")) return source;
+  const parts = fromFile.split("/").slice(0, -1);
+  for (const part of source.split("/")) {
+    if (part === "." || part === "") continue;
+    if (part === "..") parts.pop();
+    else parts.push(part);
+  }
+  return parts.join("/").replace(/\.(js|jsx|ts|tsx|mjs|cjs)$/, "").replace(/\/index$/, "");
+}
+
+// findImporters lists other files importing the same module as the
+// selected import block, with the names each one brings in.
+export function findImporters(files: ProjectFile[], currentFile: string, importBlock: CodeBlock): ImporterEntry[] {
+  if (!importBlock.source) return [];
+  const target = resolveImportTarget(currentFile, importBlock.source);
+  const entries: ImporterEntry[] = [];
+  for (const file of files.filter((entry) => isCodePath(entry.path))) {
+    for (const block of parseBlocks(file.text)) {
+      if (block.kind !== "import" || !block.source) continue;
+      if (file.path === currentFile && block.id === importBlock.id) continue;
+      if (resolveImportTarget(file.path, block.source) !== target) continue;
+      entries.push({ file: file.path, names: block.members, source: block.source, isTest: isTestPath(file.path) });
+    }
+  }
+  return entries;
+}
+
 // adaptInput picks the value a block's single parameter asks for: a block
 // like nextId(todos) receives the todos list, validateTitle(input) the object.
 export function adaptInput(block: CodeBlock, input: unknown): unknown {
