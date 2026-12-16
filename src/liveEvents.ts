@@ -276,6 +276,25 @@ function apiMatches(event: LiveRequestEvent, path: string, files: LiveFile[]): L
       }
     }
   }
+  // Client callers light too: loadFeed calling api.feed() is the block
+  // the user is watching in Feed.vue, even though the server route
+  // handler also matched. The component block in the same .vue file
+  // (Feed) lights with its caller. Literal fetch('/api/...') counts too.
+  for (const entry of files) {
+    if (isTestFile(entry.file)) continue;
+    const base = (entry.file.split("/").pop() ?? "").replace(/\.[^.]+$/, "");
+    for (const block of entry.blocks) {
+      if (block.kind === "import" || !block.code) continue;
+      const call = apiMethodCalls(block.code).find((entryCall) => eventMatchesApiMethod(event, entryCall.method));
+      const literal = [...block.code.matchAll(/(?:fetch|axios(?:\.\w+)?)\s*\(\s*["'`]([^"'`]+)["'`]/g)]
+        .some((match) => cleanPath(match[1]) === path);
+      if (!call && !literal) continue;
+      add(entry.file, block, call ? `${call.client}.${call.method}() caller` : `fetch ${path} caller`);
+      const component = entry.blocks.find((candidate) =>
+        candidate.id !== block.id && candidate.name.toLowerCase() === base.toLowerCase());
+      if (component) add(entry.file, component, `component of ${block.name}`);
+    }
+  }
   if (matches.length > 0) return matches;
 
   // Name-scoring fallback: /api/posts -> listPosts/createPost by method,
@@ -333,6 +352,24 @@ export function matchLiveEvent(event: LiveRequestEvent, files: LiveFile[]): Live
     return apiMatches(event, path, files);
   }
   return [];
+}
+
+// dedupeLiveEvents collapses the proxy + browser reports of one call
+// (same method/path/status in one poll batch) to a single event,
+// preferring the copy that carries a captured body. A reload can land
+// hundreds of module events in one batch; lighting each copy would
+// churn state and timers without changing what the user sees.
+export function dedupeLiveEvents(events: LiveRequestEvent[]): LiveRequestEvent[] {
+  const byKey = new Map<string, LiveRequestEvent>();
+  for (const event of events) {
+    const key = `${event.method.toUpperCase()} ${cleanPath(event.path)} ${event.status}`;
+    const previous = byKey.get(key);
+    if (!previous) { byKey.set(key, event); continue; }
+    const previousHasBody = previous.requestBody !== undefined || previous.responseBody !== undefined;
+    const eventHasBody = event.requestBody !== undefined || event.responseBody !== undefined;
+    if (eventHasBody && !previousHasBody) byKey.set(key, event);
+  }
+  return [...byKey.values()];
 }
 
 // parseLogRequestEvents extracts request lines from server process logs:

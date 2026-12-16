@@ -62,7 +62,8 @@ test("api paths light route handlers by method", () => {
   assert.deepEqual(names("GET", "/api/posts"), ["listPosts"]);
   assert.deepEqual(names("POST", "/api/posts"), ["createPost"]);
   assert.deepEqual(names("GET", "/api/posts/42"), ["getPost"]);
-  assert.deepEqual(names("POST", "/api/auth/login"), ["login"]);
+  // Server handler plus the client store block that fetched it.
+  assert.deepEqual(names("POST", "/api/auth/login"), ["login", "useAuth"]);
 });
 
 test("assets and vite internals match nothing", () => {
@@ -223,4 +224,37 @@ test("chain blocks match captured api route via api method call", async () => {
   assert.equal(wrongRoute.choice, null);
   assert.match(wrongRoute.reason, /none match Feed \/ loadFeed/);
   assert.match(wrongRoute.reason, /api\.feed\(\)/);
+});
+
+test("api feed lights Feed component and loadFeed caller plus server handler", async () => {
+  const { dedupeLiveEvents } = await import("./liveEvents.ts");
+  const feedVue = [
+    "<template><main /></template>",
+    "<script setup>",
+    "import { api } from '../api.ts';",
+    "const posts = ref([]);",
+    "async function loadFeed() { const r = await api.feed(1); posts.value.push(...r.posts); }",
+    "onMounted(loadFeed);",
+    "</script>",
+  ].join("\n");
+  const project = [
+    { file: "client/src/views/Feed.vue", text: feedVue },
+    { file: "client/src/components/PostCard.vue", text: "<template><article /></template>\n<script setup>\nfunction open() {}\n</script>" },
+    { file: "server/src/routes/feed.ts", text: "async function getFeed(req, res) { res.json({}); }\nrouter.get('/', getFeed);" },
+  ].map((entry) => ({ ...entry, blocks: parseBlocks(entry.text, entry.file) }));
+  const matches = matchLiveEvent(event("GET", "/api/feed"), project);
+  assert.deepEqual(matches.map((match) => match.blockName), ["getFeed", "Feed", "loadFeed"]);
+  assert.ok(matches.every((match) => match.blockId));
+  // Module load of the open file lights its blocks, query string and all.
+  const module = matchLiveEvent(event("GET", "/src/views/Feed.vue?t=123"), project);
+  assert.ok(module.some((match) => match.blockName === "Feed"));
+  assert.ok(module.some((match) => match.blockName === "loadFeed"));
+  assert.ok(module.every((match) => match.file === "client/src/views/Feed.vue"));
+  // Proxy + browser copies of one call collapse, body copy wins.
+  const deduped = dedupeLiveEvents([
+    { ...event("GET", "/api/feed"), id: 1, source: "preview" },
+    { ...event("GET", "/api/feed"), id: 2, source: "browser", responseBody: { posts: [] } },
+    { ...event("GET", "/src/views/Feed.vue"), id: 3 },
+  ]);
+  assert.deepEqual(deduped.map((entry) => entry.id), [2, 3]);
 });
