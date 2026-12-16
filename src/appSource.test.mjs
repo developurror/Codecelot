@@ -23,3 +23,19 @@ test("layout initializer does not use later-declared collapsed consts", () => {
   assert.match(source, /initial\.collapsed\.tools = settings\.inspectorCollapsed;/);
   assert.match(source, /initial\.collapsed\.editor = settings\.editorCollapsed;/);
 });
+
+// Regression: a popped-out view (?view=graph) rendered inside the slot
+// grid with no inline tracks, so implicit auto tracks sized it to its
+// content in the top-left cell instead of filling its window.
+test("popped-out view fills its window, not a slot cell", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(app, /singleView \? "app singleViewApp" : "app"/);
+  assert.match(app, /"workspace slotWorkspace singleViewWorkspace"/);
+  assert.match(styles, /\.singleViewApp \{ width: 100vw; height: 100dvh; \}/);
+  assert.match(styles, /\.singleViewWorkspace \{[^}]*grid-template-columns: minmax\(0, 1fr\);[^}]*grid-template-rows: minmax\(0, 1fr\);/s);
+  assert.match(styles, /\.singleViewWorkspace > \.graphPane,\s*\.singleViewWorkspace > \.editorPane,\s*\.singleViewWorkspace > \.inspector \{[^}]*grid-area: centre;[^}]*width: 100%;[^}]*height: 100%;[^}]*max-width: none;[^}]*max-height: none;/s);
+  // Collapsed slot state must not shrink a popped-out tools/editor view.
+  assert.match(app, /const toolsCollapsed = !singleView && layout\.collapsed\.tools;/);
+  assert.match(app, /const editorCollapsed = !singleView && layout\.collapsed\.editor;/);
+});
