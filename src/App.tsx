@@ -64,6 +64,24 @@ import {
 } from "./runner.ts";
 import type { StepRun } from "./runner.ts";
 import { agentPreviewUrl, detectInstallTargets, detectRunConfigs, filterRunConfigs, installStatusOf, isRunConfigPath, portFromUrl, runStatusOf, type InstallTarget, type ManualRunCommand, type RunConfig, type RunStatus } from "./projectRun.ts";
+import {
+  allowedSlots,
+  cancelPending,
+  defaultLayout,
+  displacedOptions,
+  moveView,
+  occupantOf,
+  popOutView,
+  resolvePending,
+  returnView,
+  sanitizeLayout,
+  slotLabels,
+  viewIds,
+  viewLabels,
+  type LayoutState,
+  type SlotId,
+  type ViewId,
+} from "./layoutSlots.ts";
 import { liveEventLabel, matchLiveEvent, parseLogRequestEvents, type LiveMatch, type LiveRequestEvent } from "./liveEvents.ts";
 
 interface AgentProcess {
@@ -301,7 +319,27 @@ export function App() {
       lint: { ...defaultLint, ...(loaded.lint ?? {}) },
     };
   });
-  const singleView = useMemo(() => new URLSearchParams(window.location.search).get("view") ?? "", []);
+  const rawSingleView = useMemo(() => new URLSearchParams(window.location.search).get("view") ?? "", []);
+  const singleView = rawSingleView === "inspector" ? "tools" : rawSingleView;
+  const [layout, setLayout] = useState<LayoutState>(() => {
+    let saved: unknown = null;
+    try { saved = JSON.parse(localStorage.getItem("codecelot.layout") ?? "null"); } catch { saved = null; }
+    const initial = sanitizeLayout(saved, settings.panelSide);
+    if (!saved) {
+      initial.sizes.right = settings.inspectorWidth;
+      initial.sizes.left = settings.inspectorWidth;
+      initial.sizes.bottom = settings.editorHeight;
+      initial.collapsed.tools = toolsCollapsed;
+      initial.collapsed.editor = editorCollapsed;
+    }
+    return initial;
+  });
+  const popOutWindowsRef = useRef<Partial<Record<ViewId, Window>>>({});
+  const toolsSlot = layout.slots.tools ?? layout.home.tools;
+  const toolsCollapsed = layout.collapsed.tools;
+  const editorCollapsed = layout.collapsed.editor;
+  const setViewCollapsed = (view: ViewId, collapsed: boolean) =>
+    setLayout((previous) => ({ ...previous, collapsed: { ...previous.collapsed, [view]: collapsed } }));
   const savedSession = useMemo(
     () => loadJson("codecelot.session", { project: "", file: "", tab: "Project" as InspectorTab, zoom: 1, panX: 0, panY: 0 }),
     [],
@@ -458,8 +496,7 @@ export function App() {
   const dragRef = useRef<
     | { kind: "box"; blockId: string; startX: number; startY: number; originX: number; originY: number }
     | { kind: "pan"; button: number; moved: boolean; deselectOnClick: boolean; startX: number; startY: number; originX: number; originY: number }
-    | { kind: "inspector"; startX: number; originWidth: number }
-    | { kind: "editor"; startY: number; originHeight: number }
+    | { kind: "slotResize"; slot: SlotId; startX: number; startY: number; originSize: number }
     | { kind: "group"; groupId: string; startX: number; startY: number; origins: Record<string, { x: number; y: number }> }
     | { kind: "title"; startX: number; originSlide: number }
     | null
@@ -533,6 +570,39 @@ export function App() {
   useEffect(() => {
     localStorage.setItem("codecelot.settings", JSON.stringify(settings));
   }, [settings]);
+  useEffect(() => {
+    if (!singleView) localStorage.setItem("codecelot.layout", JSON.stringify(layout));
+  }, [layout, singleView]);
+  // A popped-out view announces its close; the window handle poll is the
+  // fallback when that message never arrives. Either way it returns home.
+  useEffect(() => {
+    if (singleView) {
+      const channel = "BroadcastChannel" in window ? new BroadcastChannel("codecelot-popout") : null;
+      const announce = () => channel?.postMessage({ type: "closed", view: singleView });
+      window.addEventListener("beforeunload", announce);
+      return () => { window.removeEventListener("beforeunload", announce); channel?.close(); };
+    }
+    const channel = "BroadcastChannel" in window ? new BroadcastChannel("codecelot-popout") : null;
+    if (channel) {
+      channel.onmessage = (event) => {
+        const view = (event.data as { view?: string })?.view as ViewId | undefined;
+        if (view && viewIds.includes(view)) {
+          delete popOutWindowsRef.current[view];
+          setLayout((previous) => (previous.poppedOut.includes(view) ? returnView(previous, view) : previous));
+        }
+      };
+    }
+    const timer = window.setInterval(() => {
+      for (const view of viewIds) {
+        const handle = popOutWindowsRef.current[view];
+        if (handle?.closed) {
+          delete popOutWindowsRef.current[view];
+          setLayout((previous) => (previous.poppedOut.includes(view) ? returnView(previous, view) : previous));
+        }
+      }
+    }, 700);
+    return () => { window.clearInterval(timer); channel?.close(); };
+  }, [singleView]);
   useEffect(() => {
     if (settings.rememberSession && project) {
       localStorage.setItem(
@@ -1122,13 +1192,13 @@ export function App() {
         });
       } else if (drag.kind === "title") {
         setTitleSlide(Math.max(-320, Math.min(0, drag.originSlide + event.clientX - drag.startX)));
-      } else if (drag.kind === "inspector") {
-        const delta = event.clientX - drag.startX;
-        const width = drag.originWidth + (settings.panelSide === "right" ? -delta : delta);
-        setSettings((previous) => ({ ...previous, inspectorWidth: Math.min(640, Math.max(220, width)) }));
-      } else {
-        const height = drag.originHeight - (event.clientY - drag.startY);
-        setSettings((previous) => ({ ...previous, editorHeight: Math.min(720, Math.max(120, height)) }));
+      } else if (drag.kind === "slotResize") {
+        const delta = drag.slot === "left" ? event.clientX - drag.startX
+          : drag.slot === "right" ? drag.startX - event.clientX
+          : drag.slot === "top" ? event.clientY - drag.startY
+          : drag.startY - event.clientY;
+        const size = Math.min(900, Math.max(140, drag.originSize + delta));
+        setLayout((previous) => ({ ...previous, sizes: { ...previous.sizes, [drag.slot]: size } }));
       }
     }
     function onUp(event: PointerEvent) {
@@ -1158,7 +1228,7 @@ export function App() {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
-  }, [zoom, settings.panelSide, blocks, positions, currentFile, metadata, saveMetadata, showWholeFile]);
+  }, [zoom, blocks, positions, currentFile, metadata, saveMetadata, showWholeFile]);
 
   // closeOpenTab closes one file tab; unsaved drafts stay stashed, so
   // closing never loses work, it just leaves the tab bar.
@@ -3499,12 +3569,23 @@ export function App() {
       if (editorRef.current) editorRef.current.scrollTop = Math.max(0, (paddedLine - 3) * 20);
     });
   };
-  const openPopOut = (view: string) => {
+  const openPopOut = (view: ViewId) => {
     const target = `${window.location.pathname}?view=${encodeURIComponent(view)}`;
-    window.open(target, `codecelot-${view}`, "width=1100,height=800");
+    const handle = window.open(target, `codecelot-${view}`, "width=1100,height=800");
+    if (!handle) {
+      log("The browser blocked the pop-out window, so the view stayed here.");
+      return;
+    }
+    popOutWindowsRef.current[view] = handle;
+    if (!singleView) setLayout((previous) => popOutView(previous, view));
   };
-  const popOutButton = (view: string, label: string) => (
-    <button type="button" className="iconButton popOutButton" title={`Open ${label} in its own window`} onClick={() => openPopOut(view)}>
+  const bringBack = (view: ViewId) => {
+    popOutWindowsRef.current[view]?.close();
+    delete popOutWindowsRef.current[view];
+    setLayout((previous) => returnView(previous, view));
+  };
+  const popOutButton = (view: ViewId, label: string) => (
+    <button type="button" className="iconButton popOutButton" title={`Open ${label} in its own window. It leaves the main window until that window closes.`} onClick={() => openPopOut(view)}>
       <i className="fa-solid fa-up-right-from-square" aria-hidden="true" />
     </button>
   );
@@ -3802,48 +3883,71 @@ export function App() {
     </div>
   );
 
+  const slotTrack = (slot: SlotId) => {
+    const occupant = occupantOf(layout, slot);
+    if (!occupant) return "0px";
+    return layout.collapsed[occupant] ? "44px" : `${layout.sizes[slot]}px`;
+  };
+  const slotResizeHandle = (view: ViewId) => {
+    const slot = layout.slots[view];
+    if (singleView || !slot || slot === "centre" || layout.collapsed[view]) return null;
+    return (
+      <div
+        className={`slotResizeHandle slotResize-${slot}`}
+        title={`Drag to resize the ${slotLabels[slot].toLowerCase()}`}
+        onPointerDown={(event) => {
+          dragRef.current = { kind: "slotResize", slot, startX: event.clientX, startY: event.clientY, originSize: layout.sizes[slot] };
+        }}
+      />
+    );
+  };
+  const viewVisible = (view: ViewId) => singleView ? singleView === view : layout.slots[view] !== null;
+
+
   const inspector = (
     <aside
-      className={`inspector side-${settings.panelSide}${settings.inspectorCollapsed ? " collapsed" : ""}`}
-      style={settings.inspectorCollapsed ? undefined : { width: settings.inspectorWidth }}
-      aria-label="Inspector"
+      className={`inspector slot-${toolsSlot}${toolsCollapsed ? " collapsed" : ""}`}
+      style={singleView ? undefined : { gridArea: layout.slots.tools ?? undefined }}
+      aria-label="Tool view"
     >
-      <nav className="inspectorTabs" aria-label="Inspector views">
+      {slotResizeHandle("tools")}
+      <nav className="inspectorTabs" aria-label="Tool view tabs">
         {inspectorTabs.map((tab) => (
           <button
             key={tab}
             type="button"
             title={`${tab} — ${tabHelp[tab]}`}
             aria-label={tab}
-            aria-pressed={tab === activeTab && !settings.inspectorCollapsed}
-            className={tab === activeTab && !settings.inspectorCollapsed ? "inspectorTabButton active" : "inspectorTabButton"}
+            aria-pressed={tab === activeTab && !toolsCollapsed}
+            className={tab === activeTab && !toolsCollapsed ? "inspectorTabButton active" : "inspectorTabButton"}
             onClick={() => {
               setActiveTab(tab);
-              setSettings((previous) => ({ ...previous, inspectorCollapsed: false }));
+              setViewCollapsed("tools", false);
             }}
           >
             <i className={`fa-solid ${tabIcons[tab]}`} aria-hidden="true" />
           </button>
         ))}
         <span className="inspectorTabsSpacer" />
-        {popOutButton("inspector", "the side panel")}
+        {popOutButton("tools", "the Tool view")}
         <button
           type="button"
           className="inspectorTabButton"
-          title={settings.inspectorCollapsed ? "Show the side panel" : "Hide the side panel"}
-          onClick={() => setSettings((previous) => ({ ...previous, inspectorCollapsed: !previous.inspectorCollapsed }))}
+          title={toolsCollapsed ? "Show the Tool view" : "Hide the Tool view"}
+          onClick={() => setViewCollapsed("tools", !toolsCollapsed)}
         >
           <i
             className={`fa-solid ${
-              settings.inspectorCollapsed
-                ? settings.panelSide === "right" ? "fa-chevron-left" : "fa-chevron-right"
-                : settings.panelSide === "right" ? "fa-chevron-right" : "fa-chevron-left"
+              toolsSlot === "top" ? (toolsCollapsed ? "fa-chevron-down" : "fa-chevron-up")
+                : toolsSlot === "bottom" ? (toolsCollapsed ? "fa-chevron-up" : "fa-chevron-down")
+                : toolsSlot === "right" ? (toolsCollapsed ? "fa-chevron-left" : "fa-chevron-right")
+                : (toolsCollapsed ? "fa-chevron-right" : "fa-chevron-left")
             }`}
             aria-hidden="true"
           />
         </button>
       </nav>
-      {settings.inspectorCollapsed ? null : (
+      {toolsCollapsed ? null : (
         <div className="inspectorMain">
           <div className="inspectorBody">
             {activeTab === "Project" ? (
@@ -4610,16 +4714,6 @@ export function App() {
     </aside>
   );
 
-  const inspectorResize = settings.inspectorCollapsed ? null : (
-    <div
-      className="resizeHandle vertical"
-      title="Drag to resize the side panel"
-      onPointerDown={(event) => {
-        dragRef.current = { kind: "inspector", startX: event.clientX, originWidth: settings.inspectorWidth };
-      }}
-    />
-  );
-
   return (
     <div className="app">
       <header className="topBar">
@@ -4630,7 +4724,7 @@ export function App() {
         </button>
         <button
           type="button"
-          title="Providers, panel side, shortcuts, linting, auto-fix"
+          title="View layout, providers, shortcuts, linting, auto-fix"
           onClick={() => { setSettingsSaved(false); setSettingsModalOpen(true); }}
         >
           <i className="fa-solid fa-gear" aria-hidden="true" /> Settings
@@ -4667,17 +4761,29 @@ export function App() {
         </span>
       </header>
 
-      {singleView !== "editor" ? (
-      <main className="workspace">
-        {singleView !== "graph" && settings.panelSide === "left" ? (
-          <>
-            {inspector}
-            {inspectorResize}
-          </>
+      <main
+        className="workspace slotWorkspace"
+        style={singleView ? undefined : {
+          gridTemplateColumns: `${slotTrack("left")} minmax(0, 1fr) ${slotTrack("right")}`,
+          gridTemplateRows: `${slotTrack("top")} minmax(0, 1fr) ${slotTrack("bottom")}`,
+        }}
+      >
+        {!singleView && !occupantOf(layout, "centre") ? (
+          <section className="centrePlaceholder" aria-label="Centre">
+            <p>{layout.poppedOut.length ? "The centre view is in its own window." : "Nothing sits in the centre right now."}</p>
+            {layout.poppedOut.map((view) => (
+              <button key={view} type="button" onClick={() => bringBack(view)}>Bring back {viewLabels[view]}</button>
+            ))}
+          </section>
         ) : null}
-
-        {singleView !== "inspector" ? (
-        <section className="graphPane" aria-label="Graph">
+        {viewVisible("tools") ? inspector : null}
+        {viewVisible("graph") ? (
+        <section
+          className={`graphPane${layout.collapsed.graph && !singleView ? " collapsed" : ""}`}
+          aria-label="Graph view"
+          style={singleView ? undefined : { gridArea: layout.slots.graph ?? undefined }}
+        >
+          {slotResizeHandle("graph")}
           <div className="graphBar">
             <div className="fileTabs" role="tablist" aria-label="Open files">
               {openTabs.map((tab) => {
@@ -4740,7 +4846,7 @@ export function App() {
                 className="graphAction importAction"
                 title="Import another file's exported block: use the down arrow beside it in the Project tree"
                 disabled={!currentFile}
-                onClick={() => { setActiveTab("Project"); setSettings((previous) => ({ ...previous, inspectorCollapsed: false })); }}
+                onClick={() => { setActiveTab("Project"); setViewCollapsed("tools", false); }}
               >
                 <i className="fa-solid fa-download" aria-hidden="true" /> Import
               </button>
@@ -4983,37 +5089,25 @@ export function App() {
               >
                 <i className="fa-solid fa-expand" aria-hidden="true" /> Fit view{fitOn ? <> <i className="fa-solid fa-check" aria-hidden="true" /></> : null}
               </button>
-              {popOutButton("graph", "the graph")}
+              {popOutButton("graph", "the Graph view")}
+              {!singleView ? (
+                <button type="button" title={layout.collapsed.graph ? "Show the Graph view" : "Hide the Graph view"} onClick={() => setViewCollapsed("graph", !layout.collapsed.graph)}>
+                  <i className={`fa-solid ${layout.collapsed.graph ? "fa-chevron-down" : "fa-chevron-up"}`} aria-hidden="true" />
+                </button>
+              ) : null}
             </div>
             <span className="graphHint">Click empty space to deselect · drag to pan · Shift+scroll to zoom</span>
           </div>
         </section>
         ) : null}
 
-        {singleView !== "graph" && settings.panelSide === "right" ? (
-          <>
-            {inspectorResize}
-            {inspector}
-          </>
-        ) : null}
-      </main>
-      ) : null}
-
-      {singleView !== "graph" && singleView !== "inspector" && !settings.editorCollapsed ? (
-        <div
-          className="resizeHandle horizontal"
-          title="Drag to resize the editor"
-          onPointerDown={(event) => {
-            dragRef.current = { kind: "editor", startY: event.clientY, originHeight: settings.editorHeight };
-          }}
-        />
-      ) : null}
-      {singleView !== "graph" && singleView !== "inspector" ? (
+        {viewVisible("editor") ? (
       <section
         className="editorPane"
-        aria-label="Editor"
-        style={settings.editorCollapsed ? undefined : { height: settings.editorHeight }}
+        aria-label="Text editor"
+        style={singleView ? undefined : { gridArea: layout.slots.editor ?? undefined }}
       >
+        {slotResizeHandle("editor")}
         <div className="editorBar">
           <span
             className="editorTitle"
@@ -5036,7 +5130,7 @@ export function App() {
             </span>
           </span>
           <span className="lightbulb" title="Text editor. Whole file by default; selecting a box shows only its block. Nothing is rewritten while you type; linting applies on save."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
-          {popOutButton("editor", "the text editor")}
+          {popOutButton("editor", "the Text editor")}
           <button
             type="button"
             className={showingTests ? "magentaButton" : ""}
@@ -5049,13 +5143,13 @@ export function App() {
           <button
             type="button"
             className="iconButton"
-            title={settings.editorCollapsed ? "Show the editor" : "Hide the editor"}
-            onClick={() => setSettings((previous) => ({ ...previous, editorCollapsed: !previous.editorCollapsed }))}
+            title={editorCollapsed ? "Show the editor" : "Hide the editor"}
+            onClick={() => setViewCollapsed("editor", !editorCollapsed)}
           >
-            <i className={`fa-solid ${settings.editorCollapsed ? "fa-chevron-up" : "fa-chevron-down"}`} aria-hidden="true" />
+            <i className={`fa-solid ${editorCollapsed ? "fa-chevron-up" : "fa-chevron-down"}`} aria-hidden="true" />
           </button>
         </div>
-        {!settings.editorCollapsed ? (
+        {!editorCollapsed ? (
           <>
             <div className="editorToolbar" aria-label="Editor tools">
               <button type="button" className="iconButton" title={`Find (${formatBinding(settings.shortcuts.find)})`} onClick={() => { setFindOpen(!findOpen); setReplaceOpen(false); }}><i className="fa-solid fa-magnifying-glass" aria-hidden="true" /></button>
@@ -5258,7 +5352,8 @@ export function App() {
           </>
         ) : null}
       </section>
-      ) : null}
+        ) : null}
+      </main>
 
       {notice ? <footer className="notice">{notice}</footer> : null}
 
@@ -5333,26 +5428,39 @@ export function App() {
             </nav>
             {settingsTab === "General" ? (
               <>
-            <fieldset>
-              <legend>Side panel</legend>
-              <label>
-                <input
-                  type="radio"
-                  name="panelSide"
-                  checked={settings.panelSide === "right"}
-                  onChange={() => setSettings((previous) => ({ ...previous, panelSide: "right" }))}
-                />
-                Right
-              </label>
-              <label>
-                <input
-                  type="radio"
-                  name="panelSide"
-                  checked={settings.panelSide === "left"}
-                  onChange={() => setSettings((previous) => ({ ...previous, panelSide: "left" }))}
-                />
-                Left
-              </label>
+            <fieldset className="layoutSettings">
+              <legend>View layout</legend>
+              {viewIds.map((view) => (
+                <label key={view} className="layoutRow">
+                  <span>{viewLabels[view]}{layout.poppedOut.includes(view) ? " (popped out)" : ""}</span>
+                  <select
+                    value={layout.slots[view] ?? layout.home[view]}
+                    title={`Where the ${viewLabels[view]} sits. Picking an occupied slot asks where that view should go.`}
+                    onChange={(event) => setLayout((previous) => moveView(previous, view, event.target.value as SlotId))}
+                  >
+                    {allowedSlots(view).map((slot) => {
+                      const occupant = occupantOf(layout, slot);
+                      return (
+                        <option key={slot} value={slot}>
+                          {slotLabels[slot]}{occupant && occupant !== view ? ` — ${viewLabels[occupant]}` : ""}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </label>
+              ))}
+              <button
+                type="button"
+                title="Graph centre, Text editor bottom, Tool view right, default sizes"
+                onClick={() => setLayout((previous) => {
+                  const next = defaultLayout();
+                  next.poppedOut = previous.poppedOut;
+                  for (const view of previous.poppedOut) next.slots[view] = null;
+                  return next;
+                })}
+              >
+                Reset layout
+              </button>
             </fieldset>
             <label className="checkRow">
               <input
@@ -5608,6 +5716,28 @@ export function App() {
           </div>
         </div>
       ) : null}
+      {layout.pending ? (
+        <div className="modalOverlay">
+          <div className="modal" role="dialog" aria-label="Choose a slot">
+            <h2>{viewLabels[layout.pending.displaced]} needs a new slot</h2>
+            <p className="panelText">
+              {viewLabels[layout.pending.view]} {layout.pending.applied ? "came back to" : "will take"} the {slotLabels[layout.pending.target].toLowerCase()}.
+              Where should {viewLabels[layout.pending.displaced]} go?
+            </p>
+            <div className="modalActions layoutChoices">
+              {displacedOptions(layout).map((slot) => (
+                <button key={slot} type="button" onClick={() => setLayout((previous) => resolvePending(previous, slot))}>
+                  {slotLabels[slot]}{layout.pending && !layout.pending.applied && layout.slots[layout.pending.view] === slot ? " (swap)" : ""}
+                </button>
+              ))}
+              <button type="button" onClick={() => setLayout((previous) => cancelPending(previous))}>
+                {layout.pending.applied ? "First free slot" : "Cancel"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
     </div>
   );
 }
