@@ -20,6 +20,15 @@ build order. Nothing here gets built until he says so.
   leads.
 - **Performance**: per-block timings, slowest block marked, saved runs,
   baseline comparison.
+- **Live graph lighting** (2026-12-16): requests through the agent
+  preview proxy are recorded in a sidecar ring buffer; the UI polls
+  them and pulses the blocks that served each request — Vite module
+  paths light their file's blocks, `/api/...` paths light route handler
+  blocks matched from registrations (`router.get('/', listPosts)` in
+  `routes/posts.ts` serves `GET /api/posts`), assets and Vite internals
+  are ignored. Request lines in server process logs feed the same
+  pipeline. This is request-level lighting, not execution tracing:
+  it shows which blocks a poke touched, not values inside them.
 
 The browser runner runs whole blocks of JavaScript at a time. It can
 pause *between* blocks easily. Pausing *inside* a block, mid-line, is

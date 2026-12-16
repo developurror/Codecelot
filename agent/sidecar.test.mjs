@@ -219,6 +219,15 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
     assert.equal(await page.text(), `app /src/main.ts?import host=localhost:${appPort}`);
     const refused = await fetch("http://127.0.0.1:18105/preview/80/");
     assert.equal(refused.status, 404);
+    // The proxied request landed in the live-events ring buffer.
+    const listed = await (await fetch("http://127.0.0.1:18105/preview-events?since=0")).json();
+    assert.equal(listed.events.length, 1);
+    assert.deepEqual(
+      [listed.events[0].method, listed.events[0].path, listed.events[0].status, listed.events[0].port],
+      ["GET", "/src/main.ts", 200, appPort],
+    );
+    const none = await (await fetch(`http://127.0.0.1:18105/preview-events?since=${listed.latest}`)).json();
+    assert.equal(none.events.length, 0);
     const echoed = await new Promise((resolve, reject) => {
       const upgrade = httpRequest({
         host: "127.0.0.1", port: 18105, path: `/preview/${appPort}/hmr`,

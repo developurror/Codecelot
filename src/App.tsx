@@ -63,6 +63,7 @@ import {
 } from "./runner.ts";
 import type { StepRun } from "./runner.ts";
 import { agentPreviewUrl, detectInstallTargets, detectRunConfigs, filterRunConfigs, installStatusOf, isRunConfigPath, portFromUrl, runStatusOf, type InstallTarget, type ManualRunCommand, type RunConfig, type RunStatus } from "./projectRun.ts";
+import { liveEventLabel, matchLiveEvent, parseLogRequestEvents, type LiveMatch, type LiveRequestEvent } from "./liveEvents.ts";
 
 interface AgentProcess {
   id: number;
@@ -379,6 +380,12 @@ export function App() {
   const [runStartErrors, setRunStartErrors] = useState<Record<string, string>>({});
   const [runDevOnly, setRunDevOnly] = useState(true);
   const [runSearch, setRunSearch] = useState("");
+  // Live graph lighting: preview-proxy requests and log request lines
+  // flash the blocks that served them. Hits keyed file::blockId.
+  const [liveHits, setLiveHits] = useState<Record<string, { at: number; label: string }>>({});
+  const [lastLive, setLastLive] = useState<{ event: LiveRequestEvent; matches: LiveMatch[] } | null>(null);
+  const liveSinceRef = useRef<number | null>(null);
+  const seenLogEventsRef = useRef(new Set<number>());
   const [manualCommands, setManualCommands] = useState<ManualRunCommand[]>([]);
   const [manualDraft, setManualDraft] = useState({ command: "", dir: "", url: "" });
   // Run panel: one example for the selected block, fields per parameter.
@@ -3524,6 +3531,79 @@ export function App() {
     }
     return counts;
   }, [collectedTests]);
+  // Poll preview request events while a project is open (graph is always
+  // on screen) and light matching blocks. First poll only sets the
+  // baseline, so old buffer entries do not flash on load. Process-log
+  // request lines feed the same pipeline when processes refresh.
+  const liveFilesRef = useRef<{ file: string; text: string; blocks: CodeBlock[] }[]>([]);
+  liveFilesRef.current = allBlocksByFile.map((entry) => ({
+    file: entry.file,
+    blocks: entry.blocks,
+    text: projectFiles.find((file) => file.path === entry.file)?.text ?? "",
+  }));
+  const applyLiveEvents = useCallback((events: LiveRequestEvent[]) => {
+    for (const event of events) {
+      const matches = matchLiveEvent(event, liveFilesRef.current);
+      if (matches.length === 0) continue;
+      const at = Date.now();
+      const label = liveEventLabel(event);
+      setLastLive({ event, matches });
+      setLiveHits((previous) => {
+        const next = { ...previous };
+        for (const match of matches) {
+          if (match.blockId) next[`${match.file}::${match.blockId}`] = { at, label };
+        }
+        return next;
+      });
+      window.setTimeout(() => {
+        setLiveHits((previous) => {
+          const next = { ...previous };
+          for (const match of matches) {
+            const key = `${match.file}::${match.blockId}`;
+            if (next[key]?.at === at) delete next[key];
+          }
+          return next;
+        });
+      }, 2600);
+    }
+  }, []);
+  useEffect(() => {
+    if (!project) return;
+    liveSinceRef.current = null;
+    let cancelled = false;
+    let failures = 0;
+    const poll = async () => {
+      // Agent profile off: back off instead of a 502 every second.
+      if (failures > 0 && failures % 10 !== 0) { failures += 1; return; }
+      try {
+        const since = liveSinceRef.current ?? 0;
+        const listed = await apiJson<{ events: LiveRequestEvent[]; latest: number }>(
+          `/api/agent/preview-events?since=${since}`,
+        );
+        if (cancelled) return;
+        failures = 0;
+        const baseline = liveSinceRef.current === null;
+        liveSinceRef.current = listed.latest;
+        if (!baseline) applyLiveEvents(listed.events);
+      } catch { failures += 1; /* agent profile off; nothing to light */ }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 1000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [project, applyLiveEvents]);
+  useEffect(() => {
+    const fresh: LiveRequestEvent[] = [];
+    for (const entry of agentProcesses) {
+      for (const event of parseLogRequestEvents(entry.logs, entry.id)) {
+        if (seenLogEventsRef.current.has(event.id)) continue;
+        seenLogEventsRef.current.add(event.id);
+        fresh.push(event);
+      }
+    }
+    // First sight of a process backlog should not flash history.
+    if (fresh.length > 0 && seenLogEventsRef.current.size > fresh.length) applyLiveEvents(fresh);
+  }, [agentProcesses, applyLiveEvents]);
+
   const relationships = useMemo(() => {
     const rows: { key: string; label: string; kind: "export" | "test" }[] = [];
     for (const { file, blocks: fileBlocks } of allBlocksByFile) {
@@ -4690,6 +4770,11 @@ export function App() {
                 <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" /> {entry.name}: runs {entry.winner}
               </span>
             ))}
+            {lastLive ? (
+              <span className="liveChip" title={`Live request matched: ${lastLive.matches.map((match) => `${match.blockName} (${match.file})`).join(", ")}`}>
+                <i className="fa-solid fa-bolt" aria-hidden="true" /> {liveEventLabel(lastLive.event)} → {lastLive.matches.map((match) => match.blockName).join(", ")}
+              </span>
+            ) : null}
             {classInside ? <button type="button" title="Back to the whole file graph" onClick={() => setClassInside("")}><i className="fa-solid fa-arrow-left" aria-hidden="true" /> {classInside} inside</button> : null}
             </div>
             <span className="lightbulb" title="Graph of the open file's code blocks. Click a box to edit it, drag to move it, right-drag to pan, Shift+scroll to zoom.">
@@ -4732,7 +4817,11 @@ export function App() {
                     <path
                       key={wire.key}
                       d={`M ${startX} ${startY} C ${startX + bend} ${startY}, ${endX - bend} ${endY}, ${endX} ${endY}`}
-                      className={wire.from.id === failedBlockId || wire.to.id === failedBlockId ? "wire failedWire" : "wire"}
+                      className={[
+                        "wire",
+                        wire.from.id === failedBlockId || wire.to.id === failedBlockId ? "failedWire" : "",
+                        liveHits[`${currentFile}::${wire.from.id}`] || liveHits[`${currentFile}::${wire.to.id}`] ? "liveWire" : "",
+                      ].filter(Boolean).join(" ")}
                     />
                   );
                 })}
@@ -4809,6 +4898,7 @@ export function App() {
                       block.id === selectedBlockId ? "selected" : "",
                       block.id === highlightBlockId ? "highlighted" : "",
                       block.id === failedBlockId ? "failed" : "",
+                      liveHits[`${currentFile}::${block.id}`] ? "liveHit" : "",
                       stepState?.currentId === block.id ? "stepping" : "",
                     ].filter(Boolean).join(" ")}
                     style={{ left: position.x, top: position.y }}
@@ -4843,9 +4933,15 @@ export function App() {
                     </div>
                     <div
                       className="blockStatus"
-                      key={blockResults[block.id] ? `${blockResults[block.id].durationMs}-${blockResults[block.id].ok}` : "idle"}
+                      key={liveHits[`${currentFile}::${block.id}`]?.at ?? (blockResults[block.id] ? `${blockResults[block.id].durationMs}-${blockResults[block.id].ok}` : "idle")}
                     >
-                      {blockResults[block.id] ? (
+                      {liveHits[`${currentFile}::${block.id}`] ? (
+                        <>
+                          <span className="liveStatusLine">● live: {liveHits[`${currentFile}::${block.id}`].label}</span>
+                          <span>{block.calls.length ? `calls ${block.calls.join(", ")}` : "served this request"}</span>
+                          <span>lines {block.startLine}–{block.endLine}</span>
+                        </>
+                      ) : blockResults[block.id] ? (
                         <>
                           <span>{safeJson(blockResults[block.id].input)}</span>
                           <span>
