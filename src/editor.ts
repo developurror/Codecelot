@@ -125,11 +125,60 @@ function preferredScriptIndex(sections: ScriptSection[]): number {
 }
 
 interface ImportRange { startOffset: number; endOffset: number; code: string }
+interface TextRange { startOffset: number; endOffset: number }
+
+// tagContentRanges lists one tag's contents, counting nested tags of the
+// same name so a <template> inside the root template does not end it.
+function tagContentRanges(source: string, tag: string): TextRange[] {
+  const ranges: TextRange[] = [];
+  const pattern = new RegExp(`<(/?)${tag}\\b[^>]*?(/?)>`, "gi");
+  let depth = 0;
+  let contentStart = 0;
+  for (const match of source.matchAll(pattern)) {
+    const closing = match[1] === "/";
+    const selfClosing = match[2] === "/";
+    if (!closing && !selfClosing) {
+      if (depth === 0) contentStart = (match.index ?? 0) + match[0].length;
+      depth += 1;
+    } else if (closing && depth > 0) {
+      depth -= 1;
+      if (depth === 0) ranges.push({ startOffset: contentStart, endOffset: match.index ?? 0 });
+    }
+  }
+  return ranges;
+}
+
+// importKey normalizes an import statement for duplicate checks: spacing,
+// quote style, and a trailing semicolon do not make it a different import.
+function importKey(code: string): string {
+  return code.trim().replace(/;$/, "").replace(/\s+/g, "").replace(/'/g, "\"");
+}
+
+// dedupeImportCodes keeps the first copy of each import statement, also
+// dropping statements that already exist in the script.
+function dedupeImportCodes(codes: string[], existing: string[] = []): string[] {
+  const seen = new Set(existing.map(importKey));
+  return codes.filter((code) => {
+    const key = importKey(code);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
 
 // strayImports finds import statements outside every script section, for
 // example imports a save once moved above the <template>. Vue's compiler
-// ignores those, so they have to move back inside the script.
+// ignores those, so they have to move back inside the script. Import-shaped
+// text inside the template, style, or an HTML comment is not code and stays.
 function strayImports(source: string, sections: ScriptSection[]): ImportRange[] {
+  const ignored: TextRange[] = [
+    ...tagContentRanges(source, "template"),
+    ...tagContentRanges(source, "style"),
+    ...[...source.matchAll(/<!--[\s\S]*?-->/g)].map((match) => ({
+      startOffset: match.index ?? 0,
+      endOffset: (match.index ?? 0) + match[0].length,
+    })),
+  ];
   const strays: ImportRange[] = [];
   let offset = 0;
   const lines = source.split("\n");
@@ -139,7 +188,10 @@ function strayImports(source: string, sections: ScriptSection[]): ImportRange[] 
     const insideScript = sections.some(
       (section) => lineStart >= section.contentStart && lineStart < section.contentEnd,
     );
-    if (insideScript || !/^import[\s{"']/.test(lines[index].trim())) continue;
+    const insideIgnored = ignored.some(
+      (range) => lineStart >= range.startOffset && lineStart < range.endOffset,
+    );
+    if (insideScript || insideIgnored || !/^import[\s{"']/.test(lines[index].trim())) continue;
     let endIndex = index;
     let statement = lines[index];
     while (
@@ -182,12 +234,30 @@ function importsAlreadyFirst(source: string, section: ScriptSection, imports: Im
 }
 
 // moveSectionImportsFirst rewrites one script section so its imports (plus
-// any extra statements handed in) sit at the top of the section.
-function moveSectionImportsFirst(source: string, sectionIndex: number, extraImports: string[]): string {
+// any extra statements handed in) sit at the top of the section. With
+// moveExisting off, only the extra (repaired stray) imports are inserted
+// and the section's own code keeps its written order.
+function moveSectionImportsFirst(
+  source: string,
+  sectionIndex: number,
+  extraImports: string[],
+  moveExisting = true,
+): string {
   const section = scriptSections(source)[sectionIndex];
   if (!section) return source;
   const imports = sectionImports(source, section);
-  if (extraImports.length === 0 && importsAlreadyFirst(source, section, imports)) return source;
+  const importCodes = dedupeImportCodes([...extraImports, ...imports.map((entry) => entry.code)]);
+  if (!moveExisting) {
+    if (extraImports.length === 0) return source;
+    const content = source.slice(section.contentStart, section.contentEnd);
+    const inserted = `\n${extraImports.join("\n")}${content.startsWith("\n") ? content : `\n${content}`}`;
+    return source.slice(0, section.contentStart) + inserted + source.slice(section.contentEnd);
+  }
+  if (
+    extraImports.length === 0
+    && importCodes.length === imports.length
+    && importsAlreadyFirst(source, section, imports)
+  ) return source;
   let text = source;
   for (const entry of [...imports].reverse()) {
     text = text.slice(0, entry.startOffset) + text.slice(entry.endOffset);
@@ -197,44 +267,64 @@ function moveSectionImportsFirst(source: string, sectionIndex: number, extraImpo
     .replace(/^\n+/, "")
     .replace(/\n{3,}/g, "\n\n")
     .replace(/\n+$/, "\n");
-  const importLines = [...extraImports, ...imports.map((entry) => entry.code)].join("\n");
+  const importLines = importCodes.join("\n");
   const content = rest.trim() === "" ? `\n${importLines}\n` : `\n${importLines}\n${rest}`;
   return text.slice(0, movedSection.contentStart) + content + text.slice(movedSection.contentEnd);
 }
 
 // moveImportsFirst puts imports at the top of the file, or at the top of
 // each <script> section in a Vue/Svelte file. Stray imports outside the
-// script move back inside, which repairs files an older save broke.
-function moveImportsFirst(source: string): string {
+// script move back inside, which repairs files an older save broke. With
+// moveExisting off ("Imports first" disabled) only that repair runs; the
+// script's own imports keep their written position.
+function moveImportsFirst(source: string, moveExisting = true): string {
   const sections = scriptSections(source);
   if (sections.length === 0) {
+    if (!moveExisting) return source;
     const imports = parseBlocks(source).filter((block) => block.kind === "import");
     if (imports.length === 0) return source;
     const ranges = imports.map((block) => ({
       startOffset: block.startOffset, endOffset: block.endOffset, code: block.code.trim(),
     }));
+    const importCodes = dedupeImportCodes(ranges.map((entry) => entry.code));
     const atTop = ranges[0].startOffset === 0 && ranges.every((entry, index) => index === 0
       || source.slice(ranges[index - 1].endOffset, entry.startOffset).trim() === "");
-    if (atTop) return source;
+    if (atTop && importCodes.length === ranges.length) return source;
     let text = source;
     for (const entry of [...ranges].reverse()) {
       text = text.slice(0, entry.startOffset) + text.slice(entry.endOffset);
     }
     const rest = text.replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n");
-    return `${ranges.map((entry) => entry.code).join("\n")}\n\n${rest}`;
+    return `${importCodes.join("\n")}\n\n${rest}`;
   }
   const strays = strayImports(source, sections);
+  if (!moveExisting && strays.length === 0) return source;
+  // A stray that duplicates an import already in a script section (or
+  // another stray) is dropped, not inserted as a second copy.
+  const existingCodes = sections.flatMap((section) => sectionImports(source, section).map((entry) => entry.code));
+  const strayCodes = dedupeImportCodes(strays.map((stray) => stray.code), existingCodes);
   let text = source;
   for (const stray of [...strays].reverse()) {
     text = text.slice(0, stray.startOffset) + text.slice(stray.endOffset);
   }
   if (strays.length > 0) text = text.replace(/^\n+/, "");
   const preferredIndex = preferredScriptIndex(scriptSections(text));
+  if (!moveExisting) {
+    return moveSectionImportsFirst(text, preferredIndex, strayCodes, false);
+  }
   // Last section first, so earlier section offsets stay valid.
   for (let index = scriptSections(text).length - 1; index >= 0; index -= 1) {
-    text = moveSectionImportsFirst(text, index, index === preferredIndex ? strays.map((stray) => stray.code) : []);
+    text = moveSectionImportsFirst(text, index, index === preferredIndex ? strayCodes : []);
   }
   return text;
+}
+
+// repairStrayImports moves imports that sit outside the <script> section
+// (above the <template>, for example) back inside it, deduplicated. Plain
+// files and already-correct Vue files come back unchanged.
+export function repairStrayImports(source: string): string {
+  if (scriptSections(source).length === 0) return source;
+  return moveImportsFirst(source, false);
 }
 
 // insertImportStatement adds one import at the top of the file, or at the
@@ -279,9 +369,9 @@ export function lintCode(source: string, lint: LintSettings): string {
     return next;
   });
   let text = lines.join("\n");
-  if (lint.importsFirst) {
-    text = moveImportsFirst(text);
-  }
+  // Stray-import repair runs even with "Imports first" off: imports above
+  // the <template> are broken code, not a style choice.
+  text = moveImportsFirst(text, lint.importsFirst);
   lines = text.split("\n");
   return lines.join("\n");
 }

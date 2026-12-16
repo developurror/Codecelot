@@ -129,6 +129,7 @@ import {
   moveLine,
   paddedOffsetToReal,
   realOffsetToPadded,
+  repairStrayImports,
   shortcutLabels,
   spacerForLine,
   stripLineSpacer,
@@ -1162,6 +1163,31 @@ export function App() {
       return line;
     };
     if (!isDirty) {
+      // Already saved but broken by an older save (imports above the
+      // <template>): Ctrl+S repairs the whole file without an edit first.
+      const repaired = editorMode === "whole" ? repairStrayImports(fileText) : fileText;
+      if (repaired !== fileText) {
+        setBusy("Saving");
+        try {
+          await apiJson(
+            `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(currentFile)}`,
+            { method: "PUT", body: repaired },
+          );
+          setFileText(repaired);
+          setEditorText(repaired);
+          setSavedEditorText(repaired);
+          await loadProjectFiles(project);
+          const found = checkTypes(repaired);
+          log(found
+            ? `Repaired imports in ${currentFile}. Type error line ${found.issue.line}: ${found.issue.message}`
+            : `Repaired imports in ${currentFile}: moved them inside the script section.`);
+        } catch (error) {
+          log(error instanceof Error ? error.message : "could not save");
+        } finally {
+          setBusy("");
+        }
+        return;
+      }
       // Already saved (the potato line is on disk): Save still runs the
       // type check, so Ctrl+S catches it without an edit first.
       const found = checkTypes(fileText);
@@ -1195,7 +1221,7 @@ export function App() {
         ? paddedOffsetToReal(rawCaret, spacerForLine(editorText, annotationDisplayLine, ANNOTATION_SPACER_LINES))
         : rawCaret;
       const caretLineText = editorText.slice(0, caret).split("\n").pop() ?? "";
-      const lintedEditor = lintCode(editorText, settings.lint);
+      let lintedEditor = lintCode(editorText, settings.lint);
       let nextFileText = lintedEditor;
       if (editorMode === "member" && selectedBlock && selectedMember) {
         const member = selectedBlock.memberBlocks.find((entry) => entry.name === selectedMember.memberName);
@@ -1203,6 +1229,20 @@ export function App() {
       } else if (editorMode === "block" && selectedBlock) {
         nextFileText =
           fileText.slice(0, selectedBlock.startOffset) + lintedEditor + fileText.slice(selectedBlock.endOffset);
+      }
+      // A block/member save still repairs stray imports elsewhere in the
+      // file; the editor slice then re-reads its block from repaired text.
+      const repairedFileText = repairStrayImports(nextFileText);
+      if (repairedFileText !== nextFileText) {
+        nextFileText = repairedFileText;
+        if (editorMode === "block" && selectedBlock) {
+          const candidate = parseBlocks(nextFileText, currentFile)
+            .filter((entry) => entry.name === selectedBlock.name && entry.kind === selectedBlock.kind)
+            .sort((left, right) =>
+              Math.abs(left.startOffset - selectedBlock.startOffset)
+              - Math.abs(right.startOffset - selectedBlock.startOffset))[0];
+          if (candidate) lintedEditor = candidate.code;
+        }
       }
       await apiJson(
         `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(currentFile)}`,
