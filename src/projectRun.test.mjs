@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bootWindowMs, composeServices, detectRunConfigs, filterRunConfigs, runStatusOf, scriptPort } from "./projectRun.ts";
+import { bootWindowMs, composeServices, detectInstallTargets, detectRunConfigs, filterRunConfigs, installCommand, installStatusOf, runStatusOf, scriptPort } from "./projectRun.ts";
 
 test("package scripts detected with port guesses and host command", () => {
   const configs = detectRunConfigs("palette-app", [
@@ -121,4 +121,58 @@ test("run status: stopped and finished are neutral, unknown is idle", () => {
   assert.equal(finished.kind, "stopped");
   assert.equal(finished.label, "Finished");
   assert.equal(runStatusOf({ ...base, status: "mystery", exitCode: null }).kind, "idle");
+});
+
+test("install targets: lockfile picks manager, node_modules presence reported", () => {
+  const targets = detectInstallTargets(
+    [
+      "client/package.json", "client/package-lock.json",
+      "server/package.json", "server/pnpm-lock.yaml",
+      "tools/package.json", "tools/yarn.lock",
+      "edge/package.json", "edge/bun.lockb",
+      "bare/package.json",
+      "node_modules/x/package.json",
+    ],
+    [],
+    ["server"],
+  );
+  assert.deepEqual(targets.map((target) => [target.label, target.manager, target.installed]), [
+    ["bare", "npm", false],
+    ["client", "npm", false],
+    ["edge", "bun", false],
+    ["server", "pnpm", true],
+    ["tools", "yarn", false],
+  ]);
+  assert.equal(targets.find((target) => target.label === "client").command, "npm install");
+  assert.equal(targets.find((target) => target.label === "server").detail, "pnpm-lock.yaml · node_modules present");
+  assert.match(targets.find((target) => target.label === "bare").detail, /no lockfile/);
+});
+
+test("install targets: packageManager wins, root folder labelled", () => {
+  const targets = detectInstallTargets(
+    ["package.json", "package-lock.json"],
+    [{ path: "package.json", text: JSON.stringify({ packageManager: "pnpm@9.0.0" }) }],
+    [""],
+  );
+  assert.equal(targets.length, 1);
+  assert.equal(targets[0].label, "project root");
+  assert.equal(targets[0].manager, "pnpm");
+  assert.equal(targets[0].installed, true);
+  assert.equal(installCommand("yarn"), "corepack yarn install");
+  assert.match(installCommand("bun"), /bun install/);
+});
+
+test("install status: installing, installed, failed with error lines", () => {
+  const base = { startedAt: new Date(0).toISOString(), logs: "" };
+  assert.equal(installStatusOf(null).kind, "idle");
+  assert.equal(installStatusOf(null).label, "Not installed");
+  assert.equal(installStatusOf(null, { installed: true }).kind, "installed");
+  assert.equal(installStatusOf(null, { starting: true }).label, "Installing");
+  assert.equal(installStatusOf({ ...base, status: "running", exitCode: null }).kind, "booting");
+  assert.equal(installStatusOf({ ...base, status: "exited", exitCode: 0 }).kind, "installed");
+  const failed = installStatusOf({ ...base, status: "failed", exitCode: 127, logs: "sh: vite: not found\n" });
+  assert.equal(failed.kind, "crashed");
+  assert.equal(failed.label, "Install failed");
+  assert.deepEqual(failed.errorLines, ["sh: vite: not found"]);
+  assert.equal(installStatusOf({ ...base, status: "stopped", exitCode: null }).kind, "stopped");
 });

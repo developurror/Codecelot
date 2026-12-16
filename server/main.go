@@ -226,13 +226,16 @@ type fileEntry struct {
 }
 
 // handleListFiles returns the entries of one project, project-relative, so
-// the screen can build the tree. Dependency and VCS folders are skipped.
+// the screen can build the tree. Dependency and VCS folders are skipped,
+// but the folders holding a node_modules are named in nodeModulesDirs so
+// the install section can say what is already installed.
 func (config serverConfig) handleListFiles(response http.ResponseWriter, request *http.Request) {
 	projectRoot, ok := config.projectFromQuery(response, request)
 	if !ok {
 		return
 	}
 	entries := []fileEntry{}
+	nodeModulesDirs := []string{}
 	walkErr := filepath.WalkDir(projectRoot, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -240,7 +243,17 @@ func (config serverConfig) handleListFiles(response http.ResponseWriter, request
 		if path == projectRoot {
 			return nil
 		}
-		if entry.IsDir() && (entry.Name() == "node_modules" || entry.Name() == ".git") {
+		if entry.IsDir() && entry.Name() == "node_modules" {
+			parent, err := filepath.Rel(projectRoot, filepath.Dir(path))
+			if err == nil {
+				if parent == "." {
+					parent = ""
+				}
+				nodeModulesDirs = append(nodeModulesDirs, filepath.ToSlash(parent))
+			}
+			return filepath.SkipDir
+		}
+		if entry.IsDir() && entry.Name() == ".git" {
 			return filepath.SkipDir
 		}
 		relativePath, err := filepath.Rel(projectRoot, path)
@@ -264,7 +277,8 @@ func (config serverConfig) handleListFiles(response http.ResponseWriter, request
 	sort.Slice(entries, func(left, right int) bool {
 		return entries[left].Path < entries[right].Path
 	})
-	writeJSON(response, http.StatusOK, map[string]any{"entries": entries})
+	sort.Strings(nodeModulesDirs)
+	writeJSON(response, http.StatusOK, map[string]any{"entries": entries, "nodeModulesDirs": nodeModulesDirs})
 }
 
 func (config serverConfig) handleReadFile(response http.ResponseWriter, request *http.Request) {

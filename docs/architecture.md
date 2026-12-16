@@ -169,7 +169,22 @@ without a shell; a real PTY comes later. The agent can reach the internet
 for model APIs and the host only through `host.docker.internal` for a
 local model; it has no Docker socket, home folder, or SSH keys.
 
-## Project run and monitor
+## Project install, run, and monitor
+
+Above Project run, **Project install** lists one card per `package.json`
+folder (nested client/server included). The lockfile picks the manager
+(`package-lock.json` npm, `pnpm-lock.yaml` pnpm, `yarn.lock` yarn,
+`bun.lockb`/`bun.lock` bun; a `packageManager` field wins, no lockfile
+means npm), and the file listing names the folders holding a
+`node_modules` (`nodeModulesDirs`, contents never listed) so each card
+says installed or missing. Install and Install all run through the same
+sidecar process registry as run commands — checkpoint first, capped
+logs, Stop, gear colours (yellow installing, green installed, red failed
+with the last log lines under the card) — and `node_modules` lands in the
+workspace folder on disk. pnpm/yarn run through corepack, bun is fetched
+as an npm package; a custom install command can go in Manual dev
+commands. A finished install reloads the file list so the card flips to
+Installed from what is actually on disk.
 
 Preview lists how the project says it can run, detected in
 `src/projectRun.ts` from `package.json` scripts (dev variants plus

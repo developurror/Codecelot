@@ -147,6 +147,21 @@ func TestProjectHandlersEndToEnd(t *testing.T) {
 	if recorder := doRequest(http.MethodGet, "/api/files?project=demo", ""); !strings.Contains(recorder.Body.String(), `"src/app.js"`) {
 		t.Fatalf("file list missing src/app.js: %s", recorder.Body.String())
 	}
+	// node_modules contents stay unlisted, but its parent folder is named
+	// so the install section knows src is installed.
+	if err := os.MkdirAll(filepath.Join(workspaceRoot, "demo", "src", "node_modules", "left-pad"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspaceRoot, "demo", "src", "node_modules", "left-pad", "index.js"), []byte("module.exports = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recorder = doRequest(http.MethodGet, "/api/files?project=demo", "")
+	if !strings.Contains(recorder.Body.String(), `"nodeModulesDirs":["src"]`) {
+		t.Fatalf("file list missing nodeModulesDirs src: %s", recorder.Body.String())
+	}
+	if strings.Contains(recorder.Body.String(), "left-pad") {
+		t.Fatalf("file list leaked node_modules contents: %s", recorder.Body.String())
+	}
 
 	if recorder := doRequest(http.MethodDelete, "/api/file?project=demo&path=src", ""); recorder.Code != http.StatusConflict {
 		t.Fatalf("delete non-empty folder: status %d, expected conflict", recorder.Code)
