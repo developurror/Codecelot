@@ -453,6 +453,29 @@ function stopProcess(id) {
 // unprivileged ports, only loopback. Vite/Node often bind ::1 when asked
 // for localhost, while other servers bind 127.0.0.1, so try both.
 
+// Preview request events: every request through the preview proxy is
+// recorded in a small ring buffer so the UI can light the graph blocks
+// that served it. Poll with ?since=<last id seen>.
+const previewEvents = [];
+let nextPreviewEventId = 1;
+const maxPreviewEvents = 200;
+
+function recordPreviewEvent(method, appPath, status, port, startedAt, source = "preview") {
+  previewEvents.push({
+    id: nextPreviewEventId++,
+    method,
+    path: appPath,
+    status,
+    durationMs: Math.round(performance.now() - startedAt),
+    at: new Date().toISOString(),
+    port,
+    source,
+  });
+  if (previewEvents.length > maxPreviewEvents) {
+    previewEvents.splice(0, previewEvents.length - maxPreviewEvents);
+  }
+}
+
 function previewTarget(pathname) {
   const match = pathname.match(/^\/preview\/(\d{1,5})(\/.*)?$/);
   if (!match) return null;
@@ -498,12 +521,15 @@ function previewFailure(response, target, error) {
   );
 }
 
-// proxyPreviewHttp forwards one HTTP request to the dev server.
+// proxyPreviewHttp forwards one HTTP request to the dev server and
+// records it as a live event for graph lighting.
 async function proxyPreviewHttp(request, response, target, search) {
+  const startedAt = performance.now();
   let socket;
   try {
     socket = await connectPreview(target.port);
   } catch (error) {
+    recordPreviewEvent(request.method, target.appPath, 502, target.port, startedAt);
     previewFailure(response, target, error);
     return;
   }
@@ -516,22 +542,29 @@ async function proxyPreviewHttp(request, response, target, search) {
     headers,
     createConnection: () => socket,
   }, (reply) => {
+    recordPreviewEvent(request.method, target.appPath, reply.statusCode || 502, target.port, startedAt);
     response.writeHead(reply.statusCode || 502, reply.headers);
     reply.pipe(response);
   });
-  upstream.on("error", (error) => previewFailure(response, target, error));
+  upstream.on("error", (error) => {
+    recordPreviewEvent(request.method, target.appPath, 502, target.port, startedAt);
+    previewFailure(response, target, error);
+  });
   request.pipe(upstream);
 }
 
 // proxyPreviewUpgrade pipes a websocket upgrade (Vite HMR) through raw.
 async function proxyPreviewUpgrade(request, socket, head, target, search) {
+  const startedAt = performance.now();
   let upstream;
   try {
     upstream = await connectPreview(target.port);
   } catch {
+    recordPreviewEvent(request.method, target.appPath, 502, target.port, startedAt);
     socket.destroy();
     return;
   }
+  recordPreviewEvent(request.method, target.appPath, 101, target.port, startedAt);
   const lines = [`${request.method} ${target.appPath + search} HTTP/${request.httpVersion}`];
   for (let index = 0; index < request.rawHeaders.length; index += 2) {
     const name = request.rawHeaders[index];
@@ -623,6 +656,12 @@ const server = createServer(async (request, response) => {
         .filter((entry) => !project || entry.project === project)
         .map(processView);
       sendJson(response, 200, { processes: list });
+    } else if (request.method === "GET" && url.pathname === "/preview-events") {
+      const since = Number(url.searchParams.get("since") || 0);
+      sendJson(response, 200, {
+        events: previewEvents.filter((entry) => entry.id > since),
+        latest: nextPreviewEventId - 1,
+      });
     } else if (request.method === "GET" && url.pathname === "/checkpoints") {
       const project = url.searchParams.get("project") || "";
       projectDir(project);

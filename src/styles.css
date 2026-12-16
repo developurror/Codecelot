@@ -182,6 +182,22 @@ button.active { border-color: var(--accent); color: var(--accent); }
 }
 .block.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .block.highlighted { border-color: var(--amber); box-shadow: 0 0 0 1px var(--amber); }
+/* Live graph lighting: a request through the preview proxy just hit
+   this block. Pulse once, hold the green edge while the hit is fresh. */
+.block.liveHit { border-color: var(--okGreen); animation: livePulse 0.9s ease-out; }
+@keyframes livePulse {
+  0% { box-shadow: 0 0 0 0 rgba(87, 201, 138, 0.75); }
+  100% { box-shadow: 0 0 0 14px rgba(87, 201, 138, 0); }
+}
+.wire.liveWire { stroke: var(--okGreen); stroke-width: 3; opacity: 1; }
+.liveStatusLine { color: var(--okGreen); }
+.liveChip {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-family: ui-monospace, monospace; font-size: 12px;
+  color: var(--okGreen); border: 1px solid var(--okGreen);
+  border-radius: 999px; padding: 3px 10px; white-space: nowrap;
+  max-width: 420px; overflow: hidden; text-overflow: ellipsis;
+}
 .blockHeader { display: flex; justify-content: space-between; gap: 8px; font-family: ui-monospace, monospace; font-weight: 600; }
 .blockKind { color: var(--muted); font-size: 11px; text-transform: uppercase; text-align: right; }
 .blockDescription { color: var(--muted); font-size: 12px; min-height: 5em; margin: 0; }

@@ -98,3 +98,9 @@ func (config serverConfig) handleAgentProcessStop(response http.ResponseWriter, 
 func (config serverConfig) handleAgentProcessList(response http.ResponseWriter, request *http.Request) {
 	config.proxyAgent(response, request, "/process")
 }
+
+// handleAgentPreviewEvents forwards the sidecar's preview request ring
+// buffer, which the UI polls to light graph blocks live.
+func (config serverConfig) handleAgentPreviewEvents(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/preview-events")
+}
