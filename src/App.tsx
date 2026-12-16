@@ -3730,11 +3730,38 @@ export function App() {
         </span>
       </div>
     );
+    // Whole-graph run/step live here, not in the top bar: they are
+    // Debugger actions. Unit tests and rules keep their own tab buttons.
+    const graphRunControls = (
+      <div className="panelActions">
+        <button type="button" disabled={Boolean(busy) || blocks.length === 0} onClick={() => void runGraphAction()}>
+          {busy === "Running graph" ? <span className="spinner" /> : <i className="fa-solid fa-play" aria-hidden="true" />} Run graph
+        </button>
+        <button
+          type="button"
+          disabled={Boolean(busy) || blocks.length === 0}
+          title="Run one block at a time, in dependency order. Input comes from Sample input by the graph actions."
+          onClick={() => void stepGraphAction()}
+        >
+          <i className="fa-solid fa-forward-step" aria-hidden="true" />
+          {stepState ? `Step ${stepState.index}/${stepState.total}` : "Step"}
+        </button>
+        <button
+          type="button"
+          disabled={!stepState}
+          title="Stop stepping and start over next time."
+          onClick={resetStepRun}
+        >
+          <i className="fa-solid fa-rotate-left" aria-hidden="true" /> Reset
+        </button>
+      </div>
+    );
     if (chainBlocks.length === 0) {
       return (
         <>
           <div className="runPanel chainPanel">
             {heading}
+            {graphRunControls}
             {chainNote ? <p className="runFieldError">{chainNote}</p> : null}
           </div>
           {renderGroupPanel()}
@@ -3750,6 +3777,7 @@ export function App() {
       <>
       <div className="runPanel chainPanel">
         {heading}
+        {graphRunControls}
         <ol className="chainList">
           {chainBlocks.map((block, index) => {
             const step = chainResults[index];
@@ -5852,29 +5880,6 @@ export function App() {
         <span className="topStatus">
           {project ? `${project}${currentFile ? ` · ${currentFile}` : ""}` : "no project open"}
         </span>
-        <button type="button" disabled={Boolean(busy) || blocks.length === 0} onClick={() => void runGraphAction()}>
-          {busy === "Running graph" ? <span className="spinner" /> : <i className="fa-solid fa-play" aria-hidden="true" />} Run graph
-        </button>
-        <button
-          type="button"
-          disabled={Boolean(busy) || blocks.length === 0}
-          title="Run one block at a time, in dependency order. Input comes from Sample input by the graph actions."
-          onClick={() => void stepGraphAction()}
-        >
-          <i className="fa-solid fa-forward-step" aria-hidden="true" />
-          {stepState ? `Step ${stepState.index}/${stepState.total}` : "Step"}
-        </button>
-        {stepState ? (
-          <button type="button" title="Stop stepping and start over next time." onClick={resetStepRun}>
-            <i className="fa-solid fa-rotate-left" aria-hidden="true" /> Reset steps
-          </button>
-        ) : null}
-        <button type="button" className="magentaButton" disabled={Boolean(busy) || visibleTests.length === 0} onClick={() => void runTestsScope(scopeName ? "selected" : "file")}>
-          {busy === "Running unit tests" ? <span className="spinner" /> : <i className="fa-solid fa-flask" aria-hidden="true" />} Run unit tests
-        </button>
-        <button type="button" disabled={Boolean(busy)} onClick={() => void checkRulesAction()}>
-          {busy === "Checking rules" ? <span className="spinner" /> : <i className="fa-solid fa-shield-halved" aria-hidden="true" />} Check rules
-        </button>
         {busy ? <span className="busyNote"><span className="spinner" /> {busy}…</span> : null}
         <span className="serverState">
           {serverState === "connected" ? `workspace: ${workspaceName}` : "connecting…"}
@@ -6565,16 +6570,6 @@ export function App() {
               ))}
             </ul>
             <div className="modalActions">
-              <button
-                type="button"
-                onClick={() => {
-                  setProjectModalOpen(false);
-                  setSettingsSaved(false);
-                  setSettingsModalOpen(true);
-                }}
-              >
-                Settings
-              </button>
               <button type="button" onClick={() => setProjectModalOpen(false)}>Close</button>
             </div>
           </div>
