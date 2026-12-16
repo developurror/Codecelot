@@ -1,0 +1,178 @@
+// Harness chat declutter: consecutive tool events become one collapsible
+// group instead of a line per pending/in_progress/completed update.
+// A chat entry is a list of parts; message text stays its own part.
+
+export interface ToolCall {
+  id?: string;
+  title: string;
+  status?: string;
+  locations?: string[];
+  edited?: boolean;
+}
+
+export type ChatPart =
+  | { kind: "text"; text: string }
+  | { kind: "tools"; calls: ToolCall[] };
+
+function basename(path: string): string {
+  const clean = path.replace(/\/+$/, "");
+  return clean.split("/").pop() || clean;
+}
+
+// normalizePath makes "/workspace/test/main.js" and "workspace/test/main.js"
+// compare equal; legacy entries have no call id, only titles and locations.
+function normalizePath(path: string): string {
+  return path.replace(/^\/?workspace\//, "").replace(/^\//, "");
+}
+
+function isPathTitle(title: string): boolean {
+  return title.includes("/");
+}
+
+// toolCallKey identifies one call across its status updates. Prefer the
+// ACP toolCallId; fall back to the file it touches, then its title.
+export function toolCallKey(call: ToolCall): string {
+  if (call.id) return `id:${call.id}`;
+  const location = call.locations?.[0];
+  if (location) return `loc:${normalizePath(location)}`;
+  if (isPathTitle(call.title)) return `loc:${normalizePath(call.title)}`;
+  return `title:${call.title}`;
+}
+
+// mergeToolCall folds a status update into the call seen so far, keeping
+// the readable title ("read") over a later path title, and the last status.
+function mergeToolCall(previous: ToolCall, next: ToolCall): ToolCall {
+  const locations = [...new Set([...(previous.locations ?? []), ...(next.locations ?? [])])];
+  if (isPathTitle(next.title) && !locations.includes(next.title)) locations.push(next.title);
+  return {
+    id: next.id || previous.id,
+    title: isPathTitle(previous.title) && !isPathTitle(next.title) ? next.title : previous.title,
+    status: next.status || previous.status,
+    locations,
+    edited: previous.edited || next.edited,
+  };
+}
+
+// dedupeToolCalls keeps one entry per call, in first-seen order, with the
+// final status each call reached.
+export function dedupeToolCalls(calls: ToolCall[]): ToolCall[] {
+  const byKey = new Map<string, ToolCall>();
+  for (const call of calls) {
+    const key = toolCallKey(call);
+    const previous = byKey.get(key);
+    if (previous) {
+      byKey.set(key, mergeToolCall(previous, call));
+      continue;
+    }
+    // Legacy lines: "Tool: read · pending" has no location yet; fold it
+    // into the first located call with the same title that follows.
+    const titleOnlyKey = `title:${call.title}`;
+    const titleOnly = key.startsWith("loc:") ? byKey.get(titleOnlyKey) : undefined;
+    if (titleOnly) {
+      const merged = mergeToolCall(titleOnly, call);
+      const entries = [...byKey.entries()].map(([entryKey, entry]) =>
+        entryKey === titleOnlyKey ? [key, merged] as [string, ToolCall] : [entryKey, entry] as [string, ToolCall],
+      );
+      byKey.clear();
+      for (const [entryKey, entry] of entries) byKey.set(entryKey, entry);
+      continue;
+    }
+    byKey.set(key, call);
+  }
+  return [...byKey.values()];
+}
+
+// appendToolToParts adds a tool event to the trailing tool group, or starts
+// a new group when message text came between tool runs.
+export function appendToolToParts(parts: ChatPart[], call: ToolCall): ChatPart[] {
+  const last = parts[parts.length - 1];
+  if (last?.kind === "tools") {
+    return [...parts.slice(0, -1), { kind: "tools", calls: dedupeToolCalls([...last.calls, call]) }];
+  }
+  return [...parts, { kind: "tools", calls: [call] }];
+}
+
+// appendTextToParts adds streamed message text. Text after a tool group
+// starts a fresh part so it never glues onto the last tool line.
+export function appendTextToParts(parts: ChatPart[], text: string): ChatPart[] {
+  if (!text) return parts;
+  const last = parts[parts.length - 1];
+  if (last?.kind === "text") {
+    return [...parts.slice(0, -1), { kind: "text", text: last.text + text }];
+  }
+  return [...parts, { kind: "text", text }];
+}
+
+// appendLineToParts adds one status line (checkpoint, model, error, ...)
+// as its own paragraph after whatever came before.
+export function appendLineToParts(parts: ChatPart[], line: string): ChatPart[] {
+  const last = parts[parts.length - 1];
+  if (last?.kind === "text" && last.text) {
+    const separator = last.text.endsWith("\n") ? "" : "\n";
+    return [...parts.slice(0, -1), { kind: "text", text: last.text + separator + line }];
+  }
+  return [...parts, { kind: "text", text: line }];
+}
+
+// toolCallLabel is the short name shown in the group summary, e.g.
+// "read main.js" or "edited main.test.js".
+export function toolCallLabel(call: ToolCall): string {
+  const location = call.locations?.[0];
+  if (call.edited) return `edited ${basename(location || call.title)}`;
+  if (isPathTitle(call.title)) return basename(call.title);
+  if (location && basename(location) !== call.title) return `${call.title} ${basename(location)}`;
+  return call.title;
+}
+
+const maxSummaryLabels = 4;
+
+// summarizeToolCalls is the one collapsed line, e.g.
+// "Tools: read main.js, read main.test.js (6 calls)".
+export function summarizeToolCalls(calls: ToolCall[]): string {
+  const labels = [...new Set(calls.map(toolCallLabel))];
+  const shown = labels.slice(0, maxSummaryLabels).join(", ");
+  const more = labels.length > maxSummaryLabels ? ", …" : "";
+  const count = calls.length === 1 ? "1 call" : `${calls.length} calls`;
+  const failed = calls.filter((call) => call.status === "failed" || call.status === "error").length;
+  const failedNote = failed ? ` · ${failed} failed` : "";
+  return `Tools: ${shown}${more} (${count})${failedNote}`;
+}
+
+// toolCallDetail is one expanded row: label, final status, full locations.
+export function toolCallDetail(call: ToolCall): string {
+  const status = call.status ? ` · ${call.status}` : "";
+  const locations = call.locations?.length ? ` (${call.locations.join(", ")})` : "";
+  return `${toolCallLabel(call)}${status}${locations}`;
+}
+
+// partsToText flattens parts for storage/history: message text plus one
+// summary line per tool group, never the per-status flood.
+export function partsToText(parts: ChatPart[]): string {
+  return parts
+    .map((part) => (part.kind === "text" ? part.text : summarizeToolCalls(part.calls)))
+    .filter(Boolean)
+    .join("\n");
+}
+
+const legacyToolLine = /^(Tool|Edited): (.+?)(?: \(([^)]*)\))?(?: · (\w+))?$/;
+
+// segmentsFromText rebuilds parts from a persisted entry written before
+// structured parts existed: consecutive "Tool: ..." lines group and dedupe
+// the same way live events do.
+export function segmentsFromText(text: string): ChatPart[] {
+  let parts: ChatPart[] = [];
+  for (const line of text.split("\n")) {
+    const match = legacyToolLine.exec(line.trim());
+    if (match) {
+      parts = appendToolToParts(parts, {
+        title: match[2],
+        locations: match[3] ? match[3].split(", ").filter(Boolean) : [],
+        status: match[4] || "",
+        edited: match[1] === "Edited",
+      });
+    } else if (line) {
+      parts = appendLineToParts(parts, line);
+    }
+  }
+  return parts;
+}

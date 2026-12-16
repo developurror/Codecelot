@@ -3,6 +3,16 @@ import { parseBlocks, type CodeBlock } from "./blocks";
 import { applyProposalToText, proposalActionLabel, type ProposalMode } from "./proposals.ts";
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
 import {
+  appendLineToParts,
+  appendTextToParts,
+  appendToolToParts,
+  partsToText,
+  segmentsFromText,
+  summarizeToolCalls,
+  toolCallDetail,
+  type ChatPart,
+} from "./chatTools.ts";
+import {
   callBlock,
   checkRules,
   collectTests,
@@ -87,6 +97,9 @@ interface ExpectedProposal {
 interface ChatEntry {
   role: "user" | "assistant";
   text: string;
+  // Harness turns keep structured parts so tool events render as one
+  // collapsible group; text holds the flattened form for history/storage.
+  parts?: ChatPart[];
   proposals?: Proposal[];
   retryDraft?: { prompt: string; expectedProposal: ExpectedProposal };
   structured?: boolean;
@@ -1419,16 +1432,20 @@ export function App() {
     const trimmed = text.trim();
     if (!trimmed || chatBusy || !project) return;
     const history: ChatEntry[] = [...chatEntriesRef.current, { role: "user", text: trimmed }];
-    chatEntriesRef.current = [...history, { role: "assistant", text: "" }];
+    chatEntriesRef.current = [...history, { role: "assistant", text: "", parts: [] }];
     setChatEntries(chatEntriesRef.current);
     setChatBusy(true);
-    const appendLine = (line: string) => {
+    // Tool events fold into one collapsible group in parts; text stays the
+    // flattened summary so history and storage never carry the flood.
+    const updateParts = (change: (parts: ChatPart[]) => ChatPart[]) => {
       const entries = [...chatEntriesRef.current];
       const last = entries[entries.length - 1];
-      entries[entries.length - 1] = { ...last, text: last.text ? `${last.text}\n${line}` : line };
+      const parts = change(last.parts ?? []);
+      entries[entries.length - 1] = { ...last, parts, text: partsToText(parts) };
       chatEntriesRef.current = entries;
       setChatEntries(entries);
     };
+    const appendLine = (line: string) => updateParts((parts) => appendLineToParts(parts, line));
     try {
       const response = await fetch("/api/agent/prompt", {
         method: "POST",
@@ -1458,21 +1475,23 @@ export function App() {
           if (!line) continue;
           const event = JSON.parse(line) as {
             type: string; text?: string; title?: string; status?: string; model?: string;
-            locations?: string[]; allowed?: boolean; message?: string;
+            id?: string; locations?: string[]; allowed?: boolean; message?: string;
             checkpoint?: Checkpoint; stopReason?: string;
           };
           if (event.type === "message" && event.text) {
-            const entries = [...chatEntriesRef.current];
-            const last = entries[entries.length - 1];
-            entries[entries.length - 1] = { ...last, text: last.text + event.text };
-            chatEntriesRef.current = entries;
-            setChatEntries(entries);
+            updateParts((parts) => appendTextToParts(parts, event.text!));
           } else if (event.type === "model") {
             appendLine(`Model: ${event.model}`);
           } else if (event.type === "checkpoint") {
             appendLine(`Checkpoint saved (${event.checkpoint?.kind ?? "copy"}). Restore it below if needed.`);
           } else if (event.type === "tool" || event.type === "file-changed") {
-            appendLine(`${event.type === "file-changed" ? "Edited" : "Tool"}: ${event.title}${event.locations?.length ? ` (${event.locations.join(", ")})` : ""}${event.status ? ` · ${event.status}` : ""}`);
+            updateParts((parts) => appendToolToParts(parts, {
+              id: event.id,
+              title: event.title ?? "tool",
+              status: event.status,
+              locations: event.locations,
+              edited: event.type === "file-changed",
+            }));
           } else if (event.type === "permission") {
             appendLine(`Permission ${event.allowed ? "allowed" : "denied"}: ${event.title}`);
           } else if (event.type === "error") {
@@ -2740,7 +2759,24 @@ export function App() {
                       {chatEntries.map((entry, entryIndex) => (
                         <div key={entryIndex} className={`chatEntry ${entry.role}`}>
                           <span className="chatRole">{entry.role === "user" ? "You" : settings.chatMode === "harness" ? "OpenCode" : activeProvider?.name ?? "Agent"}</span>
-                          <p>{entry.text}</p>
+                          {entry.role === "assistant" ? (
+                            (entry.parts ?? segmentsFromText(entry.text)).map((part, partIndex) =>
+                              part.kind === "text" ? (
+                                <p key={partIndex}>{part.text}</p>
+                              ) : (
+                                <details key={partIndex} className="toolGroup">
+                                  <summary>{summarizeToolCalls(part.calls)}</summary>
+                                  <ul>
+                                    {part.calls.map((call, callIndex) => (
+                                      <li key={callIndex}>{toolCallDetail(call)}</li>
+                                    ))}
+                                  </ul>
+                                </details>
+                              ),
+                            )
+                          ) : (
+                            <p>{entry.text}</p>
+                          )}
                           {entry.structured ? <span className="structuredChip" title="The provider answered in the enforced reply + proposals format.">structured output</span> : null}
                           {entry.structuredFallback ? <span className="structuredChip" title="This provider rejected structured output, so Codecelot retried without it.">structured output rejected — plain reply</span> : null}
                           {entry.skillFiles && entry.skillFiles.length > 0 ? <span className="structuredChip" title="Project skill files sent to the agent with this turn.">skills: {entry.skillFiles.join(", ")}</span> : null}

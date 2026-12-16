@@ -1,0 +1,90 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  appendLineToParts,
+  appendTextToParts,
+  appendToolToParts,
+  dedupeToolCalls,
+  partsToText,
+  segmentsFromText,
+  summarizeToolCalls,
+} from "./chatTools.ts";
+
+test("status updates for one call id dedupe to the final status", () => {
+  const calls = dedupeToolCalls([
+    { id: "a", title: "read", status: "pending", locations: ["/workspace/test/main.js"] },
+    { id: "a", title: "read", status: "in_progress", locations: ["/workspace/test/main.js"] },
+    { id: "a", title: "workspace/test/main.js", status: "completed" },
+    { id: "b", title: "read", status: "completed", locations: ["/workspace/test/main.test.js"] },
+  ]);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].status, "completed");
+  assert.equal(summarizeToolCalls(calls), "Tools: read main.js, read main.test.js (2 calls)");
+});
+
+test("consecutive tool events group; message text breaks the group", () => {
+  let parts = [];
+  parts = appendToolToParts(parts, { id: "1", title: "glob", status: "completed" });
+  parts = appendToolToParts(parts, { id: "2", title: "read", status: "completed", locations: ["/w/main.js"] });
+  parts = appendTextToParts(parts, "Hello there.");
+  parts = appendToolToParts(parts, { id: "3", title: "edit", status: "completed", locations: ["/w/main.js"], edited: true });
+  assert.deepEqual(parts.map((part) => part.kind), ["tools", "text", "tools"]);
+  assert.equal(parts[0].calls.length, 2);
+  assert.equal(parts[1].text, "Hello there.");
+  assert.equal(summarizeToolCalls(parts[2].calls), "Tools: edited main.js (1 call)");
+});
+
+test("message text after tools is its own part, never glued", () => {
+  let parts = appendToolToParts([], { id: "1", title: "read", status: "completed" });
+  parts = appendTextToParts(parts, "Hello");
+  parts = appendTextToParts(parts, " there.");
+  assert.equal(parts.length, 2);
+  assert.equal(parts[1].text, "Hello there.");
+  assert.equal(partsToText(parts), "Tools: read (1 call)\nHello there.");
+});
+
+test("status lines append as paragraphs", () => {
+  let parts = appendLineToParts([], "Checkpoint saved (copy).");
+  parts = appendToolToParts(parts, { id: "1", title: "glob", status: "completed" });
+  parts = appendLineToParts(parts, "Unit tests 1/1 passed.");
+  assert.deepEqual(parts.map((part) => part.kind), ["text", "tools", "text"]);
+});
+
+test("failed calls are flagged in the summary", () => {
+  const summary = summarizeToolCalls([
+    { id: "1", title: "read", status: "completed", locations: ["/w/a.js"] },
+    { id: "2", title: "bash", status: "failed" },
+  ]);
+  assert.equal(summary, "Tools: read a.js, bash (2 calls) · 1 failed");
+});
+
+test("legacy persisted tool lines group and dedupe like live events", () => {
+  const text = [
+    "Checkpoint saved (copy). Restore it below if needed.",
+    "Tool: glob · pending",
+    "Tool: read · pending",
+    "Tool: glob · in_progress",
+    "Tool: read (/workspace/test) · in_progress",
+    "Tool: workspace/test · completed",
+    "Tool: read (/workspace/test/main.js) · in_progress",
+    "Tool: workspace/test/main.js · completed",
+    "Tool: read (/workspace/test/main.test.js) · in_progress",
+    "Tool: workspace/test/main.test.js · completed",
+    "Hello there.",
+    "Unit tests 1/1 passed. Rules 0/0 held.",
+  ].join("\n");
+  const parts = segmentsFromText(text);
+  assert.deepEqual(parts.map((part) => part.kind), ["text", "tools", "text"]);
+  const calls = parts[1].calls;
+  assert.deepEqual(calls.map((call) => call.status), ["in_progress", "completed", "completed", "completed"]);
+  assert.equal(
+    summarizeToolCalls(calls),
+    "Tools: glob, read test, read main.js, read main.test.js (4 calls)",
+  );
+  assert.match(parts[2].text, /Hello there\./);
+});
+
+test("plain text without tool lines stays one text part", () => {
+  const parts = segmentsFromText("Just a reply.\nSecond line.");
+  assert.deepEqual(parts, [{ kind: "text", text: "Just a reply.\nSecond line." }]);
+});
