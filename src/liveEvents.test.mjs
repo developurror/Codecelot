@@ -8,7 +8,7 @@ import { isIgnorablePath, matchLiveEvent, parseLogRequestEvents } from "./liveEv
 const files = [
   {
     file: "client/src/components/PostCard.vue",
-    text: "<template><article>{{ post.title }}</article></template>\n<script setup>const props = defineProps(['post']);</script>",
+    text: "<template><article>{{ post.title }}</article></template>\n<script setup>\nconst props = defineProps(['post']);\nfunction open() {}\n</script>",
   },
   {
     file: "client/src/stores/auth.ts",
@@ -42,7 +42,7 @@ const files = [
       "export default router;",
     ].join("\n"),
   },
-].map((entry) => ({ ...entry, blocks: parseBlocks(entry.text) }));
+].map((entry) => ({ ...entry, blocks: parseBlocks(entry.text, entry.file) }));
 
 const event = (method, path) => ({
   id: 1, method, path, status: 200, durationMs: 5, at: "", port: 5173, source: "preview",
@@ -52,11 +52,10 @@ const names = (method, path) => matchLiveEvent(event(method, path), files).map((
 test("vite module paths light their file blocks", () => {
   assert.deepEqual(names("GET", "/src/stores/auth.ts"), ["useAuth"]);
   assert.deepEqual(names("GET", "/src/main.ts?t=123"), ["app"]);
-  // A .vue file has no parsed blocks; the file itself is the match.
+  // A .vue file lights its component and script blocks.
   const vue = matchLiveEvent(event("GET", "/src/components/PostCard.vue"), files);
-  assert.equal(vue.length, 1);
-  assert.equal(vue[0].file, "client/src/components/PostCard.vue");
-  assert.equal(vue[0].blockId, "");
+  assert.ok(vue.every((match) => match.file === "client/src/components/PostCard.vue"));
+  assert.deepEqual(vue.map((match) => match.blockName), ["PostCard", "props", "open"]);
 });
 
 test("api paths light route handlers by method", () => {
@@ -99,4 +98,58 @@ test("request lines parse from server logs", () => {
   );
   assert.ok(events[0].durationMs > 12);
   assert.deepEqual(names(events[0].method, events[0].path), ["listPosts"]);
+});
+
+test("named routers, mounts, inline handlers, and route chains", () => {
+  const project = [
+    {
+      file: "server/src/index.ts",
+      text: "import postsRouter from './routes/posts.js';\napp.use('/api/posts', postsRouter);",
+    },
+    {
+      file: "server/src/routes/posts.ts",
+      text: [
+        "const postsRouter = Router();",
+        "async function createPost(req, res) {}",
+        "async function updatePost(req, res) {}",
+        "postsRouter.post('/', requireAuth, createPost);",
+        "postsRouter.route('/:id').put(requireAuth(), updatePost);",
+        "postsRouter.delete('/:id', async (req, res) => { await remove(req.params.id); });",
+        "export default postsRouter;",
+      ].join("\n"),
+    },
+  ].map((entry) => ({ ...entry, blocks: parseBlocks(entry.text, entry.file) }));
+  const match = (method, path) =>
+    matchLiveEvent(event(method, path), project).map((entry) => entry.blockName);
+  assert.deepEqual(match("POST", "/api/posts"), ["createPost"]);
+  assert.deepEqual(match("PUT", "/api/posts/42"), ["updatePost"]);
+  // Inline handler: file-level match, no guessed box.
+  assert.deepEqual(match("DELETE", "/api/posts/42"), ["posts"]);
+  // Client base URL already carries /api, so it calls /posts.
+  assert.deepEqual(match("POST", "/posts"), ["createPost"]);
+});
+
+test("browser-reported api calls map like proxied ones", () => {
+  const reported = { ...event("POST", "/api/posts"), source: "browser", port: 3000, status: 201 };
+  assert.deepEqual(
+    matchLiveEvent(reported, files).map((match) => match.blockName),
+    ["createPost"],
+  );
+});
+
+test("pino json, arrow, and status-first log lines parse", () => {
+  const logs = [
+    JSON.stringify({ level: 30, req: { method: "POST", url: "/api/posts" }, res: { statusCode: 201 }, responseTime: 7.5 }),
+    "PUT /api/posts/42 -> 200 in 3ms",
+    "201 POST /api/auth/login",
+    "GET /api/posts?limit=5 200 0.012 s",
+  ].join("\n");
+  const events = parseLogRequestEvents(logs, 9);
+  assert.deepEqual(
+    events.map((entry) => [entry.method, entry.path, entry.status]),
+    [["POST", "/api/posts", 201], ["PUT", "/api/posts/42", 200],
+     ["POST", "/api/auth/login", 201], ["GET", "/api/posts", 200]],
+  );
+  assert.ok(events[0].durationMs > 7);
+  assert.ok(events[3].durationMs > 11);
 });

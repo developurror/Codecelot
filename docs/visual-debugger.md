@@ -23,11 +23,17 @@ build order. Nothing here gets built until he says so.
 - **Live graph lighting** (2026-12-16): requests through the agent
   preview proxy are recorded in a sidecar ring buffer; the UI polls
   them and pulses the blocks that served each request — Vite module
-  paths light their file's blocks, `/api/...` paths light route handler
-  blocks matched from registrations (`router.get('/', listPosts)` in
-  `routes/posts.ts` serves `GET /api/posts`), assets and Vite internals
-  are ignored. Request lines in server process logs feed the same
-  pipeline. This is request-level lighting, not execution tracing:
+  paths light their file's blocks (Vue SFCs parse into component,
+  props, emits, computed, and method blocks), `/api/...` paths light
+  route handler blocks matched from registrations
+  (`postsRouter.post('/', createPost)` mounted with
+  `app.use('/api/posts', postsRouter)` serves `POST /api/posts`).
+  Because the client often calls `http://localhost:3000/api/...`
+  directly from the browser, bypassing the proxy, preview HTML gets a
+  small injected script that wraps fetch/XHR and reports
+  method/path/status to a same-origin endpoint; no app code changes.
+  Request lines in server process logs (morgan, access-log, pino JSON)
+  feed the same pipeline. Assets and Vite internals are ignored. This is request-level lighting, not execution tracing:
   it shows which blocks a poke touched, not values inside them.
 
 The browser runner runs whole blocks of JavaScript at a time. It can

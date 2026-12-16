@@ -16,7 +16,7 @@ export interface LiveRequestEvent {
   durationMs: number;
   at: string;
   port: number;
-  source: "preview" | "log";
+  source: "preview" | "log" | "browser";
 }
 
 export interface LiveFile {
@@ -108,16 +108,115 @@ interface Registration {
   handlers: string[];
 }
 
-// routeRegistrations reads router.get('/posts', requireAuth, listPosts)
-// style lines from one file's text, handler identifiers included.
+// balancedArgs returns the inside of the paren pair opening at openIndex.
+function balancedArgs(text: string, openIndex: number): string {
+  let depth = 0;
+  let index = openIndex;
+  while (index < text.length) {
+    const character = text[index];
+    if (character === '"' || character === "'" || character === "`") {
+      index += 1;
+      while (index < text.length && text[index] !== character) {
+        if (text[index] === "\\") index += 1;
+        index += 1;
+      }
+    } else if (character === "(") depth += 1;
+    else if (character === ")") {
+      depth -= 1;
+      if (depth === 0) return text.slice(openIndex + 1, index);
+    }
+    index += 1;
+  }
+  return text.slice(openIndex + 1);
+}
+
+const handlerNoise = new Set([
+  "req", "res", "next", "request", "reply", "async", "function", "return",
+  "await", "new", "true", "false", "null", "undefined",
+]);
+
+// handlerNames pulls handler identifiers from registration arguments,
+// including member handlers (auth.login) and middleware calls
+// (requireAuth()); inline (req, res) => bodies contribute nothing.
+function handlerNames(args: string): string[] {
+  let rest = args.replace(/^\s*["'`][^"'`]*["'`]\s*,?/, "");
+  // An inline handler body is not a handler name list; stop before it.
+  const inlineAt = rest.search(/(?:async\s*)?\([^)]*\)\s*=>|\bfunction\s*\(/);
+  if (inlineAt >= 0) rest = rest.slice(0, inlineAt);
+  const names: string[] = [];
+  for (const match of rest.matchAll(/(?:[A-Za-z_$][\w$]*\.)?([A-Za-z_$][\w$]*)/g)) {
+    if (!handlerNoise.has(match[1]) && !names.includes(match[1])) names.push(match[1]);
+  }
+  return names;
+}
+
+// routeRegistrations reads route registrations from one file's text:
+// router.get('/posts', requireAuth, listPosts), named routers
+// (postsRouter.post('/', createPost)), inline handlers, and
+// router.route('/').get(listPosts).post(createPost) chains.
 function routeRegistrations(text: string): Registration[] {
   const registrations: Registration[] = [];
-  const pattern = /\b(?:router|app|server|fastify)\.(get|post|put|patch|delete|all|use)\s*\(\s*["'`]([^"'`]+)["'`]([^)]*)\)/g;
+  const receiverOk = (receiver: string) =>
+    /^(?:router|app|server|fastify|routes?)$/i.test(receiver) || /Router$/.test(receiver);
+  const pattern = /\b([A-Za-z_$][\w$]*)\.(get|post|put|patch|delete|all|use|route)\s*\(/g;
   for (const match of text.matchAll(pattern)) {
-    const handlers = [...match[3].matchAll(/[A-Za-z_$][\w$]*/g)].map((entry) => entry[0]);
-    registrations.push({ method: match[1].toUpperCase(), route: match[2], handlers });
+    if (!receiverOk(match[1]) || match.index === undefined) continue;
+    const open = match.index + match[0].length - 1;
+    const args = balancedArgs(text, open);
+    const route = args.match(/^\s*["'`]([^"'`]+)["'`]/)?.[1];
+    if (!route) continue;
+    if (match[2] !== "route") {
+      registrations.push({
+        method: match[2].toUpperCase(), route,
+        handlers: handlerNames(args),
+      });
+      continue;
+    }
+    // .route('/x').get(handler).post(handler) chain until the semicolon.
+    const chain = text.slice(open + 1 + args.length + 1).split(";")[0];
+    for (const link of chain.matchAll(/\.(get|post|put|patch|delete|all)\s*\(/g)) {
+      if (link.index === undefined) continue;
+      const linkArgs = balancedArgs(chain, link.index + link[0].length - 1);
+      registrations.push({
+        method: link[1].toUpperCase(), route,
+        handlers: handlerNames(`'${route}', ${linkArgs}`),
+      });
+    }
   }
   return registrations;
+}
+
+// mountPrefixes resolves app.use('/api/posts', postsRouter) mounts to
+// the file postsRouter was imported from, so registrations in that file
+// match under their real mount instead of a guessed one.
+function mountPrefixes(files: LiveFile[]): Map<string, string[]> {
+  const mounts = new Map<string, string[]>();
+  const stripExtension = (path: string) => path.replace(/\.(?:[tj]sx?|mjs|cjs|vue)$/i, "").replace(/\/index$/, "");
+  for (const entry of files) {
+    const imports = new Map<string, string>();
+    for (const match of entry.text.matchAll(/import\s+([A-Za-z_$][\w$]*)\s+from\s*["']([^"']+)["']/g)) {
+      imports.set(match[1], match[2]);
+    }
+    for (const registration of routeRegistrations(entry.text)) {
+      if (registration.method !== "USE") continue;
+      for (const handler of registration.handlers) {
+        const source = imports.get(handler);
+        if (!source || !source.startsWith(".")) continue;
+        const dir = entry.file.split("/").slice(0, -1);
+        for (const part of source.split("/")) {
+          if (part === "..") dir.pop();
+          else if (part !== ".") dir.push(part);
+        }
+        const wanted = stripExtension(dir.join("/"));
+        const target = files.find((file) => stripExtension(file.file) === wanted);
+        if (!target) continue;
+        const list = mounts.get(target.file) ?? [];
+        if (!list.includes(registration.route)) list.push(registration.route);
+        mounts.set(target.file, list);
+      }
+    }
+  }
+  return mounts;
 }
 
 // apiMatches maps /api/posts to route handler blocks. A registration in
@@ -135,28 +234,40 @@ function apiMatches(event: LiveRequestEvent, path: string, files: LiveFile[]): L
     matches.push({ file, blockId: block.id, blockName: block.name, reason });
   };
 
+  const mounts = mountPrefixes(files);
   for (const entry of files) {
     if (isTestFile(entry.file)) continue;
     const base = (entry.file.split("/").pop() ?? "").replace(/\.[^.]+$/, "");
     for (const registration of routeRegistrations(entry.text)) {
-      if (registration.method !== "ALL" && registration.method !== "USE" &&
+      // USE rows are mounts, resolved by mountPrefixes, not handlers.
+      if (registration.method === "USE") continue;
+      if (registration.method !== "ALL" &&
           registration.method !== event.method.toUpperCase()) continue;
       // Mount guesses: the route as written, or under /api/<file base>
       // (routes/posts.ts mounted at /api/posts). A bare /api prefix guess
       // would let '/:id' swallow '/api/posts', so it is not offered.
+      const suffix = registration.route === "/" ? "" : registration.route;
       const candidates = [
         registration.route,
-        `/api/${base}${registration.route === "/" ? "" : registration.route}`,
-        `/${base}${registration.route === "/" ? "" : registration.route}`,
+        `/api/${base}${suffix}`,
+        `/${base}${suffix}`,
+        ...(mounts.get(entry.file) ?? []).map((mount) => `${mount.replace(/\/$/, "")}${suffix}`),
       ];
       if (!candidates.some((candidate) => pathPatternMatches(candidate, path))) continue;
-      const named = entry.blocks.filter((block) => registration.handlers.includes(block.name));
+      const named = entry.blocks.filter(
+        (block) => block.kind !== "import" && registration.handlers.includes(block.name),
+      );
       for (const block of named) add(entry.file, block, `${registration.method} ${registration.route} in ${entry.file}`);
       // Inline handler: light the file's function blocks is too broad;
       // the router/data block named like the file is the honest target.
       if (named.length === 0 && registration.method !== "USE") {
         const routerBlock = entry.blocks.find((block) => singular(block.name.toLowerCase()) === singular(base.toLowerCase()));
         if (routerBlock) add(entry.file, routerBlock, `${registration.method} ${registration.route} in ${entry.file}`);
+        else if (!matches.some((match) => match.file === entry.file)) {
+          // Inline handler with no named block: file-level match still
+          // shows in the live chip, honestly without a guessed box.
+          matches.push({ file: entry.file, blockId: "", blockName: base, reason: `${registration.method} ${registration.route} in ${entry.file}` });
+        }
       }
     }
   }
@@ -200,38 +311,79 @@ function apiMatches(event: LiveRequestEvent, path: string, files: LiveFile[]): L
 }
 
 // matchLiveEvent maps one request event to the blocks that likely served
-// it. Module paths name their file; /api paths name route handlers;
-// anything else (page loads, assets) matches nothing.
+// it. Module paths name their file; /api paths name route handlers; a
+// path whose first segment names a route file (client base URL already
+// included /api, so it calls /posts) or any mutation also tries route
+// matching. Page loads and assets match nothing.
 export function matchLiveEvent(event: LiveRequestEvent, files: LiveFile[]): LiveMatch[] {
   const path = cleanPath(event.path);
   if (isIgnorablePath(path)) return [];
   if (modulePattern.test(path)) return moduleMatches(path, files);
   if (path.startsWith("/api/") || path === "/api") return apiMatches(event, path, files);
+  const first = segments(path)[0]?.toLowerCase() ?? "";
+  const routeBases = new Set(files
+    .filter((entry) => /(?:^|\/)routes?\//.test(entry.file))
+    .map((entry) => singular((entry.file.split("/").pop() ?? "").replace(/\.[^.]+$/, "").toLowerCase())));
+  if (routeBases.has(singular(first)) || !["GET", "HEAD", "OPTIONS"].includes(event.method.toUpperCase())) {
+    return apiMatches(event, path, files);
+  }
   return [];
 }
 
 // parseLogRequestEvents extracts request lines from server process logs:
-// morgan/express style (GET /api/posts 200 12.3 ms), quoted access-log
-// style ("GET /api/posts HTTP/1.1" 200), and bare (GET /api/posts -> 200).
+// morgan style (GET /api/posts 200 12.3 ms), quoted access-log style
+// ("POST /api/posts HTTP/1.1" 201), arrow style (POST /api/posts -> 201
+// in 5ms), status-first (201 POST /api/posts), Fastify/pino JSON lines
+// ({"req":{"method":"POST","url":"/api/posts"},"res":{"statusCode":201},
+// "responseTime":5}), and bare API lines (POST /api/posts).
 // Ids are negative and stable per line so the UI can dedupe across polls.
 export function parseLogRequestEvents(logs: string, processId: number): LiveRequestEvent[] {
   const events: LiveRequestEvent[] = [];
   const lines = String(logs || "").split("\n");
-  lines.forEach((line, index) => {
-    const match =
-      line.match(/\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/\S*?)(?:\s+HTTP\/[\d.]+)?["']?\s+(?:->\s*)?(\d{3})\b(?:\s+([\d.]+)\s*ms)?/) ??
-      line.match(/\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/api\/\S*)/);
-    if (!match) return;
+  const push = (index: number, method: string, path: string, status = 0, durationMs = 0) => {
     events.push({
       id: -(processId * 100000 + index + 1),
-      method: match[1],
-      path: cleanPath(match[2]),
-      status: match[3] ? Number(match[3]) : 0,
-      durationMs: match[4] ? Number(match[4]) : 0,
+      method: method.toUpperCase(),
+      path: cleanPath(path.replace(/["',]+$/, "")),
+      status,
+      durationMs,
       at: "",
       port: 0,
       source: "log",
     });
+  };
+  lines.forEach((line, index) => {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        const req = (parsed.req ?? parsed.request ?? parsed) as Record<string, unknown>;
+        const res = (parsed.res ?? parsed.response ?? {}) as Record<string, unknown>;
+        const method = String(req.method ?? parsed.method ?? "");
+        const url = String(req.url ?? req.path ?? parsed.url ?? "");
+        if (/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/i.test(method) && url.startsWith("/")) {
+          push(index, method, url,
+            Number(res.statusCode ?? parsed.statusCode ?? parsed.status ?? 0) || 0,
+            Number(parsed.responseTime ?? parsed.durationMs ?? parsed.elapsed ?? 0) || 0);
+          return;
+        }
+      } catch { /* not JSON; fall through to text patterns */ }
+    }
+    const duration = (value: string | undefined, unit: string | undefined) =>
+      value ? Number(value) * (unit === "s" ? 1000 : 1) : 0;
+    const match =
+      line.match(/\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/\S*?)(?:\s+HTTP\/[\d.]+)?["']?\s+(?:->\s*)?(\d{3})\b(?:\s+(?:in\s+)?([\d.]+)\s*(ms|s)\b)?/i) ??
+      line.match(/\b(\d{3})\b[^\n]*?\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/\S*)/i);
+    if (match && match.length > 4) {
+      push(index, match[1], match[2], Number(match[3]), duration(match[4], match[5]));
+      return;
+    }
+    if (match) {
+      push(index, match[2], match[3], Number(match[1]));
+      return;
+    }
+    const bare = line.match(/\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/api\/\S*)/i);
+    if (bare) push(index, bare[1], bare[2]);
   });
   return events;
 }

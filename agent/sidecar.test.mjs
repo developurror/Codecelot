@@ -193,6 +193,14 @@ test("package script process starts, logs, and stops", async () => {
 test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost app", async () => {
   const { createServer, request: httpRequest } = await import("node:http");
   const app = createServer((request, response) => {
+    if (request.url === "/") {
+      response.writeHead(200, {
+        "Content-Type": "text/html",
+        "Content-Security-Policy": "default-src 'self'; script-src 'self'",
+      });
+      response.end("<html><head><title>Palette</title></head><body>hi</body></html>");
+      return;
+    }
     response.writeHead(200, { "Content-Type": "text/plain" });
     response.end(`app ${request.url} host=${request.headers.host}`);
   });
@@ -228,6 +236,34 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
     );
     const none = await (await fetch(`http://127.0.0.1:18105/preview-events?since=${listed.latest}`)).json();
     assert.equal(none.events.length, 0);
+    // HTML gets the live-event interceptor; CSP lets the inline script run.
+    const html = await fetch(`http://127.0.0.1:18105/preview/${appPort}/`, {
+      headers: { Accept: "text/html" },
+    });
+    const htmlText = await html.text();
+    assert.match(htmlText, /data-codecelot="live-events"/);
+    assert.match(htmlText, /__codecelot\/live-event/);
+    assert.match(html.headers.get("content-security-policy"), /unsafe-inline/);
+    // A browser-reported API call (client calling localhost:3000 directly)
+    // is recorded, not forwarded to the dev server.
+    const report = await fetch(`http://127.0.0.1:18105/preview/${appPort}/__codecelot/live-event`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method: "POST", path: "/api/posts", status: 201, durationMs: 9, port: 3000 }),
+    });
+    assert.equal(report.status, 204);
+    const bad = await fetch(`http://127.0.0.1:18105/preview/${appPort}/__codecelot/live-event`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method: "POST", path: "https://evil.example/api", status: 200 }),
+    });
+    assert.equal(bad.status, 400);
+    const after = await (await fetch(`http://127.0.0.1:18105/preview-events?since=${listed.latest}`)).json();
+    const reported = after.events.find((entry) => entry.source === "browser");
+    assert.deepEqual(
+      [reported.method, reported.path, reported.status, reported.port],
+      ["POST", "/api/posts", 201, 3000],
+    );
     const echoed = await new Promise((resolve, reject) => {
       const upgrade = httpRequest({
         host: "127.0.0.1", port: 18105, path: `/preview/${appPort}/hmr`,

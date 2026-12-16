@@ -460,13 +460,19 @@ const previewEvents = [];
 let nextPreviewEventId = 1;
 const maxPreviewEvents = 200;
 
-function recordPreviewEvent(method, appPath, status, port, startedAt, source = "preview") {
+function recordPreviewEvent(method, appPath, status, port, startedAt, source = "preview", durationMs = null) {
+  // The browser interceptor and the proxy can both see one API call
+  // (relative /api through Vite's own proxy); keep one copy.
+  const duplicate = previewEvents.slice(-8).some((entry) =>
+    entry.source !== source && entry.method === method && entry.path === appPath &&
+    entry.status === status && Date.now() - Date.parse(entry.at) < 1000);
+  if (duplicate) return;
   previewEvents.push({
     id: nextPreviewEventId++,
     method,
     path: appPath,
     status,
-    durationMs: Math.round(performance.now() - startedAt),
+    durationMs: durationMs ?? Math.round(performance.now() - startedAt),
     at: new Date().toISOString(),
     port,
     source,
@@ -521,9 +527,76 @@ function previewFailure(response, target, error) {
   );
 }
 
+
+// Live-event interceptor injected into preview HTML. The app often calls
+// its API at http://localhost:3000/api/... directly from the browser,
+// bypassing this proxy entirely, so no request ever reaches the ring
+// buffer. The script wraps fetch/XHR and reports method/path/status
+// (never headers or bodies) to a same-origin endpoint on the preview
+// host, which the sidecar records instead of forwarding. No app code
+// changes; removing the preview removes the script.
+const liveReportPath = "/__codecelot/live-event";
+const liveInterceptor = `<script data-codecelot="live-events">(function(){if(window.__codecelotLive)return;window.__codecelotLive=1;
+function report(method,url,status,started){try{var u=new URL(url,location.href);var local=["localhost","127.0.0.1","::1","[::1]"].indexOf(u.hostname)>=0;
+if(u.pathname.indexOf("/__codecelot/")===0)return;if(u.pathname.indexOf("/api/")!==0&&!local)return;
+var body=JSON.stringify({method:String(method||"GET").toUpperCase(),path:u.pathname,status:status||0,durationMs:Math.round(performance.now()-started),port:Number(u.port)||0});
+if(navigator.sendBeacon&&navigator.sendBeacon("${liveReportPath}",new Blob([body],{type:"application/json"})))return;
+fetch("${liveReportPath}",{method:"POST",headers:{"Content-Type":"application/json"},body:body,keepalive:true}).catch(function(){});}catch(e){}}
+var originalFetch=window.fetch;
+if(originalFetch){window.fetch=function(input,init){var started=performance.now();var method=(init&&init.method)||(input&&input.method)||"GET";var url=typeof input==="string"?input:(input&&input.url)||"";
+return originalFetch.apply(this,arguments).then(function(r){report(method,url,r.status,started);return r;},function(e){report(method,url,0,started);throw e;});};}
+var X=window.XMLHttpRequest;
+if(X){var open=X.prototype.open,send=X.prototype.send;
+X.prototype.open=function(m,u){this.__codecelot={method:m,url:u};return open.apply(this,arguments);};
+X.prototype.send=function(){var self=this,started=performance.now();self.addEventListener("loadend",function(){if(self.__codecelot)report(self.__codecelot.method,self.__codecelot.url,self.status,started);});return send.apply(this,arguments);};}
+})();</script>`;
+
+// injectLiveInterceptor puts the script early in <head> so it wraps
+// fetch before app code runs.
+function injectLiveInterceptor(html) {
+  if (html.includes('data-codecelot="live-events"')) return html;
+  const head = html.search(/<head\b[^>]*>/i);
+  if (head >= 0) {
+    const at = html.indexOf(">", head) + 1;
+    return html.slice(0, at) + liveInterceptor + html.slice(at);
+  }
+  const body = html.search(/<body\b[^>]*>/i);
+  if (body >= 0) return html.slice(0, body) + liveInterceptor + html.slice(body);
+  return liveInterceptor + html;
+}
+
+// handleLiveReport records one browser-reported API call. Guard: known
+// methods, plain absolute path, bounded fields; nothing else is stored.
+async function handleLiveReport(request, response, target) {
+  try {
+    const body = await readBody(request);
+    const method = String(body.method || "").toUpperCase();
+    const appPath = String(body.path || "");
+    if (!/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(method) ||
+        !/^\/[^\s?#]{0,2047}$/.test(appPath) || appPath.startsWith("/__codecelot/")) {
+      throw new Error("bad live event");
+    }
+    const status = Math.min(599, Math.max(0, Number(body.status) || 0));
+    const durationMs = Math.min(600000, Math.max(0, Number(body.durationMs) || 0));
+    const port = Number(body.port) || target.port;
+    recordPreviewEvent(method, appPath, status,
+      port >= 1024 && port <= 65535 ? port : target.port,
+      performance.now(), "browser", Math.round(durationMs));
+    response.writeHead(204);
+    response.end();
+  } catch {
+    response.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+    response.end("bad live event\n");
+  }
+}
+
 // proxyPreviewHttp forwards one HTTP request to the dev server and
 // records it as a live event for graph lighting.
 async function proxyPreviewHttp(request, response, target, search) {
+  if (request.method === "POST" && target.appPath === liveReportPath) {
+    handleLiveReport(request, response, target);
+    return;
+  }
   const startedAt = performance.now();
   let socket;
   try {
@@ -534,6 +607,8 @@ async function proxyPreviewHttp(request, response, target, search) {
     return;
   }
   const headers = { ...request.headers, host: `localhost:${target.port}` };
+  // HTML is buffered for interceptor injection; ask for it uncompressed.
+  if (String(headers.accept || "").includes("text/html")) headers["accept-encoding"] = "identity";
   const upstream = httpRequest({
     host: "localhost",
     port: target.port,
@@ -543,8 +618,48 @@ async function proxyPreviewHttp(request, response, target, search) {
     createConnection: () => socket,
   }, (reply) => {
     recordPreviewEvent(request.method, target.appPath, reply.statusCode || 502, target.port, startedAt);
-    response.writeHead(reply.statusCode || 502, reply.headers);
-    reply.pipe(response);
+    const isHtml = String(reply.headers["content-type"] || "").includes("text/html") &&
+      !reply.headers["content-encoding"];
+    if (!isHtml) {
+      response.writeHead(reply.statusCode || 502, reply.headers);
+      reply.pipe(response);
+      return;
+    }
+    // Buffer HTML (dev pages are small) and inject the interceptor.
+    // Past the cap, stream the original bytes through untouched.
+    const chunks = [];
+    let total = 0;
+    let streaming = false;
+    reply.on("data", (chunk) => {
+      if (streaming) { response.write(chunk); return; }
+      chunks.push(chunk);
+      total += chunk.length;
+      if (total > 4 * 1024 * 1024) {
+        streaming = true;
+        response.writeHead(reply.statusCode || 502, reply.headers);
+        for (const buffered of chunks) response.write(buffered);
+        chunks.length = 0;
+      }
+    });
+    reply.on("end", () => {
+      if (streaming) { response.end(); return; }
+      const html = injectLiveInterceptor(Buffer.concat(chunks).toString("utf8"));
+      const replyHeaders = { ...reply.headers };
+      delete replyHeaders["content-length"];
+      delete replyHeaders.etag;
+      // The injected inline script must survive the app's own CSP on
+      // this local preview of the user's app.
+      const policy = replyHeaders["content-security-policy"];
+      if (policy) {
+        replyHeaders["content-security-policy"] = /script-src/.test(policy)
+          ? policy.replace(/script-src([^;]*)/, (whole, rest) =>
+              rest.includes("'unsafe-inline'") ? whole : `script-src${rest} 'unsafe-inline'`)
+          : `${policy}; script-src 'self' 'unsafe-inline'`;
+      }
+      response.writeHead(reply.statusCode || 502, replyHeaders);
+      response.end(html);
+    });
+    reply.on("error", () => response.destroy());
   });
   upstream.on("error", (error) => {
     recordPreviewEvent(request.method, target.appPath, 502, target.port, startedAt);
