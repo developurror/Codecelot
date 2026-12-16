@@ -86,6 +86,53 @@ scope this round.
   duplicate and which file runs (`⚠ same: runs b.js`), beside the
   console warning.
 
+## Visual parity round (2026-12-15, screenshots compared)
+
+Space screenshot vs standalone, item by item:
+
+- **Inspector icon rail.** The two rows of text tabs are now a vertical
+  icon rail on the inspector's outer edge (right edge when the panel is
+  right, left edge when the panel is left — the Left/Right setting is
+  kept). Icons carry the tab name plus its lightbulb text as a tooltip;
+  the active view is highlighted; pop-out and collapse sit at the rail
+  bottom; clicking an icon while collapsed reopens that view.
+- **Project tree nested like Space.** Folders, then files expandable to
+  their blocks in one tree (the separate flat Blocks list is gone).
+  Block rows show name, TYPE label, a magenta `N tests` badge, and the
+  gold export arrow (filled when exported; cyan import arrow when the
+  block can be imported into the open file). File rows show the
+  language label, a magenta `tests: x.test.js` link when a companion
+  test file exists, and a TEST badge on test files. Imports and data
+  blocks are rows too. Search filters folders, files, nodes, and tests,
+  expanding files with matching blocks. New file / New folder row with
+  a delete icon sits above the search, like Space; the
+  exported / imported into / tests legend sits under the heading.
+- **Relationship wires.** The existing angular relationship rows
+  (exported → importing file in gold, test file → tested block in
+  magenta) now render under the tree with the legend, instead of in a
+  separate Relationships section. They are labelled rows, not wires
+  drawn between tree rows — exact row-to-row routing needs measured
+  row positions and is left for a later round.
+- **Graph top buttons.** Node / Class / Export / Import / Group with
+  Space colours (Class violet, Export gold, Import cyan). Export acts
+  on the selected block; Import opens the Project tree where the cyan
+  arrows do the importing. File tabs carry magenta TEST badges.
+- **Settings tabs.** The modal is tabbed: General (side panel, session,
+  project skills), Agent (harness model, auto-fix), Providers,
+  Shortcuts, Linting. One section at a time; Save settings / Save
+  providers behaviour unchanged.
+- **Editor whole-file block markers: skipped, on purpose.** Space shows
+  generated `// — node #1 · name —` marker comments in whole-file view.
+  In standalone the whole-file editor edits the real file text, so
+  drawing markers means either writing them into the file (pollutes
+  user code, fights lint-on-save and draft restore) or an overlay
+  that shifts line alignment against the highlight layer and caret.
+  Both are risky against working save/draft behaviour; left until the
+  editor can render non-editable gutter annotations safely.
+- **Top bar Node/Refresh (Space): not copied.** Semy's directed top bar
+  (Project, Settings, actions) stands; Node lives in the graph bar,
+  and standalone reloads files on save/run instead of a Refresh button.
+
 ## Left, with reasons
 - **Parser remains heuristic.** No AST: destructured declarations
   (`const {a} = obj`) produce no block, nested template literals inside
