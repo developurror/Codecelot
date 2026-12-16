@@ -30,6 +30,9 @@ const keywords = new Set([
   "for", "from", "function", "if", "import", "in", "instanceof", "let", "new",
   "null", "of", "return", "static", "super", "switch", "this", "throw", "true",
   "try", "typeof", "undefined", "var", "void", "while", "yield",
+  // Type-only names (inject<(message: string) => void>): never values.
+  "string", "number", "boolean", "unknown", "never", "any", "object",
+  "symbol", "bigint", "readonly", "keyof", "infer",
 ]);
 
 const globals = new Set([
@@ -412,6 +415,27 @@ export function mockForName(
   if (name === "defineEmits") {
     return finish("vue", () => () => undefined, "[mock emit function]",
       "Vue emit stub: events go nowhere in an isolated run");
+  }
+  if (name === "inject") {
+    // Vue inject(key, default): the declared default is the value an
+    // isolated run gets, so const notify = inject('notify', () => {})
+    // stays callable. Without a default, notify-like keys get the
+    // notification stub and other keys a name-guessed value.
+    const value = (key?: unknown, fallback?: unknown) => {
+      if (fallback !== undefined) return fallback;
+      const keyName = typeof key === "string" ? key : "";
+      if (/^(notify|toast|showToast|showMessage|snackbar|alertUser)$/i.test(keyName)) {
+        return (message?: unknown, status?: unknown) =>
+          ({ message: String(message ?? "mock"), status: String(status ?? "ok") });
+      }
+      return keyName ? primitiveFor(keyName) : undefined;
+    };
+    return finish("vue", value, "[mock inject: returns the declared default]",
+      "Vue inject stub: returns the declared default value, else a guess from the key");
+  }
+  if (name === "provide") {
+    return finish("vue", () => undefined, "[mock function]",
+      "Vue provide stub: does nothing in an isolated run");
   }
   if (name === "defineOptions" || name === "defineExpose" || name === "defineModel") {
     return finish("vue", () => ({ value: null }), "{ value: null }", `Vue ${name} stub`);

@@ -183,3 +183,13 @@ test("runtime error detail and display truncation are wired", () => {
   assert.match(app, /isRuntimeEvent\(event\) \? "ERR"/);
   assert.match(app, /<strong>Stack<\/strong>/);
 });
+
+// Step annotation: a stepped block that runs clean clears its own run
+// annotation (no stale "Block notify was not found"), live/type stay,
+// and the failure line is the block's own line in the open file.
+test("step run annotation is not stale and stays on the block", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /previous\.blockName === result\.blockName/);
+  assert.match(app, /line: useLocated \? located\.line : block\?\.startLine/);
+  assert.match(app, /source: "run"/);
+});
