@@ -1093,6 +1093,78 @@ test("runtime errors match exact block/line and scope into Debugger", async () =
   );
   assert.match(missingTargets[0].reason, /no declaration for it exists/);
 
+  // Misspelled identifier: useAuuuuuuuth is on line 86, but the
+  // reported Feed.vue:9:18 maps by <script> offset (79 + 9) onto
+  // posts at line 88. The exact script occurrence wins over both the
+  // offset guess and a stack frame already mapped to line 88; the
+  // mapped posts frame does not reappear as a secondary target.
+  // Mentions in the template, a comment, and a later second usage do
+  // not outrank the line-86 usage nearest the mapped line.
+  const identifierLines = [
+    "<template>",                                       // 1
+    "  <p>useAuuuuuuuth</p>",                           // 2
+    ...Array.from({ length: 75 }, () => "<div />"),     // 3-77
+    "</template>",                                      // 78
+    "<script setup lang=\"ts\">",                       // 79
+    "import { inject, onMounted, ref } from 'vue';",    // 80
+    "import { api, Post, PublicUser } from '../api';",  // 81
+    "import { useAuth } from '../stores/auth';",        // 82
+    "import PostCard from '../components/PostCard.vue';", // 83
+    "",                                                 // 84
+    "// useAuuuuuuuth was the old spelling",            // 85
+    "const auth = useAuuuuuuuth();",                    // 86
+    "const notify = inject('notify');",                 // 87
+    "const posts = ref([]);",                           // 88
+    "const searchUsers = ref([]);",                     // 89
+    "const again = useAuuuuuuuth();",                   // 90
+    "</script>",                                        // 91
+  ];
+  assert.equal(identifierLines[78], "<script setup lang=\"ts\">");
+  assert.equal(identifierLines[85], "const auth = useAuuuuuuuth();");
+  assert.equal(identifierLines[87], "const posts = ref([]);");
+  const identifierFiles = buildLiveFiles([
+    { path: "client/src/views/Feed.vue", text: identifierLines.join("\n") },
+  ]);
+  const identifierRuntime = {
+    ...runtime,
+    id: 106,
+    message: "ReferenceError: useAuuuuuuuth is not defined",
+    stack: "ReferenceError: useAuuuuuuuth is not defined\n"
+      + "    at setup (http://agent-preview-5173.localhost:18080/src/views/Feed.vue?t=1797452654542:9:18)",
+    sourceFile: "http://agent-preview-5173.localhost:18080/src/views/Feed.vue?t=1797452654542",
+    line: 9, column: 18,
+  };
+  assert.deepEqual(
+    matchLiveEvent(identifierRuntime, identifierFiles).map((match) => match.blockName),
+    ["auth"],
+  );
+  const identifierTargets = networkTargets(identifierRuntime, identifierFiles);
+  assert.deepEqual(
+    identifierTargets.map((target) => [target.blockName, target.line]),
+    [["auth", 86]],
+  );
+  assert.match(identifierTargets[0].reason, /useAuuuuuuuth is not defined here/);
+  assert.match(identifierTargets[0].reason, /reported line 9 is script-relative/);
+  assert.match(identifierTargets[0].reason, /mapped line 88 superseded/);
+
+  // Same throw with the stack frame already mapped onto posts (88):
+  // the identifier occurrence still wins.
+  const mappedStackRuntime = {
+    ...identifierRuntime,
+    id: 107,
+    stack: "ReferenceError: useAuuuuuuuth is not defined\n"
+      + "    at setup (http://agent-preview-5173.localhost:18080/src/views/Feed.vue?t=1797452654542:88:18)",
+  };
+  assert.deepEqual(
+    networkTargets(mappedStackRuntime, identifierFiles)
+      .map((target) => [target.blockName, target.line]),
+    [["auth", 86]],
+  );
+  assert.deepEqual(
+    matchLiveEvent(mappedStackRuntime, identifierFiles).map((match) => match.blockName),
+    ["auth"],
+  );
+
   // HTML error bodies never feed real inputs / api mocks, even newest.
   const html = "<!DOCTYPE html><html><head><title>Error</title></head><body>[vue/compiler-sfc] Unterminated string constant.</body></html>";
   const events = [
