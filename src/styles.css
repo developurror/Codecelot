@@ -865,3 +865,24 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .layoutSettings { flex-direction: column; align-items: stretch; gap: 10px; }
 .layoutRow { display: grid; grid-template-columns: 1fr 190px; align-items: center; gap: 10px; }
 .layoutChoices { flex-wrap: wrap; justify-content: flex-start; }
+
+/* Preview chain selection and run */
+.block.inChain { border-color: var(--amber); box-shadow: 0 0 0 1px var(--amber); }
+.block.chainCandidate { border-color: var(--okGreen); box-shadow: 0 0 0 2px rgba(87, 201, 138, 0.55); }
+.wire.chainWire { stroke: var(--amber); stroke-width: 3.5; opacity: 1; }
+.wire.chainCandidateWire { stroke: var(--okGreen); stroke-width: 3.5; opacity: 1; stroke-dasharray: 7 5; }
+.chainBadge {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 20px; height: 20px; padding: 0 5px; margin-right: 7px;
+  border-radius: 999px; background: var(--amber); color: #171106;
+  font-family: ui-monospace, monospace; font-size: 12px; font-weight: 700;
+  vertical-align: -4px;
+}
+.chainList { list-style: none; margin: 0; padding: 8px 14px 0; display: flex; flex-direction: column; gap: 8px; }
+.chainList > li { display: flex; gap: 8px; align-items: flex-start; }
+.chainList .chainBadge { margin-right: 0; flex: 0 0 auto; }
+.chainStepMain { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.chainStepMain .runPanelLabel { margin: 4px 0 0; }
+.chainStepMain .previewOutput { margin: 0; }
+.chainStepMain .runResultOk, .chainStepMain .runResultFailed { margin: 0; }
+.chainStepFailed .chainBadge { background: #e06c6c; color: #fff; }

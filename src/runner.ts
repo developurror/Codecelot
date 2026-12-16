@@ -3,6 +3,7 @@
 // so blocks can call each other across files. No server, no dependencies.
 
 import { parseBlocks, type CodeBlock } from "./blocks.ts";
+import { chainInputValues } from "./chain.ts";
 
 export interface ProjectFile {
   path: string;
@@ -436,6 +437,40 @@ export async function runExample(
     const parts = errorParts(error);
     return { ...base, ok: false, error: parts.message, stack: parts.stack, durationMs: performance.now() - started };
   }
+}
+
+// ChainStepResult is one block in a Preview chain run, with the exact
+// parameter values it received so state changes stay visible per step.
+export interface ChainStepResult {
+  block: CodeBlock;
+  inputValues: Record<string, unknown>;
+  result: ExampleRunResult;
+}
+
+// runChain runs blocks in the user's picked order. The first block gets
+// firstValues; each output feeds the next block's parameters by name,
+// with Sample input filling gaps. Stops at the first error. onStep is
+// awaited after every block so the UI can update graph boxes in step.
+export async function runChain(
+  registry: Registry,
+  blocks: CodeBlock[],
+  firstValues: Record<string, unknown>,
+  sampleInput: unknown,
+  file = "",
+  onStep?: (step: ChainStepResult, index: number) => void | Promise<void>,
+): Promise<ChainStepResult[]> {
+  const steps: ChainStepResult[] = [];
+  let values = firstValues;
+  for (const [index, block] of blocks.entries()) {
+    const result = await runExample(registry, block, { values }, file);
+    const step = { block, inputValues: values, result };
+    steps.push(step);
+    await onStep?.(step, index);
+    if (!result.ok) break;
+    const next = blocks[index + 1];
+    if (next) values = chainInputValues(next.inputs, result.output, sampleInput);
+  }
+  return steps;
 }
 
 // DataConsumer is one block that uses a selected data value: directly in

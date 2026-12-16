@@ -171,6 +171,11 @@ local model; it has no Docker socket, home folder, or SSH keys.
 
 ## Project install, run, and monitor
 
+Project install, Project run, manual commands, Monitor, and agent
+preview live in their own **Run project** Tool tab. Preview stays for
+running selected blocks by hand, including Shift-click chains along
+graph wires where each output feeds the next block.
+
 Above Project run, **Project install** lists one card per `package.json`
 folder (nested client/server included). The lockfile picks the manager
 (`package-lock.json` npm, `pnpm-lock.yaml` pnpm, `yarn.lock` yarn,
@@ -186,7 +191,7 @@ as an npm package; a custom install command can go in Manual dev
 commands. A finished install reloads the file list so the card flips to
 Installed from what is actually on disk.
 
-Preview lists how the project says it can run, detected in
+The **Run project** tab lists how the project says it can run, detected in
 `src/projectRun.ts` from `package.json` scripts (dev variants plus
 start/preview/serve, including nested client/server folders), compose
 files (services and published ports), and Dockerfiles (EXPOSE/CMD).
