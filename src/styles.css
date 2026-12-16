@@ -54,7 +54,8 @@ button.active { border-color: var(--accent); color: var(--accent); }
   white-space: nowrap;
 }
 
-.logo { font-weight: 700; font-size: 16px; }
+.logo { display: inline-flex; align-items: center; gap: 7px; font-weight: 700; font-size: 16px; }
+.ocelotMark { flex-shrink: 0; }
 .topStatus { color: var(--muted); font-family: ui-monospace, monospace; font-size: 12px; }
 .serverState { margin-left: auto; color: var(--muted); font-size: 12px; font-family: ui-monospace, monospace; }
 

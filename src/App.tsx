@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseBlocks, type CodeBlock } from "./blocks";
+import { OcelotMark } from "./OcelotMark.tsx";
 import { applyProposalToText, proposalActionLabel, type ProposalMode } from "./proposals.ts";
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
 import {
@@ -4622,7 +4623,7 @@ export function App() {
   return (
     <div className="app">
       <header className="topBar">
-        <span className="logo">Codecelot</span>
+        <span className="logo"><OcelotMark size={24} />Codecelot</span>
         <button type="button" onClick={() => setProjectModalOpen(true)}>
           <i className="fa-solid fa-diagram-project" aria-hidden="true" /> Project
           <i className="fa-solid fa-chevron-down" aria-hidden="true" />
