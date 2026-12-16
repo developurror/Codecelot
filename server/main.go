@@ -360,6 +360,13 @@ func (config serverConfig) handleMoveEntry(response http.ResponseWriter, request
 		writeError(response, statusForFileError(err), err)
 		return
 	}
+	cleanSource := filepath.Clean(filepath.FromSlash(sourcePath))
+	cleanTarget := filepath.Clean(filepath.FromSlash(targetFolder))
+	if targetFolder != "" && sourceInfo.IsDir() &&
+		(cleanTarget == cleanSource || strings.HasPrefix(cleanTarget, cleanSource+string(filepath.Separator))) {
+		writeError(response, http.StatusBadRequest, errors.New("a folder cannot move into itself or its own subfolder"))
+		return
+	}
 	targetAbsolute := projectRoot
 	if targetFolder != "" {
 		targetAbsolute, err = resolveProjectPath(projectRoot, targetFolder)
@@ -376,13 +383,6 @@ func (config serverConfig) handleMoveEntry(response http.ResponseWriter, request
 			writeError(response, http.StatusBadRequest, errors.New("drop target is not a folder"))
 			return
 		}
-	}
-	cleanSource := filepath.Clean(filepath.FromSlash(sourcePath))
-	cleanTarget := filepath.Clean(filepath.FromSlash(targetFolder))
-	if targetFolder != "" && sourceInfo.IsDir() &&
-		(cleanTarget == cleanSource || strings.HasPrefix(cleanTarget, cleanSource+string(filepath.Separator))) {
-		writeError(response, http.StatusBadRequest, errors.New("a folder cannot move into itself or its own subfolder"))
-		return
 	}
 	destinationAbsolute := filepath.Join(targetAbsolute, filepath.Base(sourceAbsolute))
 	if destinationAbsolute == sourceAbsolute {

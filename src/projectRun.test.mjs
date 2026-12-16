@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { composeServices, detectRunConfigs, scriptPort } from "./projectRun.ts";
+import { composeServices, detectRunConfigs, filterRunConfigs, scriptPort } from "./projectRun.ts";
 
 test("package scripts detected with port guesses and host command", () => {
   const configs = detectRunConfigs("palette-app", [
@@ -55,4 +55,36 @@ test("scriptPort explicit beats framework default", () => {
   assert.equal(scriptPort("vite --port 9999"), 9999);
   assert.equal(scriptPort("next dev"), 3000);
   assert.equal(scriptPort("node server.js"), undefined);
+});
+
+test("dev filter keeps dev scripts and dev compose, hides the rest", () => {
+  const compose = "services:\n  web:\n    ports:\n      - \"5173:5173\"\n";
+  const configs = detectRunConfigs("palette-app", [
+    { path: "client/package.json", text: JSON.stringify({ scripts: { dev: "vite", preview: "vite preview" } }) },
+    { path: "server/package.json", text: JSON.stringify({ scripts: { dev: "tsx watch src/index.ts", start: "node dist/index.js" } }) },
+    { path: "docker-compose.dev.yml", text: compose },
+    { path: "docker-compose.yml", text: compose },
+    { path: "Dockerfile", text: "FROM node:24\nCMD [\"node\", \"server.js\"]\n" },
+  ]);
+  assert.deepEqual(
+    filterRunConfigs(configs, { devOnly: true, query: "" }).map((config) => config.label),
+    ["client/npm run dev", "server/npm run dev", "docker-compose.dev.yml · web"],
+  );
+  assert.equal(filterRunConfigs(configs, { devOnly: false, query: "" }).length, 7);
+});
+
+test("search keywords all match config text", () => {
+  const configs = detectRunConfigs("palette-app", [
+    { path: "client/package.json", text: JSON.stringify({ scripts: { dev: "vite", preview: "vite preview" } }) },
+    { path: "server/package.json", text: JSON.stringify({ scripts: { dev: "tsx watch src/index.ts" } }) },
+  ]);
+  assert.deepEqual(
+    filterRunConfigs(configs, { devOnly: false, query: "dev client" }).map((config) => config.label),
+    ["client/npm run dev"],
+  );
+  assert.deepEqual(
+    filterRunConfigs(configs, { devOnly: true, query: "tsx" }).map((config) => config.label),
+    ["server/npm run dev"],
+  );
+  assert.equal(filterRunConfigs(configs, { devOnly: false, query: "dev missing" }).length, 0);
 });

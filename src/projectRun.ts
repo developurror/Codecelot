@@ -20,6 +20,14 @@ export interface RunConfig {
   ports: number[]; // host ports the app should answer on
   url: string; // suggested monitor URL, "" when no port known
   hostCommand: string; // exact command to run on the host
+  dev: boolean; // development command, shown by the default filter
+}
+
+export interface ManualRunCommand {
+  id: string;
+  command: string;
+  dir: string; // project-relative folder, "" for project root
+  url: string; // monitor address, "" when none
 }
 
 // isRunConfigPath says whether a project file can describe how to run.
@@ -73,7 +81,13 @@ function packageConfigs(project: string, file: RunConfigFile): RunConfig[] {
   const scripts = parsed.scripts ?? {};
   const dir = dirOf(file.path);
   const configs: RunConfig[] = [];
-  for (const name of ["dev", "start", "preview", "serve"]) {
+  const names = Object.keys(scripts).filter(
+    (name) => ["dev", "start", "preview", "serve"].includes(name) || /(^|:)dev($|:)/.test(name),
+  ).sort((left, right) => {
+    const rank = (name: string) => /(^|:)dev($|:)/.test(name) ? 0 : ["start", "preview", "serve"].indexOf(name) + 1;
+    return rank(left) - rank(right) || left.localeCompare(right);
+  });
+  for (const name of names) {
     const command = scripts[name];
     if (!command) continue;
     const port = scriptPort(command);
@@ -88,6 +102,7 @@ function packageConfigs(project: string, file: RunConfigFile): RunConfig[] {
       ports: port ? [port] : [],
       url: urlForPort(port),
       hostCommand: `cd ${hostDir(project, dir)} && npm run ${name}`,
+      dev: /(^|:)dev($|:)/.test(name),
     });
   }
   return configs;
@@ -140,6 +155,7 @@ function composeConfigs(project: string, file: RunConfigFile): RunConfig[] {
     ports: service.ports,
     url: urlForPort(service.ports[0]),
     hostCommand: `cd ${hostDir(project, dir)} && docker compose -f ${base} up ${service.name}`,
+    dev: /(^|[._-])dev([._-]|$)/i.test(base) || /(^|[._-])dev([._-]|$)/i.test(service.name),
   }));
 }
 
@@ -171,6 +187,7 @@ function dockerfileConfig(project: string, file: RunConfigFile): RunConfig[] {
     ports,
     url: urlForPort(ports[0]),
     hostCommand: `cd ${hostDir(project, dir)} && docker build -f ${base} -t ${image} . && docker run --rm${publish} ${image}`,
+    dev: /(^|[._-])dev([._-]|$)/i.test(base),
   }];
 }
 
@@ -190,4 +207,22 @@ export function detectRunConfigs(project: string, files: RunConfigFile[]): RunCo
             : [],
     );
   return [...byKind("package"), ...byKind("compose"), ...byKind("dockerfile")];
+}
+
+// filterRunConfigs applies the Dev only toggle, then every search keyword
+// must appear somewhere in the config's visible text.
+export function filterRunConfigs(
+  configs: RunConfig[],
+  options: { devOnly: boolean; query: string },
+): RunConfig[] {
+  const keywords = options.query.toLowerCase().split(/\s+/).filter(Boolean);
+  return configs.filter((config) => {
+    if (options.devOnly && !config.dev) return false;
+    const text = [
+      config.kind, config.path, config.dir, config.label, config.detail,
+      config.script ?? "", config.service ?? "", config.url, config.hostCommand,
+      config.dev ? "dev development" : "",
+    ].join(" ").toLowerCase();
+    return keywords.every((keyword) => text.includes(keyword));
+  });
 }

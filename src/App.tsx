@@ -62,12 +62,13 @@ import {
   type TestResult,
 } from "./runner.ts";
 import type { StepRun } from "./runner.ts";
-import { detectRunConfigs, isRunConfigPath, type RunConfig } from "./projectRun.ts";
+import { detectRunConfigs, filterRunConfigs, isRunConfigPath, type ManualRunCommand, type RunConfig } from "./projectRun.ts";
 
 interface AgentProcess {
   id: number;
   project: string;
   script: string;
+  command?: string;
   dir: string;
   status: string;
   startedAt: string;
@@ -369,6 +370,10 @@ export function App() {
   const [monitorFrame, setMonitorFrame] = useState(false);
   const [agentProcesses, setAgentProcesses] = useState<AgentProcess[]>([]);
   const [processBusy, setProcessBusy] = useState(false);
+  const [runDevOnly, setRunDevOnly] = useState(true);
+  const [runSearch, setRunSearch] = useState("");
+  const [manualCommands, setManualCommands] = useState<ManualRunCommand[]>([]);
+  const [manualDraft, setManualDraft] = useState({ command: "", dir: "", url: "" });
   // Run panel: one example for the selected block, fields per parameter.
   const [runMethod, setRunMethod] = useState("");
   const [runFieldTexts, setRunFieldTexts] = useState<Record<string, string>>({});
@@ -2211,6 +2216,18 @@ export function App() {
     return () => { cancelled = true; };
   }, [project, entries]);
 
+  useEffect(() => {
+    if (!project) { setManualCommands([]); return; }
+    setRunDevOnly(localStorage.getItem(`codecelot.runDevOnly.${project}`) !== "off");
+    setRunSearch("");
+    try {
+      const saved = JSON.parse(localStorage.getItem(`codecelot.manualRunCommands.${project}`) ?? "[]") as ManualRunCommand[];
+      setManualCommands(Array.isArray(saved) ? saved.filter((entry) => entry.command) : []);
+    } catch {
+      setManualCommands([]);
+    }
+  }, [project]);
+
   // Poll monitor health and agent processes while Preview is open.
   useEffect(() => {
     if (activeTab !== "Preview" || !project) return;
@@ -2254,7 +2271,49 @@ export function App() {
         body: JSON.stringify({ project, dir: config.dir, script: config.script }),
       });
       setAgentProcesses((previous) => [...previous.filter((entry) => entry.id !== result.process.id), result.process]);
-      log(`Started ${config.label} in the agent container (checkpoint saved). Its port stays on the agent network; monitor a host-run app for the browser view.`);
+      if (config.url) {
+        setMonitorUrl(config.url);
+        localStorage.setItem(`codecelot.monitorUrl.${project}`, config.url);
+      }
+      log(`Running ${config.label} in the agent container (checkpoint saved). Its port stays on the agent network; the monitor watches ${config.url || "the address you enter"} for a host-run app.`);
+    } catch (error) {
+      log(error instanceof Error ? error.message : String(error));
+    } finally {
+      setProcessBusy(false);
+    }
+  }
+
+  function saveManualCommands(next: ManualRunCommand[]) {
+    setManualCommands(next);
+    localStorage.setItem(`codecelot.manualRunCommands.${project}`, JSON.stringify(next));
+  }
+
+  function addManualCommand() {
+    const command = manualDraft.command.trim();
+    if (!command) return;
+    saveManualCommands([...manualCommands, {
+      id: `${Date.now()}-${manualCommands.length}`,
+      command,
+      dir: manualDraft.dir.trim().replace(/^\/+|\/+$/g, ""),
+      url: manualDraft.url.trim(),
+    }]);
+    setManualDraft({ command: "", dir: "", url: "" });
+  }
+
+  async function startManualCommand(entry: ManualRunCommand) {
+    setProcessBusy(true);
+    try {
+      const result = await apiJson<{ process: AgentProcess }>("/api/agent/process/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, dir: entry.dir, command: entry.command }),
+      });
+      setAgentProcesses((previous) => [...previous.filter((item) => item.id !== result.process.id), result.process]);
+      if (entry.url) {
+        setMonitorUrl(entry.url);
+        localStorage.setItem(`codecelot.monitorUrl.${project}`, entry.url);
+      }
+      log(`Running "${entry.command}" in the agent container (checkpoint saved). Monitor watches ${entry.url || "the address you enter"}.`);
     } catch (error) {
       log(error instanceof Error ? error.message : String(error));
     } finally {
@@ -2278,39 +2337,64 @@ export function App() {
     }
   }
 
-  // renderProjectRun lists detected run configs, the localhost monitor,
-  // and agent-container script processes. Docker configs are host
+  // renderProjectRun lists dev-first run configs, manual commands, the
+  // localhost monitor, and agent processes. Docker configs are host
   // commands to copy: Codecelot has no Docker socket, by design.
   function renderProjectRun() {
     if (!project) return null;
+    const visibleConfigs = filterRunConfigs(runConfigs, { devOnly: runDevOnly, query: runSearch });
+    const hiddenCount = runConfigs.length - visibleConfigs.length;
+    const folders = [...new Set(entries.filter((entry) => entry.kind === "folder").map((entry) => entry.path))].sort();
     return (
       <div className="projectRun">
         <div className="panelHeading">
           <span>Project run</span>
-          <span className="lightbulb" title="Ways this project says it can run. Package scripts can start in the agent container; compose and Dockerfile commands run on your host, then the monitor watches the localhost address."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+          <span className="lightbulb" title="Development commands first. Package and manual commands run in the agent container; compose and Dockerfile commands run on your host, then the monitor watches the localhost address."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+        </div>
+        <div className="runFilter">
+          <input
+            value={runSearch}
+            placeholder="Filter commands, e.g. dev client"
+            aria-label="Filter run commands"
+            onChange={(event) => setRunSearch(event.target.value)}
+          />
+          <label className="checkRow runDevToggle" title="Show development commands only">
+            <input
+              type="checkbox"
+              checked={runDevOnly}
+              onChange={(event) => {
+                setRunDevOnly(event.target.checked);
+                localStorage.setItem(`codecelot.runDevOnly.${project}`, event.target.checked ? "on" : "off");
+              }}
+            />
+            Dev only
+          </label>
         </div>
         {runConfigs.length === 0 ? (
           <p className="panelText">No package.json script, compose file, or Dockerfile found in this project.</p>
-        ) : runConfigs.map((config) => {
+        ) : visibleConfigs.length === 0 ? (
+          <p className="panelText">No commands match. {hiddenCount} hidden by the filter.</p>
+        ) : visibleConfigs.map((config) => {
           const running = agentProcesses.find((entry) => entry.status === "running" && entry.script === config.script && entry.dir === config.dir);
           return (
             <div className="runConfig" key={config.id}>
               <div className="runConfigHead">
                 <strong>{config.label}</strong>
-                <span className="runConfigKind">{config.kind}</span>
+                <span className="runConfigKind">{config.kind}{config.dev ? " · dev" : ""}</span>
               </div>
               <p className="panelText runConfigDetail">{config.detail}</p>
               <div className="panelActions runConfigActions">
                 {config.kind === "package" ? (
                   running ? (
-                    <button type="button" disabled={processBusy} onClick={() => void stopAgentScript(running.id)}>Stop in agent</button>
+                    <button type="button" disabled={processBusy} onClick={() => void stopAgentScript(running.id)}>Stop command</button>
                   ) : (
-                    <button type="button" disabled={processBusy} title="Start in the agent container. Checkpoint first; its port is not published to your host." onClick={() => void startAgentScript(config)}>
-                      {processBusy ? <span className="spinner" /> : null} Start in agent
+                    <button type="button" disabled={processBusy} title="Run in the agent container, then monitor its address. Checkpoint first; its port is not published to your host." onClick={() => void startAgentScript(config)}>
+                      {processBusy ? <span className="spinner" /> : null} Run command
                     </button>
                   )
-                ) : null}
-                <button type="button" title="Copy the exact command to run on your host" onClick={() => void copyHostCommand(config.hostCommand)}>Copy host command</button>
+                ) : (
+                  <button type="button" title="Codecelot cannot run Docker on your host. Copy this command, run it there, then monitor the address." onClick={() => void copyHostCommand(config.hostCommand)}>Copy host command</button>
+                )}
                 {config.url ? (
                   <button type="button" onClick={() => { setMonitorUrl(config.url); localStorage.setItem(`codecelot.monitorUrl.${project}`, config.url); }}>Monitor {config.url}</button>
                 ) : null}
@@ -2319,11 +2403,67 @@ export function App() {
             </div>
           );
         })}
+        {hiddenCount > 0 && visibleConfigs.length > 0 ? (
+          <p className="panelText">{hiddenCount} more hidden. Turn off Dev only or clear the filter to see them.</p>
+        ) : null}
+        <div className="panelHeading">
+          <span>Manual dev commands</span>
+          <span className="lightbulb" title="Your own command, run in the agent container in the chosen project folder. Checkpoint first, logs and Stop below. Saved for this project."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+        </div>
+        {manualCommands.map((entry) => {
+          const running = agentProcesses.find((item) => item.status === "running" && item.command === entry.command && item.dir === entry.dir);
+          return (
+            <div className="runConfig" key={entry.id}>
+              <div className="runConfigHead">
+                <strong>{entry.command}</strong>
+                <span className="runConfigKind">manual</span>
+              </div>
+              <p className="panelText runConfigDetail">{entry.dir || "project root"}{entry.url ? ` · monitor ${entry.url}` : ""}</p>
+              <div className="panelActions runConfigActions">
+                {running ? (
+                  <button type="button" disabled={processBusy} onClick={() => void stopAgentScript(running.id)}>Stop command</button>
+                ) : (
+                  <button type="button" disabled={processBusy} onClick={() => void startManualCommand(entry)}>
+                    {processBusy ? <span className="spinner" /> : null} Run command
+                  </button>
+                )}
+                <button type="button" onClick={() => saveManualCommands(manualCommands.filter((item) => item.id !== entry.id))}>Delete</button>
+              </div>
+            </div>
+          );
+        })}
+        <div className="manualRunForm">
+          <input
+            value={manualDraft.command}
+            placeholder="Command, e.g. npm run dev -- --host"
+            aria-label="Manual command"
+            onChange={(event) => setManualDraft({ ...manualDraft, command: event.target.value })}
+            onKeyDown={(event) => { if (event.key === "Enter") addManualCommand(); }}
+          />
+          <input
+            value={manualDraft.dir}
+            placeholder="Folder (blank = project root)"
+            aria-label="Manual command folder"
+            list="manualRunFolders"
+            onChange={(event) => setManualDraft({ ...manualDraft, dir: event.target.value })}
+          />
+          <datalist id="manualRunFolders">
+            {folders.map((folder) => <option key={folder} value={folder} />)}
+          </datalist>
+          <input
+            value={manualDraft.url}
+            placeholder="Monitor URL, e.g. http://localhost:5173"
+            aria-label="Manual command monitor URL"
+            onChange={(event) => setManualDraft({ ...manualDraft, url: event.target.value })}
+            onKeyDown={(event) => { if (event.key === "Enter") addManualCommand(); }}
+          />
+          <button type="button" disabled={!manualDraft.command.trim()} onClick={addManualCommand}>Add command</button>
+        </div>
         {agentProcesses.length > 0 ? (
           <div className="agentProcesses">
             {agentProcesses.map((entry) => (
               <details key={entry.id} open={entry.status === "running"}>
-                <summary>{entry.dir ? `${entry.dir}/` : ""}npm run {entry.script} · {entry.status}{entry.exitCode !== null ? ` · exit ${entry.exitCode}` : ""}</summary>
+                <summary>{entry.dir ? `${entry.dir}/` : ""}{entry.command || `npm run ${entry.script}`} · {entry.status}{entry.exitCode !== null ? ` · exit ${entry.exitCode}` : ""}</summary>
                 <pre className="previewOutput processLogs">{entry.logs || "(no output yet)"}</pre>
               </details>
             ))}
