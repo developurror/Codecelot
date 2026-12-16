@@ -18,6 +18,13 @@ scope this round.
   annotate the real failing line in the editor (no stack in the editor;
   stack stays in the side panels). V8/Chromium frame format; other engines
   fall back to the block's first line.
+- **Sandwiched error panel + Ask your agent.** The annotation is a panel
+  between editor lines (Line N, block, message, **Ask your agent for help**),
+  like Space, instead of text overlaid on the next line. Blank spacer lines
+  in the textarea value keep caret/click/selection aligned with the
+  highlight layer and gutter; offsets translate through `src/editor.ts`
+  helpers. Ask switches to Chat and sends the error with file, line, and
+  the surrounding code through the selected provider or harness.
 - **Unsaved drafts are kept.** Selecting, deselecting, opening another
   file/project, or switching to/from the test editor no longer discards
   unsaved text. Drafts are kept per project/file/block (and per test file),
