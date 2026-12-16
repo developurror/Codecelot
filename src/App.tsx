@@ -3,6 +3,16 @@ import { parseBlocks, type CodeBlock } from "./blocks";
 import { applyProposalToText, proposalActionLabel, type ProposalMode } from "./proposals.ts";
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
 import {
+  closeTab as closeFileTab,
+  openTab as openFileTab,
+  pickInitialFile,
+  pinTab as pinFileTab,
+  remapTabs,
+  removeTabsUnder,
+  sanitizeTabs,
+  type FileTab,
+} from "./fileTabs.ts";
+import {
   appendLineToParts,
   appendTextToParts,
   appendToolToParts,
@@ -268,6 +278,11 @@ export function App() {
   const [project, setProject] = useState("");
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [currentFile, setCurrentFile] = useState("");
+  // Open file tabs, VS Code style: only files the user opened, one
+  // italic preview tab replaced by the next preview. Persisted per project.
+  const [openTabs, setOpenTabs] = useState<FileTab[]>([]);
+  const [tabsProject, setTabsProject] = useState("");
+  const [dirtyFiles, setDirtyFiles] = useState<string[]>([]);
   const [fileText, setFileText] = useState("");
   const [editorText, setEditorText] = useState("");
   const [savedEditorText, setSavedEditorText] = useState("");
@@ -397,7 +412,7 @@ export function App() {
   const displayText = showingTests ? testEditor.text : editorText;
   const displayDirty = showingTests ? testEditor.text !== testEditor.saved : isDirty;
   const visibleEntries = entries.filter((entry) => !entry.path.startsWith(".codecelot"));
-  const fileTabs = visibleEntries.filter((entry) => entry.kind === "file");
+  const allFiles = visibleEntries.filter((entry) => entry.kind === "file");
   const tree = useMemo(() => {
     const query = treeSearch.trim().toLowerCase();
     const filtered = query
@@ -431,6 +446,31 @@ export function App() {
       );
     }
   }, [settings.rememberSession, project, currentFile, activeTab, zoom, pan]);
+
+  // Persist open tabs per project so reopening restores the same set.
+  useEffect(() => {
+    if (!project || tabsProject !== project) return;
+    localStorage.setItem(
+      `codecelot.openTabs.${project}`,
+      JSON.stringify({ tabs: openTabs, active: currentFile }),
+    );
+  }, [project, tabsProject, openTabs, currentFile]);
+
+  // Editing pins the preview tab and marks the file dirty; saving or
+  // undoing back to the saved text clears the dot when no draft remains.
+  useEffect(() => {
+    if (!currentFile) return;
+    if (isDirty) {
+      setOpenTabs((previous) => pinFileTab(previous, currentFile));
+      setDirtyFiles((previous) => (previous.includes(currentFile) ? previous : [...previous, currentFile]));
+    } else {
+      const draftPrefix = `${project}::${currentFile}::`;
+      const hasDraft = [...draftsRef.current.keys()].some((key) => key.startsWith(draftPrefix));
+      if (!hasDraft) {
+        setDirtyFiles((previous) => previous.filter((path) => path !== currentFile));
+      }
+    }
+  }, [currentFile, isDirty, project]);
 
   // Persist chat per project; pop-out windows pick it up via storage events.
   useEffect(() => {
@@ -494,7 +534,7 @@ export function App() {
         if (sync.project && sync.project !== project) {
           void openProject(sync.project, sync.file).catch(() => {});
         } else if (sync.file && sync.file !== currentFile && !isDirty) {
-          void openFile(project, sync.file).catch(() => {});
+          void openFile(project, sync.file, "preview").catch(() => {});
         }
       } catch {
         // Ignore malformed sync payloads from other windows.
@@ -623,8 +663,10 @@ export function App() {
     [project, log],
   );
 
+  // tabMode: "preview" (tree click, replaced by next preview), "pin"
+  // (double-click, new file), "activate" (tab click, keep as-is).
   const openFile = useCallback(
-    async (projectName: string, path: string) => {
+    async (projectName: string, path: string, tabMode: "preview" | "pin" | "activate" = "pin") => {
       stashDraftRef.current();
       const response = await fetch(
         `/api/file?project=${encodeURIComponent(projectName)}&path=${encodeURIComponent(path)}`,
@@ -634,6 +676,13 @@ export function App() {
         throw new Error(body.error ?? `could not open ${path}`);
       }
       const text = await response.text();
+      if (tabMode !== "activate") {
+        setOpenTabs((previous) => openFileTab(previous, path, tabMode === "preview"));
+      } else {
+        setOpenTabs((previous) =>
+          previous.some((tab) => tab.path === path) ? previous : openFileTab(previous, path, true),
+        );
+      }
       setCurrentFile(path);
       setFileText(text);
       setEditorText(draftsRef.current.get(`${projectName}::${path}::whole`) ?? text);
@@ -676,12 +725,32 @@ export function App() {
       const loadedEntries = await loadEntries(projectName);
       await loadMetadata(projectName);
       await loadProjectFiles(projectName, loadedEntries);
-      const firstFile =
-        loadedEntries.find((entry) => entry.path === fileToOpen && entry.kind === "file")?.path ??
-        loadedEntries.find((entry) => entry.kind === "file" && entry.path.endsWith("main.js"))?.path ??
-        loadedEntries.find((entry) => entry.kind === "file" && !entry.path.startsWith(".codecelot"))?.path ??
-        "";
-      if (firstFile) await openFile(projectName, firstFile);
+      const filePaths = loadedEntries.filter((entry) => entry.kind === "file").map((entry) => entry.path);
+      let savedTabs: FileTab[] = [];
+      let savedActive = "";
+      try {
+        const saved = JSON.parse(localStorage.getItem(`codecelot.openTabs.${projectName}`) ?? "{}") as {
+          tabs?: unknown;
+          active?: string;
+        };
+        savedTabs = sanitizeTabs(saved.tabs, filePaths);
+        savedActive = typeof saved.active === "string" ? saved.active : "";
+      } catch {
+        savedTabs = [];
+      }
+      const firstFile = pickInitialFile(filePaths, fileToOpen || savedActive);
+      const initialTabs =
+        savedTabs.length > 0
+          ? firstFile && !savedTabs.some((tab) => tab.path === firstFile)
+            ? openFileTab(savedTabs, firstFile, false)
+            : savedTabs
+          : firstFile
+            ? [{ path: firstFile, preview: false }]
+            : [];
+      setOpenTabs(initialTabs);
+      setTabsProject(projectName);
+      setDirtyFiles([]);
+      if (firstFile) await openFile(projectName, firstFile, "activate");
     },
     [loadEntries, loadMetadata, loadProjectFiles, openFile],
   );
@@ -977,6 +1046,26 @@ export function App() {
     };
   }, [zoom, settings.panelSide, blocks, positions, currentFile, metadata, saveMetadata, showWholeFile]);
 
+  // closeOpenTab closes one file tab; unsaved drafts stay stashed, so
+  // closing never loses work, it just leaves the tab bar.
+  async function closeOpenTab(path: string) {
+    const result = closeFileTab(openTabs, path, currentFile);
+    setOpenTabs(result.tabs);
+    if (path === currentFile) {
+      if (result.active) {
+        await openFile(project, result.active, "activate").catch((error) => log(String(error)));
+      } else {
+        stashDraftRef.current();
+        setCurrentFile("");
+        setFileText("");
+        setEditorText("");
+        setSavedEditorText("");
+        setSelectedBlockId("");
+        setSelectedTreePath("");
+      }
+    }
+  }
+
   async function createProject() {
     const name = newProjectName.trim();
     if (!name) return;
@@ -1024,11 +1113,20 @@ export function App() {
         { method: "DELETE" },
       );
       log(`Deleted ${selectedTreePath}.`);
-      if (selectedTreePath === currentFile) {
-        setCurrentFile("");
-        setFileText("");
-        setEditorText("");
-        setSavedEditorText("");
+      const remainingTabs = removeTabsUnder(openTabs, selectedTreePath);
+      setOpenTabs(remainingTabs);
+      setDirtyFiles((previous) => previous.filter((path) => path !== selectedTreePath && !path.startsWith(`${selectedTreePath}/`)));
+      if (currentFile === selectedTreePath || currentFile.startsWith(`${selectedTreePath}/`)) {
+        const neighbour = remainingTabs[remainingTabs.length - 1]?.path ?? "";
+        if (neighbour) {
+          await openFile(project, neighbour, "activate").catch(() => {});
+        } else {
+          setCurrentFile("");
+          setFileText("");
+          setEditorText("");
+          setSavedEditorText("");
+          setSelectedBlockId("");
+        }
       }
       setSelectedTreePath("");
       await loadProjectFiles(project);
@@ -1057,6 +1155,8 @@ export function App() {
       const remap = (path: string) =>
         path === sourcePath ? result.moved : path.startsWith(`${sourcePath}/`) ? `${result.moved}${path.slice(sourcePath.length)}` : path;
       if (currentFile === sourcePath || currentFile.startsWith(`${sourcePath}/`)) setCurrentFile(remap(currentFile));
+      setOpenTabs((previous) => remapTabs(previous, sourcePath, result.moved));
+      setDirtyFiles((previous) => previous.map(remap));
       setSelectedTreePath(result.moved);
       setExpandedFiles((previous) => ({ ...previous, [result.moved]: previous[sourcePath] ?? true }));
       log(`Moved ${sourcePath} to ${result.moved}.`);
@@ -2293,7 +2393,7 @@ export function App() {
       }
       await loadEntries(project);
       const loaded = await loadProjectFiles(project);
-      if (currentFile && !isDirty) await openFile(project, currentFile).catch(() => {});
+      if (currentFile && !isDirty) await openFile(project, currentFile, "activate").catch(() => {});
       const outcome = await recheckAfterApply(loaded);
       appendLine(outcome.summary);
       await refreshCheckpoints();
@@ -2315,7 +2415,7 @@ export function App() {
       });
       await loadEntries(project);
       await loadProjectFiles(project);
-      if (currentFile) await openFile(project, currentFile).catch(() => {});
+      if (currentFile) await openFile(project, currentFile, "activate").catch(() => {});
       log(`Checkpoint restored: ${checkpoint.at}`);
       await refreshCheckpoints();
     } catch (error) {
@@ -3078,11 +3178,11 @@ export function App() {
                         testCounts={testCounts}
                         expandedFiles={expandedFiles}
                         onToggleFile={(path) => setExpandedFiles((previous) => ({ ...previous, [path]: !(previous[path] ?? path === currentFile) }))}
-                        onOpenFile={(path) => { setSelectedTreePath(path); void openFile(project, path).catch((error) => log(String(error))); }}
+                        onOpenFile={(path, pin) => { setSelectedTreePath(path); void openFile(project, path, pin ? "pin" : "preview").catch((error) => log(String(error))); }}
                         onSelectFolder={setSelectedTreePath}
                         onOpenBlock={(file, block) => {
                           setSelectedTreePath(file);
-                          void openFile(project, file).then(() => {
+                          void openFile(project, file, "preview").then(() => {
                             const opened = parseBlocks(projectFiles.find((entry) => entry.path === file)?.text ?? "").find((entry) => entry.name === block.name);
                             if (opened) selectBlock(opened);
                           }).catch((error) => log(String(error)));
@@ -3210,7 +3310,7 @@ export function App() {
                       Move to file
                       <select value="" onChange={(event) => void moveSelectedBlock(event.target.value)}>
                         <option value="">Choose a file…</option>
-                        {fileTabs.filter((entry) => entry.path !== currentFile && !isTestFile(entry.path)).map((entry) => (
+                        {allFiles.filter((entry) => entry.path !== currentFile && !isTestFile(entry.path)).map((entry) => (
                           <option key={entry.path} value={entry.path}>{entry.path}</option>
                         ))}
                       </select>
@@ -3848,24 +3948,49 @@ export function App() {
         {singleView !== "inspector" ? (
         <section className="graphPane" aria-label="Graph">
           <div className="graphBar">
-            <div className="fileTabs">
-              {fileTabs.map((entry) => (
-                <button
-                  key={entry.path}
-                  type="button"
-                  title={`Open ${entry.path} as a whole file`}
-                  className={[
-                    "fileTab",
-                    entry.path === currentFile ? "active" : "",
-                    isTestFile(entry.path) ? "testFile" : "",
-                  ].filter(Boolean).join(" ")}
-                  onClick={() => void openFile(project, entry.path).catch((error) => log(String(error)))}
-                >
-                  {entry.path.split("/").pop()}
-                  {isTestFile(entry.path) ? <span className="testBadge">TEST</span> : null}
-                </button>
-              ))}
-              {fileTabs.length === 0 ? <span className="muted">no files yet</span> : null}
+            <div className="fileTabs" role="tablist" aria-label="Open files">
+              {openTabs.map((tab) => {
+                const dirty = dirtyFiles.includes(tab.path);
+                return (
+                  <span
+                    key={tab.path}
+                    role="tab"
+                    aria-selected={tab.path === currentFile}
+                    title={`${tab.path}${tab.preview ? " (preview — double-click to keep open)" : ""}`}
+                    className={[
+                      "fileTab",
+                      tab.path === currentFile ? "active" : "",
+                      tab.preview ? "preview" : "",
+                      isTestFile(tab.path) ? "testFile" : "",
+                    ].filter(Boolean).join(" ")}
+                    onClick={() => void openFile(project, tab.path, "activate").catch((error) => log(String(error)))}
+                    onDoubleClick={() => setOpenTabs((previous) => pinFileTab(previous, tab.path))}
+                    onMouseDown={(event) => {
+                      if (event.button === 1) {
+                        event.preventDefault();
+                        void closeOpenTab(tab.path);
+                      }
+                    }}
+                  >
+                    <span className="fileTabName">{tab.path.split("/").pop()}</span>
+                    {isTestFile(tab.path) ? <span className="testBadge">TEST</span> : null}
+                    {dirty ? <span className="fileTabDirty" title="Unsaved changes" aria-label="Unsaved changes" /> : null}
+                    <button
+                      type="button"
+                      className="fileTabClose"
+                      title={`Close ${tab.path}`}
+                      aria-label={`Close ${tab.path}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        void closeOpenTab(tab.path);
+                      }}
+                    >
+                      <i className="fa-solid fa-xmark" aria-hidden="true" />
+                    </button>
+                  </span>
+                );
+              })}
+              {openTabs.length === 0 ? <span className="muted">No file open — pick one in the Project tree</span> : null}
             </div>
             <div className="graphCreate">
               <button type="button" className="graphAction nodeAction" title="Add a new code block to the open file" disabled={!currentFile} onClick={() => { setActiveTab("Project"); setNewBlockForm({ name: "", kind: "function", description: "", inputs: "input", outputs: "result" }); }}><i className="fa-solid fa-square-plus" aria-hidden="true" /> Node</button>
@@ -4094,7 +4219,7 @@ export function App() {
               {currentFile && blocks.length === 0 ? (
                 <p className="graphEmpty">No top-level code blocks found in {currentFile} yet.</p>
               ) : null}
-              {!currentFile ? <p className="graphEmpty">Open a project file to see its blocks.</p> : null}
+              {!currentFile ? <p className="graphEmpty">No file open. Pick a file in the Project tree to see its blocks here.</p> : null}
             </div>
             <div className="graphControls">
               <button type="button" title="Zoom out" aria-label="Zoom out" onClick={() => { setFitOn(false); setZoom((value) => Math.max(0.2, value * 0.9)); }}><i className="fa-solid fa-magnifying-glass-minus" aria-hidden="true" /></button>
@@ -4751,7 +4876,7 @@ function TreeRow({
   testCounts: Map<string, number>;
   expandedFiles: Record<string, boolean>;
   onToggleFile: (path: string) => void;
-  onOpenFile: (path: string) => void;
+  onOpenFile: (path: string, pin: boolean) => void;
   onSelectFolder: (path: string) => void;
   onOpenBlock: (file: string, block: CodeBlock) => void;
   onToggleExport: (file: string, block: CodeBlock) => void;
@@ -4815,7 +4940,7 @@ function TreeRow({
                 <i className={`fa-solid ${expanded ? "fa-chevron-down" : "fa-chevron-right"}`} aria-hidden="true" />
               </button>
             ) : <span className="treeChevronSpacer" />}
-            <button type="button" className="treeMain" title={node.path} onClick={() => onOpenFile(node.path)}>
+            <button type="button" className="treeMain" title={`${node.path} — click previews, double-click keeps open`} onClick={() => onOpenFile(node.path, false)} onDoubleClick={() => onOpenFile(node.path, true)}>
               <i className={`fa-solid ${isTestFile(node.path) ? "fa-flask treeIconTest" : "fa-file-code treeIconFile"}`} aria-hidden="true" />
               <span className="treeFileName">{node.name}</span>
               {language ? <span className="treeLanguage">{language}</span> : null}

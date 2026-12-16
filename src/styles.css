@@ -144,9 +144,14 @@ button.active { border-color: var(--accent); color: var(--accent); }
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
-.fileTabs { display: flex; gap: 4px; flex-wrap: wrap; flex: 1; min-width: 0; }
-.fileTab { font-family: ui-monospace, monospace; font-size: 12px; background: transparent; border-color: transparent; color: var(--muted); }
+.fileTabs { display: flex; gap: 4px; flex-wrap: nowrap; overflow-x: auto; flex: 1; min-width: 0; scrollbar-width: thin; }
+.fileTab { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; font-family: ui-monospace, monospace; font-size: 12px; padding: 4px 6px 4px 10px; border: 1px solid transparent; border-radius: 6px; color: var(--muted); cursor: pointer; user-select: none; }
+.fileTab:hover { color: var(--text); }
 .fileTab.active { color: var(--text); border-color: var(--border); background: var(--surfaceRaised); }
+.fileTab.preview .fileTabName { font-style: italic; }
+.fileTabDirty { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: 0 0 auto; }
+.fileTabClose { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: none; border-radius: 4px; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; }
+.fileTabClose:hover { background: var(--surface); color: var(--text); }
 
 .graphCanvas {
   flex: 1;
