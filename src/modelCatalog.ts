@@ -356,3 +356,69 @@ export function buildFallbackChain(
 export function estimateTokenCount(text: string): number {
   return text ? Math.ceil(text.length / 4) : 0;
 }
+
+// --- Quotas and prices (agent slice 5) ---
+
+export type QuotaScope = "all" | "automatic" | "provider" | "model" | "tier";
+export type QuotaPeriod = "day" | "month";
+export interface QuotaRecord {
+  id: string; scope: QuotaScope; providerId?: string; provider?: string;
+  model?: string; tier?: string; automaticOnly?: boolean; period: QuotaPeriod;
+  maxRequests?: number; maxTokens?: number; maxEstimatedCost?: number;
+  currency?: string; enabled: boolean;
+}
+export interface PriceEntry {
+  providerId?: string; provider?: string; model: string;
+  inputPerMillion: number; outputPerMillion: number;
+  currency?: string; checked?: string; edited?: boolean;
+}
+export interface QuotaStatus {
+  quota: QuotaRecord; label: string; requests: number; tokens: number;
+  estimatedCost: number; costUnknown?: boolean; percent: number;
+  warning?: boolean; exceeded?: boolean; resetAt: string;
+}
+export interface QuotaData {
+  quotas: QuotaRecord[]; prices: PriceEntry[]; statuses: QuotaStatus[];
+}
+export interface QuotaDecision {
+  candidate: { providerId: string; provider?: string; model: string; tier?: string };
+  allowed: boolean; warnings?: string[]; blockedBy?: string[];
+}
+
+// quotaStatusLabel is the one-line budget state for Settings: use against
+// each set limit, percent, and reset time. Cost is always an estimate.
+export function quotaStatusLabel(status: QuotaStatus): string {
+  const quota = status.quota;
+  const parts: string[] = [];
+  if (quota.maxRequests) parts.push(`${status.requests}/${quota.maxRequests} requests`);
+  if (quota.maxTokens) parts.push(`${status.tokens.toLocaleString()}/${quota.maxTokens.toLocaleString()} tokens`);
+  if (quota.maxEstimatedCost) {
+    parts.push(status.costUnknown
+      ? "estimated cost unknown (add a price row)"
+      : `${quota.currency ?? "USD"} ${status.estimatedCost.toFixed(4)}/${quota.maxEstimatedCost.toFixed(2)} estimated`);
+  }
+  const reset = new Date(status.resetAt);
+  const resetText = Number.isNaN(reset.getTime()) ? "" : ` · resets ${reset.toLocaleString()}`;
+  const state = !quota.enabled ? "disabled" : status.exceeded ? "limit reached" : status.warning ? "warning: 80% used" : "within budget";
+  return `${parts.join(" · ")} · ${Math.round(status.percent)}% · ${state}${resetText}`;
+}
+
+// starterAutomaticQuota is the budget offered when auto-fix is first
+// enabled: automatic work gets a bound before it can spend unattended.
+export function starterAutomaticQuota(): QuotaRecord {
+  return {
+    id: "automatic-daily", scope: "automatic", automaticOnly: true,
+    period: "day", maxRequests: 30, maxTokens: 200000,
+    maxEstimatedCost: 1, currency: "USD", enabled: true,
+  };
+}
+
+// quotaBlockedMessage turns preflight decisions into the plain stop text:
+// automatic tasks pause, manual turns are asked before sending anyway.
+export function quotaBlockedMessage(decisions: QuotaDecision[], automatic: boolean): string {
+  const reasons = [...new Set(decisions.flatMap((decision) => decision.blockedBy ?? []))];
+  const detail = reasons.length ? reasons.join("; ") : "a quota limit is reached";
+  return automatic
+    ? `Automatic task paused: quota reached — ${detail}.`
+    : `This would pass your budget: ${detail}. Send anyway for this one turn?`;
+}

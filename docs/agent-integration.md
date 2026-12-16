@@ -8,8 +8,12 @@ Slice 2 (usage ledger in the config folder, measured/estimated tokens
 per provider/model/tier/task, Settings ▸ Agent usage today) and the
 fallback half of Slice 4 (tier-down chain on 429/503 capacity failures
 only, cross-provider opt-in, model cooldowns, answered-by badge, plain
-capacity errors) are built 2026-12-16. Per-message override, quotas,
-MCP tools, and the rest are not built except where
+capacity errors) are built 2026-12-16. Slice 5 (quotas: requests,
+tokens, and estimated cost per provider/model/tier/automatic scope,
+daily/monthly, 80% warning, manual stop-and-ask, automatic pause,
+fallback skipping quota-blocked models, editable price table, starter
+automatic budget offered when auto-fix is enabled) is built 2026-12-16.
+Per-message override, MCP tools, and the rest are not built except where
 "today" is stated. It updates the agent part of the
 main spec sheets and the agent providers draft with what live testing
 taught us: free tiers are small, models differ a lot in strength and

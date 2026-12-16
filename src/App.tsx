@@ -8,10 +8,12 @@ import {
   buildFallbackChain, dataUseLabels, defaultTierModel, estimateTokenCount, fetchedAgeLabel,
   filterModelRows, harnessModelOptions, isLocalProvider, knownModelFor, migrateSavedProvider,
   modelPickerOptions, overlayModels, providerCategoryOf, providerHost, resolveAgentTierChoices,
-  sanitizeAgentTierChoices, sanitizeHarnessTierModels, tierDefaultsFor, tierJobLabels, tierLabels,
+  quotaBlockedMessage, quotaStatusLabel, sanitizeAgentTierChoices, sanitizeHarnessTierModels,
+  starterAutomaticQuota, tierDefaultsFor, tierJobLabels, tierLabels,
   usageBadgeLabel, yesNoUnknown,
   type AgentTierChoices, type AnsweredBy, type ChatUsage, type DataUse, type FetchedModel,
-  type ModelLimits, type ProviderCategory, type TaskTier, type UsageSummary,
+  type ModelLimits, type PriceEntry, type ProviderCategory, type QuotaData, type QuotaDecision,
+  type QuotaRecord, type TaskTier, type UsageSummary,
 } from "./modelCatalog.ts";
 import {
   closeTab as closeFileTab,
@@ -213,6 +215,7 @@ interface ChatEntry {
   answeredBy?: AnsweredBy;
   fallbackNote?: string;
   usage?: ChatUsage;
+  quotaWarnings?: string[];
 }
 
 // Presets are named by company. Cloud and local are separate sections:
@@ -446,6 +449,10 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<"General" | "Agent" | "Providers" | "Shortcuts" | "Linting">("General");
   const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null);
   const [usageNote, setUsageNote] = useState("");
+  const [quotaData, setQuotaData] = useState<QuotaData | null>(null);
+  const [quotaNote, setQuotaNote] = useState("");
+  const [newQuota, setNewQuota] = useState({ scope: "automatic", providerId: "", model: "", tier: "heavy", period: "day", maxRequests: "", maxTokens: "", maxEstimatedCost: "", currency: "USD" });
+  const [newPrice, setNewPrice] = useState({ providerId: "", model: "", inputPerMillion: "", outputPerMillion: "", currency: "USD" });
   // Project tree expand/collapse choices, persisted per project.
   const [treeExpansion, setTreeExpansion] = useState<TreeExpansion>({});
   const [treeExpansionProject, setTreeExpansionProject] = useState("");
@@ -575,6 +582,7 @@ export function App() {
   const applyingRunSyncRef = useRef(false);
   const autoFixStopRef = useRef(false);
   const autoFixRunningRef = useRef(false);
+  const quotaStoppedRef = useRef(false);
   const chatBodyRef = useRef<HTMLDivElement>(null);
   const refreshedInstallIdsRef = useRef(new Set<number>());
   const chatEntriesRef = useRef<ChatEntry[]>([]);
@@ -697,9 +705,18 @@ export function App() {
       setUsageNote(error instanceof Error ? error.message : "usage unavailable");
     }
   }, []);
+  const refreshQuotas = useCallback(async () => {
+    try {
+      const data = await apiJson<QuotaData>(`/api/agent/quotas?tzOffsetMinutes=${new Date().getTimezoneOffset()}`);
+      setQuotaData(data);
+      setQuotaNote("");
+    } catch (error) {
+      setQuotaNote(error instanceof Error ? error.message : "quotas unavailable");
+    }
+  }, []);
   useEffect(() => {
-    if (settingsModalOpen) void refreshUsageSummary();
-  }, [settingsModalOpen, settingsTab, refreshUsageSummary]);
+    if (settingsModalOpen) { void refreshUsageSummary(); void refreshQuotas(); }
+  }, [settingsModalOpen, settingsTab, refreshUsageSummary, refreshQuotas]);
 
   // Persist settings and (when allowed) the session.
   useEffect(() => {
@@ -4021,6 +4038,58 @@ export function App() {
     return { summary, detail: lines.filter(Boolean).join("\n\n") };
   }
 
+
+  // quotaPreflight checks candidates before a turn spends anything.
+  // Fallback candidates count: one allowed model is enough to proceed.
+  // Manual turns stop-and-ask; automatic tasks pause. Returns the
+  // one-turn override flag, or null when the turn must not send.
+  async function quotaPreflight(
+    candidates: { providerId: string; provider?: string; model: string; tier: TaskTier }[],
+    task: string,
+    automatic: boolean,
+    estimatedTokens: number,
+  ): Promise<boolean | null> {
+    try {
+      const result = await apiJson<{ allowed: boolean; decisions: QuotaDecision[] }>("/api/agent/quota-check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          candidates: candidates.map((candidate) => ({ ...candidate, task, automatic, estimatedTokens })),
+          tzOffsetMinutes: new Date().getTimezoneOffset(),
+        }),
+      });
+      const warnings = [...new Set(result.decisions.flatMap((decision) => decision.warnings ?? []))];
+      warnings.forEach((warning) => log(`Quota warning: ${warning}`));
+      if (result.allowed) return false;
+      const message = quotaBlockedMessage(result.decisions, automatic);
+      if (automatic) {
+        quotaStoppedRef.current = true;
+        setAutoFixNote(message);
+        log(message);
+        return null;
+      }
+      return window.confirm(message) ? true : null;
+    } catch {
+      // A failed preflight must not block the editor; the server still
+      // enforces quotas inside /api/chat for direct turns.
+      return false;
+    }
+  }
+
+  async function saveQuotas(next: QuotaData) {
+    try {
+      const saved = await apiJson<QuotaData>(`/api/agent/quotas?tzOffsetMinutes=${new Date().getTimezoneOffset()}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ quotas: next.quotas, prices: next.prices }),
+      });
+      setQuotaData(saved);
+      setQuotaNote("Quotas saved.");
+    } catch (error) {
+      setQuotaNote(error instanceof Error ? error.message : "could not save quotas");
+    }
+  }
+
   // sendChat posts one turn; proposals land under the reply, unapplied.
   async function sendChat(
     text: string,
@@ -4062,7 +4131,30 @@ export function App() {
         },
         { enabled: settings.fallbackEnabled, allowCrossProvider: settings.fallbackCrossProvider },
       );
-      const result = await apiJson<{ reply: string; proposals: Omit<Proposal, "state">[]; structured?: boolean; structuredFallback?: boolean; skillFiles?: string[]; skillsTruncated?: boolean; answeredBy?: AnsweredBy; fallbackNote?: string; usage?: ChatUsage }>("/api/chat", {
+      const quotaOverride = await quotaPreflight(
+        [
+          { providerId: choice.provider.id, provider: choice.provider.name, model: choice.model, tier },
+          ...fallbacks.map((fallback) => ({
+            providerId: fallback.providerId,
+            provider: providers.find((entry) => entry.id === fallback.providerId)?.name,
+            model: fallback.model,
+            tier: fallback.tier,
+          })),
+        ],
+        task,
+        options.automatic === true,
+        estimateTokenCount(trimmed + chatContext().detail),
+      );
+      if (quotaOverride === null) {
+        const message = options.automatic
+          ? "Automatic task paused: quota reached. Raise it in Settings ▸ Agent to continue."
+          : "Not sent: quota limit reached and you chose not to send anyway.";
+        chatEntriesRef.current = [...history, { role: "assistant", text: message }];
+        setChatEntries(chatEntriesRef.current);
+        log(message);
+        return [];
+      }
+      const result = await apiJson<{ reply: string; proposals: Omit<Proposal, "state">[]; structured?: boolean; structuredFallback?: boolean; skillFiles?: string[]; skillsTruncated?: boolean; answeredBy?: AnsweredBy; fallbackNote?: string; usage?: ChatUsage; quotaWarnings?: string[] }>("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -4071,6 +4163,8 @@ export function App() {
           tier,
           task,
           automatic: options.automatic === true,
+          quotaOverride,
+          tzOffsetMinutes: new Date().getTimezoneOffset(),
           fallbacks,
           fallbackEnabled: settings.fallbackEnabled,
           allowCrossProvider: settings.fallbackCrossProvider,
@@ -4095,6 +4189,7 @@ export function App() {
           answeredBy: result.answeredBy,
           fallbackNote: result.fallbackNote,
           usage: result.usage,
+          quotaWarnings: result.quotaWarnings,
           retryDraft:
             expectedProposal && proposals.length === 0
               ? { prompt: trimmed, expectedProposal }
@@ -4103,7 +4198,9 @@ export function App() {
       ];
       setChatEntries(chatEntriesRef.current);
       if (result.fallbackNote) log(result.fallbackNote);
+      result.quotaWarnings?.forEach((warning) => log(`Quota warning: ${warning}`));
       void refreshUsageSummary();
+      void refreshQuotas();
       if (result.structuredFallback) {
         log(`${choice.provider.name} rejected structured output; retried without it and will skip it this session.`);
       }
@@ -4115,6 +4212,7 @@ export function App() {
       const message = error instanceof Error ? error.message : "agent request failed";
       chatEntriesRef.current = [...history, { role: "assistant", text: message }];
       void refreshUsageSummary();
+      void refreshQuotas();
       setChatEntries(chatEntriesRef.current);
       log(message);
       return [];
@@ -4199,7 +4297,18 @@ export function App() {
     const startedAt = Date.now();
     const promptText = `${settings.loadProjectSkills ? "Before starting, read SKILLS.md in the project root and any skills/*.md files if present, and follow them.\n\n" : ""}${trimmed}\n\nContext:\n${chatContext().detail}`;
     let harnessOk = false;
+    let quotaBlockedHarness = false;
     try {
+      const quotaOverride = await quotaPreflight(
+        [{ providerId: "harness", provider: "OpenCode harness", model: harnessModelForTier(tier) || "harness model", tier }],
+        task, automatic, estimateTokenCount(promptText),
+      );
+      if (quotaOverride === null) {
+        quotaBlockedHarness = true;
+        throw new Error(automatic
+          ? "Automatic task paused: quota reached. Raise it in Settings ▸ Agent to continue."
+          : "Not sent: quota limit reached and you chose not to send anyway.");
+      }
       const response = await fetch("/api/agent/prompt", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -4267,7 +4376,7 @@ export function App() {
       // Harness turns report no token counts, so this entry is estimated
       // from text length and labelled that way in the ledger.
       const answerText = chatEntriesRef.current[chatEntriesRef.current.length - 1]?.text ?? "";
-      void apiJson("/api/agent/usage", {
+      if (!quotaBlockedHarness) void apiJson("/api/agent/usage", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -4278,7 +4387,7 @@ export function App() {
           outputTokens: estimateTokenCount(answerText),
           ok: harnessOk, milliseconds: Date.now() - startedAt,
         }),
-      }).then(() => refreshUsageSummary()).catch(() => {});
+      }).then(() => { void refreshUsageSummary(); void refreshQuotas(); }).catch(() => {});
       setChatBusy(false);
     }
   }
@@ -4478,6 +4587,7 @@ export function App() {
     if (settings.chatMode === "direct" && !agentChoiceForTier("heavy")) return;
     autoFixRunningRef.current = true;
     autoFixStopRef.current = false;
+    quotaStoppedRef.current = false;
     let errorText = firstError;
     let lastSignature = "";
     let attemptsForError = 0;
@@ -4499,6 +4609,7 @@ export function App() {
           { task: "auto-fix", automatic: true },
         );
         if (autoFixStopRef.current) break;
+        if (quotaStoppedRef.current) break;
         if (proposals.length === 0) {
           setAutoFixNote("Auto-fix stopped: the agent proposed no change.");
           break;
@@ -6034,6 +6145,7 @@ export function App() {
                             <p>{entry.text}</p>
                           )}
                           {entry.answeredBy ? <span className="structuredChip answeredByChip" title="Model that actually answered this turn, its tier, and token count. Measured means the provider reported it; estimated means counted from text length.">{usageBadgeLabel(entry.answeredBy, entry.usage, entry.fallbackNote)}</span> : null}
+                          {entry.quotaWarnings?.map((warning) => <span key={warning} className="structuredChip quotaWarningChip" title="A quota budget is at least 80% used. Nothing stops yet; automatic tasks pause at the limit and manual turns ask.">⚠ {warning}</span>)}
                           {entry.structured ? <span className="structuredChip" title="The provider answered in the enforced reply + proposals format.">structured output</span> : null}
                           {entry.structuredFallback ? <span className="structuredChip" title="This provider rejected structured output, so Codecelot retried without it.">structured output rejected — plain reply</span> : null}
                           {entry.skillFiles && entry.skillFiles.length > 0 ? <span className="structuredChip" title="Project skill files sent to the agent with this turn.">skills: {entry.skillFiles.join(", ")}</span> : null}
@@ -7134,6 +7246,159 @@ export function App() {
                 <button type="button" onClick={() => void refreshUsageSummary()}>Refresh usage</button>
               </div>
             ) : <p className="panelText">Loading usage…</p>}
+            <h3>Quotas and budgets <span className="lightbulb" title="Limits you set inside Codecelot, checked before every agent call using the usage ledger. Warning at 80%. At the limit automatic tasks pause and manual turns ask before sending anyway. Fallback skips a model that would break a quota. Daily and monthly periods use your local timezone; Google free models reset at midnight Pacific, which may differ. Cost is an estimate from the price table below, not a bill."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            <p className="panelText">Cap requests, tokens, or estimated cost per provider, model, tier, or automatic tasks, daily or monthly. No quota means no cap. Periods reset at local midnight / on the 1st ({Intl.DateTimeFormat().resolvedOptions().timeZone}).</p>
+            {quotaNote ? <p className="panelText">{quotaNote}</p> : null}
+            {quotaData ? (
+              <div className="quotaSettings">
+                {quotaData.quotas.length === 0 ? <p className="panelText">No quotas yet. Automatic tasks are unbounded until you add one.</p> : null}
+                {!quotaData.quotas.some((quota) => quota.scope === "automatic" || quota.automaticOnly) ? (
+                  <button type="button" onClick={() => void saveQuotas({ ...quotaData, quotas: [...quotaData.quotas, starterAutomaticQuota()] })}>
+                    Add starter automatic budget (30 requests / 200k tokens / USD 1.00 estimated per day)
+                  </button>
+                ) : null}
+                {quotaData.quotas.map((quota) => {
+                  const status = quotaData.statuses.find((entry) => entry.quota.id === quota.id);
+                  const update = (patch: Partial<QuotaRecord>) => setQuotaData({
+                    ...quotaData,
+                    quotas: quotaData.quotas.map((entry) => entry.id === quota.id ? { ...entry, ...patch } : entry),
+                  });
+                  return (
+                    <fieldset key={quota.id} className="agentTier quotaRow">
+                      <legend>{status?.label ?? quota.id}</legend>
+                      {status ? (
+                        <>
+                          <div className="quotaBar" role="progressbar" aria-valuenow={Math.min(100, Math.round(status.percent))} aria-valuemin={0} aria-valuemax={100}>
+                            <span className={status.exceeded ? "quotaFill exceeded" : status.warning ? "quotaFill warning" : "quotaFill"} style={{ width: `${Math.min(100, status.percent)}%` }} />
+                          </div>
+                          <p className={status.exceeded || status.warning ? "providerWarning" : "panelText"}>{quotaStatusLabel(status)}</p>
+                        </>
+                      ) : null}
+                      <label className="checkRow">
+                        <input type="checkbox" checked={quota.enabled} onChange={(event) => update({ enabled: event.target.checked })} />
+                        Enabled
+                      </label>
+                      <label>Max requests<input type="number" min={0} value={quota.maxRequests ?? ""} placeholder="no cap" onChange={(event) => update({ maxRequests: Number(event.target.value) || undefined })} /></label>
+                      <label>Max tokens<input type="number" min={0} value={quota.maxTokens ?? ""} placeholder="no cap" onChange={(event) => update({ maxTokens: Number(event.target.value) || undefined })} /></label>
+                      <label>Max estimated cost<input type="number" min={0} step="0.01" value={quota.maxEstimatedCost ?? ""} placeholder="no cap" onChange={(event) => update({ maxEstimatedCost: Number(event.target.value) || undefined })} /></label>
+                      <button type="button" onClick={() => setQuotaData({ ...quotaData, quotas: quotaData.quotas.filter((entry) => entry.id !== quota.id) })}>Remove quota</button>
+                    </fieldset>
+                  );
+                })}
+                <fieldset className="agentTier">
+                  <legend>Add a quota</legend>
+                  <label>Scope
+                    <select value={newQuota.scope} onChange={(event) => setNewQuota({ ...newQuota, scope: event.target.value })}>
+                      <option value="automatic">Automatic tasks</option>
+                      <option value="provider">Provider</option>
+                      <option value="model">Model</option>
+                      <option value="tier">Tier</option>
+                      <option value="all">All agent calls</option>
+                    </select>
+                  </label>
+                  {newQuota.scope === "provider" || newQuota.scope === "model" ? (
+                    <label>Provider
+                      <select value={newQuota.providerId} onChange={(event) => setNewQuota({ ...newQuota, providerId: event.target.value })}>
+                        <option value="">Any provider</option>
+                        {providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
+                        <option value="harness">OpenCode harness</option>
+                      </select>
+                    </label>
+                  ) : null}
+                  {newQuota.scope === "model" ? (
+                    <label>Model<input value={newQuota.model} placeholder="model id" onChange={(event) => setNewQuota({ ...newQuota, model: event.target.value })} /></label>
+                  ) : null}
+                  {newQuota.scope === "tier" ? (
+                    <label>Tier
+                      <select value={newQuota.tier} onChange={(event) => setNewQuota({ ...newQuota, tier: event.target.value })}>
+                        {(Object.keys(tierLabels) as TaskTier[]).map((tier) => <option key={tier} value={tier}>{tierLabels[tier]}</option>)}
+                      </select>
+                    </label>
+                  ) : null}
+                  <label>Period
+                    <select value={newQuota.period} onChange={(event) => setNewQuota({ ...newQuota, period: event.target.value })}>
+                      <option value="day">Daily</option>
+                      <option value="month">Monthly</option>
+                    </select>
+                  </label>
+                  <label>Max requests<input type="number" min={0} value={newQuota.maxRequests} placeholder="no cap" onChange={(event) => setNewQuota({ ...newQuota, maxRequests: event.target.value })} /></label>
+                  <label>Max tokens<input type="number" min={0} value={newQuota.maxTokens} placeholder="no cap" onChange={(event) => setNewQuota({ ...newQuota, maxTokens: event.target.value })} /></label>
+                  <label>Max estimated cost ({newQuota.currency})<input type="number" min={0} step="0.01" value={newQuota.maxEstimatedCost} placeholder="no cap" onChange={(event) => setNewQuota({ ...newQuota, maxEstimatedCost: event.target.value })} /></label>
+                  <button type="button" onClick={() => {
+                    const provider = providers.find((entry) => entry.id === newQuota.providerId);
+                    const quota: QuotaRecord = {
+                      id: `quota-${Date.now()}`,
+                      scope: newQuota.scope as QuotaRecord["scope"],
+                      providerId: newQuota.providerId || undefined,
+                      provider: provider?.name ?? (newQuota.providerId === "harness" ? "OpenCode harness" : undefined),
+                      model: newQuota.scope === "model" ? newQuota.model.trim() : undefined,
+                      tier: newQuota.scope === "tier" ? newQuota.tier : undefined,
+                      automaticOnly: newQuota.scope === "automatic",
+                      period: newQuota.period as QuotaRecord["period"],
+                      maxRequests: Number(newQuota.maxRequests) || undefined,
+                      maxTokens: Number(newQuota.maxTokens) || undefined,
+                      maxEstimatedCost: Number(newQuota.maxEstimatedCost) || undefined,
+                      currency: newQuota.currency,
+                      enabled: true,
+                    };
+                    if (!quota.maxRequests && !quota.maxTokens && !quota.maxEstimatedCost) {
+                      setQuotaNote("Set at least one limit: requests, tokens, or estimated cost.");
+                      return;
+                    }
+                    void saveQuotas({ ...quotaData, quotas: [...quotaData.quotas, quota] });
+                  }}>Add quota</button>
+                </fieldset>
+                <h4>Price table (estimated cost)</h4>
+                <p className="panelText">USD per million input/output tokens, checked 2026-12-16 for defaults. Edit a row to override it; unknown price is never counted as zero. Free-tier rows price at zero — edit them if you use the paid tier of the same model.</p>
+                {quotaData.prices.map((price, index) => {
+                  const updatePrice = (patch: Partial<PriceEntry>) => setQuotaData({
+                    ...quotaData,
+                    prices: quotaData.prices.map((entry, at) => at === index ? { ...entry, ...patch, edited: true } : entry),
+                  });
+                  return (
+                    <div key={`${price.providerId ?? ""}|${price.model}|${index}`} className="priceRow">
+                      <strong>{price.model}</strong>
+                      <span className="panelText">{price.providerId ? `${price.providerId} · ` : ""}{price.edited ? "edited by you" : `checked ${price.checked ?? "unknown"}`}</span>
+                      <label>Input / 1M<input type="number" min={0} step="0.01" value={price.inputPerMillion} onChange={(event) => updatePrice({ inputPerMillion: Number(event.target.value) || 0 })} /></label>
+                      <label>Output / 1M<input type="number" min={0} step="0.01" value={price.outputPerMillion} onChange={(event) => updatePrice({ outputPerMillion: Number(event.target.value) || 0 })} /></label>
+                    </div>
+                  );
+                })}
+                <fieldset className="agentTier">
+                  <legend>Add a price row</legend>
+                  <label>Provider
+                    <select value={newPrice.providerId} onChange={(event) => setNewPrice({ ...newPrice, providerId: event.target.value })}>
+                      <option value="">Any provider</option>
+                      {providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
+                      <option value="harness">OpenCode harness</option>
+                    </select>
+                  </label>
+                  <label>Model<input value={newPrice.model} placeholder="model id" onChange={(event) => setNewPrice({ ...newPrice, model: event.target.value })} /></label>
+                  <label>Input USD / 1M<input type="number" min={0} step="0.01" value={newPrice.inputPerMillion} onChange={(event) => setNewPrice({ ...newPrice, inputPerMillion: event.target.value })} /></label>
+                  <label>Output USD / 1M<input type="number" min={0} step="0.01" value={newPrice.outputPerMillion} onChange={(event) => setNewPrice({ ...newPrice, outputPerMillion: event.target.value })} /></label>
+                  <button type="button" onClick={() => {
+                    if (!newPrice.model.trim()) { setQuotaNote("Price row needs a model id."); return; }
+                    const provider = providers.find((entry) => entry.id === newPrice.providerId);
+                    void saveQuotas({
+                      ...quotaData,
+                      prices: [...quotaData.prices, {
+                        providerId: newPrice.providerId || undefined,
+                        provider: provider?.name,
+                        model: newPrice.model.trim(),
+                        inputPerMillion: Number(newPrice.inputPerMillion) || 0,
+                        outputPerMillion: Number(newPrice.outputPerMillion) || 0,
+                        currency: newPrice.currency, edited: true,
+                      }],
+                    });
+                    setNewPrice({ ...newPrice, model: "", inputPerMillion: "", outputPerMillion: "" });
+                  }}>Add price row</button>
+                </fieldset>
+                <div className="panelActions">
+                  <button type="button" onClick={() => void saveQuotas(quotaData)}>Save quotas and prices</button>
+                  <button type="button" onClick={() => void refreshQuotas()}>Refresh quotas</button>
+                </div>
+              </div>
+            ) : <p className="panelText">Loading quotas…</p>}
               </div>
             ) : null}
             {settingsTab === "Providers" ? (
@@ -7389,7 +7654,14 @@ export function App() {
               <input
                 type="checkbox"
                 checked={settings.autoFixEnabled}
-                onChange={(event) => setSettings((previous) => ({ ...previous, autoFixEnabled: event.target.checked }))}
+                onChange={(event) => {
+                  const enabled = event.target.checked;
+                  setSettings((previous) => ({ ...previous, autoFixEnabled: enabled }));
+                  if (enabled && quotaData && !quotaData.quotas.some((quota) => quota.scope === "automatic" || quota.automaticOnly)
+                    && window.confirm("Add a starter automatic-task budget? 30 requests / 200k tokens / USD 1.00 estimated per day. Automatic work pauses at the limit; you can edit it in Settings ▸ Agent ▸ Quotas.")) {
+                    void saveQuotas({ ...quotaData, quotas: [...quotaData.quotas, starterAutomaticQuota()] });
+                  }
+                }}
               />
               Automatically report and fix errors
             </label>
