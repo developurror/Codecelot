@@ -3408,24 +3408,24 @@ export function App() {
             title={settings.editorCollapsed ? "Show the editor" : "Hide the editor"}
             onClick={() => setSettings((previous) => ({ ...previous, editorCollapsed: !previous.editorCollapsed }))}
           >
-            {settings.editorCollapsed ? "⌃" : "⌄"}
+            <i className={`fa-solid ${settings.editorCollapsed ? "fa-chevron-up" : "fa-chevron-down"}`} aria-hidden="true" />
           </button>
         </div>
         {!settings.editorCollapsed ? (
           <>
             <div className="editorToolbar" aria-label="Editor tools">
-              <button type="button" className="iconButton" title={`Find (${formatBinding(settings.shortcuts.find)})`} onClick={() => { setFindOpen(!findOpen); setReplaceOpen(false); }}>⌕</button>
-              <button type="button" className="iconButton" title={`Find and replace (${formatBinding(settings.shortcuts.replace)})`} onClick={() => { setFindOpen(true); setReplaceOpen(!replaceOpen); }}>⇄</button>
-              <button type="button" className="iconButton" title={`Duplicate line (${formatBinding(settings.shortcuts.duplicateLine)})`} onClick={() => lineOp(duplicateLine)}>⧉</button>
-              <button type="button" className="iconButton" title={`Move line up (${formatBinding(settings.shortcuts.moveLineUp)})`} onClick={() => lineOp((text, start, end) => moveLine(text, start, end, -1))}>↑</button>
-              <button type="button" className="iconButton" title={`Move line down (${formatBinding(settings.shortcuts.moveLineDown)})`} onClick={() => lineOp((text, start, end) => moveLine(text, start, end, 1))}>↓</button>
+              <button type="button" className="iconButton" title={`Find (${formatBinding(settings.shortcuts.find)})`} onClick={() => { setFindOpen(!findOpen); setReplaceOpen(false); }}><i className="fa-solid fa-magnifying-glass" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Find and replace (${formatBinding(settings.shortcuts.replace)})`} onClick={() => { setFindOpen(true); setReplaceOpen(!replaceOpen); }}><i className="fa-solid fa-arrow-right-arrow-left" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Duplicate line (${formatBinding(settings.shortcuts.duplicateLine)})`} onClick={() => lineOp(duplicateLine)}><i className="fa-solid fa-copy" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Move line up (${formatBinding(settings.shortcuts.moveLineUp)})`} onClick={() => lineOp((text, start, end) => moveLine(text, start, end, -1))}><i className="fa-solid fa-arrow-up" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Move line down (${formatBinding(settings.shortcuts.moveLineDown)})`} onClick={() => lineOp((text, start, end) => moveLine(text, start, end, 1))}><i className="fa-solid fa-arrow-down" aria-hidden="true" /></button>
               <button type="button" className="iconButton" title={`Delete line (${formatBinding(settings.shortcuts.deleteLine)})`} onClick={() => lineOp(deleteLine)}><i className="fa-solid fa-trash" aria-hidden="true" /></button>
-              <button type="button" className="iconButton" title={`Toggle comment (${formatBinding(settings.shortcuts.comment)})`} onClick={() => lineOp(toggleComment)}>//</button>
-              <button type="button" className="iconButton" title={`Indent (${formatBinding(settings.shortcuts.indent)})`} onClick={() => lineOp((text, start, end) => indentLines(text, start, end, 1, settings.lint))}>⇥</button>
-              <button type="button" className="iconButton" title={`Outdent (${formatBinding(settings.shortcuts.outdent)})`} onClick={() => lineOp((text, start, end) => indentLines(text, start, end, -1, settings.lint))}>⇤</button>
+              <button type="button" className="iconButton" title={`Toggle comment (${formatBinding(settings.shortcuts.comment)})`} onClick={() => lineOp(toggleComment)}><i className="fa-solid fa-comment" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Indent (${formatBinding(settings.shortcuts.indent)})`} onClick={() => lineOp((text, start, end) => indentLines(text, start, end, 1, settings.lint))}><i className="fa-solid fa-indent" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Outdent (${formatBinding(settings.shortcuts.outdent)})`} onClick={() => lineOp((text, start, end) => indentLines(text, start, end, -1, settings.lint))}><i className="fa-solid fa-outdent" aria-hidden="true" /></button>
               <span className="goToLine">
                 <input value={goToLineText} placeholder="line" title={`Go to line (${formatBinding(settings.shortcuts.goToLine)})`} onChange={(event) => setGoToLineText(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") goToLine(); }} />
-                <button type="button" className="iconButton" title="Go to line" onClick={goToLine}>↵</button>
+                <button type="button" className="iconButton" title="Go to line" onClick={goToLine}><i className="fa-solid fa-arrow-turn-down" aria-hidden="true" /></button>
               </span>
               <button type="button" className="iconButton" title="Editor shortcuts" onClick={() => setHelpOpen(!helpOpen)}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></button>
             </div>
@@ -3442,8 +3442,8 @@ export function App() {
               <div className="findBar">
                 <input autoFocus value={findText} placeholder="Find" onChange={(event) => { setFindText(event.target.value); setFindIndex(0); }} onKeyDown={(event) => { if (event.key === "Enter") goToMatch(findIndex + (event.shiftKey ? -1 : 1)); }} />
                 <span className="findCount">{matches.length ? `${Math.min(findIndex + 1, matches.length)}/${matches.length}` : "0/0"}</span>
-                <button type="button" className="iconButton" title="Previous match" onClick={() => goToMatch(findIndex - 1)}>↑</button>
-                <button type="button" className="iconButton" title="Next match" onClick={() => goToMatch(findIndex + 1)}>↓</button>
+                <button type="button" className="iconButton" title="Previous match" onClick={() => goToMatch(findIndex - 1)}><i className="fa-solid fa-arrow-up" aria-hidden="true" /></button>
+                <button type="button" className="iconButton" title="Next match" onClick={() => goToMatch(findIndex + 1)}><i className="fa-solid fa-arrow-down" aria-hidden="true" /></button>
                 <label title="Match case"><input type="checkbox" checked={findOptions.caseSensitive} onChange={(event) => setFindOptions({ ...findOptions, caseSensitive: event.target.checked })} /> Aa</label>
                 <label title="Whole word"><input type="checkbox" checked={findOptions.wholeWord} onChange={(event) => setFindOptions({ ...findOptions, wholeWord: event.target.checked })} /> word</label>
                 <label title="Regular expression"><input type="checkbox" checked={findOptions.regex} onChange={(event) => setFindOptions({ ...findOptions, regex: event.target.checked })} /> .*</label>
@@ -3454,7 +3454,7 @@ export function App() {
                     <button type="button" disabled={matches.length === 0} onClick={replaceAll}>Replace all</button>
                   </>
                 ) : null}
-                <button type="button" className="iconButton" title="Close find" onClick={() => setFindOpen(false)}>×</button>
+                <button type="button" className="iconButton" title="Close find" onClick={() => setFindOpen(false)}><i className="fa-solid fa-xmark" aria-hidden="true" /></button>
               </div>
             ) : null}
             <div className="editorBody">
@@ -3686,7 +3686,6 @@ export function App() {
             ) : null}
             {settingsTab === "Agent" ? (
               <>
-            <p className="panelText">Harness mode (OpenCode) needs the agent container: docker compose --profile agent up. First login once: docker compose exec agent opencode auth login. Logins stay in the agent-home volume.</p>
             <label>
               Harness model <span className="lightbulb" title="Model the OpenCode harness uses, as provider/model. Default is a free model. Muse Spark 1.3 is billed from your OpenCode balance or needs a Go subscription. Free models end in -free. List yours with: docker compose exec agent opencode models opencode. Empty uses the container AGENT_MODEL or harness default."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
               <input
@@ -3837,10 +3836,10 @@ export function App() {
               </>
             ) : null}
             {settingsTab === "Linting" ? (
-              <>
+              <div className="settingsSection">
             <h3>Linting <span className="lightbulb" title="Applied when you Save file, never while you type unless you opt in. Blocks keep the position they were written in."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
-            <label>
-              Indentation
+            <label className="settingsRow">
+              <span>Indentation</span>
               <select
                 value={settings.lint.indentStyle}
                 onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, indentStyle: event.target.value as LintSettings["indentStyle"] } }))}
@@ -3849,8 +3848,8 @@ export function App() {
                 <option value="spaces">Spaces</option>
               </select>
             </label>
-            <label>
-              Indent width
+            <label className="settingsRow">
+              <span>Indent width</span>
               <input
                 type="number" min={1} max={8} value={settings.lint.indentWidth}
                 onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, indentWidth: Math.min(8, Math.max(1, Number(event.target.value) || 2)) } }))}
@@ -3868,7 +3867,7 @@ export function App() {
               <input type="checkbox" checked={settings.lint.applyWhileTyping} onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, applyWhileTyping: event.target.checked } }))} />
               Apply while typing (off by default; the editor should not yank control)
             </label>
-              </>
+              </div>
             ) : null}
             {settingsTab === "Agent" ? (
               <>
