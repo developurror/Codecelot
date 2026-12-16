@@ -491,3 +491,75 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .previewToast.error { color: #ff8a8a; border-color: #ff8a8a; }
 .testPanel .runInput { width: 100%; box-sizing: border-box; margin-top: 4px; }
 .duplicateChip { color: #f0b35e; border: 1px solid #f0b35e55; border-radius: 999px; padding: 2px 8px; font-size: 12px; white-space: nowrap; }
+
+/* Visual parity round: Space icon rail, nested Project tree, graph actions,
+   Settings tabs. Rail sits on the inspector's outer edge for both sides. */
+.inspector { flex-direction: row; }
+.inspector.side-left { flex-direction: row-reverse; }
+.inspectorMain { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+.iconRail {
+  width: 44px; flex-shrink: 0; display: flex; flex-direction: column; align-items: center;
+  gap: 4px; padding: 8px 4px; background: #14171e;
+}
+.inspector.side-right .iconRail { border-left: 1px solid var(--border); }
+.inspector.side-left .iconRail { border-right: 1px solid var(--border); }
+.railButton {
+  width: 34px; height: 34px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; border-color: transparent; color: var(--muted); font-size: 15px;
+  font-family: ui-monospace, monospace;
+}
+.railButton:hover { background: var(--surfaceRaised); color: var(--text); }
+.railButton.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.railSpacer { flex: 1; }
+.iconRail .popOutButton { width: 34px; height: 34px; background: transparent; border-color: transparent; color: var(--muted); }
+
+.projectHeading .projectName { margin-left: auto; color: var(--muted); font-weight: 400; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.relationshipLegend { display: flex; gap: 12px; justify-content: flex-end; padding: 0 14px 4px; font-size: 10px; color: var(--muted); }
+.legendExport { color: #e0a83e; } .legendImport { color: #4fc3c7; } .legendTest { color: var(--testMagenta); }
+.treeActionsTop { padding: 6px 14px; align-items: center; }
+.treeActionsSpacer { flex: 1; }
+.projectTreeWrap { position: relative; }
+.treeRow { display: flex; align-items: center; gap: 2px; width: auto; }
+.treeMain, .blockTreeMain {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; text-align: left;
+  background: transparent; border: none; padding: 3px 4px; font-family: ui-monospace, monospace;
+  font-size: 13px; white-space: nowrap; overflow: hidden;
+}
+.treeMain:hover, .blockTreeMain:hover { background: var(--surfaceRaised); }
+.treeChevron { width: 18px; padding: 0; background: transparent; border: none; color: var(--muted); flex-shrink: 0; }
+.treeChevronSpacer { width: 18px; flex-shrink: 0; }
+.folderIcon { color: #e0a83e; }
+.treeFileName, .blockTreeName { overflow: hidden; text-overflow: ellipsis; }
+.treeLanguage { color: var(--muted); font-size: 9px; letter-spacing: 0.04em; }
+.treeTestLink { color: var(--testMagenta); font-size: 10px; }
+.testBadge {
+  display: inline-block; margin-left: 6px; padding: 1px 5px; border-radius: 4px;
+  background: rgba(214, 87, 200, 0.22); color: var(--testMagenta);
+  font-size: 9px; font-weight: 700; letter-spacing: 0.05em; vertical-align: 1px;
+}
+.blockTreeRow { display: flex; align-items: center; gap: 4px; padding-top: 1px; padding-bottom: 1px; padding-right: 10px; }
+.blockTreeMain { font-size: 12px; }
+.testCountBadge {
+  flex-shrink: 0; padding: 2px 7px; border-radius: 4px; background: rgba(214, 87, 200, 0.20);
+  color: #ef9be4; font-size: 10px; font-family: ui-monospace, monospace; white-space: nowrap;
+}
+.exportArrow {
+  flex-shrink: 0; width: 24px; height: 24px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  background: rgba(224, 168, 62, 0.10); border-color: rgba(224, 168, 62, 0.35); color: #9a7a35; font-size: 11px;
+}
+.exportArrow.exported { background: rgba(224, 168, 62, 0.28); color: #f2c14e; border-color: #e0a83e; }
+.exportArrow.importArrow { background: rgba(79, 195, 199, 0.14); border-color: rgba(79, 195, 199, 0.45); color: #4fc3c7; }
+.relationshipWires { border-top: 1px solid var(--border); margin-top: 8px; padding: 6px 0 4px; }
+.relationshipRow.export { color: #e0a83e; }
+.relationshipRow .angularWire { border-left-width: 2px; border-bottom-width: 2px; }
+
+.graphAction { font-size: 12px; padding: 5px 9px; white-space: nowrap; }
+.classAction { border-color: rgba(139,124,246,0.55); color: #c9bfff; }
+.exportAction { background: rgba(224,168,62,0.16); border-color: rgba(224,168,62,0.55); color: #f2c14e; }
+.importAction { background: rgba(79,195,199,0.13); border-color: rgba(79,195,199,0.55); color: #7fd8dc; }
+.groupAction { border-color: var(--border); color: var(--muted); }
+.fileTab .testBadge { margin-left: 6px; }
+
+.settingsTabs { display: flex; gap: 4px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: 8px; margin-bottom: 12px; }
+.settingsTab { background: transparent; border-color: transparent; color: var(--muted); }
+.settingsTab.active { background: var(--surfaceRaised); border-color: var(--accent); color: var(--text); }

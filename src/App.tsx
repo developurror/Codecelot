@@ -137,6 +137,17 @@ interface Checkpoint { id: string; at: string; reason: string; kind: string }
 const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Chat with your agent", "Console", "About"] as const;
 type InspectorTab = (typeof inspectorTabs)[number];
 
+const tabIcons: Record<InspectorTab, string> = {
+  Project: "▦",
+  "Unit tests": "⚗",
+  Rules: "⛨",
+  Performance: "◔",
+  Preview: "▶",
+  "Chat with your agent": "💬",
+  Console: ">_",
+  About: "?",
+};
+
 const tabHelp: Record<InspectorTab, string> = {
   Project: "Project tree. Click a file to open it, manage files and folders, edit the selected block's description and ports.",
   "Unit tests": "Unit tests for the open file or selected block. Write test(\"block\", \"what it should do\", { input, expected }) or test(\"name\", () => { assertEqual(a, b); assertTrue(x); assertThrows(fn); }) in a .test.js file.",
@@ -252,6 +263,8 @@ export function App() {
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"General" | "Agent" | "Providers" | "Shortcuts" | "Linting">("General");
+  const [expandedFiles, setExpandedFiles] = useState<Record<string, boolean>>({});
   const [newProjectName, setNewProjectName] = useState("");
   const [treeSearch, setTreeSearch] = useState("");
   const [selectedTreePath, setSelectedTreePath] = useState("");
@@ -355,12 +368,17 @@ export function App() {
   const visibleEntries = entries.filter((entry) => !entry.path.startsWith(".codecelot"));
   const fileTabs = visibleEntries.filter((entry) => entry.kind === "file");
   const tree = useMemo(() => {
-    const filtered = treeSearch
-      ? visibleEntries.filter((entry) => entry.path.toLowerCase().includes(treeSearch.toLowerCase()))
+    const query = treeSearch.trim().toLowerCase();
+    const filtered = query
+      ? visibleEntries.filter((entry) => {
+          if (entry.path.toLowerCase().includes(query)) return true;
+          const file = projectFiles.find((candidate) => candidate.path === entry.path);
+          return file ? parseBlocks(file.text).some((block) => block.name.toLowerCase().includes(query) || block.kind.includes(query)) : false;
+        })
       : visibleEntries;
     return buildTree(filtered);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entries, treeSearch]);
+  }, [entries, treeSearch, projectFiles]);
 
   const log = useCallback((line: string) => {
     setConsoleLines((previous) => [...previous.slice(-199), line]);
@@ -2075,6 +2093,13 @@ export function App() {
     () => projectFiles.map((file) => ({ file: file.path, blocks: parseBlocks(file.text) })),
     [projectFiles],
   );
+  const testCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const test of collectedTests) {
+      if (test.blockName) counts.set(test.blockName, (counts.get(test.blockName) ?? 0) + 1);
+    }
+    return counts;
+  }, [collectedTests]);
   const relationships = useMemo(() => {
     const rows: { key: string; label: string; kind: "export" | "test" }[] = [];
     for (const { file, blocks: fileBlocks } of allBlocksByFile) {
@@ -2272,83 +2297,56 @@ export function App() {
       style={settings.inspectorCollapsed ? undefined : { width: settings.inspectorWidth }}
       aria-label="Inspector"
     >
-      {settings.inspectorCollapsed ? (
+      <nav className="iconRail" aria-label="Inspector views">
+        {inspectorTabs.map((tab) => (
+          <button
+            key={tab}
+            type="button"
+            title={`${tab} — ${tabHelp[tab]}`}
+            aria-label={tab}
+            aria-pressed={tab === activeTab && !settings.inspectorCollapsed}
+            className={tab === activeTab && !settings.inspectorCollapsed ? "railButton active" : "railButton"}
+            onClick={() => {
+              setActiveTab(tab);
+              setSettings((previous) => ({ ...previous, inspectorCollapsed: false }));
+            }}
+          >
+            {tabIcons[tab]}
+          </button>
+        ))}
+        <span className="railSpacer" />
+        {popOutButton("inspector", "the side panel")}
         <button
           type="button"
-          className="collapseRail"
-          title="Show the side panel"
-          onClick={() => setSettings((previous) => ({ ...previous, inspectorCollapsed: false }))}
+          className="railButton"
+          title={settings.inspectorCollapsed ? "Show the side panel" : "Hide the side panel"}
+          onClick={() => setSettings((previous) => ({ ...previous, inspectorCollapsed: !previous.inspectorCollapsed }))}
         >
-          {settings.panelSide === "right" ? "‹" : "›"}
+          {settings.inspectorCollapsed
+            ? settings.panelSide === "right" ? "‹" : "›"
+            : settings.panelSide === "right" ? "›" : "‹"}
         </button>
-      ) : (
-        <>
-          <nav className="panelTabs">
-            {inspectorTabs.map((tab) => (
-              <button
-                key={tab}
-                type="button"
-                title={tabHelp[tab]}
-                className={tab === activeTab ? "tab active" : "tab"}
-                onClick={() => setActiveTab(tab)}
-              >
-                {tab}
-              </button>
-            ))}
-            {popOutButton("inspector", "the side panel")}
-            <button
-              type="button"
-              className="iconButton"
-              title="Hide the side panel"
-              onClick={() => setSettings((previous) => ({ ...previous, inspectorCollapsed: true }))}
-            >
-              {settings.panelSide === "right" ? "›" : "‹"}
-            </button>
-          </nav>
+      </nav>
+      {settings.inspectorCollapsed ? null : (
+        <div className="inspectorMain">
           <div className="inspectorBody">
             {activeTab === "Project" ? (
               <>
-                <div className="panelHeading">
+                <div className="panelHeading projectHeading">
                   <span>Project</span>
                   <span className="lightbulb" title={tabHelp.Project}>💡</span>
+                  <span className="projectName">{project || "—"}</span>
                 </div>
-                <input
-                  className="treeSearch"
-                  value={treeSearch}
-                  placeholder="Search files"
-                  onChange={(event) => setTreeSearch(event.target.value)}
-                />
-                <div className="treeRoot">{project || "—"}/</div>
-                <ul className="tree">
-                  {tree.map((node) => (
-                    <TreeRow
-                      key={node.path}
-                      node={node}
-                      depth={0}
-                      selectedPath={selectedTreePath}
-                      onOpenFile={(path) => void openFile(project, path).catch((error) => log(String(error)))}
-                      onSelectFolder={setSelectedTreePath}
-                    />
-                  ))}
-                </ul>
-                <div className="treeActions">
-                  <button type="button" disabled={!project} onClick={() => setNewEntryKind(newEntryKind === "file" ? "" : "file")}>
-                    New file
-                  </button>
-                  <button type="button" disabled={!project} onClick={() => setNewEntryKind(newEntryKind === "folder" ? "" : "folder")}>
-                    New folder
-                  </button>
-                  <button type="button" disabled={!selectedTreePath} onClick={() => void deleteTreeEntry()}>
-                    Delete
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!project}
-                    title="Write SKILLS.md into this project: what Codecelot is, the proposal format, the test harness, and the rules any agent should follow here."
-                    onClick={() => void addEditorSkill()}
-                  >
-                    Add editor skill
-                  </button>
+                <div className="relationshipLegend" title="Gold: exported. Cyan: imported into another file. Magenta: tests.">
+                  <span className="legendExport">● exported</span>
+                  <span className="legendImport">● imported into</span>
+                  <span className="legendTest">● tests</span>
+                </div>
+                <div className="treeActions treeActionsTop">
+                  <button type="button" disabled={!project} onClick={() => setNewEntryKind(newEntryKind === "file" ? "" : "file")}>▱ New file</button>
+                  <button type="button" disabled={!project} onClick={() => setNewEntryKind(newEntryKind === "folder" ? "" : "folder")}>▱ New folder</button>
+                  <span className="treeActionsSpacer" />
+                  <button type="button" className="iconButton" title="Delete the selected file or folder" disabled={!selectedTreePath} onClick={() => void deleteTreeEntry()}>🗑</button>
                 </div>
                 {newEntryKind ? (
                   <div className="entryForm">
@@ -2357,60 +2355,65 @@ export function App() {
                       value={newEntryPath}
                       placeholder={newEntryKind === "file" ? "path/to/file.js" : "path/to/folder"}
                       onChange={(event) => setNewEntryPath(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") void createEntry();
-                      }}
+                      onKeyDown={(event) => { if (event.key === "Enter") void createEntry(); }}
                     />
-                    <button type="button" onClick={() => void createEntry()}>
-                      Create {newEntryKind}
-                    </button>
+                    <button type="button" onClick={() => void createEntry()}>Create {newEntryKind}</button>
                   </div>
                 ) : null}
-                {relationships.length > 0 ? (
-                  <div className="relationships">
-                    <div className="panelHeading"><span>Relationships</span><span className="lightbulb" title="Angular wires: exported blocks to the files importing them, and test files to the blocks they test (magenta).">💡</span></div>
-                    {relationships.map((row) => (
-                      <div key={row.key} className={`relationshipRow ${row.kind}`}>
-                        <span className="angularWire" aria-hidden="true" />
-                        <span>{row.label}</span>
-                      </div>
+                <input
+                  className="treeSearch"
+                  value={treeSearch}
+                  placeholder="Filter folders, files, nodes and tests…"
+                  onChange={(event) => setTreeSearch(event.target.value)}
+                />
+                <div className="projectTreeWrap">
+                  <ul className="tree">
+                    {tree.map((node) => (
+                      <TreeRow
+                        key={node.path}
+                        node={node}
+                        depth={0}
+                        selectedPath={selectedTreePath}
+                        currentFile={currentFile}
+                        search={treeSearch.trim().toLowerCase()}
+                        blocksByFile={allBlocksByFile}
+                        testCounts={testCounts}
+                        expandedFiles={expandedFiles}
+                        onToggleFile={(path) => setExpandedFiles((previous) => ({ ...previous, [path]: !(previous[path] ?? path === currentFile) }))}
+                        onOpenFile={(path) => { setSelectedTreePath(path); void openFile(project, path).catch((error) => log(String(error))); }}
+                        onSelectFolder={setSelectedTreePath}
+                        onOpenBlock={(file, block) => {
+                          setSelectedTreePath(file);
+                          void openFile(project, file).then(() => {
+                            const opened = parseBlocks(projectFiles.find((entry) => entry.path === file)?.text ?? "").find((entry) => entry.name === block.name);
+                            if (opened) selectBlock(opened);
+                          }).catch((error) => log(String(error)));
+                        }}
+                        onToggleExport={(file, block) => void toggleExport(file, block)}
+                        onImportBlock={(file, block) => void importBlock(file, block)}
+                      />
                     ))}
-                  </div>
-                ) : null}
-                <div className="blockRows">
-                  <div className="panelHeading"><span>Blocks</span><span className="lightbulb" title="Every code block by file. Export shares a block with other files; import brings another file's exported block into the open file.">💡</span></div>
-                  {allBlocksByFile.filter(({ file }) => !isTestFile(file)).map(({ file, blocks: fileBlocks }) => (
-                    <div key={file}>
-                      <p className="blockRowFile">{file}</p>
-                      {fileBlocks.map((block) => (
-                        <div key={block.id} className="blockRow">
-                          <button
-                            type="button"
-                            className="blockRowName"
-                            title={`Open ${block.name} in ${file}`}
-                            onClick={() => {
-                              void openFile(project, file).then(() => {
-                                const opened = parseBlocks(projectFiles.find((entry) => entry.path === file)?.text ?? "").find((entry) => entry.name === block.name);
-                                if (opened) selectBlock(opened);
-                              }).catch((error) => log(String(error)));
-                            }}
-                          >
-                            {block.name} <span className="blockKind">{block.kind}{block.exported ? " · exported" : ""}</span>
-                          </button>
-                          {block.kind !== "import" ? (
-                            <button type="button" className="iconButton" title={block.exported ? `Stop exporting ${block.name}` : `Export ${block.name} from ${file}`} onClick={() => void toggleExport(file, block)}>
-                              {block.exported ? "×" : "⬆"}
-                            </button>
-                          ) : null}
-                          {block.exported && file !== currentFile ? (
-                            <button type="button" className="iconButton" title={`Import ${block.name} into ${currentFile || "the open file"}`} disabled={!currentFile} onClick={() => void importBlock(file, block)}>
-                              ⬇
-                            </button>
-                          ) : null}
+                  </ul>
+                  {relationships.length > 0 ? (
+                    <div className="relationshipWires" aria-label="Relationships">
+                      {relationships.map((row) => (
+                        <div key={row.key} className={`relationshipRow ${row.kind}`} title={row.label}>
+                          <span className="angularWire" aria-hidden="true" />
+                          <span>{row.label}</span>
                         </div>
                       ))}
                     </div>
-                  ))}
+                  ) : null}
+                </div>
+                <div className="treeActions">
+                  <button
+                    type="button"
+                    disabled={!project}
+                    title="Write SKILLS.md into this project: what Codecelot is, the proposal format, the test harness, and the rules any agent should follow here."
+                    onClick={() => void addEditorSkill()}
+                  >
+                    Add editor skill
+                  </button>
                 </div>
                 {newBlockForm ? (
                   <div className="properties newBlockForm">
@@ -3001,7 +3004,7 @@ export function App() {
               </>
             )}
           </div>
-        </>
+        </div>
       )}
     </aside>
   );
@@ -3087,15 +3090,33 @@ export function App() {
                   onClick={() => void openFile(project, entry.path).catch((error) => log(String(error)))}
                 >
                   {entry.path.split("/").pop()}
-                  {isTestFile(entry.path) ? " TEST" : ""}
+                  {isTestFile(entry.path) ? <span className="testBadge">TEST</span> : null}
                 </button>
               ))}
               {fileTabs.length === 0 ? <span className="muted">no files yet</span> : null}
             </div>
             <div className="graphCreate">
-              <button type="button" title="Add a new code block to the open file" disabled={!currentFile} onClick={() => { setActiveTab("Project"); setNewBlockForm({ name: "", kind: "function", description: "", inputs: "input", outputs: "result" }); }}>+ Node</button>
-              <button type="button" title="Add a class with constructor and method to the open file" disabled={!currentFile} onClick={() => { setActiveTab("Project"); setNewBlockForm({ name: "NewClass", kind: "class", description: "", inputs: "name", outputs: "instance" }); }}>+ Class</button>
-              <button type="button" title="Draw a visual group around the selected block, or every block when none is selected" disabled={blocks.length === 0} onClick={() => void createGroup()}>+ Group</button>
+              <button type="button" className="graphAction nodeAction" title="Add a new code block to the open file" disabled={!currentFile} onClick={() => { setActiveTab("Project"); setNewBlockForm({ name: "", kind: "function", description: "", inputs: "input", outputs: "result" }); }}>▦ Node</button>
+              <button type="button" className="graphAction classAction" title="Add a class with constructor and method to the open file" disabled={!currentFile} onClick={() => { setActiveTab("Project"); setNewBlockForm({ name: "NewClass", kind: "class", description: "", inputs: "name", outputs: "instance" }); }}>⬡ Class</button>
+              <button
+                type="button"
+                className="graphAction exportAction"
+                title={selectedBlock ? (selectedBlock.exported ? `Stop exporting ${selectedBlock.name}` : `Export ${selectedBlock.name} so other files can import it`) : "Select a block, then Export shares it with other files"}
+                disabled={!selectedBlock || selectedBlock.kind === "import"}
+                onClick={() => { if (selectedBlock) void toggleExport(currentFile, selectedBlock); }}
+              >
+                ⬆ Export
+              </button>
+              <button
+                type="button"
+                className="graphAction importAction"
+                title="Import another file's exported block: use the ⬇ arrow beside it in the Project tree"
+                disabled={!currentFile}
+                onClick={() => { setActiveTab("Project"); setSettings((previous) => ({ ...previous, inspectorCollapsed: false })); }}
+              >
+                ⬇ Import
+              </button>
+              <button type="button" className="graphAction groupAction" title="Draw a visual group around the selected block, or every block when none is selected" disabled={blocks.length === 0} onClick={() => void createGroup()}>▦ Group</button>
               {duplicateBlocks(projectFiles).map((entry) => (
               <span key={entry.name} className="duplicateChip" title={`Declared in ${entry.files.join(" and ")}. Runs use ${entry.winner} (later file wins). Rename one to be sure.`}>
                 ⚠ {entry.name}: runs {entry.winner}
@@ -3583,6 +3604,21 @@ export function App() {
         <div className="modalOverlay" onClick={() => setSettingsModalOpen(false)}>
           <div className="modal modalWide" role="dialog" aria-label="Settings" onClick={(event) => event.stopPropagation()}>
             <h2>Settings</h2>
+            <nav className="settingsTabs" aria-label="Settings sections">
+              {(["General", "Agent", "Providers", "Shortcuts", "Linting"] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  aria-pressed={settingsTab === tab}
+                  className={settingsTab === tab ? "settingsTab active" : "settingsTab"}
+                  onClick={() => setSettingsTab(tab)}
+                >
+                  {tab}
+                </button>
+              ))}
+            </nav>
+            {settingsTab === "General" ? (
+              <>
             <fieldset>
               <legend>Side panel</legend>
               <label>
@@ -3625,6 +3661,10 @@ export function App() {
               Load project skills <span className="lightbulb" title="Sends SKILLS.md and skills/*.md from the project to your agent as instructions. Direct chat adds them to the system prompt; harness chat is told to read them first. Capped at 32 KiB.">💡</span>
             </label>
 
+              </>
+            ) : null}
+            {settingsTab === "Agent" ? (
+              <>
             <p className="panelText">Harness mode (OpenCode) needs the agent container: docker compose --profile agent up. First login once: docker compose exec agent opencode auth login. Logins stay in the agent-home volume.</p>
             <label>
               Harness model <span className="lightbulb" title="Model the OpenCode harness uses, as provider/model. Default is a free model. Muse Spark 1.3 is billed from your OpenCode balance or needs a Go subscription. Free models end in -free. List yours with: docker compose exec agent opencode models opencode. Empty uses the container AGENT_MODEL or harness default.">💡</span>
@@ -3640,6 +3680,10 @@ export function App() {
                 <option value="opencode/muse-spark-1.3" />
               </datalist>
             </label>
+              </>
+            ) : null}
+            {settingsTab === "Providers" ? (
+              <>
             <h3>Agent providers <span className="lightbulb" title="Ways to reach a model. Keys are stored outside the workspace and never shown again. Local Ollama needs no key.">💡</span></h3>
             <div className="presetRow">
               {providerPresets.map((preset) => (
@@ -3722,6 +3766,10 @@ export function App() {
             <div className="panelActions">
               <button type="button" onClick={() => void saveProviders()}>Save providers</button>
             </div>
+              </>
+            ) : null}
+            {settingsTab === "Shortcuts" ? (
+              <>
             <h3>Shortcuts <span className="lightbulb" title="Click a binding, then press the new keys. Conflicts are refused. Saved in this browser.">💡</span></h3>
             <div className="shortcutList">
               {(Object.keys(shortcutLabels) as ShortcutAction[]).map((action) => (
@@ -3765,6 +3813,10 @@ export function App() {
               <button type="button" onClick={() => setSettings((previous) => ({ ...previous, shortcuts: defaultShortcuts }))}>Reset shortcuts</button>
             </div>
             <p className="panelText">Fixed typing behaviour, not remappable: Enter keeps indentation, brackets close themselves, Home goes to first text.</p>
+              </>
+            ) : null}
+            {settingsTab === "Linting" ? (
+              <>
             <h3>Linting <span className="lightbulb" title="Applied when you Save file, never while you type unless you opt in. Blocks keep the position they were written in.">💡</span></h3>
             <label>
               Indentation
@@ -3795,6 +3847,10 @@ export function App() {
               <input type="checkbox" checked={settings.lint.applyWhileTyping} onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, applyWhileTyping: event.target.checked } }))} />
               Apply while typing (off by default; the editor should not yank control)
             </label>
+              </>
+            ) : null}
+            {settingsTab === "Agent" ? (
+              <>
             <h3>Auto-fix</h3>
             <label className="checkRow">
               <input
@@ -3820,6 +3876,8 @@ export function App() {
               />
             </label>
             <p className="panelText">Off by default. The count resets when a fix clears its error.</p>
+              </>
+            ) : null}
             {settingsSaved ? <p className="savedNote">Settings saved!</p> : null}
             <div className="modalActions">
               <button
@@ -3867,36 +3925,80 @@ function performanceRows(metadata: ProjectMeta) {
   return rows;
 }
 
-// TreeRow renders one file or folder, and a folder's children under it.
+// TreeRow renders folders, files, and each file's blocks nested under it,
+// like the Space Project panel: type labels, magenta test badges, export
+// arrows. Search expands matching files so matching blocks stay visible.
 function TreeRow({
   node,
   depth,
   selectedPath,
+  currentFile,
+  search,
+  blocksByFile,
+  testCounts,
+  expandedFiles,
+  onToggleFile,
   onOpenFile,
   onSelectFolder,
+  onOpenBlock,
+  onToggleExport,
+  onImportBlock,
 }: {
   node: TreeNode;
   depth: number;
   selectedPath: string;
+  currentFile: string;
+  search: string;
+  blocksByFile: { file: string; blocks: CodeBlock[] }[];
+  testCounts: Map<string, number>;
+  expandedFiles: Record<string, boolean>;
+  onToggleFile: (path: string) => void;
   onOpenFile: (path: string) => void;
   onSelectFolder: (path: string) => void;
+  onOpenBlock: (file: string, block: CodeBlock) => void;
+  onToggleExport: (file: string, block: CodeBlock) => void;
+  onImportBlock: (file: string, block: CodeBlock) => void;
 }) {
+  const fileBlocks = node.kind === "file" && !isTestFile(node.path)
+    ? blocksByFile.find((entry) => entry.file === node.path)?.blocks ?? []
+    : [];
+  const visibleBlocks = search
+    ? fileBlocks.filter((block) => block.name.toLowerCase().includes(search) || block.kind.includes(search) || node.path.toLowerCase().includes(search))
+    : fileBlocks;
+  const expanded = search ? visibleBlocks.length > 0 : expandedFiles[node.path] ?? node.path === currentFile;
+  const language = /\.(ts|tsx)$/.test(node.path) ? "TYPESCRIPT" : /\.(js|jsx|mjs|cjs)$/.test(node.path) ? "JAVASCRIPT" : "";
+  const companionTest = node.path.replace(/\.(js|mjs|cjs|ts|tsx)$/, ".test.$1");
+  const hasCompanionTest = blocksByFile.some((entry) => entry.file === companionTest);
   return (
     <li>
-      <button
-        type="button"
-        title={node.path}
+      <div
         className={[
           "treeRow",
-          node.path === selectedPath ? "selected" : "",
+          node.path === selectedPath || node.path === currentFile ? "selected" : "",
           isTestFile(node.path) ? "testFile" : "",
         ].filter(Boolean).join(" ")}
-        style={{ paddingLeft: `${10 + depth * 16}px` }}
-        onClick={() => (node.kind === "file" ? onOpenFile(node.path) : onSelectFolder(node.path))}
+        style={{ paddingLeft: `${8 + depth * 16}px` }}
       >
-        {node.kind === "folder" ? `${node.name}/` : node.name}
-        {isTestFile(node.path) ? " · TEST" : ""}
-      </button>
+        {node.kind === "folder" ? (
+          <button type="button" className="treeMain" title={node.path} onClick={() => onSelectFolder(node.path)}>
+            <span className="folderIcon">▾</span> {node.name}
+          </button>
+        ) : (
+          <>
+            {fileBlocks.length > 0 ? (
+              <button type="button" className="treeChevron" title={expanded ? "Hide blocks" : "Show blocks"} onClick={() => onToggleFile(node.path)}>
+                {expanded ? "▾" : "▸"}
+              </button>
+            ) : <span className="treeChevronSpacer" />}
+            <button type="button" className="treeMain" title={node.path} onClick={() => onOpenFile(node.path)}>
+              <span className="treeFileName">{node.name}</span>
+              {language ? <span className="treeLanguage">{language}</span> : null}
+              {hasCompanionTest ? <span className="treeTestLink">tests: {companionTest.split("/").pop()}</span> : null}
+              {isTestFile(node.path) ? <span className="testBadge">TEST</span> : null}
+            </button>
+          </>
+        )}
+      </div>
       {node.children.length > 0 ? (
         <ul className="tree">
           {node.children.map((child) => (
@@ -3905,10 +4007,56 @@ function TreeRow({
               node={child}
               depth={depth + 1}
               selectedPath={selectedPath}
+              currentFile={currentFile}
+              search={search}
+              blocksByFile={blocksByFile}
+              testCounts={testCounts}
+              expandedFiles={expandedFiles}
+              onToggleFile={onToggleFile}
               onOpenFile={onOpenFile}
               onSelectFolder={onSelectFolder}
+              onOpenBlock={onOpenBlock}
+              onToggleExport={onToggleExport}
+              onImportBlock={onImportBlock}
             />
           ))}
+        </ul>
+      ) : null}
+      {expanded && visibleBlocks.length > 0 ? (
+        <ul className="tree blockTree">
+          {visibleBlocks.map((block) => {
+            const count = testCounts.get(block.name) ?? 0;
+            return (
+              <li key={block.id} className="blockTreeRow" style={{ paddingLeft: `${28 + depth * 16}px` }}>
+                <button type="button" className="blockTreeMain" title={`Open ${block.name} in ${node.path}`} onClick={() => onOpenBlock(node.path, block)}>
+                  <span className="blockTreeName">{block.name}</span>
+                  <span className="blockKind">{block.kind.toUpperCase()}</span>
+                </button>
+                {count > 0 ? <span className="testCountBadge">{count} {count === 1 ? "test" : "tests"}</span> : null}
+                {block.kind !== "import" ? (
+                  <button
+                    type="button"
+                    className={block.exported ? "exportArrow exported" : "exportArrow"}
+                    title={block.exported ? `Stop exporting ${block.name}` : `Export ${block.name} from ${node.path}`}
+                    onClick={() => onToggleExport(node.path, block)}
+                  >
+                    ⬆
+                  </button>
+                ) : null}
+                {block.exported && node.path !== currentFile ? (
+                  <button
+                    type="button"
+                    className="exportArrow importArrow"
+                    title={`Import ${block.name} into ${currentFile || "the open file"}`}
+                    disabled={!currentFile}
+                    onClick={() => onImportBlock(node.path, block)}
+                  >
+                    ⬇
+                  </button>
+                ) : null}
+              </li>
+            );
+          })}
         </ul>
       ) : null}
     </li>
