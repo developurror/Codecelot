@@ -1945,18 +1945,129 @@ function isEndOfFileLine(files: LiveFile[], target: NetworkTarget): boolean {
     && lines.slice(target.line).every((line) => !line.trim());
 }
 
+// undefinedIdentifierName reads the missing name out of a runtime
+// ReferenceError: "useAuuuuuuuth is not defined" (Firefox/Chrome),
+// "Can't find variable: useAuuuuuuuth" (Safari), or a TDZ access.
+function undefinedIdentifierName(event: LiveRequestEvent): string {
+  const text = event.message || (event.stack ?? "").split("\n")[0] || "";
+  return text.match(/\b([A-Za-z_$][\w$]*)\s+is not defined\b/)?.[1]
+    ?? text.match(/Can't find variable:\s*([A-Za-z_$][\w$]*)/)?.[1]
+    ?? text.match(/Cannot access '([A-Za-z_$][\w$]*)' before initialization/)?.[1]
+    ?? "";
+}
+
+// identifierRuntimeTarget finds the exact script line using the
+// undefined identifier. Live: useAuuuuuuuth sits on line 86, but the
+// reported Feed.vue:9:18 mapped by <script> offset (79 + 9) onto
+// posts at line 88. The identifier occurrence is exact evidence; the
+// stack/offset line only anchors which occurrence to pick when the
+// name is used more than once (nearest wins, earlier breaks ties).
+// Imports, comments, strings, property names, and the declaration
+// name itself are not usages.
+function identifierRuntimeTarget(
+  event: LiveRequestEvent,
+  files: LiveFile[],
+  fallback: NetworkTarget | null,
+): NetworkTarget | null {
+  const name = undefinedIdentifierName(event);
+  if (!name) return null;
+  const stackFile = stackTraceTargets(event.stack ?? "", files)[0]?.file ?? "";
+  const entry = resolveLiveFile(event.sourceFile || event.path, files)
+    ?? files.find((file) => file.file === stackFile);
+  if (!entry) return null;
+  const lines = entry.text.split("\n");
+  const ranges = /\.(?:vue|svelte)$/i.test(entry.file)
+    ? scriptLineRanges(entry)
+    : [[1, lines.length] as [number, number]];
+  if (!ranges.length) return null;
+  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const occurrencePattern = new RegExp(`\\b${escapedName}\\b`, "g");
+  const anchor = fallback && fallback.file === entry.file && fallback.line > 0
+    ? fallback.line : 0;
+  const occurrences: Array<{ line: number; column: number }> = [];
+  for (const [from, to] of ranges) {
+    let inBlockComment = false;
+    for (let line = from; line <= to; line += 1) {
+      let lineText = lines[line - 1] ?? "";
+      if (inBlockComment) {
+        const end = lineText.indexOf("*/");
+        if (end < 0) continue;
+        lineText = lineText.slice(end + 2);
+        inBlockComment = false;
+      }
+      const blockStart = lineText.indexOf("/*");
+      if (blockStart >= 0 && lineText.indexOf("*/", blockStart + 2) < 0) {
+        lineText = lineText.slice(0, blockStart);
+        inBlockComment = true;
+      }
+      // Drop quoted strings and trailing comments so a mention in
+      // prose never outranks the real usage.
+      lineText = lineText
+        .replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, (quoted) => " ".repeat(quoted.length))
+        .replace(/\/\/.*$/, "");
+      if (/^\s*import\b/.test(lineText)) continue;
+      for (const match of lineText.matchAll(occurrencePattern)) {
+        const index = match.index ?? 0;
+        const before = lineText.slice(0, index);
+        const after = lineText.slice(index + name.length);
+        if (/\.\s*$/.test(before)) continue; // property name
+        if (/^\s*:/.test(after) && /[{,]\s*$/.test(before)) continue; // object key
+        if (/\b(?:const|let|var|function|class)\s+$/.test(before)) continue; // declaration name
+        occurrences.push({ line, column: index + 1 });
+      }
+    }
+  }
+  if (!occurrences.length) return null;
+  occurrences.sort((left, right) => {
+    const leftDistance = anchor ? Math.abs(left.line - anchor) : left.line;
+    const rightDistance = anchor ? Math.abs(right.line - anchor) : right.line;
+    return leftDistance - rightDistance
+      || left.line - right.line
+      || Math.abs(left.column - (event.column ?? 0))
+        - Math.abs(right.column - (event.column ?? 0));
+  });
+  const { line } = occurrences[0];
+  const block = blockAtLine(entry, line);
+  const reported = event.line && event.line !== line
+    ? `; reported line ${event.line} is script-relative` : "";
+  const mapped = anchor && anchor !== line
+    ? `; mapped line ${anchor} superseded` : "";
+  return {
+    file: entry.file,
+    blockId: block?.id ?? "",
+    blockName: block?.name ?? (entry.file.split("/").pop() ?? entry.file),
+    line,
+    reason: `runtime error ${entry.file}:${line} `
+      + `(${name} is not defined here${reported}${mapped})`,
+    message: event.message,
+  };
+}
+
 // runtimeTarget maps a browser runtime error to its exact block/line.
-// The stack frame wins when it resolves into the project: live, the
-// reported line was Feed.vue?t=...:6:18 (script-relative) while the
-// setup stack frame said Feed.vue?t=...:86:14, the auth block. The
-// <script> offset guess (84 + 6 = 90, the total block) is only the
-// fallback when no stack frame resolves.
+// A template usage wins first; then the exact script occurrence of an
+// undefined identifier; then the stack frame when it resolves into
+// the project: live, the reported line was Feed.vue?t=...:6:18
+// (script-relative) while the setup stack frame said
+// Feed.vue?t=...:86:14, the auth block. The <script> offset guess
+// (84 + 6 = 90, the total block) is only the fallback when no stack
+// frame resolves.
 function runtimeTarget(
   event: LiveRequestEvent,
   files: LiveFile[],
 ): NetworkTarget | null {
   const templateTargets = templateRuntimeTargets(event, files);
   if (templateTargets.length) return templateTargets[0];
+  const fallback = mappedRuntimeTarget(event, files);
+  return identifierRuntimeTarget(event, files, fallback) ?? fallback;
+}
+
+// mappedRuntimeTarget is the stack-frame / <script>-offset mapping:
+// exact when the stack carries a whole-file line, a guess when the
+// reported line is script-relative.
+function mappedRuntimeTarget(
+  event: LiveRequestEvent,
+  files: LiveFile[],
+): NetworkTarget | null {
   const entry = resolveLiveFile(event.sourceFile || event.path, files);
   const stackTargets = stackTraceTargets(event.stack ?? "", files);
   if (stackTargets.length) {
@@ -2172,10 +2283,23 @@ export function networkTargets(
       const primary = runtimeTarget(event, files);
       if (primary) targets.push(primary);
     }
+    // An exact identifier target supersedes the mapped throw frame
+    // (posts at line 88 for useAuuuuuuuth at line 86): listing that
+    // frame as a secondary target would reintroduce the wrong line.
+    // Later caller frames in the same file still list.
+    const identifierPrimary = targets[0]?.reason.includes("is not defined here")
+      ? targets[0] : null;
+    let skippedMappedFrame = false;
     for (const target of stackTraceTargets(event.stack ?? "", files)) {
       // A template render frame lands on </script>/end-of-file: with a
       // template usage target in hand, that frame adds nothing.
       if (targets.length && isEndOfFileLine(files, target)) continue;
+      if (identifierPrimary && !skippedMappedFrame
+        && target.file === identifierPrimary.file
+        && target.line !== identifierPrimary.line) {
+        skippedMappedFrame = true;
+        continue;
+      }
       if (!targets.some((entry2) => entry2.file === target.file && entry2.line === target.line)) {
         targets.push(target);
       }
