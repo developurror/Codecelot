@@ -3,7 +3,8 @@
 // internal compose network and ACP (JSON-RPC over stdio) to OpenCode.
 // No dependencies: Node standard library only.
 import { spawn } from "node:child_process";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
+import { connect as netConnect } from "node:net";
 import { cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -333,8 +334,8 @@ async function runAcpPrompt(project, prompt, model, emit, isGone) {
 // Package scripts and user-entered manual commands started inside the
 // agent container only:
 // workspace folder as cwd, scrubbed env, checkpoint first, logs capped.
-// Ports they open live on the agent network, not the host; the UI states
-// that plainly and the monitor watches host-run apps instead.
+// Ports they open live inside this container, not on the host; the
+// preview proxy below forwards browser requests to them.
 
 const processes = new Map();
 let nextProcessId = 1;
@@ -443,6 +444,62 @@ function stopProcess(id) {
   return entry;
 }
 
+
+// --- Agent preview proxy ----------------------------------------------------
+// A dev server started here binds localhost inside this container. The
+// Codecelot server forwards browser preview requests to /preview/<port>/...
+// and this sidecar forwards them to that localhost port, so the app needs
+// no --host flag and its port is never published on the host. Guard: only
+// unprivileged ports, only 127.0.0.1.
+
+function previewTarget(pathname) {
+  const match = pathname.match(/^\/preview\/(\d{1,5})(\/.*)?$/);
+  if (!match) return null;
+  const port = Number(match[1]);
+  if (port < 1024 || port > 65535) return null;
+  return { port, appPath: match[2] || "/" };
+}
+
+// proxyPreviewHttp forwards one HTTP request to the dev server.
+function proxyPreviewHttp(request, response, target, search) {
+  const headers = { ...request.headers, host: `localhost:${target.port}` };
+  const upstream = httpRequest({
+    host: "127.0.0.1",
+    port: target.port,
+    method: request.method,
+    path: target.appPath + search,
+    headers,
+  }, (reply) => {
+    response.writeHead(reply.statusCode || 502, reply.headers);
+    reply.pipe(response);
+  });
+  upstream.on("error", () => {
+    if (!response.headersSent) {
+      response.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+    }
+    response.end(`Agent preview on port ${target.port} is not answering. Start the dev command and check its logs.\n`);
+  });
+  request.pipe(upstream);
+}
+
+// proxyPreviewUpgrade pipes a websocket upgrade (Vite HMR) through raw.
+function proxyPreviewUpgrade(request, socket, head, target, search) {
+  const upstream = netConnect(target.port, "127.0.0.1", () => {
+    const lines = [`${request.method} ${target.appPath + search} HTTP/${request.httpVersion}`];
+    for (let index = 0; index < request.rawHeaders.length; index += 2) {
+      const name = request.rawHeaders[index];
+      const value = name.toLowerCase() === "host" ? `localhost:${target.port}` : request.rawHeaders[index + 1];
+      lines.push(`${name}: ${value}`);
+    }
+    upstream.write(lines.join("\r\n") + "\r\n\r\n");
+    if (head?.length) upstream.write(head);
+    socket.pipe(upstream);
+    upstream.pipe(socket);
+  });
+  upstream.on("error", () => socket.destroy());
+  socket.on("error", () => upstream.destroy());
+}
+
 // --- HTTP surface (internal network only, no published port) ---------------
 
 function readBody(request) {
@@ -466,6 +523,11 @@ function sendJson(response, status, value) {
 
 const server = createServer(async (request, response) => {
   const url = new URL(request.url, "http://agent");
+  const preview = previewTarget(url.pathname);
+  if (preview) {
+    proxyPreviewHttp(request, response, preview, url.search);
+    return;
+  }
   try {
     if (request.method === "GET" && url.pathname === "/health") {
       const version = await runCommand([opencodeBin, "--version"], workspaceRoot, 10000);
@@ -530,6 +592,16 @@ const server = createServer(async (request, response) => {
     if (!response.headersSent) sendJson(response, 400, { error: String(error.message || error) });
     else response.end();
   }
+});
+
+server.on("upgrade", (request, socket, head) => {
+  const url = new URL(request.url, "http://agent");
+  const preview = previewTarget(url.pathname);
+  if (!preview) {
+    socket.destroy();
+    return;
+  }
+  proxyPreviewUpgrade(request, socket, head, preview, url.search);
 });
 
 await mkdir(agentHome, { recursive: true }).catch(() => {});

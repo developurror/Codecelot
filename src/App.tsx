@@ -62,7 +62,7 @@ import {
   type TestResult,
 } from "./runner.ts";
 import type { StepRun } from "./runner.ts";
-import { detectInstallTargets, detectRunConfigs, filterRunConfigs, installStatusOf, isRunConfigPath, runStatusOf, type InstallTarget, type ManualRunCommand, type RunConfig, type RunStatus } from "./projectRun.ts";
+import { agentPreviewUrl, detectInstallTargets, detectRunConfigs, filterRunConfigs, installStatusOf, isRunConfigPath, portFromUrl, runStatusOf, type InstallTarget, type ManualRunCommand, type RunConfig, type RunStatus } from "./projectRun.ts";
 
 interface AgentProcess {
   id: number;
@@ -370,6 +370,9 @@ export function App() {
   const [monitorUrl, setMonitorUrl] = useState("");
   const [monitorHealth, setMonitorHealth] = useState<{ up: boolean; status?: number; latencyMs?: number; error?: string } | null>(null);
   const [monitorFrame, setMonitorFrame] = useState(false);
+  // Agent preview: which agent-run dev server port is shown embedded.
+  const [agentPreview, setAgentPreview] = useState<{ port: number; label: string } | null>(null);
+  const monitorSectionRef = useRef<HTMLDivElement>(null);
   const [agentProcesses, setAgentProcesses] = useState<AgentProcess[]>([]);
   const [processBusy, setProcessBusy] = useState(false);
   const [startingRunKey, setStartingRunKey] = useState("");
@@ -2286,6 +2289,23 @@ export function App() {
     }
   }
 
+  // openMonitor points the monitor at one address, shows the embedded
+  // view, and scrolls it into sight so the click has visible feedback.
+  function openMonitor(url: string) {
+    if (!url) return;
+    setMonitorUrl(url);
+    localStorage.setItem(`codecelot.monitorUrl.${project}`, url);
+    setMonitorFrame(true);
+    window.setTimeout(() => monitorSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+  }
+
+  // showAgentPreview embeds one agent-run dev server through the preview
+  // proxy and scrolls the Monitor section into sight.
+  function showAgentPreview(port: number, label: string) {
+    setAgentPreview({ port, label });
+    window.setTimeout(() => monitorSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+  }
+
   async function startAgentScript(config: RunConfig) {
     setProcessBusy(true);
     setStartingRunKey(config.id);
@@ -2301,7 +2321,7 @@ export function App() {
         setMonitorUrl(config.url);
         localStorage.setItem(`codecelot.monitorUrl.${project}`, config.url);
       }
-      log(`Running ${config.label} in the agent container (checkpoint saved). Its port stays on the agent network; the monitor watches ${config.url || "the address you enter"} for a host-run app.`);
+      log(`Running ${config.label} in the agent container (checkpoint saved). Open agent preview on its card to see it; the monitor watches ${config.url || "the address you enter"} for a host-run app.`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setRunStartErrors((previous) => ({ ...previous, [config.id]: message }));
@@ -2438,10 +2458,27 @@ export function App() {
           <i className="fa-solid fa-stop runStopIcon" aria-hidden="true" /> Stop command
         </button>
       ) : (
-        <button type="button" disabled={processBusy} title="Run in the agent container, then monitor its address. Checkpoint first; its port is not published to your host." onClick={start}>
+        <button type="button" disabled={processBusy} title="Run in the agent container, then open its preview. Checkpoint first; its port is not published to your host." onClick={start}>
           {startingRunKey === key ? <span className="spinner" /> : <i className="fa-solid fa-play runPlayIcon" aria-hidden="true" />} Run command
         </button>
       );
+    // Agent preview buttons appear while a command with a known port is
+    // running: embed here, or a separate browser window like a pop-out.
+    const agentPreviewButtons = (url: string, label: string, running: AgentProcess | undefined) => {
+      const port = portFromUrl(url);
+      if (!running || !port) return null;
+      const previewUrl = agentPreviewUrl(port, window.location);
+      return (
+        <>
+          <button type="button" title="Show the agent-run app embedded in the Monitor section below." onClick={() => showAgentPreview(port, label)}>
+            <i className="fa-solid fa-eye runPlayIcon" aria-hidden="true" /> Agent preview
+          </button>
+          <button type="button" title="Open the agent-run app in a separate browser window." onClick={() => window.open(previewUrl, "_blank", "noopener")}>
+            <i className="fa-solid fa-up-right-from-square" aria-hidden="true" /> Open agent preview
+          </button>
+        </>
+      );
+    };
     return (
       <div className="projectRun">
         <div className="panelHeading">
@@ -2544,8 +2581,9 @@ export function App() {
                 ) : (
                   <button type="button" title="Codecelot cannot run Docker on your host. Copy this command, run it there, then monitor the address." onClick={() => void copyHostCommand(config.hostCommand)}>Copy host command</button>
                 )}
+                {config.kind === "package" ? agentPreviewButtons(config.url, config.label, running) : null}
                 {config.url ? (
-                  <button type="button" onClick={() => { setMonitorUrl(config.url); localStorage.setItem(`codecelot.monitorUrl.${project}`, config.url); }}>Monitor {config.url}</button>
+                  <button type="button" title="Watch this localhost address in the Monitor section below, with the app embedded." onClick={() => openMonitor(config.url)}>Monitor {config.url}</button>
                 ) : null}
               </div>
               <code className="hostCommand">{config.hostCommand}</code>
@@ -2576,6 +2614,10 @@ export function App() {
               {renderRunStatus(status, runStartErrors[entry.id] ?? "")}
               <div className="panelActions runConfigActions">
                 {runButtons(entry.id, running, () => void startManualCommand(entry))}
+                {agentPreviewButtons(entry.url, entry.command, running)}
+                {entry.url ? (
+                  <button type="button" title="Watch this localhost address in the Monitor section below, with the app embedded." onClick={() => openMonitor(entry.url)}>Monitor {entry.url}</button>
+                ) : null}
                 <button type="button" onClick={() => saveManualCommands(manualCommands.filter((item) => item.id !== entry.id))}>Delete</button>
               </div>
             </div>
@@ -2612,16 +2654,27 @@ export function App() {
           <div className="agentProcesses">
             {agentProcesses.map((entry) => (
               <details key={entry.id} open={entry.status === "running"}>
-                <summary>{entry.dir ? `${entry.dir}/` : ""}{entry.command || `npm run ${entry.script}`} · {entry.status}{entry.exitCode !== null ? ` · exit ${entry.exitCode}` : ""}</summary>
+                <summary>{entry.dir ? `${entry.dir}/` : ""}{entry.command || `npm run ${entry.script}`} · {entry.status === "running" && runStatusOf(entry).kind === "crashed" ? "crashed (watcher still running)" : entry.status}{entry.exitCode !== null ? ` · exit ${entry.exitCode}` : ""}</summary>
                 <pre className="previewOutput processLogs">{entry.logs || "(no output yet)"}</pre>
               </details>
             ))}
           </div>
         ) : null}
-        <div className="panelHeading">
+        <div className="panelHeading" ref={monitorSectionRef}>
           <span>Monitor</span>
-          <span className="lightbulb" title="Watches a localhost address where your app runs on the host. The server polls it; only localhost addresses are allowed."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+          <span className="lightbulb" title="Watches a localhost address where your app runs on the host, and embeds agent-run apps through the preview proxy. Only localhost addresses are allowed."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
         </div>
+        {agentPreview ? (
+          <>
+            <p className="panelText">Agent preview: {agentPreview.label} (port {agentPreview.port} in the agent container)</p>
+            <iframe className="monitorFrame" title="Agent-run app" src={agentPreviewUrl(agentPreview.port, window.location)} />
+            <div className="panelActions">
+              <button type="button" onClick={() => window.open(agentPreviewUrl(agentPreview.port, window.location), "_blank", "noopener")}>Open in new window</button>
+              <button type="button" onClick={() => setAgentPreview(null)}>Hide agent preview</button>
+            </div>
+            <p className="panelText">Blank or broken assets usually mean the app expects a different base path or HMR host; check its logs, or run it on the host and monitor that address.</p>
+          </>
+        ) : null}
         <div className="entryForm monitorForm">
           <input
             value={monitorUrl}
@@ -2637,13 +2690,13 @@ export function App() {
         </div>
         {monitorHealth && !monitorHealth.up && monitorHealth.error ? <p className="panelText">{monitorHealth.error}</p> : null}
         <div className="panelActions">
-          <button type="button" disabled={!monitorUrl.trim()} onClick={() => window.open(monitorUrl.trim(), "_blank", "noopener")}>Open in new tab</button>
+          <button type="button" disabled={!monitorUrl.trim()} onClick={() => window.open(monitorUrl.trim(), "_blank", "noopener")}>Open in new window</button>
           <button type="button" disabled={!monitorUrl.trim()} onClick={() => setMonitorFrame(!monitorFrame)}>{monitorFrame ? "Hide embedded view" : "Embed here"}</button>
         </div>
         {monitorFrame && monitorUrl.trim() ? (
           <>
             <iframe className="monitorFrame" title="Project app" src={monitorUrl.trim()} />
-            <p className="panelText">Blank frame usually means the app sends X-Frame-Options or frame-ancestors; use Open in new tab then.</p>
+            <p className="panelText">Blank frame usually means the app sends X-Frame-Options or frame-ancestors; use Open in new window then.</p>
           </>
         ) : null}
       </div>

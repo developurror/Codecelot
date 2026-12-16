@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bootWindowMs, composeServices, detectInstallTargets, detectRunConfigs, filterRunConfigs, installCommand, installStatusOf, runStatusOf, scriptPort } from "./projectRun.ts";
+import { agentPreviewUrl, bootWindowMs, composeServices, detectInstallTargets, detectRunConfigs, filterRunConfigs, installCommand, installStatusOf, portFromUrl, runStatusOf, scriptPort } from "./projectRun.ts";
 
 test("package scripts detected with port guesses and host command", () => {
   const configs = detectRunConfigs("palette-app", [
@@ -99,7 +99,7 @@ test("run status: idle, starting, booting, then running by ready log or age", ()
   assert.equal(runStatusOf(live, { now: 1_002_000, monitorUp: true }).kind, "running");
   const aged = runStatusOf(live, { now: 1_000_000 + bootWindowMs + 1, monitorUp: false });
   assert.equal(aged.kind, "running");
-  assert.match(aged.message, /agent network/);
+  assert.match(aged.message, /agent preview/);
 });
 
 test("run status: crashed carries exit code and last log lines", () => {
@@ -175,4 +175,28 @@ test("install status: installing, installed, failed with error lines", () => {
   assert.equal(failed.label, "Install failed");
   assert.deepEqual(failed.errorLines, ["sh: vite: not found"]);
   assert.equal(installStatusOf({ ...base, status: "stopped", exitCode: null }).kind, "stopped");
+});
+
+test("watcher alive but app dead reads crashed; later ready line recovers", () => {
+  const base = { status: "running", startedAt: new Date(0).toISOString(), exitCode: null };
+  const dead = runStatusOf({ ...base, logs: "tsx watch src/index.ts\nError: ENOENT: no such file or directory, mkdir '/data'\n    at Object.mkdirSync (node:fs:1414:26)\n" });
+  assert.equal(dead.kind, "crashed");
+  assert.match(dead.message, /watcher/);
+  assert.match(dead.errorLines[0], /ENOENT/);
+  const recovered = runStatusOf({ ...base, logs: "Error: ENOENT: mkdir '/data'\nserver running on port 3000\n" });
+  assert.equal(recovered.kind, "running");
+});
+
+test("agent preview URL uses localhost subdomain, path fallback elsewhere", () => {
+  assert.equal(portFromUrl("http://localhost:5173"), 5173);
+  assert.equal(portFromUrl("http://localhost"), undefined);
+  assert.equal(portFromUrl("not a url"), undefined);
+  assert.equal(
+    agentPreviewUrl(5173, { protocol: "http:", hostname: "127.0.0.1", port: "18080" }),
+    "http://agent-preview-5173.localhost:18080/",
+  );
+  assert.equal(
+    agentPreviewUrl(5173, { protocol: "https:", hostname: "codecelot.example", port: "" }),
+    "/api/agent-preview/5173/",
+  );
 });

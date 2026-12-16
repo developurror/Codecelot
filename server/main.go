@@ -115,10 +115,11 @@ func newHandler(config serverConfig) http.Handler {
 	mux.HandleFunc("POST /api/agent/process/start", config.handleAgentProcessStart)
 	mux.HandleFunc("POST /api/agent/process/stop", config.handleAgentProcessStop)
 	mux.HandleFunc("GET /api/agent/process", config.handleAgentProcessList)
+	mux.HandleFunc("/api/agent-preview/", config.handleAgentPreview)
 	mux.HandleFunc("GET /api/agent/checkpoints", config.handleAgentCheckpoints)
 	mux.HandleFunc("POST /api/agent/checkpoints/restore", config.handleAgentCheckpointRestore)
 	mux.HandleFunc("/", config.handleWebUI)
-	return mux
+	return withAgentPreviewHost(mux)
 }
 
 func (config serverConfig) handleHealth(response http.ResponseWriter, request *http.Request) {

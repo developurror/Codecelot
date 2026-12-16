@@ -34,8 +34,9 @@ Early. This repo has:
   by how they were checked; none is a proof
 - performance numbers from runs, slowest block marked, with a baseline
 - Preview: install dependencies, run the selected block, start a package
-  script in the agent container, copy the host command for
-  compose/Dockerfile projects, and monitor the app at its localhost address
+  script in the agent container and open its preview embedded or in a
+  separate window, copy the host command for compose/Dockerfile projects,
+  and monitor a host app at its localhost address
 - a Console panel with output from runs, tests, rules, and Preview
 - Chat with your agent: direct model APIs (Gemini, OpenRouter, Groq,
   Meta, local Ollama, or any OpenAI-compatible address). The agent only
