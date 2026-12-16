@@ -138,14 +138,14 @@ const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview
 type InspectorTab = (typeof inspectorTabs)[number];
 
 const tabIcons: Record<InspectorTab, string> = {
-  Project: "▦",
-  "Unit tests": "⚗",
-  Rules: "⛨",
-  Performance: "◔",
-  Preview: "▶",
-  "Chat with your agent": "💬",
-  Console: ">_",
-  About: "?",
+  Project: "fa-diagram-project",
+  "Unit tests": "fa-flask",
+  Rules: "fa-shield-halved",
+  Performance: "fa-gauge-high",
+  Preview: "fa-eye",
+  "Chat with your agent": "fa-comments",
+  Console: "fa-terminal",
+  About: "fa-circle-question",
 };
 
 const tabHelp: Record<InspectorTab, string> = {
@@ -2073,7 +2073,7 @@ export function App() {
   };
   const popOutButton = (view: string, label: string) => (
     <button type="button" className="iconButton popOutButton" title={`Open ${label} in its own window`} onClick={() => openPopOut(view)}>
-      ⧉
+      <i className="fa-solid fa-up-right-from-square" aria-hidden="true" />
     </button>
   );
 
@@ -2279,7 +2279,7 @@ export function App() {
 
   const draftBox = (kind: "node" | "test" | "rule", label: string, placeholder: string) => (
     <div className="draftBox">
-      <div className="panelHeading"><span>{label}</span><span className="lightbulb" title="Ask your agent to draft this. It arrives as a proposal in Chat; nothing is applied until you accept.">💡</span></div>
+      <div className="panelHeading"><span>{label}</span><span className="lightbulb" title="Ask your agent to draft this. It arrives as a proposal in Chat; nothing is applied until you accept."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></div>
       <textarea
         value={draftInputs[kind] ?? ""}
         placeholder={placeholder}
@@ -2293,11 +2293,11 @@ export function App() {
 
   const inspector = (
     <aside
-      className={`inspector side-${settings.panelSide}`}
+      className={`inspector side-${settings.panelSide}${settings.inspectorCollapsed ? " collapsed" : ""}`}
       style={settings.inspectorCollapsed ? undefined : { width: settings.inspectorWidth }}
       aria-label="Inspector"
     >
-      <nav className="iconRail" aria-label="Inspector views">
+      <nav className="inspectorTabs" aria-label="Inspector views">
         {inspectorTabs.map((tab) => (
           <button
             key={tab}
@@ -2305,26 +2305,31 @@ export function App() {
             title={`${tab} — ${tabHelp[tab]}`}
             aria-label={tab}
             aria-pressed={tab === activeTab && !settings.inspectorCollapsed}
-            className={tab === activeTab && !settings.inspectorCollapsed ? "railButton active" : "railButton"}
+            className={tab === activeTab && !settings.inspectorCollapsed ? "inspectorTabButton active" : "inspectorTabButton"}
             onClick={() => {
               setActiveTab(tab);
               setSettings((previous) => ({ ...previous, inspectorCollapsed: false }));
             }}
           >
-            {tabIcons[tab]}
+            <i className={`fa-solid ${tabIcons[tab]}`} aria-hidden="true" />
           </button>
         ))}
-        <span className="railSpacer" />
+        <span className="inspectorTabsSpacer" />
         {popOutButton("inspector", "the side panel")}
         <button
           type="button"
-          className="railButton"
+          className="inspectorTabButton"
           title={settings.inspectorCollapsed ? "Show the side panel" : "Hide the side panel"}
           onClick={() => setSettings((previous) => ({ ...previous, inspectorCollapsed: !previous.inspectorCollapsed }))}
         >
-          {settings.inspectorCollapsed
-            ? settings.panelSide === "right" ? "‹" : "›"
-            : settings.panelSide === "right" ? "›" : "‹"}
+          <i
+            className={`fa-solid ${
+              settings.inspectorCollapsed
+                ? settings.panelSide === "right" ? "fa-chevron-left" : "fa-chevron-right"
+                : settings.panelSide === "right" ? "fa-chevron-right" : "fa-chevron-left"
+            }`}
+            aria-hidden="true"
+          />
         </button>
       </nav>
       {settings.inspectorCollapsed ? null : (
@@ -2334,7 +2339,7 @@ export function App() {
               <>
                 <div className="panelHeading projectHeading">
                   <span>Project</span>
-                  <span className="lightbulb" title={tabHelp.Project}>💡</span>
+                  <span className="lightbulb" title={tabHelp.Project}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                   <span className="projectName">{project || "—"}</span>
                 </div>
                 <div className="relationshipLegend" title="Gold: exported. Cyan: imported into another file. Magenta: tests.">
@@ -2346,7 +2351,7 @@ export function App() {
                   <button type="button" disabled={!project} onClick={() => setNewEntryKind(newEntryKind === "file" ? "" : "file")}>▱ New file</button>
                   <button type="button" disabled={!project} onClick={() => setNewEntryKind(newEntryKind === "folder" ? "" : "folder")}>▱ New folder</button>
                   <span className="treeActionsSpacer" />
-                  <button type="button" className="iconButton" title="Delete the selected file or folder" disabled={!selectedTreePath} onClick={() => void deleteTreeEntry()}>🗑</button>
+                  <button type="button" className="iconButton" title="Delete the selected file or folder" disabled={!selectedTreePath} onClick={() => void deleteTreeEntry()}><i className="fa-solid fa-trash" aria-hidden="true" /></button>
                 </div>
                 {newEntryKind ? (
                   <div className="entryForm">
@@ -2417,7 +2422,7 @@ export function App() {
                 </div>
                 {newBlockForm ? (
                   <div className="properties newBlockForm">
-                    <div className="panelHeading"><span>New code block</span><span className="lightbulb" title="Creates a real block in the open file. Draft current new node below asks your agent instead.">💡</span></div>
+                    <div className="panelHeading"><span>New code block</span><span className="lightbulb" title="Creates a real block in the open file. Draft current new node below asks your agent instead."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></div>
                     <label>
                       Kind
                       <select value={newBlockForm.kind} onChange={(event) => setNewBlockForm({ ...newBlockForm, kind: event.target.value as typeof newBlockForm.kind })}>
@@ -2536,14 +2541,14 @@ export function App() {
               <div className="testPanel">
                 <div className="panelHeading">
                   <span>Unit tests</span>
-                  <span className="lightbulb" title={tabHelp["Unit tests"]}>💡</span>
+                  <span className="lightbulb" title={tabHelp["Unit tests"]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 <p className="panelText">
                   {scopeName ? `Tests for ${scopeName}` : `Tests for ${currentFile || "this file"}`} · {matchingTestFile}
                 </p>
                 <label>
                   Run input JSON
-                  <span className="lightbulb" title="Input handed to Run graph, Step, runtime rules, and Preview. Blocks pick the field matching their parameter name.">💡</span>
+                  <span className="lightbulb" title="Input handed to Run graph, Step, runtime rules, and Preview. Blocks pick the field matching their parameter name."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                   <input
                     className="runInput"
                     value={runInputText}
@@ -2586,7 +2591,7 @@ export function App() {
               <div>
                 <div className="panelHeading">
                   <span>{scopeName ? `Rules · ${scopeName}` : "Project rules"}</span>
-                  <span className="lightbulb" title={tabHelp.Rules}>💡</span>
+                  <span className="lightbulb" title={tabHelp.Rules}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 <p className="panelText">Labelled by how each was checked. None is a proof.</p>
                 {ruleDraft.map((rule, index) => (
@@ -2641,7 +2646,7 @@ export function App() {
               <div>
                 <div className="panelHeading">
                   <span>Performance</span>
-                  <span className="lightbulb" title={tabHelp.Performance}>💡</span>
+                  <span className="lightbulb" title={tabHelp.Performance}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 {metadata.performance.runs.length === 0 ? (
                   <p className="panelText">No runs yet. Run the graph or the unit tests.</p>
@@ -2684,7 +2689,7 @@ export function App() {
               <div>
                 <div className="panelHeading">
                   <span>Preview</span>
-                  <span className="lightbulb" title={tabHelp.Preview}>💡</span>
+                  <span className="lightbulb" title={tabHelp.Preview}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 {previewError ? (
                   <div className="errorBanner">
@@ -2798,7 +2803,7 @@ export function App() {
               <div className="chatPanel">
                 <div className="panelHeading">
                   <span>Chat with your agent</span>
-                  <span className="lightbulb" title={tabHelp["Chat with your agent"]}>💡</span>
+                  <span className="lightbulb" title={tabHelp["Chat with your agent"]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 <label className="providerPicker">
                   Agent kind
@@ -2934,7 +2939,7 @@ export function App() {
                     <div className="checkpointList">
                       <div className="panelHeading">
                         <span>Checkpoints</span>
-                        <span className="lightbulb" title="Saved before each harness turn and terminal command. Restore overwrites project files.">💡</span>
+                        <span className="lightbulb" title="Saved before each harness turn and terminal command. Restore overwrites project files."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                         <button type="button" className="iconButton" onClick={() => void refreshCheckpoints()}>Refresh</button>
                       </div>
                       {checkpoints.length === 0 ? <p className="panelText">No checkpoints yet. They appear before harness turns and terminal commands.</p> : null}
@@ -2952,7 +2957,7 @@ export function App() {
               <>
                 <div className="panelHeading">
                   <span>Console</span>
-                  <span className="lightbulb" title={tabHelp.Console}>💡</span>
+                  <span className="lightbulb" title={tabHelp.Console}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                   <button type="button" className="iconButton" title="Clear the console" onClick={() => setConsoleLines([])}>
                     Clear
                   </button>
@@ -2964,7 +2969,7 @@ export function App() {
                   ))}
                 </div>
                 <div className="terminalBox">
-                  <span>Terminal (commands) <span className="lightbulb" title="Runs one command in the agent container, in the project folder. No shell: no pipes or redirects. A checkpoint is saved first. Start the agent with: docker compose --profile agent up">💡</span></span>
+                  <span>Terminal (commands) <span className="lightbulb" title="Runs one command in the agent container, in the project folder. No shell: no pipes or redirects. A checkpoint is saved first. Start the agent with: docker compose --profile agent up"><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></span>
                   <div className="chatInputRow">
                     <input
                       value={terminalCommand}
@@ -2982,7 +2987,7 @@ export function App() {
               <>
                 <div className="panelHeading">
                   <span>About</span>
-                  <span className="lightbulb" title={tabHelp.About}>💡</span>
+                  <span className="lightbulb" title={tabHelp.About}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 <p className="panelText">
                   Standalone Codecelot. Projects live in the workspace folder; only that folder is shared
@@ -2992,13 +2997,14 @@ export function App() {
                   Block descriptions, ports, box positions, rules, and performance history live in .codecelot/project.json inside each
                   project (hidden from the tree). Settings and last session live in this browser for now.
                 </p>
+                <p className="panelText">Icons: Font Awesome Free solid, by Fonticons, Inc. (CC BY 4.0 icons, SIL OFL 1.1 font).</p>
                 <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Preview, and Console work. Agent chat uses direct model APIs (proposals) or the OpenCode harness in its own container (checkpoint first, then direct edits). Keys and harness logins live outside the workspace. Rules are labelled by check strength; none is a proof.</p>
               </>
             ) : (
               <>
                 <div className="panelHeading">
                   <span>{activeTab}</span>
-                  <span className="lightbulb" title={tabHelp[activeTab]}>💡</span>
+                  <span className="lightbulb" title={tabHelp[activeTab]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 <p className="panelText">Not wired yet in the standalone version.</p>
               </>
@@ -3125,7 +3131,7 @@ export function App() {
             {classInside ? <button type="button" title="Back to the whole file graph" onClick={() => setClassInside("")}>← {classInside} inside</button> : null}
             </div>
             <span className="lightbulb" title="Graph of the open file's code blocks. Click a box to edit it, drag to move it, right-drag to pan, Shift+scroll to zoom.">
-              💡
+              <i className="fa-solid fa-lightbulb" aria-hidden="true" />
             </span>
           </div>
 
@@ -3370,7 +3376,7 @@ export function App() {
               {highlightBlockId && editorMode === "whole" ? ` · graph highlight: ${blocks.find((block) => block.id === highlightBlockId)?.name ?? ""}` : ""}
             </span>
           </span>
-          <span className="lightbulb" title="Text editor. Whole file by default; selecting a box shows only its block. Nothing is rewritten while you type; linting applies on save.">💡</span>
+          <span className="lightbulb" title="Text editor. Whole file by default; selecting a box shows only its block. Nothing is rewritten while you type; linting applies on save."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
           {popOutButton("editor", "the text editor")}
           <button
             type="button"
@@ -3398,7 +3404,7 @@ export function App() {
               <button type="button" className="iconButton" title={`Duplicate line (${formatBinding(settings.shortcuts.duplicateLine)})`} onClick={() => lineOp(duplicateLine)}>⧉</button>
               <button type="button" className="iconButton" title={`Move line up (${formatBinding(settings.shortcuts.moveLineUp)})`} onClick={() => lineOp((text, start, end) => moveLine(text, start, end, -1))}>↑</button>
               <button type="button" className="iconButton" title={`Move line down (${formatBinding(settings.shortcuts.moveLineDown)})`} onClick={() => lineOp((text, start, end) => moveLine(text, start, end, 1))}>↓</button>
-              <button type="button" className="iconButton" title={`Delete line (${formatBinding(settings.shortcuts.deleteLine)})`} onClick={() => lineOp(deleteLine)}>🗑</button>
+              <button type="button" className="iconButton" title={`Delete line (${formatBinding(settings.shortcuts.deleteLine)})`} onClick={() => lineOp(deleteLine)}><i className="fa-solid fa-trash" aria-hidden="true" /></button>
               <button type="button" className="iconButton" title={`Toggle comment (${formatBinding(settings.shortcuts.comment)})`} onClick={() => lineOp(toggleComment)}>//</button>
               <button type="button" className="iconButton" title={`Indent (${formatBinding(settings.shortcuts.indent)})`} onClick={() => lineOp((text, start, end) => indentLines(text, start, end, 1, settings.lint))}>⇥</button>
               <button type="button" className="iconButton" title={`Outdent (${formatBinding(settings.shortcuts.outdent)})`} onClick={() => lineOp((text, start, end) => indentLines(text, start, end, -1, settings.lint))}>⇤</button>
@@ -3406,7 +3412,7 @@ export function App() {
                 <input value={goToLineText} placeholder="line" title={`Go to line (${formatBinding(settings.shortcuts.goToLine)})`} onChange={(event) => setGoToLineText(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") goToLine(); }} />
                 <button type="button" className="iconButton" title="Go to line" onClick={goToLine}>↵</button>
               </span>
-              <button type="button" className="iconButton" title="Editor shortcuts" onClick={() => setHelpOpen(!helpOpen)}>💡</button>
+              <button type="button" className="iconButton" title="Editor shortcuts" onClick={() => setHelpOpen(!helpOpen)}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></button>
             </div>
             {helpOpen ? (
               <div className="editorHelp">
@@ -3658,7 +3664,7 @@ export function App() {
                   setSettings((previous) => ({ ...previous, loadProjectSkills: event.target.checked }))
                 }
               />
-              Load project skills <span className="lightbulb" title="Sends SKILLS.md and skills/*.md from the project to your agent as instructions. Direct chat adds them to the system prompt; harness chat is told to read them first. Capped at 32 KiB.">💡</span>
+              Load project skills <span className="lightbulb" title="Sends SKILLS.md and skills/*.md from the project to your agent as instructions. Direct chat adds them to the system prompt; harness chat is told to read them first. Capped at 32 KiB."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
             </label>
 
               </>
@@ -3667,7 +3673,7 @@ export function App() {
               <>
             <p className="panelText">Harness mode (OpenCode) needs the agent container: docker compose --profile agent up. First login once: docker compose exec agent opencode auth login. Logins stay in the agent-home volume.</p>
             <label>
-              Harness model <span className="lightbulb" title="Model the OpenCode harness uses, as provider/model. Default is a free model. Muse Spark 1.3 is billed from your OpenCode balance or needs a Go subscription. Free models end in -free. List yours with: docker compose exec agent opencode models opencode. Empty uses the container AGENT_MODEL or harness default.">💡</span>
+              Harness model <span className="lightbulb" title="Model the OpenCode harness uses, as provider/model. Default is a free model. Muse Spark 1.3 is billed from your OpenCode balance or needs a Go subscription. Free models end in -free. List yours with: docker compose exec agent opencode models opencode. Empty uses the container AGENT_MODEL or harness default."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
               <input
                 value={settings.harnessModel}
                 list="harnessModels"
@@ -3684,7 +3690,7 @@ export function App() {
             ) : null}
             {settingsTab === "Providers" ? (
               <>
-            <h3>Agent providers <span className="lightbulb" title="Ways to reach a model. Keys are stored outside the workspace and never shown again. Local Ollama needs no key.">💡</span></h3>
+            <h3>Agent providers <span className="lightbulb" title="Ways to reach a model. Keys are stored outside the workspace and never shown again. Local Ollama needs no key."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <div className="presetRow">
               {providerPresets.map((preset) => (
                 <button key={preset.id} type="button" onClick={() => addProviderPreset(preset)}>+ {preset.name}</button>
@@ -3726,7 +3732,7 @@ export function App() {
                 <label>Or key from environment variable<input value={form.apiKeyRef ?? ""} placeholder="GEMINI_API_KEY" onChange={(event) => updateProviderForm(form.id, { apiKeyRef: event.target.value })} /></label>
                 <label>Note<input value={form.note ?? ""} placeholder="free tier — may train on prompts" onChange={(event) => updateProviderForm(form.id, { note: event.target.value })} /></label>
                 <label>
-                  API style <span className="lightbulb" title="How Codecelot talks to this provider. Chat completions fits most providers. Responses is the newer OpenAI style; pick it only when your provider asks for it.">💡</span>
+                  API style <span className="lightbulb" title="How Codecelot talks to this provider. Chat completions fits most providers. Responses is the newer OpenAI style; pick it only when your provider asks for it."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                   <select
                     value={form.apiStyle ?? "chat"}
                     onChange={(event) => updateProviderForm(form.id, { apiStyle: event.target.value as ProviderForm["apiStyle"] })}
@@ -3736,7 +3742,7 @@ export function App() {
                   </select>
                 </label>
                 <label>
-                  Structured output <span className="lightbulb" title="Forces draft and fix replies into the reply + proposals format. Auto tries it and falls back once if the provider rejects it. On fails instead. Off uses prompt wording only.">💡</span>
+                  Structured output <span className="lightbulb" title="Forces draft and fix replies into the reply + proposals format. Auto tries it and falls back once if the provider rejects it. On fails instead. Off uses prompt wording only."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                   <select
                     value={form.structuredOutput ?? "auto"}
                     onChange={(event) => updateProviderForm(form.id, { structuredOutput: event.target.value as ProviderForm["structuredOutput"] })}
@@ -3770,7 +3776,7 @@ export function App() {
             ) : null}
             {settingsTab === "Shortcuts" ? (
               <>
-            <h3>Shortcuts <span className="lightbulb" title="Click a binding, then press the new keys. Conflicts are refused. Saved in this browser.">💡</span></h3>
+            <h3>Shortcuts <span className="lightbulb" title="Click a binding, then press the new keys. Conflicts are refused. Saved in this browser."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <div className="shortcutList">
               {(Object.keys(shortcutLabels) as ShortcutAction[]).map((action) => (
                 <div key={action} className="shortcutRow">
@@ -3817,7 +3823,7 @@ export function App() {
             ) : null}
             {settingsTab === "Linting" ? (
               <>
-            <h3>Linting <span className="lightbulb" title="Applied when you Save file, never while you type unless you opt in. Blocks keep the position they were written in.">💡</span></h3>
+            <h3>Linting <span className="lightbulb" title="Applied when you Save file, never while you type unless you opt in. Blocks keep the position they were written in."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <label>
               Indentation
               <select

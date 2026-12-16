@@ -492,26 +492,37 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .testPanel .runInput { width: 100%; box-sizing: border-box; margin-top: 4px; }
 .duplicateChip { color: #f0b35e; border: 1px solid #f0b35e55; border-radius: 999px; padding: 2px 8px; font-size: 12px; white-space: nowrap; }
 
-/* Visual parity round: Space icon rail, nested Project tree, graph actions,
-   Settings tabs. Rail sits on the inspector's outer edge for both sides. */
-.inspector { flex-direction: row; }
-.inspector.side-left { flex-direction: row-reverse; }
-.inspectorMain { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
-.iconRail {
-  width: 44px; flex-shrink: 0; display: flex; flex-direction: column; align-items: center;
-  gap: 4px; padding: 8px 4px; background: #14171e;
+/* Visual parity: Space inspector tabs — horizontal bar across the panel
+   top when open, vertical icon rail when collapsed (outer edge, both
+   panel sides). Nested Project tree, graph actions, Settings tabs below. */
+.inspector { flex-direction: column; }
+.inspector.collapsed { flex-direction: row; }
+.inspector.collapsed.side-left { flex-direction: row-reverse; }
+.inspector.collapsed .inspectorTabs {
+  width: 44px; flex-direction: column; padding: 8px 4px;
+  border-bottom: none; align-self: stretch;
 }
-.inspector.side-right .iconRail { border-left: 1px solid var(--border); }
-.inspector.side-left .iconRail { border-right: 1px solid var(--border); }
-.railButton {
-  width: 34px; height: 34px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+.inspector.collapsed.side-right .inspectorTabs { border-left: 1px solid var(--border); }
+.inspector.collapsed.side-left .inspectorTabs { border-right: 1px solid var(--border); }
+.inspectorMain { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.inspectorTabs {
+  flex-shrink: 0; display: flex; flex-direction: row; align-items: center;
+  gap: 2px; padding: 6px 8px; background: #14171e;
+  border-bottom: 1px solid var(--border);
+}
+.inspectorTabButton {
+  width: 32px; height: 32px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
   background: transparent; border-color: transparent; color: var(--muted); font-size: 15px;
-  font-family: ui-monospace, monospace;
 }
-.railButton:hover { background: var(--surfaceRaised); color: var(--text); }
-.railButton.active { background: var(--accent); border-color: var(--accent); color: #fff; }
-.railSpacer { flex: 1; }
-.iconRail .popOutButton { width: 34px; height: 34px; background: transparent; border-color: transparent; color: var(--muted); }
+.inspectorTabButton:hover { background: var(--surfaceRaised); color: var(--text); }
+.inspectorTabButton.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.inspectorTabsSpacer { flex: 1; }
+.inspectorTabs .popOutButton {
+  width: 32px; height: 32px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; border-color: transparent; color: var(--muted); font-size: 13px;
+}
+.inspectorTabs .popOutButton:hover { background: var(--surfaceRaised); color: var(--text); }
+.lightbulb { color: #e8b93e; }
 
 .projectHeading .projectName { margin-left: auto; color: var(--muted); font-weight: 400; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .relationshipLegend { display: flex; gap: 12px; justify-content: flex-end; padding: 0 14px 4px; font-size: 10px; color: var(--muted); }
