@@ -329,8 +329,8 @@ export function App() {
       initial.sizes.right = settings.inspectorWidth;
       initial.sizes.left = settings.inspectorWidth;
       initial.sizes.bottom = settings.editorHeight;
-      initial.collapsed.tools = toolsCollapsed;
-      initial.collapsed.editor = editorCollapsed;
+      initial.collapsed.tools = settings.inspectorCollapsed;
+      initial.collapsed.editor = settings.editorCollapsed;
     }
     return initial;
   });
