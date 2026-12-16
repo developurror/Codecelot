@@ -5,6 +5,11 @@ import { applyProposalToText, proposalActionLabel, type ProposalMode } from "./p
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
 import { applyChainClick, chainCandidates } from "./chain.ts";
 import {
+  dataUseLabels, fetchedAgeLabel, filterModelRows, knownModelFor, overlayModels,
+  providerHost, tierDefaultsFor, tierLabels, yesNoUnknown,
+  type DataUse, type FetchedModel, type ModelLimits, type TaskTier,
+} from "./modelCatalog.ts";
+import {
   closeTab as closeFileTab,
   openTab as openFileTab,
   pickInitialFile,
@@ -173,8 +178,12 @@ interface Provider {
   apiKeyRef?: string; hasKey: boolean; keySource: string; local?: boolean; note?: string;
   structuredOutput?: "auto" | "on" | "off";
   apiStyle?: "chat" | "responses";
+  dataUse?: DataUse;
+  tierModels?: Partial<Record<TaskTier, string>>;
+  models?: string[]; modelEntries?: FetchedModel[]; modelCount?: number;
+  modelsFetchedAt?: string; lastTestAt?: string; lastTestOk?: boolean; lastTestMessage?: string;
 }
-interface ProviderForm extends Provider { apiKey: string; clearKey?: boolean; testNote?: string; models?: string[]; modelCount?: number }
+interface ProviderForm extends Provider { apiKey: string; clearKey?: boolean; testNote?: string; modelSearch?: string; showModels?: boolean }
 interface Proposal {
   title: string; file: string; blockName?: string; mode?: ProposalMode;
   newCode: string; description?: string;
@@ -200,12 +209,12 @@ interface ChatEntry {
 }
 
 const providerPresets: Omit<ProviderForm, "apiKey" | "hasKey" | "keySource">[] = [
-  { id: "gemini", name: "Gemini free", kind: "direct-api", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.5-flash-lite", note: "Free tier may train on prompts. Throwaway code only." },
-  { id: "openrouter", name: "OpenRouter free", kind: "direct-api", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", note: "Free models: daily limit; roster changes." },
-  { id: "groq", name: "Groq", kind: "direct-api", baseUrl: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b", note: "Check limits on your account page." },
-  { id: "meta-muse", name: "Meta Muse", kind: "direct-api", baseUrl: "https://api.meta.ai/v1", model: "", apiStyle: "responses", note: "Edit the address and model to match your Meta account. Responses style is a guess, not verified yet." },
-  { id: "ollama", name: "Local Ollama", kind: "direct-api", baseUrl: "http://host.docker.internal:11434/v1", model: "qwen3-coder", local: true, note: "Runs on your computer. No key needed." },
-  { id: "custom", name: "Custom", kind: "direct-api", baseUrl: "https://", model: "", note: "" },
+  { id: "gemini", name: "Gemini free", kind: "direct-api", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.8-flash", dataUse: "free-training", tierModels: { light: "gemini-3.5-flash-lite", standard: "gemini-3.8-flash", heavy: "gemini-4-hydrogen" }, note: "Free tier may train on prompts. Throwaway code only." },
+  { id: "openrouter", name: "OpenRouter free", kind: "direct-api", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", dataUse: "unknown", note: "Free models: daily limit; roster changes." },
+  { id: "groq", name: "Groq", kind: "direct-api", baseUrl: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b", dataUse: "unknown", note: "Check limits on your account page." },
+  { id: "meta-muse", name: "Meta Muse", kind: "direct-api", baseUrl: "https://api.meta.ai/v1", model: "", apiStyle: "responses", dataUse: "unknown", note: "Edit the address and model to match your Meta account. Responses style is a guess, not verified yet." },
+  { id: "ollama", name: "Local Ollama", kind: "direct-api", baseUrl: "http://host.docker.internal:11434/v1", model: "qwen3-coder", local: true, dataUse: "local-private", note: "Runs on your computer. No key needed." },
+  { id: "custom", name: "Custom", kind: "direct-api", baseUrl: "https://", model: "", dataUse: "unknown", note: "" },
 ];
 
 interface Settings {
@@ -496,6 +505,8 @@ export function App() {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerForms, setProviderForms] = useState<ProviderForm[]>([]);
   const [providerId, setProviderId] = useState("");
+  const [modelLimits, setModelLimits] = useState<Record<string, Record<string, ModelLimits>>>(() =>
+    loadJson("codecelot.modelLimits", {}));
   const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
   const [chatDraft, setChatDraft] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
@@ -4389,13 +4400,14 @@ export function App() {
             model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
             clearKey: Boolean(form.clearKey), local: Boolean(form.local), note: form.note ?? "",
             structuredOutput: form.structuredOutput ?? "auto", apiStyle: form.apiStyle ?? "chat",
+            dataUse: form.dataUse ?? "unknown", tierModels: form.tierModels ?? {},
           })),
         }),
       });
       setProviders(result.providers);
       setProviderForms(result.providers.map((provider) => {
         const previous = providerForms.find((form) => form.id === provider.id);
-        return { ...provider, apiKey: "", models: previous?.models, modelCount: previous?.modelCount, testNote: previous?.testNote };
+        return { ...provider, apiKey: "", models: provider.models ?? previous?.models, modelEntries: provider.modelEntries ?? previous?.modelEntries, modelCount: provider.modelCount ?? previous?.modelCount, modelsFetchedAt: provider.modelsFetchedAt ?? previous?.modelsFetchedAt, testNote: previous?.testNote };
       }));
       if (!result.providers.some((provider) => provider.id === providerId)) {
         setProviderId(result.providers[0]?.id ?? "");
@@ -4412,7 +4424,7 @@ export function App() {
       setProviderForms((previous) => previous.map((entry) => (entry.id === form.id ? { ...entry, testNote: message } : entry)));
     note("Testing…");
     try {
-      const result = await apiJson<{ ok: boolean; message: string; models?: string[]; modelCount?: number }>("/api/providers/test", {
+      const result = await apiJson<{ ok: boolean; message: string; models?: string[]; modelEntries?: FetchedModel[]; modelCount?: number; modelsFetchedAt?: string; lastTestAt?: string; lastTestOk?: boolean }>("/api/providers/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -4421,16 +4433,17 @@ export function App() {
             model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
             clearKey: Boolean(form.clearKey), local: Boolean(form.local), note: form.note ?? "",
             structuredOutput: form.structuredOutput ?? "auto", apiStyle: form.apiStyle ?? "chat",
+            dataUse: form.dataUse ?? "unknown", tierModels: form.tierModels ?? {},
           },
         }),
       });
       setProviderForms((previous) => previous.map((entry) => (entry.id === form.id
-        ? { ...entry, testNote: result.message, models: result.models ?? entry.models, modelCount: result.modelCount ?? entry.modelCount }
+        ? { ...entry, testNote: result.message, models: result.models ?? entry.models, modelEntries: result.modelEntries ?? entry.modelEntries, modelCount: result.modelCount ?? entry.modelCount, modelsFetchedAt: result.modelsFetchedAt ?? entry.modelsFetchedAt, lastTestAt: result.lastTestAt ?? entry.lastTestAt, lastTestOk: result.lastTestOk ?? result.ok, lastTestMessage: result.message }
         : entry)));
       // Remember the model list across reloads; Test connection refreshes it.
       try {
         const saved = JSON.parse(localStorage.getItem("codecelot.providerModels") ?? "{}") as Record<string, unknown>;
-        saved[form.id] = { models: result.models ?? form.models, modelCount: result.modelCount ?? form.modelCount, testNote: result.message };
+        saved[form.id] = { models: result.models ?? form.models, modelEntries: result.modelEntries ?? form.modelEntries, modelCount: result.modelCount ?? form.modelCount, modelsFetchedAt: result.modelsFetchedAt, testNote: result.message };
         localStorage.setItem("codecelot.providerModels", JSON.stringify(saved));
       } catch {
         // Model list is a convenience; failing to save it is not an error.
@@ -4452,6 +4465,26 @@ export function App() {
 
   function updateProviderForm(id: string, patch: Partial<ProviderForm>) {
     setProviderForms((previous) => previous.map((form) => (form.id === id ? { ...form, ...patch } : form)));
+  }
+
+  function duplicateProvider(form: ProviderForm) {
+    let id = `${form.id}-copy`;
+    let suffix = 2;
+    while (providerForms.some((entry) => entry.id === id)) { id = `${form.id}-copy-${suffix}`; suffix += 1; }
+    setProviderForms([...providerForms, { ...form, id, name: `${form.name} copy`, apiKey: "", hasKey: false, keySource: "none", testNote: undefined, lastTestOk: undefined }]);
+  }
+
+  function updateModelLimit(providerIdValue: string, modelId: string, field: keyof ModelLimits, raw: string) {
+    setModelLimits((previous) => {
+      const next = { ...previous, [providerIdValue]: { ...(previous[providerIdValue] ?? {}) } };
+      const entry = { ...(next[providerIdValue][modelId] ?? {}) };
+      const value = Number(raw);
+      if (raw.trim() === "" || Number.isNaN(value) || value < 0) delete entry[field];
+      else entry[field] = value;
+      next[providerIdValue][modelId] = entry;
+      try { localStorage.setItem("codecelot.modelLimits", JSON.stringify(next)); } catch { /* convenience only */ }
+      return next;
+    });
   }
 
   useEffect(() => {
@@ -6688,57 +6721,114 @@ export function App() {
                 <button key={preset.id} type="button" onClick={() => addProviderPreset(preset)}>+ {preset.name}</button>
               ))}
             </div>
+            <p className="panelText">Use your own official key, one project. Routing between models on that key is fine; multiplying accounts or keys to dodge limits is not. Other people using Codecelot enter their own keys.</p>
             {providerForms.length === 0 ? <p className="panelText">No providers yet. Add one above.</p> : null}
-            {providerForms.map((form) => (
-              <fieldset key={form.id} className="providerForm">
-                <legend>{form.name || "Provider"} · key: {form.hasKey ? `set (${form.keySource})` : form.local ? "none needed" : "not set"}</legend>
+            {providerForms.map((form) => {
+              const fetched: FetchedModel[] = form.modelEntries ?? (form.models ?? []).map((id) => ({ id }));
+              const rows = filterModelRows(overlayModels(form, fetched, modelLimits[form.id] ?? {}), form.modelSearch ?? "");
+              const tiers = { ...tierDefaultsFor(form), ...(form.tierModels ?? {}) };
+              const servedTiers = (Object.keys(tierLabels) as TaskTier[]).filter((tier) => tiers[tier]);
+              const status = form.lastTestOk === true ? "connected ✓" : form.lastTestOk === false ? "test failed" : "not tested";
+              const selectedKnown = form.model ? knownModelFor(form, form.model) : null;
+              return (
+              <fieldset key={form.id} className="providerForm providerCard">
+                <legend>{form.name || "Provider"} — {status}</legend>
+                <p className="panelText">
+                  {providerHost(form.baseUrl)} · key: {form.hasKey ? `set (${form.keySource})` : form.local ? "none needed" : "not set"}
+                  {" · "}{form.modelCount ?? fetched.length} models · {fetchedAgeLabel(form.modelsFetchedAt)}
+                </p>
+                <p className="panelText">
+                  Serves: {servedTiers.length ? servedTiers.map((tier) => `${tierLabels[tier]} (${tiers[tier]})`).join(" · ") : "no tier models set"}
+                  {form.lastTestAt ? ` · last test ${new Date(form.lastTestAt).toLocaleString()}` : ""}
+                </p>
+                <p className="providerWarning">⚠ {dataUseLabels[form.dataUse ?? "unknown"]}{form.note ? ` ${form.note}` : ""}</p>
+                {!form.hasKey && !form.local ? <p className="providerWarning">⚠ No key set yet.</p> : null}
+                {form.model && !selectedKnown && !form.local ? <p className="providerWarning">⚠ Selected model {form.model}: free/paid and limits unknown.</p> : null}
+                {form.testNote ?? form.lastTestMessage ? <p className="panelText">{form.testNote ?? form.lastTestMessage}</p> : null}
+                <div className="panelActions">
+                  <button type="button" onClick={() => void testProvider(form)}>Test</button>
+                  <button type="button" onClick={() => { updateProviderForm(form.id, { showModels: !form.showModels }); if (!form.showModels) void testProvider(form); }}>Models</button>
+                  <button type="button" onClick={() => duplicateProvider(form)}>Duplicate</button>
+                  <button type="button" onClick={() => setProviderForms(providerForms.filter((entry) => entry.id !== form.id))}>Remove</button>
+                </div>
+                {form.showModels ? (
+                  <div className="modelList">
+                    <input placeholder="Search models…" value={form.modelSearch ?? ""} onChange={(event) => updateProviderForm(form.id, { modelSearch: event.target.value })} />
+                    <p className="panelText">{fetchedAgeLabel(form.modelsFetchedAt)}. Limits are typical or your edits — check the provider page for your real numbers.</p>
+                    {rows.map((row) => (
+                      <div key={row.id} className={`modelRow${row.available ? "" : " unavailable"}`}>
+                        <div>
+                          <strong>{row.id}</strong> <span className={`modelBadge ${row.billing}`}>{row.billing}</span>
+                          {row.available ? null : <span className="panelText"> not listed for this key</span>}
+                          <div className="panelText">
+                            context {row.contextTokens ? row.contextTokens.toLocaleString() : "unknown"} · tools {yesNoUnknown(row.tools)} · structured {yesNoUnknown(row.structuredOutput)}
+                            {row.checked ? ` · checked ${row.checked}` : " · not in known-models table"}
+                            {row.limitsEdited ? " · limits edited by you" : ""}
+                          </div>
+                          <div className="modelLimits">
+                            {(["rpm", "tpm", "rpd"] as const).map((field) => (
+                              <label key={field}>{field.toUpperCase()}
+                                <input type="number" min="0" value={row.limits[field] ?? ""} placeholder="unknown"
+                                  onChange={(event) => updateModelLimit(form.id, row.id, field, event.target.value)} />
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="panelActions">
+                          <button type="button" disabled={!row.available} onClick={() => updateProviderForm(form.id, { model: row.id })}>Use</button>
+                          {(Object.keys(tierLabels) as TaskTier[]).map((tier) => (
+                            <button key={tier} type="button" disabled={!row.available} title={`Use for ${tierLabels[tier]} tasks`}
+                              onClick={() => updateProviderForm(form.id, { tierModels: { ...(form.tierModels ?? {}), [tier]: row.id } })}>{tierLabels[tier][0]}</button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                    {rows.length === 0 ? <p className="panelText">No models match. Test connection to refresh the list.</p> : null}
+                  </div>
+                ) : null}
+                <details className="providerEdit">
+                  <summary>Edit</summary>
                 <label>Name<input value={form.name} onChange={(event) => updateProviderForm(form.id, { name: event.target.value })} /></label>
                 <label>Address<input value={form.baseUrl} onChange={(event) => updateProviderForm(form.id, { baseUrl: event.target.value })} /></label>
                 <label>
-                  Model
-                  <input
-                    value={form.model}
-                    placeholder="model name"
-                    list={`provider-models-${form.id}`}
-                    onChange={(event) => updateProviderForm(form.id, { model: event.target.value })}
-                  />
+                  Model (pick from Models, or type your own)
+                  <input value={form.model} placeholder="model name" list={`provider-models-${form.id}`}
+                    onChange={(event) => updateProviderForm(form.id, { model: event.target.value })} />
                   <datalist id={`provider-models-${form.id}`}>
                     {(form.models ?? []).map((modelId) => <option key={modelId} value={modelId} />)}
                   </datalist>
-                  {form.models && form.models.length > 0 ? (
-                    <span className="panelText">{form.modelCount ?? form.models.length} models from Test connection — pick one or type your own.</span>
-                  ) : (
-                    <span className="panelText">Test connection to list this provider’s models here.</span>
-                  )}
                 </label>
+                {(Object.keys(tierLabels) as TaskTier[]).map((tier) => (
+                  <label key={tier}>{tierLabels[tier]} tier model
+                    <input value={tiers[tier] ?? ""} placeholder="not set" list={`provider-models-${form.id}`}
+                      onChange={(event) => updateProviderForm(form.id, { tierModels: { ...(form.tierModels ?? {}), [tier]: event.target.value } })} />
+                  </label>
+                ))}
                 <label>
                   API key
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    value={form.apiKey}
+                  <input type="password" autoComplete="off" value={form.apiKey}
                     placeholder={form.hasKey ? "set — leave empty to keep" : "paste once, stored outside workspace"}
-                    onChange={(event) => updateProviderForm(form.id, { apiKey: event.target.value, clearKey: false })}
-                  />
+                    onChange={(event) => updateProviderForm(form.id, { apiKey: event.target.value, clearKey: false })} />
                 </label>
                 <label>Or key from environment variable<input value={form.apiKeyRef ?? ""} placeholder="GEMINI_API_KEY" onChange={(event) => updateProviderForm(form.id, { apiKeyRef: event.target.value })} /></label>
+                <label>Data use
+                  <select value={form.dataUse ?? "unknown"} onChange={(event) => updateProviderForm(form.id, { dataUse: event.target.value as DataUse })}>
+                    {(Object.keys(dataUseLabels) as DataUse[]).map((value) => <option key={value} value={value}>{dataUseLabels[value]}</option>)}
+                  </select>
+                </label>
                 <label>Note<input value={form.note ?? ""} placeholder="free tier — may train on prompts" onChange={(event) => updateProviderForm(form.id, { note: event.target.value })} /></label>
+                <details className="providerAdvanced">
+                  <summary>Advanced</summary>
                 <label>
                   API style <span className="lightbulb" title="How Codecelot talks to this provider. Chat completions fits most providers. Responses is the newer OpenAI style; pick it only when your provider asks for it."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
-                  <select
-                    value={form.apiStyle ?? "chat"}
-                    onChange={(event) => updateProviderForm(form.id, { apiStyle: event.target.value as ProviderForm["apiStyle"] })}
-                  >
+                  <select value={form.apiStyle ?? "chat"} onChange={(event) => updateProviderForm(form.id, { apiStyle: event.target.value as ProviderForm["apiStyle"] })}>
                     <option value="chat">Chat completions (most providers)</option>
                     <option value="responses">Responses (newer OpenAI style)</option>
                   </select>
                 </label>
                 <label>
                   Structured output <span className="lightbulb" title="Forces draft and fix replies into the reply + proposals format. Auto tries it and falls back once if the provider rejects it. On fails instead. Off uses prompt wording only."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
-                  <select
-                    value={form.structuredOutput ?? "auto"}
-                    onChange={(event) => updateProviderForm(form.id, { structuredOutput: event.target.value as ProviderForm["structuredOutput"] })}
-                  >
+                  <select value={form.structuredOutput ?? "auto"} onChange={(event) => updateProviderForm(form.id, { structuredOutput: event.target.value as ProviderForm["structuredOutput"] })}>
                     <option value="auto">Auto — try, fall back if rejected</option>
                     <option value="on">On — required</option>
                     <option value="off">Off — prompt only</option>
@@ -6754,13 +6844,11 @@ export function App() {
                     Remove stored key on save
                   </label>
                 ) : null}
-                {form.testNote ? <p className="panelText">{form.testNote}</p> : null}
-                <div className="panelActions">
-                  <button type="button" onClick={() => void testProvider(form)}>Test connection</button>
-                  <button type="button" onClick={() => setProviderForms(providerForms.filter((entry) => entry.id !== form.id))}>Delete</button>
-                </div>
+                </details>
+                </details>
               </fieldset>
-            ))}
+              );
+            })}
             <div className="panelActions">
               <button type="button" onClick={() => void saveProviders()}>Save providers</button>
             </div>

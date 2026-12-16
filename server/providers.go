@@ -44,6 +44,14 @@ type storedProvider struct {
 	Note             string `json:"note,omitempty"`
 	StructuredOutput string `json:"structuredOutput,omitempty"` // auto, on, or off
 	APIStyle         string `json:"apiStyle,omitempty"`         // chat or responses
+	DataUse          string `json:"dataUse,omitempty"`
+	TierModels       tierModels `json:"tierModels,omitempty"`
+}
+
+type tierModels struct {
+	Light    string `json:"light,omitempty"`
+	Standard string `json:"standard,omitempty"`
+	Heavy    string `json:"heavy,omitempty"`
 }
 
 // providerInput is what the browser may send. APIKey is write-only: an empty
@@ -61,6 +69,8 @@ type providerInput struct {
 	Note             string `json:"note,omitempty"`
 	StructuredOutput string `json:"structuredOutput,omitempty"`
 	APIStyle         string `json:"apiStyle,omitempty"`
+	DataUse          string `json:"dataUse,omitempty"`
+	TierModels       tierModels `json:"tierModels,omitempty"`
 }
 
 // publicProvider is what the browser may see: key presence, never the key.
@@ -77,6 +87,30 @@ type publicProvider struct {
 	Note             string `json:"note,omitempty"`
 	StructuredOutput string `json:"structuredOutput"`
 	APIStyle         string `json:"apiStyle"`
+	DataUse          string `json:"dataUse"`
+	TierModels       tierModels `json:"tierModels"`
+	Models           []string `json:"models,omitempty"`
+	ModelEntries     []providerModelEntry `json:"modelEntries,omitempty"`
+	ModelCount       int `json:"modelCount,omitempty"`
+	ModelsFetchedAt  string `json:"modelsFetchedAt,omitempty"`
+	LastTestAt       string `json:"lastTestAt,omitempty"`
+	LastTestOk       *bool `json:"lastTestOk,omitempty"`
+	LastTestMessage  string `json:"lastTestMessage,omitempty"`
+}
+
+type providerModelEntry struct {
+	ID            string `json:"id"`
+	ContextTokens int    `json:"contextTokens,omitempty"`
+	PricingFree   bool   `json:"pricingFree,omitempty"`
+}
+
+type providerModelCache struct {
+	Entries   []providerModelEntry `json:"entries,omitempty"`
+	Count     int                  `json:"count,omitempty"`
+	FetchedAt string               `json:"fetchedAt,omitempty"`
+	TestAt    string               `json:"testAt,omitempty"`
+	TestOk    *bool                `json:"testOk,omitempty"`
+	TestNote  string               `json:"testNote,omitempty"`
 }
 
 type providerFile struct {
@@ -147,6 +181,59 @@ func (config serverConfig) saveProviders(providers []storedProvider) error {
 	return os.Rename(tempPath, path)
 }
 
+
+// Model cache: fetched entries + last test, config folder, owner-only.
+func (config serverConfig) modelCachePath() string {
+	dir := config.configDir
+	if dir == "" { dir = configDirPath() }
+	return filepath.Join(dir, "provider-models.json")
+}
+func (config serverConfig) loadModelCache() map[string]providerModelCache {
+	out := map[string]providerModelCache{}
+	data, err := os.ReadFile(config.modelCachePath())
+	if err == nil { _ = json.Unmarshal(data, &out) }
+	return out
+}
+func (config serverConfig) saveModelCache(cache map[string]providerModelCache) {
+	path := config.modelCachePath()
+	if os.MkdirAll(filepath.Dir(path), 0o700) != nil { return }
+	data, err := json.MarshalIndent(cache, "", "  ")
+	if err != nil { return }
+	temp := path + ".tmp"
+	if os.WriteFile(temp, append(data, '\n'), 0o600) == nil {
+		_ = os.Chmod(temp, 0o600)
+		_ = os.Rename(temp, path)
+	}
+}
+func (config serverConfig) recordModelFetch(id string, entries []providerModelEntry, total int) string {
+	cache := config.loadModelCache()
+	entry := cache[id]
+	entry.Entries, entry.Count = entries, total
+	entry.FetchedAt = time.Now().UTC().Format(time.RFC3339)
+	cache[id] = entry
+	config.saveModelCache(cache)
+	return entry.FetchedAt
+}
+func (config serverConfig) recordProviderTest(id string, ok bool, message string) string {
+	cache := config.loadModelCache()
+	entry := cache[id]
+	entry.TestAt = time.Now().UTC().Format(time.RFC3339)
+	entry.TestOk, entry.TestNote = &ok, message
+	cache[id] = entry
+	config.saveModelCache(cache)
+	return entry.TestAt
+}
+func (config serverConfig) publicWithCache(provider storedProvider) publicProvider {
+	public := toPublicProvider(provider)
+	if cached, ok := config.loadModelCache()[provider.ID]; ok {
+		public.ModelEntries, public.ModelCount = cached.Entries, cached.Count
+		public.ModelsFetchedAt = cached.FetchedAt
+		public.LastTestAt, public.LastTestOk, public.LastTestMessage = cached.TestAt, cached.TestOk, cached.TestNote
+		for _, entry := range cached.Entries { public.Models = append(public.Models, entry.ID) }
+	}
+	return public
+}
+
 // providerKey resolves the secret for one provider: stored key first, then
 // the environment variable named by APIKeyRef (or CODECELOT_SECRET_<REF>).
 func providerKey(provider storedProvider) (string, string) {
@@ -173,6 +260,8 @@ func toPublicProvider(provider storedProvider) publicProvider {
 		Local: provider.Local, Note: provider.Note,
 		StructuredOutput: normalizeStructuredOutput(provider.StructuredOutput),
 		APIStyle:         effectiveAPIStyle(provider),
+		DataUse:          normalizeDataUse(provider.DataUse, provider.Local),
+		TierModels:       provider.TierModels,
 	}
 }
 
@@ -197,6 +286,11 @@ func validateProviderInput(input providerInput) error {
 	default:
 		return fmt.Errorf("apiStyle must be chat or responses")
 	}
+	switch normalizeDataUse(input.DataUse, input.Local) {
+	case "free-training", "paid-no-training", "local-private", "unknown":
+	default:
+		return fmt.Errorf("dataUse is not a known label")
+	}
 	if input.APIKeyRef != "" && !envNamePattern.MatchString(input.APIKeyRef) {
 		return fmt.Errorf("apiKeyRef must be an environment variable name")
 	}
@@ -220,6 +314,15 @@ func normalizeAPIStyle(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
 	if value == "" {
 		return "chat"
+	}
+	return value
+}
+
+func normalizeDataUse(value string, local bool) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "" {
+		if local { return "local-private" }
+		return "unknown"
 	}
 	return value
 }
@@ -290,7 +393,7 @@ func (config serverConfig) handleListProviders(response http.ResponseWriter, req
 	}
 	public := make([]publicProvider, 0, len(providers))
 	for _, provider := range providers {
-		public = append(public, toPublicProvider(provider))
+		public = append(public, config.publicWithCache(provider))
 	}
 	writeJSON(response, http.StatusOK, map[string]any{"providers": public})
 }
@@ -337,6 +440,8 @@ func (config serverConfig) handleSaveProviders(response http.ResponseWriter, req
 			Local: input.Local, Note: strings.TrimSpace(input.Note),
 			StructuredOutput: normalizeStructuredOutput(input.StructuredOutput),
 			APIStyle:         strings.ToLower(strings.TrimSpace(input.APIStyle)),
+			DataUse:          normalizeDataUse(input.DataUse, input.Local),
+			TierModels:       input.TierModels,
 		}
 		switch {
 		case input.APIKey != "":
@@ -354,7 +459,7 @@ func (config serverConfig) handleSaveProviders(response http.ResponseWriter, req
 	}
 	public := make([]publicProvider, 0, len(next))
 	for _, provider := range next {
-		public = append(public, toPublicProvider(provider))
+		public = append(public, config.publicWithCache(provider))
 	}
 	writeJSON(response, http.StatusOK, map[string]any{"providers": public})
 }
@@ -372,6 +477,8 @@ func (config serverConfig) resolveProviderInput(input providerInput) (storedProv
 		APIKey: input.APIKey, Local: input.Local, Note: strings.TrimSpace(input.Note),
 		StructuredOutput: normalizeStructuredOutput(input.StructuredOutput),
 		APIStyle:         strings.ToLower(strings.TrimSpace(input.APIStyle)),
+		DataUse:          normalizeDataUse(input.DataUse, input.Local),
+		TierModels:       input.TierModels,
 	}
 	if stored.APIKey == "" && !input.ClearKey && input.ID != "" {
 		if existing, err := config.loadProviders(); err == nil {
@@ -514,16 +621,20 @@ func (config serverConfig) handleTestProvider(response http.ResponseWriter, requ
 	}
 	status, data, err := callProvider(request.Context(), provider, http.MethodGet, "/models", nil)
 	if err != nil {
-		writeJSON(response, http.StatusOK, map[string]any{"ok": false, "message": err.Error()})
+		testAt := config.recordProviderTest(provider.ID, false, err.Error())
+		writeJSON(response, http.StatusOK, map[string]any{"ok": false, "message": err.Error(), "lastTestAt": testAt, "lastTestOk": false})
 		return
 	}
 	if status >= 200 && status < 300 {
-		names, total := parseProviderModels(data)
+		entries, total := parseProviderModelEntries(data)
+		names, _ := parseProviderModels(data)
 		message := fmt.Sprintf("Connected to %s.", provider.Name)
 		if total > 0 {
 			message = fmt.Sprintf("Connected to %s. %d models listed.", provider.Name, total)
 		}
-		writeJSON(response, http.StatusOK, map[string]any{"ok": true, "message": message, "models": names, "modelCount": total})
+		fetchedAt := config.recordModelFetch(provider.ID, entries, total)
+		testAt := config.recordProviderTest(provider.ID, true, message)
+		writeJSON(response, http.StatusOK, map[string]any{"ok": true, "message": message, "models": names, "modelEntries": entries, "modelCount": total, "modelsFetchedAt": fetchedAt, "lastTestAt": testAt, "lastTestOk": true})
 		return
 	}
 	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
@@ -543,11 +654,47 @@ func (config serverConfig) handleTestProvider(response http.ResponseWriter, requ
 			return
 		}
 	}
-	writeJSON(response, http.StatusOK, map[string]any{"ok": false, "message": providerErrorMessage(provider, status, data)})
+	message := providerErrorMessage(provider, status, data)
+	testAt := config.recordProviderTest(provider.ID, false, message)
+	writeJSON(response, http.StatusOK, map[string]any{"ok": false, "message": message, "lastTestAt": testAt, "lastTestOk": false})
 }
 
 // maxProviderModels caps the model id list sent to the browser.
 const maxProviderModels = 200
+
+func parseProviderModelEntries(data []byte) ([]providerModelEntry, int) {
+	var models struct {
+		Data []struct {
+			ID string `json:"id"`
+			ContextLength int `json:"context_length"`
+			ContextTokens int `json:"contextTokens"`
+			Pricing *struct {
+				Prompt string `json:"prompt"`
+				Completion string `json:"completion"`
+			} `json:"pricing"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(data, &models)
+	seen := map[string]bool{}
+	entries := []providerModelEntry{}
+	for _, model := range models.Data {
+		id := strings.TrimSpace(model.ID)
+		if id == "" || seen[id] { continue }
+		seen[id] = true
+		contextTokens := model.ContextLength
+		if contextTokens == 0 { contextTokens = model.ContextTokens }
+		free := model.Pricing != nil && isZeroPrice(model.Pricing.Prompt) && isZeroPrice(model.Pricing.Completion)
+		entries = append(entries, providerModelEntry{ID: id, ContextTokens: contextTokens, PricingFree: free})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
+	total := len(entries)
+	if len(entries) > maxProviderModels { entries = entries[:maxProviderModels] }
+	return entries, total
+}
+func isZeroPrice(value string) bool {
+	value = strings.TrimSpace(value)
+	return value == "0" || value == "0.0" || value == "0.00"
+}
 
 // parseProviderModels reads an OpenAI-style /models reply: sorted, unique,
 // non-empty ids, capped. Returns the ids and the total listed.
@@ -593,8 +740,10 @@ func (config serverConfig) handleProviderModels(response http.ResponseWriter, re
 		writeJSON(response, http.StatusOK, map[string]any{"ok": false, "message": providerErrorMessage(provider, status, data), "models": []string{}})
 		return
 	}
-	names, total := parseProviderModels(data)
-	writeJSON(response, http.StatusOK, map[string]any{"ok": true, "models": names, "modelCount": total})
+	entries, total := parseProviderModelEntries(data)
+	names, _ := parseProviderModels(data)
+	fetchedAt := config.recordModelFetch(provider.ID, entries, total)
+	writeJSON(response, http.StatusOK, map[string]any{"ok": true, "models": names, "modelEntries": entries, "modelCount": total, "modelsFetchedAt": fetchedAt})
 }
 
 // proposal is one suggested change. Nothing is written until accepted.

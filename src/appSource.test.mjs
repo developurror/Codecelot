@@ -218,3 +218,12 @@ test("step run annotation is not stale and stays on the block", () => {
   assert.match(app, /line: useLocated \? located\.line : block\?\.startLine/);
   assert.match(app, /source: "run"/);
 });
+
+test("provider cards and model overlay are wired", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /overlayModels\(form, fetched, modelLimits\[form\.id\]/);
+  assert.match(app, /fetchedAgeLabel\(form\.modelsFetchedAt\)/);
+  assert.match(app, /dataUseLabels\[form\.dataUse/);
+  assert.match(app, /duplicateProvider\(form\)/);
+  assert.match(app, /Search models/);
+});
