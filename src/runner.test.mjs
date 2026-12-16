@@ -141,3 +141,29 @@ test("duplicate blocks name the winner explicitly", () => {
   ];
   assert.deepEqual(duplicateBlocks(files), [{ name: "same", files: ["a.js", "b.js"], winner: "b.js" }]);
 });
+
+
+test("run input maps to parameters by name, never whole-object into first", async () => {
+  const files = [{
+    path: "main.js",
+    text: [
+      "class Cat { constructor(name, color) { this.name = name; this.color = color; } meow() { return 'meow'; } }",
+      "function greet(name, color) { return `${name}:${color}`; }",
+      "function validateTitle(input) { return input.title.trim(); }",
+      "function nextId(todos) { return todos.length + 1; }",
+    ].join("\n"),
+  }];
+  const registry = loadRegistry(files, sink);
+  const [cat] = parseBlocks(files[0].text);
+  assert.deepEqual(cat.inputs, ["name", "color"]);
+  assert.deepEqual((await callBlock(registry, "Cat", { name: "lady", color: "calico" })).output, { name: "lady", color: "calico" });
+  const mismatch = await callBlock(registry, "Cat", { title: "Buy milk", todos: [], id: 1 });
+  assert.equal(mismatch.ok, false);
+  assert.match(mismatch.error, /Cat needs run input fields name, color/);
+  assert.equal((await callBlock(registry, "greet", { color: "calico", name: "lady" })).output, "lady:calico");
+  assert.equal((await callBlock(registry, "validateTitle", { title: "  milk " })).output, "milk");
+  assert.equal((await callBlock(registry, "nextId", { todos: [1, 2] })).output, 3);
+  const singleMismatch = await callBlock(registry, "nextId", { title: "Buy milk" });
+  assert.equal(singleMismatch.ok, false);
+  assert.match(singleMismatch.error, /needs run input field todos/);
+});

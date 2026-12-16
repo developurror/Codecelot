@@ -147,11 +147,27 @@ func TestProjectHandlersEndToEnd(t *testing.T) {
 	if recorder := doRequest(http.MethodGet, "/api/files?project=demo", ""); !strings.Contains(recorder.Body.String(), `"src/app.js"`) {
 		t.Fatalf("file list missing src/app.js: %s", recorder.Body.String())
 	}
+
 	if recorder := doRequest(http.MethodDelete, "/api/file?project=demo&path=src", ""); recorder.Code != http.StatusConflict {
 		t.Fatalf("delete non-empty folder: status %d, expected conflict", recorder.Code)
 	}
-	if recorder := doRequest(http.MethodDelete, "/api/file?project=demo&path=src/app.js", ""); recorder.Code != http.StatusOK {
-		t.Fatalf("delete file: status %d, body %s", recorder.Code, recorder.Body.String())
+	if recorder := doRequest(http.MethodPost, "/api/folders?project=demo&path=lib", ""); recorder.Code != http.StatusCreated {
+		t.Fatalf("create folder: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder := doRequest(http.MethodPost, "/api/move?project=demo&path=src/app.js&to=lib", ""); recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"lib/app.js"`) {
+		t.Fatalf("move file: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder := doRequest(http.MethodPost, "/api/move?project=demo&path=lib&to=lib/nested", ""); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("move folder into descendant: status %d, expected bad request", recorder.Code)
+	}
+	if recorder := doRequest(http.MethodPost, "/api/move?project=demo&path=lib/app.js&to=", ""); recorder.Code != http.StatusOK {
+		t.Fatalf("move file to root: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder := doRequest(http.MethodDelete, "/api/file?project=demo&path=app.js", ""); recorder.Code != http.StatusOK {
+		t.Fatalf("delete moved file: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder := doRequest(http.MethodDelete, "/api/file?project=demo&path=lib", ""); recorder.Code != http.StatusOK {
+		t.Fatalf("delete move target folder: status %d, body %s", recorder.Code, recorder.Body.String())
 	}
 	if recorder := doRequest(http.MethodDelete, "/api/file?project=demo&path=src", ""); recorder.Code != http.StatusOK {
 		t.Fatalf("delete empty folder: status %d, body %s", recorder.Code, recorder.Body.String())

@@ -101,6 +101,7 @@ func newHandler(config serverConfig) http.Handler {
 	mux.HandleFunc("PUT /api/file", config.handleWriteFile)
 	mux.HandleFunc("DELETE /api/file", config.handleDeleteEntry)
 	mux.HandleFunc("POST /api/folders", config.handleCreateFolder)
+	mux.HandleFunc("POST /api/move", config.handleMoveEntry)
 	mux.HandleFunc("GET /api/providers", config.handleListProviders)
 	mux.HandleFunc("PUT /api/providers", config.handleSaveProviders)
 	mux.HandleFunc("POST /api/providers/test", config.handleTestProvider)
@@ -333,6 +334,73 @@ func (config serverConfig) handleCreateFolder(response http.ResponseWriter, requ
 		return
 	}
 	writeJSON(response, http.StatusCreated, map[string]any{"created": request.URL.Query().Get("path")})
+}
+
+// handleMoveEntry moves one file or folder into another folder (or the
+// project root when "to" is empty). It never overwrites, and a folder
+// cannot move into itself or one of its own descendants.
+func (config serverConfig) handleMoveEntry(response http.ResponseWriter, request *http.Request) {
+	projectRoot, ok := config.projectFromQuery(response, request)
+	if !ok {
+		return
+	}
+	sourcePath := request.URL.Query().Get("path")
+	targetFolder := request.URL.Query().Get("to")
+	sourceAbsolute, err := resolveProjectPath(projectRoot, sourcePath)
+	if err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	sourceInfo, err := os.Lstat(sourceAbsolute)
+	if err != nil {
+		writeError(response, statusForFileError(err), err)
+		return
+	}
+	targetAbsolute := projectRoot
+	if targetFolder != "" {
+		targetAbsolute, err = resolveProjectPath(projectRoot, targetFolder)
+		if err != nil {
+			writeError(response, http.StatusBadRequest, err)
+			return
+		}
+		targetInfo, err := os.Stat(targetAbsolute)
+		if err != nil {
+			writeError(response, statusForFileError(err), err)
+			return
+		}
+		if !targetInfo.IsDir() {
+			writeError(response, http.StatusBadRequest, errors.New("drop target is not a folder"))
+			return
+		}
+	}
+	cleanSource := filepath.Clean(filepath.FromSlash(sourcePath))
+	cleanTarget := filepath.Clean(filepath.FromSlash(targetFolder))
+	if targetFolder != "" && sourceInfo.IsDir() &&
+		(cleanTarget == cleanSource || strings.HasPrefix(cleanTarget, cleanSource+string(filepath.Separator))) {
+		writeError(response, http.StatusBadRequest, errors.New("a folder cannot move into itself or its own subfolder"))
+		return
+	}
+	destinationAbsolute := filepath.Join(targetAbsolute, filepath.Base(sourceAbsolute))
+	if destinationAbsolute == sourceAbsolute {
+		writeJSON(response, http.StatusOK, map[string]any{"moved": filepath.ToSlash(cleanSource)})
+		return
+	}
+	if _, err := os.Lstat(destinationAbsolute); err == nil {
+		writeError(response, http.StatusConflict, fmt.Errorf("%q already exists in that folder", filepath.Base(sourceAbsolute)))
+		return
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	if err := os.Rename(sourceAbsolute, destinationAbsolute); err != nil {
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	movedPath := filepath.Base(sourceAbsolute)
+	if targetFolder != "" {
+		movedPath = filepath.ToSlash(filepath.Join(cleanTarget, movedPath))
+	}
+	writeJSON(response, http.StatusOK, map[string]any{"moved": movedPath})
 }
 
 // handleDeleteEntry deletes one file, or one empty folder. A folder with
