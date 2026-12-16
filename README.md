@@ -26,8 +26,9 @@ Early. This repo has:
 - block descriptions and ports, saved in `.codecelot/project.json`
   inside the project
 - side panel on the right, or the left if you prefer (Settings)
-- Run graph: boxes show latest input, output or error, and time.
-  Step runs one block at a time so you can watch values land.
+- Run graph (Debugger panel): boxes show latest input, output or
+  error, and time. Step runs one block at a time so you can watch
+  values land; Reset starts stepping over.
   Errors point at the exact line in the editor. Saving checks simple
   type mistakes, like giving a true/false value a piece of text
 - unit tests in `.test.js` files, run from the Unit tests panel

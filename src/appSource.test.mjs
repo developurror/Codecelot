@@ -102,6 +102,31 @@ test("debugger tab has one graph chain panel and compact capture status", () => 
   assert.match(styles, /\.debuggerTabPlay \{[^}]*position: absolute;/s);
 });
 
+// Top bar dedupe: Run graph / Step / Reset live in the Debugger Graph
+// chain panel; unit tests and rules keep their own tab buttons. The
+// top bar keeps only Project, Settings, and status.
+test("run controls live in their tabs, not the top bar", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const header = app.slice(app.indexOf('<header className="topBar">'), app.indexOf("</header>"));
+  assert.doesNotMatch(header, /Run graph|Run unit tests|Check rules|Reset steps|stepGraphAction|runGraphAction/);
+  assert.match(header, /Project/);
+  assert.match(header, /Settings/);
+  // Settings lives in the top bar only, not duplicated in the Project modal.
+  const projectModal = app.slice(app.indexOf("{projectModalOpen ? ("), app.indexOf("{settingsModalOpen ? ("));
+  assert.doesNotMatch(projectModal, /Settings/);
+  // Debugger Graph chain panel carries run/step/reset, even empty.
+  const chainPanel = app.slice(app.indexOf("function renderChainPanel()"), app.indexOf("// --- Agent connection"));
+  assert.match(chainPanel, /graphRunControls/);
+  assert.match(chainPanel, /onClick=\{\(\) => void runGraphAction\(\)\}/);
+  assert.match(chainPanel, /onClick=\{\(\) => void stepGraphAction\(\)\}/);
+  assert.match(chainPanel, /onClick=\{resetStepRun\}/);
+  assert.match(chainPanel, /fa-rotate-left" aria-hidden="true" \/> Reset/);
+  // Tab buttons remain the one copy for tests and rules.
+  assert.match(app, /onClick=\{\(\) => void runTestsScope\("all"\)\}/);
+  assert.match(app, /onClick=\{\(\) => void checkRulesAction\(\)\}/);
+  assert.doesNotMatch(app, /Run unit tests/);
+});
+
 // Network inspector: filterable request list, detail with headers /
 // bodies / malformed flag, failed rows red, click jumps to the faulty
 // editor line with the sandwiched annotation.

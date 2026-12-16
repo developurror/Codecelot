@@ -69,7 +69,9 @@ scope this round.
 ## Fixed in the top-bar round (2026-12-15, later)
 
 - **Top bar.** Project, then Settings (opens the modal directly), then
-  project/file, then Run graph / Step / Run unit tests / Check rules.
+  project/file. Run graph / Step / Reset later moved into the Debugger
+  Graph chain panel, and Run unit tests / Check rules were removed as
+  duplicates of their tab buttons (2026-12-16).
   The JSON input box later moved again (see below) to a closed
   **Sample input** collapsible by the graph actions; Run graph, Step,
   runtime rules, and Debugger still read the same stored value.
