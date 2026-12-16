@@ -4,8 +4,12 @@ Status: sub-spec, written 2026-12-16. Slice 1 (provider cards and
 model list) built 2026-12-16, plus the Settings ▸ Agent picker from
 Slice 3 (route, saved provider, fetched/known/free-text model, and
 Light/Standard/Heavy job mapping for direct and harness routes).
-Usage metering, badges, per-message override, and the rest are not
-built except where
+Slice 2 (usage ledger in the config folder, measured/estimated tokens
+per provider/model/tier/task, Settings ▸ Agent usage today) and the
+fallback half of Slice 4 (tier-down chain on 429/503 capacity failures
+only, cross-provider opt-in, model cooldowns, answered-by badge, plain
+capacity errors) are built 2026-12-16. Per-message override, quotas,
+MCP tools, and the rest are not built except where
 "today" is stated. It updates the agent part of the
 main spec sheets and the agent providers draft with what live testing
 taught us: free tiers are small, models differ a lot in strength and
@@ -59,7 +63,7 @@ the same permissions and checkpoints that guard everything else.
 | Providers | Presets named by company, cloud and local in separate sections (Google AI Studio, OpenRouter, Groq, Meta, Custom cloud; Ollama, llama.cpp, LM Studio) in `src/App.tsx`; registry in `server/providers.go`, keys write-only, stored outside the workspace |
 | Model list | `GET /api/providers/models` asks the provider's `/models` address and fills a datalist; ids only, no free/paid or limit information |
 | Model choice | One model per provider, picked by hand; harness model picked by hand in Settings |
-| Fallback | None. A 429 or a dead model fails the turn |
+| Fallback | Tier-down chain on 429/503, cooldowns, answered-by badge; cross-provider opt-in |
 | Usage counting | None. Token use is not recorded or shown |
 | Quotas | None. Auto-fix has an attempt cap, nothing counts tokens or cost |
 | MCP tools | None. The sidecar starts OpenCode with `mcpServers: []` in `agent/sidecar.mjs` |

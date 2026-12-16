@@ -251,5 +251,19 @@ test("agent settings picker is wired and persisted", () => {
   assert.match(app, /sanitizeAgentTierChoices\(loaded\.agentTiers\)/);
   assert.match(app, /localStorage\.setItem\("codecelot\.settings", JSON\.stringify\(settings\)\)/);
   assert.match(app, /model: choice\.model/);
-  assert.match(app, /"heavy",\n        \);/);
+  assert.match(app, /"heavy",\n          \{ task: "auto-fix", automatic: true \},\n        \);/);
+});
+
+test("usage ledger and capacity fallback are wired", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /buildFallbackChain\(/);
+  assert.match(app, /fallbackEnabled: settings\.fallbackEnabled/);
+  assert.match(app, /allowCrossProvider: settings\.fallbackCrossProvider/);
+  assert.match(app, /task: "auto-fix", automatic: true/);
+  assert.match(app, /usageBadgeLabel\(entry\.answeredBy, entry\.usage, entry\.fallbackNote\)/);
+  assert.match(app, /Usage today/);
+  assert.match(app, /Cooling down/);
+  assert.match(app, /Allow fallback to another saved provider/);
+  assert.match(app, /apiJson\("\/api\/agent\/usage"/);
+  assert.match(app, /estimateTokenCount\(promptText\)/);
 });

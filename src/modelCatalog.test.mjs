@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchedAgeLabel, filterModelRows, harnessModelOptions, isLocalProvider, migrateSavedProvider, modelPickerOptions, overlayModels, providerCategoryOf, resolveAgentTierChoices, sanitizeAgentTierChoices, sanitizeHarnessTierModels, tierDefaultsFor } from "./modelCatalog.ts";
+import { buildFallbackChain, estimateTokenCount, fetchedAgeLabel, filterModelRows, harnessModelOptions, isLocalProvider, migrateSavedProvider, modelPickerOptions, overlayModels, providerCategoryOf, resolveAgentTierChoices, sanitizeAgentTierChoices, sanitizeHarnessTierModels, tierDefaultsFor, usageBadgeLabel } from "./modelCatalog.ts";
 
 const gemini = { id: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" };
 
@@ -80,4 +80,45 @@ test("agent tier choices sanitize, default, and keep free text", () => {
     sanitizeHarnessTierModels({ light: "opencode/muse-ember-1.1-free", heavy: 3 }),
     { light: "opencode/muse-ember-1.1-free", standard: "", heavy: "" },
   );
+});
+
+test("fallback chain walks tier-down, cross-provider is opt-in", () => {
+  const choices = {
+    light: { providerId: "gemini", model: "gemini-3.5-flash-lite" },
+    standard: { providerId: "gemini", model: "gemini-3.8-flash" },
+    heavy: { providerId: "gemini", model: "gemini-4-hydrogen" },
+  };
+  assert.deepEqual(
+    buildFallbackChain("standard", choices, { enabled: true, allowCrossProvider: false }),
+    [{ providerId: "gemini", model: "gemini-3.5-flash-lite", tier: "light" }],
+  );
+  assert.deepEqual(
+    buildFallbackChain("heavy", choices, { enabled: true, allowCrossProvider: false }).map((choice) => choice.tier),
+    ["standard", "light"],
+  );
+  assert.deepEqual(buildFallbackChain("light", choices, { enabled: true, allowCrossProvider: true }), []);
+  assert.deepEqual(buildFallbackChain("heavy", choices, { enabled: false, allowCrossProvider: true }), []);
+  const mixed = { ...choices, light: { providerId: "ollama", model: "qwen3-coder" } };
+  assert.deepEqual(buildFallbackChain("standard", mixed, { enabled: true, allowCrossProvider: false }), []);
+  assert.deepEqual(
+    buildFallbackChain("standard", mixed, { enabled: true, allowCrossProvider: true }),
+    [{ providerId: "ollama", model: "qwen3-coder", tier: "light" }],
+  );
+  // Same model twice in the chain drops out.
+  const same = { ...choices, light: { providerId: "gemini", model: "gemini-3.8-flash" } };
+  assert.deepEqual(buildFallbackChain("standard", same, { enabled: true, allowCrossProvider: false }), []);
+});
+
+test("answered-by badge labels measured and estimated usage", () => {
+  const answeredBy = { providerId: "gemini", provider: "Google AI Studio", model: "gemini-3.5-flash-lite", tier: "light" };
+  assert.equal(
+    usageBadgeLabel(answeredBy, { inputTokens: 100, outputTokens: 20, totalTokens: 120, measured: true, tier: "standard", task: "chat" },
+      "Answered by gemini-3.5-flash-lite — gemini-3.8-flash was temporarily unavailable."),
+    "Answered by gemini-3.5-flash-lite — gemini-3.8-flash was temporarily unavailable. · Light tier · 120 tokens measured",
+  );
+  assert.match(
+    usageBadgeLabel(answeredBy, { inputTokens: 10, outputTokens: 5, totalTokens: 15, measured: false, tier: "light", task: "chat" }),
+    /15 tokens estimated/,
+  );
+  assert.equal(estimateTokenCount("12345678"), 2);
 });

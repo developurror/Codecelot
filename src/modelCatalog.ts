@@ -280,3 +280,79 @@ export function resolveAgentTierChoices(
   }
   return choices;
 }
+
+// --- Usage ledger and fallback chain (agent slices 2 and 4) ---
+
+export interface UsageGroup {
+  key: string; providerId?: string; provider?: string; model?: string;
+  tier?: string; task?: string; requests: number; failures: number;
+  fallbacks: number; inputTokens: number; outputTokens: number;
+  totalTokens: number; measuredRequests: number; estimatedRequests: number;
+}
+export interface ModelCooldown {
+  providerId: string; provider: string; model: string;
+  until: string; reason: string; status: number;
+}
+export interface UsageSummary {
+  date: string; today: UsageGroup; byProvider: UsageGroup[];
+  byModel: UsageGroup[]; byTier: UsageGroup[]; byTask: UsageGroup[];
+  entries: number; cooldowns: ModelCooldown[];
+}
+export interface AnsweredBy {
+  providerId: string; provider: string; model: string; tier: TaskTier;
+}
+export interface ChatUsage {
+  inputTokens: number; outputTokens: number; totalTokens: number;
+  measured: boolean; tier: string; task: string; fellBackFrom?: string;
+}
+
+// usageBadgeLabel names who answered and what it cost, honestly labelled
+// measured (provider reported) or estimated (counted from text length).
+export function usageBadgeLabel(
+  answeredBy: AnsweredBy | undefined,
+  usage: ChatUsage | undefined,
+  fallbackNote?: string,
+): string {
+  if (!answeredBy) return "";
+  const parts = [fallbackNote || `Answered by ${answeredBy.model}`];
+  parts.push(`${tierLabels[answeredBy.tier] ?? answeredBy.tier} tier`);
+  if (usage) {
+    parts.push(`${usage.totalTokens.toLocaleString()} tokens ${usage.measured ? "measured" : "estimated"}`);
+  }
+  return parts.join(" · ");
+}
+
+export interface FallbackChoice { providerId: string; model: string; tier: TaskTier }
+
+// buildFallbackChain walks tier-down from the chosen tier: heavy falls
+// to standard then light, standard to light, light has nowhere to fall.
+// Another provider only joins when the user opted in, because falling
+// onto a paid provider spends money. Duplicates drop out.
+export function buildFallbackChain(
+  tier: TaskTier,
+  choices: Record<TaskTier, { providerId: string; model: string }>,
+  options: { enabled: boolean; allowCrossProvider: boolean },
+): FallbackChoice[] {
+  if (!options.enabled) return [];
+  const order: TaskTier[] = ["heavy", "standard", "light"];
+  const primary = choices[tier];
+  if (!primary?.providerId || !primary.model) return [];
+  const seen = new Set([`${primary.providerId}|${primary.model}`]);
+  const chain: FallbackChoice[] = [];
+  for (const lower of order.slice(order.indexOf(tier) + 1)) {
+    const choice = choices[lower];
+    if (!choice?.providerId || !choice.model) continue;
+    if (choice.providerId !== primary.providerId && !options.allowCrossProvider) continue;
+    const key = `${choice.providerId}|${choice.model}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    chain.push({ providerId: choice.providerId, model: choice.model, tier: lower });
+  }
+  return chain;
+}
+
+// estimateTokenCount mirrors the server estimate for harness turns,
+// which report no token counts: roughly four characters per token.
+export function estimateTokenCount(text: string): number {
+  return text ? Math.ceil(text.length / 4) : 0;
+}
