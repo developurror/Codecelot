@@ -96,6 +96,174 @@ export const defaultLint: LintSettings = {
   applyWhileTyping: false,
 };
 
+interface ScriptSection {
+  contentStart: number; // offset just after the opening tag
+  contentEnd: number; // offset of the closing tag
+  isSetup: boolean;
+}
+
+// scriptSections lists <script> contents with whole-file offsets. Empty
+// for plain JS/TS files, which have no script section to stay inside.
+function scriptSections(source: string): ScriptSection[] {
+  const sections: ScriptSection[] = [];
+  for (const match of source.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
+    const contentStart = (match.index ?? 0) + match[0].indexOf(">") + 1;
+    sections.push({
+      contentStart,
+      contentEnd: contentStart + match[1].length,
+      isSetup: /\bsetup\b/.test(match[0].slice(0, match[0].indexOf(">"))),
+    });
+  }
+  return sections;
+}
+
+// preferredScriptIndex picks where new code belongs: the setup section
+// when there is one, else the first script section.
+function preferredScriptIndex(sections: ScriptSection[]): number {
+  const setupIndex = sections.findIndex((section) => section.isSetup);
+  return setupIndex >= 0 ? setupIndex : 0;
+}
+
+interface ImportRange { startOffset: number; endOffset: number; code: string }
+
+// strayImports finds import statements outside every script section, for
+// example imports a save once moved above the <template>. Vue's compiler
+// ignores those, so they have to move back inside the script.
+function strayImports(source: string, sections: ScriptSection[]): ImportRange[] {
+  const strays: ImportRange[] = [];
+  let offset = 0;
+  const lines = source.split("\n");
+  for (let index = 0; index < lines.length; index += 1) {
+    const lineStart = offset;
+    offset += lines[index].length + 1;
+    const insideScript = sections.some(
+      (section) => lineStart >= section.contentStart && lineStart < section.contentEnd,
+    );
+    if (insideScript || !/^import[\s{"']/.test(lines[index].trim())) continue;
+    let endIndex = index;
+    let statement = lines[index];
+    while (
+      endIndex + 1 < lines.length
+      && !statement.includes(";")
+      && !/\bfrom\s*["'][^"']*["']\s*$/.test(statement.trim())
+      && !/^import\s*["'][^"']*["']\s*$/.test(statement.trim())
+    ) {
+      endIndex += 1;
+      statement += `\n${lines[endIndex]}`;
+    }
+    strays.push({
+      startOffset: lineStart,
+      endOffset: lineStart + statement.length,
+      code: statement.trim(),
+    });
+    offset = lineStart + statement.length + 1;
+    index = endIndex;
+  }
+  return strays;
+}
+
+// sectionImports lists the import blocks inside one script section.
+function sectionImports(source: string, section: ScriptSection): ImportRange[] {
+  return parseBlocks(source)
+    .filter((block) => block.kind === "import"
+      && block.startOffset >= section.contentStart
+      && block.startOffset < section.contentEnd)
+    .map((block) => ({ startOffset: block.startOffset, endOffset: block.endOffset, code: block.code.trim() }));
+}
+
+// importsAlreadyFirst checks one section: imports sit together at the top
+// of the section, with nothing but blank lines before or between them.
+function importsAlreadyFirst(source: string, section: ScriptSection, imports: ImportRange[]): boolean {
+  if (imports.length === 0) return true;
+  const beforeFirst = source.slice(section.contentStart, imports[0].startOffset);
+  if (beforeFirst.trim() !== "") return false;
+  return imports.every((entry, index) => index === 0
+    || source.slice(imports[index - 1].endOffset, entry.startOffset).trim() === "");
+}
+
+// moveSectionImportsFirst rewrites one script section so its imports (plus
+// any extra statements handed in) sit at the top of the section.
+function moveSectionImportsFirst(source: string, sectionIndex: number, extraImports: string[]): string {
+  const section = scriptSections(source)[sectionIndex];
+  if (!section) return source;
+  const imports = sectionImports(source, section);
+  if (extraImports.length === 0 && importsAlreadyFirst(source, section, imports)) return source;
+  let text = source;
+  for (const entry of [...imports].reverse()) {
+    text = text.slice(0, entry.startOffset) + text.slice(entry.endOffset);
+  }
+  const movedSection = scriptSections(text)[sectionIndex];
+  const rest = text.slice(movedSection.contentStart, movedSection.contentEnd)
+    .replace(/^\n+/, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/\n+$/, "\n");
+  const importLines = [...extraImports, ...imports.map((entry) => entry.code)].join("\n");
+  const content = rest.trim() === "" ? `\n${importLines}\n` : `\n${importLines}\n${rest}`;
+  return text.slice(0, movedSection.contentStart) + content + text.slice(movedSection.contentEnd);
+}
+
+// moveImportsFirst puts imports at the top of the file, or at the top of
+// each <script> section in a Vue/Svelte file. Stray imports outside the
+// script move back inside, which repairs files an older save broke.
+function moveImportsFirst(source: string): string {
+  const sections = scriptSections(source);
+  if (sections.length === 0) {
+    const imports = parseBlocks(source).filter((block) => block.kind === "import");
+    if (imports.length === 0) return source;
+    const ranges = imports.map((block) => ({
+      startOffset: block.startOffset, endOffset: block.endOffset, code: block.code.trim(),
+    }));
+    const atTop = ranges[0].startOffset === 0 && ranges.every((entry, index) => index === 0
+      || source.slice(ranges[index - 1].endOffset, entry.startOffset).trim() === "");
+    if (atTop) return source;
+    let text = source;
+    for (const entry of [...ranges].reverse()) {
+      text = text.slice(0, entry.startOffset) + text.slice(entry.endOffset);
+    }
+    const rest = text.replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n");
+    return `${ranges.map((entry) => entry.code).join("\n")}\n\n${rest}`;
+  }
+  const strays = strayImports(source, sections);
+  let text = source;
+  for (const stray of [...strays].reverse()) {
+    text = text.slice(0, stray.startOffset) + text.slice(stray.endOffset);
+  }
+  if (strays.length > 0) text = text.replace(/^\n+/, "");
+  const preferredIndex = preferredScriptIndex(scriptSections(text));
+  // Last section first, so earlier section offsets stay valid.
+  for (let index = scriptSections(text).length - 1; index >= 0; index -= 1) {
+    text = moveSectionImportsFirst(text, index, index === preferredIndex ? strays.map((stray) => stray.code) : []);
+  }
+  return text;
+}
+
+// insertImportStatement adds one import at the top of the file, or at the
+// top of the <script> section in a Vue/Svelte file.
+export function insertImportStatement(source: string, statement: string): string {
+  const sections = scriptSections(source);
+  if (sections.length === 0) return `${statement}\n${source}`;
+  const section = sections[preferredScriptIndex(sections)];
+  const rest = source.slice(section.contentStart);
+  const inserted = rest.startsWith("\n") ? `\n${statement}` : `\n${statement}\n`;
+  return source.slice(0, section.contentStart) + inserted + rest;
+}
+
+// appendCodeToFile adds code at the end of the file, or at the end of the
+// <script> section in a Vue/Svelte file, never after the closing tag.
+export function appendCodeToFile(source: string, code: string): string {
+  const sections = scriptSections(source);
+  const trimmedCode = code.trimEnd();
+  if (sections.length === 0) {
+    const separator = !source ? "" : source.endsWith("\n\n") ? "" : source.endsWith("\n") ? "\n" : "\n\n";
+    return `${source}${separator}${trimmedCode}\n`;
+  }
+  const section = sections[preferredScriptIndex(sections)];
+  const content = source.slice(section.contentStart, section.contentEnd);
+  const separator = content.endsWith("\n\n") ? "" : content.endsWith("\n") ? "\n" : "\n\n";
+  const nextContent = `${content}${separator}${trimmedCode}\n`;
+  return source.slice(0, section.contentStart) + nextContent + source.slice(section.contentEnd);
+}
+
 // lintCode applies the save-time rules. Blocks keep their written position;
 // only indentation, trailing space, and import placement change.
 export function lintCode(source: string, lint: LintSettings): string {
@@ -112,15 +280,7 @@ export function lintCode(source: string, lint: LintSettings): string {
   });
   let text = lines.join("\n");
   if (lint.importsFirst) {
-    const imports = parseBlocks(text).filter((block) => block.kind === "import");
-    if (imports.length > 0 && imports[0].startLine > 1) {
-      const importTexts = imports.map((block) => block.code.trim());
-      for (const block of [...imports].reverse()) {
-        text = text.slice(0, block.startOffset) + text.slice(block.endOffset);
-      }
-      text = text.replace(/^\n+/, "");
-      text = `${importTexts.join("\n")}\n\n${text}`;
-    }
+    text = moveImportsFirst(text);
   }
   lines = text.split("\n");
   return lines.join("\n");
