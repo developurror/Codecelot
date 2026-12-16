@@ -30,6 +30,7 @@ import {
   type RuleKind,
   type RuleResult,
   type RunResult,
+  type TestCase,
   type TestResult,
 } from "./runner.ts";
 import type { StepRun } from "./runner.ts";
@@ -155,7 +156,7 @@ const tabHelp: Record<InspectorTab, string> = {
   Performance: "Speed numbers from graph and test runs. Slowest block is marked; save a baseline to see changes.",
   Preview: "The running app when the project has one; otherwise run the selected block with JSON input.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API only proposes changes you accept or reject. Harness (OpenCode) edits inside its container after a checkpoint.",
-  Console: "Output from runs, tests, rules, and Preview. Terminal (commands) runs one command in the agent container, no shell.",
+  Console: "Output from runs, tests, rules, and Preview. Terminal runs one command in the agent container, no shell.",
   About: "What this version does, and where its settings and metadata live.",
 };
 
@@ -268,6 +269,8 @@ export function App() {
   const [newProjectName, setNewProjectName] = useState("");
   const [treeSearch, setTreeSearch] = useState("");
   const [selectedTreePath, setSelectedTreePath] = useState("");
+  const [dragTreePath, setDragTreePath] = useState("");
+  const [dropTreePath, setDropTreePath] = useState<string | null>(null);
   const [newEntryKind, setNewEntryKind] = useState<"file" | "folder" | "">("");
   const [newEntryPath, setNewEntryPath] = useState("");
   const [zoom, setZoom] = useState(1);
@@ -1003,6 +1006,37 @@ export function App() {
     }
   }
 
+  // moveTreeEntry moves a dragged file/folder into a folder ("" = root).
+  // The server refuses overwrites and folder-into-itself; the tree, open
+  // file path, and selection follow the move.
+  async function moveTreeEntry(sourcePath: string, targetFolder: string) {
+    if (!project || !sourcePath) return;
+    const parent = sourcePath.includes("/") ? sourcePath.slice(0, sourcePath.lastIndexOf("/")) : "";
+    if (parent === targetFolder) return;
+    if (targetFolder === sourcePath || targetFolder.startsWith(`${sourcePath}/`)) {
+      log(`Cannot move ${sourcePath} into itself or its own subfolder.`);
+      return;
+    }
+    try {
+      const result = await apiJson<{ moved: string }>(
+        `/api/move?project=${encodeURIComponent(project)}&path=${encodeURIComponent(sourcePath)}&to=${encodeURIComponent(targetFolder)}`,
+        { method: "POST" },
+      );
+      await loadProjectFiles(project);
+      const remap = (path: string) =>
+        path === sourcePath ? result.moved : path.startsWith(`${sourcePath}/`) ? `${result.moved}${path.slice(sourcePath.length)}` : path;
+      if (currentFile === sourcePath || currentFile.startsWith(`${sourcePath}/`)) setCurrentFile(remap(currentFile));
+      setSelectedTreePath(result.moved);
+      setExpandedFiles((previous) => ({ ...previous, [result.moved]: previous[sourcePath] ?? true }));
+      log(`Moved ${sourcePath} to ${result.moved}.`);
+    } catch (error) {
+      log(error instanceof Error ? error.message : "could not move entry");
+    } finally {
+      setDragTreePath("");
+      setDropTreePath(null);
+    }
+  }
+
   async function saveProperties() {
     if (!selectedBlock) return;
     const key = metaKey(currentFile, scopeName);
@@ -1137,23 +1171,37 @@ export function App() {
     log("Step run reset.");
   }
 
-  // visibleTests filters collected tests to the selected block or open file.
+  // Tests grouped per block, with selected/file/all run scopes like Space.
   const collectedTests = useMemo(() => parseTestList(projectFiles), [projectFiles]);
-  const visibleTests = collectedTests.filter((test) => {
-    if (scopeName) return test.blockName === scopeName || test.description.includes(scopeName);
+  const testGroupName = (test: TestCase) =>
+    test.blockName || blocks.find((block) => test.description.includes(block.name))?.name || "General";
+  const selectedTests = scopeName
+    ? collectedTests.filter((test) => test.blockName === scopeName || test.description.includes(scopeName))
+    : [];
+  const fileTests = collectedTests.filter((test) => {
     const base = currentFile.replace(/\.test\.(js|mjs|cjs)$/, "").replace(/\.(js|mjs|cjs)$/, "");
     return test.file.replace(/\.test\.(js|mjs|cjs)$/, "") === base || blocks.some((block) => block.name === test.blockName);
   });
+  const visibleTests = scopeName ? selectedTests : fileTests;
+  const groupedVisibleTests = [...visibleTests.reduce((groups, test) => {
+    const group = testGroupName(test);
+    groups.set(group, [...(groups.get(group) ?? []), test]);
+    return groups;
+  }, new Map<string, TestCase[]>()).entries()];
 
-  async function runTestsAction() {
+  async function runTestsAction(testsToRun: TestCase[] = visibleTests, scopeLabel = scopeName || currentFile || "file") {
     setBusy("Running unit tests");
     try {
-      const wanted = new Set(visibleTests.map((test) => `${test.file}::${test.blockName}::${test.description}`));
+      const wanted = new Set(testsToRun.map((test) => `${test.file}::${test.blockName}::${test.description}`));
       const realTests = collectTests(projectFiles, consoleSink).filter((test) =>
         wanted.has(`${test.file}::${test.blockName}::${test.description}`),
       );
       const results = await runTests(projectFiles, realTests, consoleSink);
-      setTestResults(results);
+      setTestResults((previous) => {
+        const merged = new Map(previous.map((result) => [`${result.test.file}::${result.test.blockName}::${result.test.description}`, result]));
+        for (const result of results) merged.set(`${result.test.file}::${result.test.blockName}::${result.test.description}`, result);
+        return [...merged.values()];
+      });
       const timings: Record<string, number> = {};
       for (const result of results) {
         if (result.test.blockName) {
@@ -1174,7 +1222,7 @@ export function App() {
         if (failedBlock) setFailedBlockId(failedBlock.id);
       } else if (!firstFailure) setErrorAnnotation(null);
       const passed = results.filter((result) => result.ok).length;
-      log(`Unit tests: ${passed}/${results.length} passed.`);
+      log(`Unit tests (${scopeLabel}): ${passed}/${results.length} passed.`);
       if (passed < results.length) maybeAutoFix(`Unit tests failing: ${results.filter((result) => !result.ok).map((result) => `${result.test.description}: ${result.error}`).join("; ")}`);
       await recordPerformance("unit tests", timings);
     } catch (error) {
@@ -1646,7 +1694,7 @@ export function App() {
     }
   }
 
-  // Terminal (commands): one argv command in the agent container, no shell,
+  // Terminal: one argv command in the agent container, no shell,
   // so no pipes or redirects. A real PTY/xterm comes later.
   async function runTerminalCommand() {
     const words = terminalCommand.match(/"([^"]*)"|'([^']*)'|\S+/g)?.map((word) =>
@@ -2354,8 +2402,8 @@ export function App() {
                   <span className="legendTest">● tests</span>
                 </div>
                 <div className="treeActions treeActionsTop">
-                  <button type="button" disabled={!project} onClick={() => setNewEntryKind(newEntryKind === "file" ? "" : "file")}>▱ New file</button>
-                  <button type="button" disabled={!project} onClick={() => setNewEntryKind(newEntryKind === "folder" ? "" : "folder")}>▱ New folder</button>
+                  <button type="button" disabled={!project} onClick={() => setNewEntryKind(newEntryKind === "file" ? "" : "file")}><i className="fa-solid fa-file-circle-plus treeIconFile" aria-hidden="true" /> New file</button>
+                  <button type="button" disabled={!project} onClick={() => setNewEntryKind(newEntryKind === "folder" ? "" : "folder")}><i className="fa-solid fa-folder-plus treeIconFolder" aria-hidden="true" /> New folder</button>
                   <span className="treeActionsSpacer" />
                   <button type="button" className="iconButton" title="Delete the selected file or folder" disabled={!selectedTreePath} onClick={() => void deleteTreeEntry()}><i className="fa-solid fa-trash" aria-hidden="true" /></button>
                 </div>
@@ -2378,6 +2426,16 @@ export function App() {
                   onChange={(event) => setTreeSearch(event.target.value)}
                 />
                 <div className="projectTreeWrap">
+                  {dragTreePath ? (
+                    <div
+                      className={dropTreePath === "" ? "treeRootDrop dropTarget" : "treeRootDrop"}
+                      onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; setDropTreePath(""); }}
+                      onDragLeave={() => setDropTreePath(null)}
+                      onDrop={(event) => { event.preventDefault(); void moveTreeEntry(event.dataTransfer.getData("text/plain") || dragTreePath, ""); }}
+                    >
+                      <i className="fa-solid fa-folder-open treeIconFolder" aria-hidden="true" /> Drop here for project root
+                    </div>
+                  ) : null}
                   <ul className="tree">
                     {tree.map((node) => (
                       <TreeRow
@@ -2402,6 +2460,12 @@ export function App() {
                         }}
                         onToggleExport={(file, block) => void toggleExport(file, block)}
                         onImportBlock={(file, block) => void importBlock(file, block)}
+                        dragPath={dragTreePath}
+                        dropPath={dropTreePath}
+                        onDragStart={setDragTreePath}
+                        onDragEnd={() => { setDragTreePath(""); setDropTreePath(null); }}
+                        onDropTarget={setDropTreePath}
+                        onDrop={(source, target) => void moveTreeEntry(source, target)}
                       />
                     ))}
                   </ul>
@@ -2561,36 +2625,60 @@ export function App() {
                     onChange={(event) => setRunInputText(event.target.value)}
                   />
                 </label>
-                <div className="panelActions">
-        <button type="button" className="magentaButton" disabled={Boolean(busy) || visibleTests.length === 0} onClick={() => void runTestsAction()}>
-                    {busy === "Running unit tests" ? <span className="spinner" /> : null} Run unit tests
+                <div className="panelActions testRunActions">
+                  <button type="button" className="magentaButton" disabled={Boolean(busy) || selectedTests.length === 0} title={scopeName ? `Run tests for ${scopeName}` : "Select a block first"} onClick={() => void runTestsAction(selectedTests, scopeName)}>
+                    {busy === "Running unit tests" ? <span className="spinner" /> : <i className="fa-solid fa-flask" aria-hidden="true" />} Run selected
+                  </button>
+                  <button type="button" className="magentaButton" disabled={Boolean(busy) || fileTests.length === 0} onClick={() => void runTestsAction(fileTests, currentFile)}>
+                    Run file
+                  </button>
+                  <button type="button" className="magentaButton" disabled={Boolean(busy) || collectedTests.length === 0} onClick={() => void runTestsAction(collectedTests, "all")}>
+                    Run all
                   </button>
                   <button type="button" disabled={Boolean(busy) || !currentFile} onClick={() => void addTestAction()}>
-                    Add test
+                    <i className="fa-solid fa-plus" aria-hidden="true" /> Add test
                   </button>
                 </div>
+                <p className="panelText testSummary">
+                  {visibleTests.length} shown · {fileTests.length} in file · {collectedTests.length} in project
+                  {testResults.length ? ` · ${testResults.filter((result) => result.ok).length}/${testResults.length} passed` : " · not run yet"}
+                </p>
                 {visibleTests.length === 0 ? <p className="panelText">No tests yet. Add one, or write test(...) in {matchingTestFile}.</p> : null}
-                <ul className="resultList">
-                  {visibleTests.map((test, index) => {
-                    const result = testResults.find(
-                      (entry) => entry.test.file === test.file && entry.test.description === test.description && entry.test.blockName === test.blockName,
-                    );
-                    return (
-                      <li key={`${test.file}-${index}`} className={result ? (result.ok ? "resultOk" : "resultBad") : ""}>
-                        <span>{result ? (result.ok ? "✓" : "✕") : "·"} {test.blockName ? `${test.blockName}: ` : ""}{test.description}</span>
-                        {result && !result.ok ? (
-                          <>
-                            <p className="errorText">{result.error}</p>
-                            <details>
-                              <summary>Stack trace</summary>
-                              <pre className="stackTrace">{result.stack}</pre>
-                            </details>
-                          </>
-                        ) : null}
-                      </li>
-                    );
-                  })}
-                </ul>
+                {groupedVisibleTests.map(([group, tests]) => (
+                  <div key={group} className="testGroup">
+                    <div className="testGroupHeading">
+                      <i className="fa-solid fa-flask" aria-hidden="true" />
+                      <span>{group}</span>
+                      <span className="testCountBadge">{tests.length} {tests.length === 1 ? "test" : "tests"}</span>
+                    </div>
+                    <ul className="resultList">
+                      {tests.map((test, index) => {
+                        const result = testResults.find(
+                          (entry) => entry.test.file === test.file && entry.test.description === test.description && entry.test.blockName === test.blockName,
+                        );
+                        return (
+                          <li key={`${test.file}-${index}`} className={result ? (result.ok ? "resultOk" : "resultBad") : ""}>
+                            <span>
+                              <i className={`fa-solid ${result ? (result.ok ? "fa-circle-check" : "fa-circle-xmark") : "fa-circle"}`} aria-hidden="true" />{" "}
+                              {test.description}
+                              {result ? <span className="testDuration"> {result.durationMs.toFixed(1)} ms</span> : null}
+                            </span>
+                            <span className="testFileLabel">{test.file}</span>
+                            {result && !result.ok ? (
+                              <>
+                                <p className="errorText">{result.error}</p>
+                                <details>
+                                  <summary>Stack trace</summary>
+                                  <pre className="stackTrace">{result.stack}</pre>
+                                </details>
+                              </>
+                            ) : null}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ))}
                 {draftBox("test", "Draft a new unit test", "Describe what the test should check")}
               </div>
             ) : activeTab === "Rules" ? (
@@ -2984,7 +3072,7 @@ export function App() {
                   ))}
                 </div>
                 <div className="terminalBox">
-                  <span>Terminal (commands) <span className="lightbulb" title="Runs one command in the agent container, in the project folder. No shell: no pipes or redirects. A checkpoint is saved first. Start the agent with: docker compose --profile agent up"><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></span>
+                  <span>Terminal <span className="lightbulb" title="Runs one command in the agent container, in the project folder. No shell: no pipes or redirects. A checkpoint is saved first. Start the agent with: docker compose --profile agent up"><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></span>
                   <div className="chatInputRow">
                     <input
                       value={terminalCommand}
@@ -3963,6 +4051,12 @@ function TreeRow({
   onOpenBlock,
   onToggleExport,
   onImportBlock,
+  dragPath,
+  dropPath,
+  onDragStart,
+  onDragEnd,
+  onDropTarget,
+  onDrop,
 }: {
   node: TreeNode;
   depth: number;
@@ -3978,6 +4072,12 @@ function TreeRow({
   onOpenBlock: (file: string, block: CodeBlock) => void;
   onToggleExport: (file: string, block: CodeBlock) => void;
   onImportBlock: (file: string, block: CodeBlock) => void;
+  dragPath: string;
+  dropPath: string | null;
+  onDragStart: (path: string) => void;
+  onDragEnd: () => void;
+  onDropTarget: (path: string | null) => void;
+  onDrop: (source: string, targetFolder: string) => void;
 }) {
   const fileBlocks = node.kind === "file" && !isTestFile(node.path)
     ? blocksByFile.find((entry) => entry.file === node.path)?.blocks ?? []
@@ -3996,21 +4096,43 @@ function TreeRow({
           "treeRow",
           node.path === selectedPath || node.path === currentFile ? "selected" : "",
           isTestFile(node.path) ? "testFile" : "",
+          dragPath === node.path ? "dragging" : "",
+          node.kind === "folder" && dropPath === node.path ? "dropTarget" : "",
         ].filter(Boolean).join(" ")}
         style={{ paddingLeft: `${8 + depth * 16}px` }}
+        draggable
+        title={`Drag to move ${node.path}`}
+        onDragStart={(event) => {
+          event.dataTransfer.setData("text/plain", node.path);
+          event.dataTransfer.effectAllowed = "move";
+          onDragStart(node.path);
+        }}
+        onDragEnd={onDragEnd}
+        onDragOver={node.kind === "folder" ? (event) => {
+          if (!dragPath || dragPath === node.path || node.path.startsWith(`${dragPath}/`)) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "move";
+          onDropTarget(node.path);
+        } : undefined}
+        onDragLeave={node.kind === "folder" ? () => onDropTarget(null) : undefined}
+        onDrop={node.kind === "folder" ? (event) => {
+          event.preventDefault();
+          onDrop(event.dataTransfer.getData("text/plain") || dragPath, node.path);
+        } : undefined}
       >
         {node.kind === "folder" ? (
           <button type="button" className="treeMain" title={node.path} onClick={() => onSelectFolder(node.path)}>
-            <span className="folderIcon">▾</span> {node.name}
+            <i className="fa-solid fa-folder treeIconFolder" aria-hidden="true" /> <span className="treeFileName">{node.name}</span>
           </button>
         ) : (
           <>
             {fileBlocks.length > 0 ? (
               <button type="button" className="treeChevron" title={expanded ? "Hide blocks" : "Show blocks"} onClick={() => onToggleFile(node.path)}>
-                {expanded ? "▾" : "▸"}
+                <i className={`fa-solid ${expanded ? "fa-chevron-down" : "fa-chevron-right"}`} aria-hidden="true" />
               </button>
             ) : <span className="treeChevronSpacer" />}
             <button type="button" className="treeMain" title={node.path} onClick={() => onOpenFile(node.path)}>
+              <i className={`fa-solid ${isTestFile(node.path) ? "fa-flask treeIconTest" : "fa-file-code treeIconFile"}`} aria-hidden="true" />
               <span className="treeFileName">{node.name}</span>
               {language ? <span className="treeLanguage">{language}</span> : null}
               {hasCompanionTest ? <span className="treeTestLink">tests: {companionTest.split("/").pop()}</span> : null}
@@ -4038,6 +4160,12 @@ function TreeRow({
               onOpenBlock={onOpenBlock}
               onToggleExport={onToggleExport}
               onImportBlock={onImportBlock}
+              dragPath={dragPath}
+              dropPath={dropPath}
+              onDragStart={onDragStart}
+              onDragEnd={onDragEnd}
+              onDropTarget={onDropTarget}
+              onDrop={onDrop}
             />
           ))}
         </ul>
@@ -4049,6 +4177,10 @@ function TreeRow({
             return (
               <li key={block.id} className="blockTreeRow" style={{ paddingLeft: `${28 + depth * 16}px` }}>
                 <button type="button" className="blockTreeMain" title={`Open ${block.name} in ${node.path}`} onClick={() => onOpenBlock(node.path, block)}>
+                  <i
+                    className={`fa-solid ${block.kind === "function" ? "fa-code treeIconFunction" : block.kind === "data" ? "fa-database treeIconData" : block.kind === "class" ? "fa-cubes treeIconClass" : "fa-arrow-right-to-bracket treeIconImport"}`}
+                    aria-hidden="true"
+                  />
                   <span className="blockTreeName">{block.name}</span>
                   <span className="blockKind">{block.kind.toUpperCase()}</span>
                 </button>
@@ -4060,7 +4192,7 @@ function TreeRow({
                     title={block.exported ? `Stop exporting ${block.name}` : `Export ${block.name} from ${node.path}`}
                     onClick={() => onToggleExport(node.path, block)}
                   >
-                    ⬆
+                    <i className="fa-solid fa-arrow-up" aria-hidden="true" />
                   </button>
                 ) : null}
                 {block.exported && node.path !== currentFile ? (
@@ -4071,7 +4203,7 @@ function TreeRow({
                     disabled={!currentFile}
                     onClick={() => onImportBlock(node.path, block)}
                   >
-                    ⬇
+                    <i className="fa-solid fa-arrow-down" aria-hidden="true" />
                   </button>
                 ) : null}
               </li>

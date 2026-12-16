@@ -592,3 +592,34 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .chatStickyHeader { border-bottom: 1px solid var(--border); padding-bottom: 4px; }
 .chatHeaderActions { align-items: center; padding-top: 8px; padding-bottom: 6px; }
 .chatHealthStatus { color: var(--muted); font-size: 12px; }
+
+/* Drag files/folders in Project tree; distinct kind icons; test groups. */
+.treeRow[draggable="true"] { cursor: grab; }
+.treeRow.dragging { opacity: 0.45; }
+.treeRow.dropTarget, .treeRootDrop.dropTarget {
+  background: rgba(139,124,246,0.18);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.treeRootDrop {
+  margin: 4px 14px 8px; padding: 7px 10px; border: 1px dashed var(--border);
+  border-radius: 6px; color: var(--muted); font-size: 12px;
+}
+.treeIconFolder { color: #e0a83e; }
+.treeIconFile { color: #82b4e0; }
+.treeIconTest { color: var(--testMagenta); }
+.treeIconFunction { color: #87c98a; }
+.treeIconData { color: #e0b36c; }
+.treeIconClass { color: #b7a6f5; }
+.treeIconImport { color: #4fc3c7; }
+.treeMain .fa-solid, .blockTreeMain .fa-solid { width: 14px; text-align: center; flex-shrink: 0; font-size: 12px; }
+.testRunActions { padding-bottom: 4px; }
+.testSummary { margin: 2px 0 8px; font-size: 12px; }
+.testGroup { border-top: 1px solid rgba(214,87,200,0.28); padding: 8px 0 2px; }
+.testGroupHeading {
+  display: flex; align-items: center; gap: 7px; padding: 0 14px 6px;
+  color: var(--testMagenta); font-family: ui-monospace, monospace; font-size: 12px; font-weight: 700;
+}
+.testGroupHeading .testCountBadge { margin-left: auto; }
+.testGroup .resultList { padding-bottom: 8px; }
+.testDuration, .testFileLabel { color: var(--muted); font-size: 11px; }
+.testFileLabel { display: block; margin-left: 20px; font-family: ui-monospace, monospace; }

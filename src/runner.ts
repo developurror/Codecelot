@@ -236,6 +236,49 @@ function errorParts(error: unknown): { message: string; stack: string } {
   return { message: String(error), stack: String(error) };
 }
 
+// parameterNamesOf reads parameter names from a function or class
+// constructor source. Destructured/rest parameters come back as "" so the
+// caller hands over the whole input instead of guessing field names.
+function parameterNamesOf(entry: Function, isClass: boolean): string[] {
+  const source = Function.prototype.toString.call(entry);
+  const match = isClass
+    ? source.match(/constructor\s*\(([^)]*)\)/)
+    : source.match(/^[^(]*\(([^)]*)\)/);
+  if (!match) return [];
+  return match[1]
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const name = part.replace(/^\.\.\./, "").split(/[=:]/)[0].trim();
+      return /^[A-Za-z_$][\w$]*$/.test(name) ? name : "";
+    });
+}
+
+// argumentsFor maps run input onto a block's parameters by name. A plain
+// object is never stuffed whole into the first parameter when its fields
+// do not match: that invented data the block never asked for (a Cat whose
+// name was the whole todo input). Generic single parameters (input, data,
+// options, props) still receive the whole object, as Todo blocks expect.
+function argumentsFor(entry: Function, isClass: boolean, input: unknown, blockName: string): unknown[] {
+  const parameters = parameterNamesOf(entry, isClass);
+  if (parameters.length === 0) return [];
+  if (Array.isArray(input) && parameters.length > 1) return input;
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    const fields = input as Record<string, unknown>;
+    if (parameters.some((name) => name === "")) return [input];
+    const matching = parameters.filter((name) => name in fields);
+    if (matching.length > 0) return parameters.map((name) => fields[name]);
+    if (parameters.length === 1 && ["input", "data", "options", "props"].includes(parameters[0])) return [input];
+    const received = Object.keys(fields).join(", ") || "no fields";
+    throw new Error(
+      `${blockName} needs run input field${parameters.length === 1 ? "" : "s"} ${parameters.join(", ")}, ` +
+      `but the run input has ${received}. Edit Run input JSON in the Unit tests tab.`,
+    );
+  }
+  return [input];
+}
+
 // callBlock runs one registry entry: function, data value, or class.
 export async function callBlock(
   registry: Registry,
@@ -247,27 +290,44 @@ export async function callBlock(
   const base = { blockName, file, input, output: undefined as unknown, error: "", stack: "" };
   try {
     let entry = registry[blockName];
+    let memberCall: (() => Promise<unknown>) | null = null;
     if (entry === undefined && blockName.includes(".")) {
       // Class member test: "Cat.meow" constructs Cat, then calls meow.
+      // Construction uses named fields when the input provides them, else
+      // no arguments, so a member test is not blocked by constructor data.
       const [className, memberName] = blockName.split(".", 2);
       const classEntry = registry[className];
       if (typeof classEntry === "function") {
-        const instance = new (classEntry as new () => Record<string, unknown>)();
+        let instance: Record<string, unknown>;
+        try {
+          instance = new (classEntry as new (...values: unknown[]) => Record<string, unknown>)(
+            ...argumentsFor(classEntry, true, input, className),
+          );
+        } catch {
+          instance = new (classEntry as new () => Record<string, unknown>)();
+        }
         const method = instance[memberName];
-        if (typeof method === "function") entry = (value: unknown) => (method as (v: unknown) => unknown).call(instance, value);
+        if (typeof method === "function") {
+          memberCall = async () =>
+            (method as (...values: unknown[]) => unknown).apply(
+              instance,
+              argumentsFor(method as Function, false, input, blockName),
+            );
+        }
       }
     }
-    if (entry === undefined) throw new Error(`Block ${blockName} was not found in the project.`);
+    if (entry === undefined && !memberCall) throw new Error(`Block ${blockName} was not found in the project.`);
     let output: unknown;
-    if (typeof entry === "function") {
+    if (memberCall) {
+      output = await memberCall();
+    } else if (typeof entry === "function") {
       const isClass = /^class[\s{]/.test(Function.prototype.toString.call(entry));
+      const values = argumentsFor(entry, isClass, input, blockName);
       if (isClass) {
-        const instance = new (entry as new (value: unknown) => object)(input);
+        const instance = new (entry as new (...values: unknown[]) => object)(...values);
         output = { ...instance };
-      } else if (Array.isArray(input) && entry.length > 1) {
-        output = await (entry as (...values: unknown[]) => unknown)(...input);
       } else {
-        output = await (entry as (value: unknown) => unknown)(input);
+        output = await (entry as (...values: unknown[]) => unknown)(...values);
       }
     } else {
       output = entry;
@@ -282,7 +342,8 @@ export async function callBlock(
 // adaptInput picks the value a block's single parameter asks for: a block
 // like nextId(todos) receives the todos list, validateTitle(input) the object.
 export function adaptInput(block: CodeBlock, input: unknown): unknown {
-  if (block.inputs.length === 1 && block.inputs[0] !== "input" && input && typeof input === "object" && !Array.isArray(input)) {
+  if (block.inputs.length !== 1) return input;
+  if (block.inputs[0] !== "input" && input && typeof input === "object" && !Array.isArray(input)) {
     const picked = (input as Record<string, unknown>)[block.inputs[0]];
     if (picked !== undefined) return picked;
   }

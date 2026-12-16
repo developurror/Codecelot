@@ -134,6 +134,25 @@ Space screenshot vs standalone, item by item:
   (Project, Settings, actions) stands; Node lives in the graph bar,
   and standalone reloads files on save/run instead of a Refresh button.
 
+## Live-test fix round (2026-12-15, later)
+
+- **Drag files/folders in Project tree.** Rows drag onto folders or the
+  project-root drop zone; drop target highlights; server `POST /api/move`
+  refuses overwrites and folder-into-itself/descendant; tree, open file,
+  and selection follow the move.
+- **Tree kind icons.** Folder, file, test file, function, data, class,
+  and import rows each carry a distinct Font Awesome icon and colour.
+- **Unit tests grouped per block.** Magenta group headings with counts,
+  pass/fail icons, durations, test file labels, summary counts, and
+  Run selected / Run file / Run all beside Add test and draft-at-bottom.
+  Results merge across scopes instead of replacing earlier runs.
+- **Run input maps by parameter name.** Class blocks expose constructor
+  inputs; a plain-object run input maps fields to parameters by name and
+  is never stuffed whole into the first parameter on mismatch — the block
+  fails plainly naming the fields it needs. Generic `input`/`data`/
+  `options`/`props` parameters still receive the whole object.
+- **Console label.** "Terminal (commands)" is now just "Terminal".
+
 ## Left, with reasons
 - **Parser remains heuristic.** No AST: destructured declarations
   (`const {a} = obj`) produce no block, nested template literals inside
@@ -144,7 +163,7 @@ Space screenshot vs standalone, item by item:
 
 ## Verification
 
-- Node suite (proposals, graph, runner, chatTools, sidecar) — 33/33
+- Node suite (proposals, graph, runner, chatTools, sidecar) — 34/34
   pass, including member ranges, dotted member calls, syntax-error
   location, and duplicate winner. Wired into `npm test`.
 - `npm run build` passes.

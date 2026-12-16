@@ -315,7 +315,13 @@ export function parseBlocks(source: string): CodeBlock[] {
     const endIndex = declarationEnd(lines, index);
     const code = source.slice(line.offset, lineEndOffset(lines, endIndex, source));
     const memberBlocks = kind === "class" ? classMemberBlocks(lines, index, endIndex, source) : [];
-    if (kind === "class") members = memberBlocks.length ? memberBlocks.map((member) => member.name) : classMembers(code);
+    if (kind === "class") {
+      members = memberBlocks.length ? memberBlocks.map((member) => member.name) : classMembers(code);
+      // A class block's inputs are its constructor parameters, so graph
+      // ports and run-input mapping name what construction needs.
+      inputs = memberBlocks.find((member) => member.name === "constructor")?.inputs
+        ?? parameterNames(code.match(/constructor\s*\(([^)]*)\)/)?.[1] ?? "");
+    }
     index = finishBlock(blocks, lines, index, endIndex, {
       kind,
       name,
