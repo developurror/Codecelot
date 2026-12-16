@@ -47,6 +47,13 @@ button.active { border-color: var(--accent); color: var(--accent); }
   background: var(--surface);
 }
 
+.topBar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
 .logo { font-weight: 700; font-size: 16px; }
 .topStatus { color: var(--muted); font-family: ui-monospace, monospace; font-size: 12px; }
 .serverState { margin-left: auto; color: var(--muted); font-size: 12px; font-family: ui-monospace, monospace; }
@@ -193,6 +200,11 @@ button.active { border-color: var(--accent); color: var(--accent); }
   display: flex;
   gap: 4px;
   z-index: 2;
+}
+.graphControls button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .graphHint {
   position: absolute;
@@ -579,7 +591,14 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .relationshipRow.export { color: #e0a83e; }
 .relationshipRow .angularWire { border-left-width: 2px; border-bottom-width: 2px; }
 
-.graphAction { font-size: 12px; padding: 5px 9px; white-space: nowrap; }
+.graphAction {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  padding: 5px 9px;
+  white-space: nowrap;
+}
 .classAction { border-color: rgba(139,124,246,0.55); color: #c9bfff; }
 .exportAction { background: rgba(224,168,62,0.16); border-color: rgba(224,168,62,0.55); color: #f2c14e; }
 .importAction { background: rgba(79,195,199,0.13); border-color: rgba(79,195,199,0.55); color: #7fd8dc; }
@@ -655,13 +674,14 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .specCard .testFileLabel { margin-left: 0; }
 .sampleInput { position: relative; }
 .sampleInputSummary {
+  display: inline-flex; align-items: center; gap: 6px;
   list-style: none; cursor: pointer; font-size: 12px; padding: 4px 8px;
   border: 1px solid var(--border); border-radius: 6px; background: var(--surfaceRaised);
   color: var(--text); user-select: none; white-space: nowrap;
 }
 .sampleInputSummary::-webkit-details-marker { display: none; }
-.sampleInputSummary::before { content: "▸ "; color: var(--muted); }
-.sampleInput[open ] .sampleInputSummary::before { content: "▾ "; }
+.sampleInputChevron { color: var(--muted); font-size: 10px; transition: transform 120ms ease; }
+.sampleInput[open ] .sampleInputChevron { transform: rotate(90deg); }
 .sampleInputPanel {
   position: absolute; top: calc(100% + 6px); right: 0; z-index: 20;
   width: min(340px, 80vw); padding: 10px;
