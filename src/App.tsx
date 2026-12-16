@@ -19,11 +19,14 @@ import {
   createStepRun,
   duplicateBlocks,
   exampleFieldTexts,
+  findDataConsumers,
+  findImporters,
   locateInStack,
   loadRegistry,
   parseExampleFields,
   parseTestList,
   ruleLabels,
+  runDataConsumers,
   runExample,
   runGraph,
   runTests,
@@ -32,6 +35,7 @@ import {
   type Rule,
   type RuleKind,
   type RuleResult,
+  type ConsumerRunResult,
   type ExampleRunResult,
   type RunResult,
   type TestCase,
@@ -315,6 +319,7 @@ export function App() {
   const [runMethodFieldTexts, setRunMethodFieldTexts] = useState<Record<string, string>>({});
   const [runFieldError, setRunFieldError] = useState("");
   const [runExampleResult, setRunExampleResult] = useState<ExampleRunResult | null>(null);
+  const [consumerResults, setConsumerResults] = useState<ConsumerRunResult[]>([]);
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerForms, setProviderForms] = useState<ProviderForm[]>([]);
   const [providerId, setProviderId] = useState("");
@@ -635,6 +640,7 @@ export function App() {
       setSavedEditorText(text);
       setEditorMode("whole");
       setSelectedBlockId("");
+      setSelectedGroupId("");
       setSelectedTreePath(path);
     },
     [],
@@ -761,6 +767,7 @@ export function App() {
 
   const selectBlock = useCallback((block: CodeBlock) => {
     stashDraft();
+    setSelectedGroupId("");
     setSelectedMember(null);
     setSelectedBlockId(block.id);
     setEditorMode("block");
@@ -782,6 +789,7 @@ export function App() {
     const member = classBlock.memberBlocks.find((entry) => entry.name === memberName);
     if (!member) { selectBlock(classBlock); return; }
     stashDraft();
+    setSelectedGroupId("");
     setSelectedBlockId(classBlock.id);
     setSelectedMember({ className: classBlock.name, memberName });
     setEditorMode("member");
@@ -1633,6 +1641,24 @@ export function App() {
           .map((name) => ({ name, inputs: [] as string[] }))
     : [];
   const runMember = runMethods.find((member) => member.name === runMethod) ?? null;
+  const selectedGroup = metadata.groups.find(
+    (group) => group.id === selectedGroupId && group.file === currentFile,
+  ) ?? null;
+  const dataConsumers = useMemo(
+    () => selectedBlock?.kind === "data" ? findDataConsumers(projectFiles, selectedBlock.name, currentFile) : [],
+    [projectFiles, selectedBlock, currentFile],
+  );
+  const importers = useMemo(
+    () => selectedBlock?.kind === "import" ? findImporters(projectFiles, currentFile, selectedBlock) : [],
+    [projectFiles, selectedBlock, currentFile],
+  );
+  const currentTestFileTests = isTestFile(currentFile)
+    ? collectedTests.filter((test) => test.file === currentFile)
+    : [];
+
+  useEffect(() => {
+    setConsumerResults([]);
+  }, [selectedBlockId, currentFile, project]);
 
   useEffect(() => {
     const key = selectedBlock ? `${currentFile}::${selectedBlock.id}::${selectedMember?.memberName ?? ""}::${selectedBlock.inputs.join(",")}::${selectedBlock.memberBlocks.map((member) => `${member.name}(${member.inputs.join(",")})`).join(";")}` : "";
@@ -1721,6 +1747,63 @@ export function App() {
     await runSelectedExample(selectedBlock, runMethod, fields.values, methodFields.values);
   }
 
+  // runConsumersAction traces the selected data value through every
+  // runnable consumer in dependency order, Sample input filling the rest.
+  async function runConsumersAction() {
+    if (!selectedBlock || selectedBlock.kind !== "data") return;
+    let sample: unknown;
+    try {
+      sample = JSON.parse(runInputText) as unknown;
+    } catch {
+      setRunFieldError("Sample input is not valid JSON. Fix it by the graph actions, then run consumers again.");
+      return;
+    }
+    setRunFieldError("");
+    setBusy("Preview");
+    try {
+      const results = await runDataConsumers(projectFiles, selectedBlock, currentFile, sample, consoleSink);
+      setConsumerResults(results);
+      setBlockResults((previous) => {
+        const next = { ...previous };
+        for (const entry of results) {
+          if (entry.consumer.file === currentFile && entry.consumer.block) {
+            next[entry.consumer.block.id] = entry.result;
+          }
+        }
+        return next;
+      });
+      const failed = results.find((entry) => !entry.result.ok);
+      if (failed) {
+        const located = locateInStack(failed.result.stack, projectFiles);
+        setFailedBlockId(failed.consumer.file === currentFile ? failed.consumer.block?.id ?? "" : "");
+        setErrorAnnotation({
+          file: located?.file ?? failed.consumer.file,
+          blockName: failed.consumer.label,
+          message: failed.result.error,
+          line: located?.line,
+        });
+        setPreviewError({ block: failed.consumer.label, message: failed.result.error, stack: failed.result.stack });
+      } else {
+        setFailedBlockId("");
+        setErrorAnnotation(null);
+        setPreviewError(null);
+      }
+      log(`Consumers of ${selectedBlock.name}: ${results.filter((entry) => entry.result.ok).length}/${results.length} ran clean.`);
+    } catch (error) {
+      log(error instanceof Error ? error.message : "consumer run failed");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  // runCurrentTestFile runs only the open test file's tests.
+  async function runCurrentTestFile() {
+    const files = await flushSpecDrafts();
+    if (!files) return;
+    const tests = parseTestList(files).filter((test) => test.file === currentFile);
+    await runTestsAction(tests, currentFile, files);
+  }
+
   // runFieldInputs renders one JSON field per parameter name.
   function runFieldInputs(
     parameters: string[],
@@ -1742,9 +1825,175 @@ export function App() {
     ));
   }
 
+  // renderUsedBy lists where the selected data value goes, in run order.
+  function renderUsedBy() {
+    if (!selectedBlock || selectedBlock.kind !== "data") return null;
+    const runnable = dataConsumers.filter((consumer) => consumer.runnable);
+    return (
+      <div className="usedBy">
+        <p className="runPanelLabel">
+          Used by{" "}
+          <span className="lightbulb" title="Blocks that reference this value or receive it as an argument, in dependency order. Test files are listed but not run here.">
+            <i className="fa-solid fa-lightbulb" aria-hidden="true" />
+          </span>
+        </p>
+        {dataConsumers.length === 0 ? (
+          <p className="panelText">Nothing in the project uses {selectedBlock.name} yet.</p>
+        ) : (
+          <ul className="usedByList">
+            {dataConsumers.map((consumer) => (
+              <li key={consumer.id}>
+                <span>
+                  <strong>{consumer.label}</strong>
+                  {consumer.isTest ? <span className="testBadge">TEST</span> : null}
+                  {" · "}{consumer.reference}
+                  {consumer.via ? ` via ${consumer.via}` : ""}
+                  {consumer.leadsTo.length ? ` · leads to ${consumer.leadsTo.join(", ")}` : ""}
+                </span>
+                <span className="usedByFile">{consumer.file}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="panelActions">
+          <button type="button" disabled={Boolean(busy) || runnable.length === 0} onClick={() => void runConsumersAction()}>
+            {busy === "Preview" ? <span className="spinner" /> : null} Run consumers
+          </button>
+        </div>
+        {consumerResults.length ? (
+          <ol className="usedByList consumerResults">
+            {consumerResults.map((entry) => (
+              <li key={entry.consumer.id}>
+                <span className={entry.result.ok ? "runResultOk" : "runResultFailed"}>
+                  {entry.result.ok ? "✓" : "✕"} {entry.consumer.label} · {entry.result.durationMs.toFixed(1)} ms
+                  {entry.consumer.leadsTo.length ? ` · leads to ${entry.consumer.leadsTo.join(", ")}` : ""}
+                </span>
+                <span className="usedByFile">{entry.consumer.file}</span>
+                {entry.result.ok
+                  ? <pre className="previewOutput">{safeJson(entry.result.output)}</pre>
+                  : <p className="runFieldError">{entry.result.error}</p>}
+              </li>
+            ))}
+          </ol>
+        ) : null}
+      </div>
+    );
+  }
+
+  // renderImporters lists other files importing the selected import's module.
+  function renderImporters() {
+    if (!selectedBlock || selectedBlock.kind !== "import") return null;
+    return (
+      <div className="usedBy">
+        <p className="runPanelLabel">Importers</p>
+        {importers.length === 0 ? (
+          <p className="panelText">No other file imports {selectedBlock.source || "this module"}.</p>
+        ) : (
+          <ul className="usedByList">
+            {importers.map((entry, index) => (
+              <li key={`${entry.file}-${index}`}>
+                <span>
+                  <strong>{entry.file}</strong>
+                  {entry.isTest ? <span className="testBadge">TEST</span> : null}
+                </span>
+                <span className="usedByFile">{entry.names.join(", ") || "side effects"} from {entry.source}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    );
+  }
+
+  // renderGroupPanel lists the selected visual group's members.
+  function renderGroupPanel() {
+    if (!selectedGroup) return null;
+    return (
+      <div className="runPanel">
+        <div className="panelHeading">
+          <span style={{ color: selectedGroup.color }}>▦ {selectedGroup.name}</span>
+          <span className="lightbulb" title="A visual group only: it moves blocks together and has no code meaning.">
+            <i className="fa-solid fa-lightbulb" aria-hidden="true" />
+          </span>
+        </div>
+        <p className="runPanelLabel">Members</p>
+        {selectedGroup.members.length === 0 ? (
+          <p className="panelText">No members yet.</p>
+        ) : (
+          <ul className="usedByList">
+            {selectedGroup.members.map((name) => {
+              const member = blocks.find((block) => block.name === name);
+              return (
+                <li key={name}>
+                  <span><strong>{name}</strong>{member ? ` · ${member.kind}` : " · not in this file"}</span>
+                  <span className="usedByFile">{selectedGroup.file}</span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+    );
+  }
+
+  // renderTestFilePanel runs the open test file's tests from Preview.
+  function renderTestFilePanel() {
+    if (!isTestFile(currentFile)) return null;
+    return (
+      <div className="runPanel">
+        <div className="panelHeading">
+          <span>{currentFile}</span>
+          <span className="testBadge">TEST</span>
+        </div>
+        {currentTestFileTests.length === 0 ? (
+          <p className="panelText">No tests in this file yet.</p>
+        ) : (
+          <ul className="usedByList">
+            {currentTestFileTests.map((test, index) => {
+              const result = testResults.find(
+                (entry) => entry.test.file === test.file
+                  && entry.test.description === test.description
+                  && entry.test.blockName === test.blockName,
+              );
+              return (
+                <li key={`${test.description}-${index}`}>
+                  <span>
+                    {result ? (result.ok ? "✓ " : "✕ ") : ""}{test.description}
+                    {result ? ` · ${result.durationMs.toFixed(1)} ms` : ""}
+                  </span>
+                  <span className="usedByFile">{test.blockName || currentFile}</span>
+                  {result && !result.ok ? <p className="runFieldError">{result.error}</p> : null}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        <div className="panelActions">
+          <button
+            type="button"
+            className="magentaButton"
+            disabled={Boolean(busy) || currentTestFileTests.length === 0}
+            onClick={() => void runCurrentTestFile()}
+          >
+            {busy === "Running unit tests" ? <span className="spinner" /> : <i className="fa-solid fa-flask" aria-hidden="true" />}
+            {" "}Run tests in this file
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   // renderRunPanel is the kind-aware example runner in the Preview tab.
   function renderRunPanel() {
     if (!selectedBlock) {
+      if (selectedGroup || isTestFile(currentFile)) {
+        return (
+          <>
+            {renderGroupPanel()}
+            {renderTestFilePanel()}
+          </>
+        );
+      }
       return (
         <div className="runPanel">
           <div className="panelHeading">
@@ -1759,6 +2008,7 @@ export function App() {
     }
     const block = selectedBlock;
     return (
+      <>
       <div className="runPanel">
         <div className="panelHeading">
           <span>Run {block.name}</span>
@@ -1827,7 +2077,12 @@ export function App() {
             {!runExampleResult.ok ? <p className="runFieldError">{runExampleResult.error}</p> : null}
           </div>
         ) : null}
+        {renderUsedBy()}
+        {renderImporters()}
       </div>
+      {renderGroupPanel()}
+      {renderTestFilePanel()}
+      </>
     );
   }
 

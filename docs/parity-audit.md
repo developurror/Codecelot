@@ -201,3 +201,29 @@ Space screenshot vs standalone, item by item:
   names the field and nothing runs. Sample input still feeds Run graph
   for the whole file. (`runExample`, `exampleFieldTexts`,
   `parseExampleFields` in `src/runner.ts`.)
+
+## Data used-by trace round (2026-12-15, later)
+
+- **Data blocks trace where the value goes** (Preview Run panel, under
+  the value). **Used by** lists blocks that reference the data directly
+  or receive it as a call argument (`greet(bob)` makes `greet` a
+  consumer via `useBob`), class members separately, and test files
+  labelled TEST but not run there. Order is dependency order, then
+  file/block order; each row names its file, reference kind, and what
+  it leads to. **Run consumers** runs each runnable consumer in that
+  sequence, feeding the value into a matching/generic/single parameter
+  or its matching fields, Sample input filling the rest, and shows
+  output or error per consumer. (`findDataConsumers`,
+  `runDataConsumers`, `consumerExampleValues` in `src/runner.ts`;
+  string/comment mentions and same-named parameters do not count.)
+- **Import blocks list importers**: other files importing the same
+  module, with the names each brings in, test files labelled.
+  (`findImporters`.)
+- **Group selected lists members** with kind and file; **test file
+  open lists its tests** with a Run tests in this file button and
+  pass/fail results, both in the Preview panel.
+- Verification: node suite 46/46 pass, including a synthetic `bob`
+  trace through `greet`/`useBob`/`announce`, a data consumer, a class
+  member, a test file, shadowed-parameter and string-mention
+  exclusions, consumer value mapping, and importers. `npm run build`
+  passes. No live browser test here; the trace feel is Semy's next run.
