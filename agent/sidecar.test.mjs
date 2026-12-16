@@ -190,7 +190,7 @@ test("package script process starts, logs, and stops", async () => {
   }
 });
 
-test("preview proxy forwards HTTP and websocket upgrade to localhost app", async () => {
+test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost app", async () => {
   const { createServer, request: httpRequest } = await import("node:http");
   const app = createServer((request, response) => {
     response.writeHead(200, { "Content-Type": "text/plain" });
@@ -200,7 +200,7 @@ test("preview proxy forwards HTTP and websocket upgrade to localhost app", async
     socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
     socket.on("data", (chunk) => socket.write(`echo:${chunk}`));
   });
-  await new Promise((resolve) => app.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => app.listen(0, "::1", resolve));
   const appPort = app.address().port;
   const root = await mkdtemp(path.join(tmpdir(), "codecelot-sidecar-"));
   const workspace = path.join(root, "workspace");

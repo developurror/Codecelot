@@ -450,7 +450,8 @@ function stopProcess(id) {
 // Codecelot server forwards browser preview requests to /preview/<port>/...
 // and this sidecar forwards them to that localhost port, so the app needs
 // no --host flag and its port is never published on the host. Guard: only
-// unprivileged ports, only 127.0.0.1.
+// unprivileged ports, only loopback. Vite/Node often bind ::1 when asked
+// for localhost, while other servers bind 127.0.0.1, so try both.
 
 function previewTarget(pathname) {
   const match = pathname.match(/^\/preview\/(\d{1,5})(\/.*)?$/);
@@ -460,42 +461,87 @@ function previewTarget(pathname) {
   return { port, appPath: match[2] || "/" };
 }
 
+// connectPreview tries IPv6 loopback first (Vite's usual localhost bind),
+// then IPv4 loopback. Returns a connected socket or both dial errors.
+function connectPreview(port) {
+  return new Promise((resolve, reject) => {
+    const failures = [];
+    const attempt = (hosts) => {
+      if (hosts.length === 0) {
+        reject(new Error(failures.join("; ")));
+        return;
+      }
+      const [host, ...rest] = hosts;
+      const socket = netConnect(port, host);
+      const onError = (error) => {
+        failures.push(`${host}: ${error.code || error.message}`);
+        socket.destroy();
+        attempt(rest);
+      };
+      socket.once("error", onError);
+      socket.once("connect", () => {
+        socket.removeListener("error", onError);
+        resolve(socket);
+      });
+    };
+    attempt(["::1", "127.0.0.1"]);
+  });
+}
+
+function previewFailure(response, target, error) {
+  if (!response.headersSent) {
+    response.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+  }
+  response.end(
+    `Agent preview on port ${target.port} is not answering (${error.message}). ` +
+    "Start the dev command and check its logs.\n",
+  );
+}
+
 // proxyPreviewHttp forwards one HTTP request to the dev server.
-function proxyPreviewHttp(request, response, target, search) {
+async function proxyPreviewHttp(request, response, target, search) {
+  let socket;
+  try {
+    socket = await connectPreview(target.port);
+  } catch (error) {
+    previewFailure(response, target, error);
+    return;
+  }
   const headers = { ...request.headers, host: `localhost:${target.port}` };
   const upstream = httpRequest({
-    host: "127.0.0.1",
+    host: "localhost",
     port: target.port,
     method: request.method,
     path: target.appPath + search,
     headers,
+    createConnection: () => socket,
   }, (reply) => {
     response.writeHead(reply.statusCode || 502, reply.headers);
     reply.pipe(response);
   });
-  upstream.on("error", () => {
-    if (!response.headersSent) {
-      response.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
-    }
-    response.end(`Agent preview on port ${target.port} is not answering. Start the dev command and check its logs.\n`);
-  });
+  upstream.on("error", (error) => previewFailure(response, target, error));
   request.pipe(upstream);
 }
 
 // proxyPreviewUpgrade pipes a websocket upgrade (Vite HMR) through raw.
-function proxyPreviewUpgrade(request, socket, head, target, search) {
-  const upstream = netConnect(target.port, "127.0.0.1", () => {
-    const lines = [`${request.method} ${target.appPath + search} HTTP/${request.httpVersion}`];
-    for (let index = 0; index < request.rawHeaders.length; index += 2) {
-      const name = request.rawHeaders[index];
-      const value = name.toLowerCase() === "host" ? `localhost:${target.port}` : request.rawHeaders[index + 1];
-      lines.push(`${name}: ${value}`);
-    }
-    upstream.write(lines.join("\r\n") + "\r\n\r\n");
-    if (head?.length) upstream.write(head);
-    socket.pipe(upstream);
-    upstream.pipe(socket);
-  });
+async function proxyPreviewUpgrade(request, socket, head, target, search) {
+  let upstream;
+  try {
+    upstream = await connectPreview(target.port);
+  } catch {
+    socket.destroy();
+    return;
+  }
+  const lines = [`${request.method} ${target.appPath + search} HTTP/${request.httpVersion}`];
+  for (let index = 0; index < request.rawHeaders.length; index += 2) {
+    const name = request.rawHeaders[index];
+    const value = name.toLowerCase() === "host" ? `localhost:${target.port}` : request.rawHeaders[index + 1];
+    lines.push(`${name}: ${value}`);
+  }
+  upstream.write(lines.join("\r\n") + "\r\n\r\n");
+  if (head?.length) upstream.write(head);
+  socket.pipe(upstream);
+  upstream.pipe(socket);
   upstream.on("error", () => socket.destroy());
   socket.on("error", () => upstream.destroy());
 }
