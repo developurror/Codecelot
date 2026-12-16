@@ -336,8 +336,10 @@ export function App() {
   });
   const popOutWindowsRef = useRef<Partial<Record<ViewId, Window>>>({});
   const toolsSlot = layout.slots.tools ?? layout.home.tools;
-  const toolsCollapsed = layout.collapsed.tools;
-  const editorCollapsed = layout.collapsed.editor;
+  // A popped-out view always shows expanded in its own window; the
+  // collapsed state belongs to its slot in the main window.
+  const toolsCollapsed = !singleView && layout.collapsed.tools;
+  const editorCollapsed = !singleView && layout.collapsed.editor;
   const setViewCollapsed = (view: ViewId, collapsed: boolean) =>
     setLayout((previous) => ({ ...previous, collapsed: { ...previous.collapsed, [view]: collapsed } }));
   const savedSession = useMemo(
@@ -3584,7 +3586,7 @@ export function App() {
     delete popOutWindowsRef.current[view];
     setLayout((previous) => returnView(previous, view));
   };
-  const popOutButton = (view: ViewId, label: string) => (
+  const popOutButton = (view: ViewId, label: string) => singleView ? null : (
     <button type="button" className="iconButton popOutButton" title={`Open ${label} in its own window. It leaves the main window until that window closes.`} onClick={() => openPopOut(view)}>
       <i className="fa-solid fa-up-right-from-square" aria-hidden="true" />
     </button>
@@ -3930,6 +3932,7 @@ export function App() {
         ))}
         <span className="inspectorTabsSpacer" />
         {popOutButton("tools", "the Tool view")}
+        {!singleView ? (
         <button
           type="button"
           className="inspectorTabButton"
@@ -3946,6 +3949,7 @@ export function App() {
             aria-hidden="true"
           />
         </button>
+        ) : null}
       </nav>
       {toolsCollapsed ? null : (
         <div className="inspectorMain">
@@ -4715,7 +4719,7 @@ export function App() {
   );
 
   return (
-    <div className="app">
+    <div className={singleView ? "app singleViewApp" : "app"}>
       <header className="topBar">
         <span className="logo"><OcelotMark size={24} />Codecelot</span>
         <button type="button" onClick={() => setProjectModalOpen(true)}>
@@ -4762,7 +4766,7 @@ export function App() {
       </header>
 
       <main
-        className="workspace slotWorkspace"
+        className={singleView ? "workspace slotWorkspace singleViewWorkspace" : "workspace slotWorkspace"}
         style={singleView ? undefined : {
           gridTemplateColumns: `${slotTrack("left")} minmax(0, 1fr) ${slotTrack("right")}`,
           gridTemplateRows: `${slotTrack("top")} minmax(0, 1fr) ${slotTrack("bottom")}`,
@@ -5140,6 +5144,7 @@ export function App() {
             {busy === "Saving" || busy === "Saving tests" ? <span className="spinner" /> : null}
             {showingTests ? `Save tests (${formatBinding(settings.shortcuts.save)})` : editorMode === "member" ? `Save method (${formatBinding(settings.shortcuts.save)})` : editorMode === "block" ? `Save block (${formatBinding(settings.shortcuts.save)})` : `Save file (${formatBinding(settings.shortcuts.save)})`}
           </button>
+          {!singleView ? (
           <button
             type="button"
             className="iconButton"
@@ -5148,6 +5153,7 @@ export function App() {
           >
             <i className={`fa-solid ${editorCollapsed ? "fa-chevron-up" : "fa-chevron-down"}`} aria-hidden="true" />
           </button>
+          ) : null}
         </div>
         {!editorCollapsed ? (
           <>
