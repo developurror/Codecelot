@@ -870,8 +870,8 @@ test("merged bodies survive polls and module floods; capture status labels", asy
 });
 
 test("runtime errors match exact block/line and scope into Debugger", async () => {
-  const { debuggerNetworkErrors, formatCapturedBody, isRuntimeEvent, networkTargets,
-    realResponsesForApiMethods, statusExplanation } = await import("./liveEvents.ts");
+  const { codeErrorForEvent, debuggerNetworkErrors, formatCapturedBody, isRuntimeEvent,
+    networkTargets, realResponsesForApiMethods, statusExplanation } = await import("./liveEvents.ts");
   const feedText = [
     "<template><main /></template>",
     "<script setup>",
@@ -908,6 +908,56 @@ test("runtime errors match exact block/line and scope into Debugger", async () =
   );
   const hits = buildLiveHits([{ event: runtime, matches: matchLiveEvent(runtime, liveFiles) }], 1);
   assert.equal(Object.values(hits)[0].ok, false);
+
+  // Live Palette shape: <script> at line 84, auth at line 90, but the
+  // browser reports the runtime error at script-relative line 6 while
+  // the setup stack frame carries the exact Feed.vue:90:14.
+  const feedLines = [
+    "<template>",
+    ...Array.from({ length: 81 }, () => "<div />"),
+    "</template>",                       // 83
+    "<script setup lang=\"ts\">",        // 84
+    "", "", "", "", "",                  // 85-89
+    "const auth = useAuuuuuuuuth();",    // 90
+    "async function loadFeed() { return api.feed(1); }",
+    "</script>",
+  ];
+  assert.equal(feedLines[83], "<script setup lang=\"ts\">");
+  assert.equal(feedLines[89], "const auth = useAuuuuuuuuth();");
+  const paletteFiles = buildLiveFiles([
+    { path: "client/src/views/Feed.vue", text: feedLines.join("\n") },
+  ]);
+  const relativeRuntime = {
+    ...runtime,
+    id: 100,
+    stack: "ReferenceError: useAuth is not defined\n"
+      + "    at setup (http://agent-preview-5173.localhost:18080/src/views/Feed.vue:90:14)\n"
+      + "    at callWithErrorHandling (http://agent-preview-5173.localhost:18080/node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js:199:19)",
+    line: 6, column: 18,
+  };
+  assert.match(liveEventLabel(relativeRuntime), /Feed\.vue:90:14/);
+  assert.equal(codeErrorForEvent(relativeRuntime).line, 90);
+  assert.equal(codeErrorForEvent(relativeRuntime).column, 14);
+  assert.deepEqual(
+    matchLiveEvent(relativeRuntime, paletteFiles).map((match) => match.blockName),
+    ["auth"],
+  );
+  const relativeTargets = networkTargets(relativeRuntime, paletteFiles);
+  assert.equal(relativeTargets[0].blockName, "auth");
+  assert.equal(relativeTargets[0].line, 90);
+  assert.match(relativeTargets[0].reason, /reported line 6 is script-relative/);
+
+  // No usable stack frame: map the script-relative line by the
+  // <script> offset instead of annotating template line 6.
+  const stacklessRuntime = { ...relativeRuntime, id: 101, stack: "" };
+  assert.deepEqual(
+    matchLiveEvent(stacklessRuntime, paletteFiles).map((match) => match.blockName),
+    ["auth"],
+  );
+  const stacklessTargets = networkTargets(stacklessRuntime, paletteFiles);
+  assert.equal(stacklessTargets[0].blockName, "auth");
+  assert.equal(stacklessTargets[0].line, 90);
+  assert.match(stacklessTargets[0].reason, /<script> at line 84/);
 
   // HTML error bodies never feed real inputs / api mocks, even newest.
   const html = "<!DOCTYPE html><html><head><title>Error</title></head><body>[vue/compiler-sfc] Unterminated string constant.</body></html>";
