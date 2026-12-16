@@ -273,7 +273,7 @@ function argumentsFor(entry: Function, isClass: boolean, input: unknown, blockNa
     const received = Object.keys(fields).join(", ") || "no fields";
     throw new Error(
       `${blockName} needs run input field${parameters.length === 1 ? "" : "s"} ${parameters.join(", ")}, ` +
-      `but the run input has ${received}. Edit Run input JSON in the Unit tests tab.`,
+      `but the run input has ${received}. Edit Sample input by the graph actions.`,
     );
   }
   return [input];
