@@ -13,6 +13,16 @@ import {
   type FileTab,
 } from "./fileTabs.ts";
 import {
+  expandableTreePaths,
+  isTreePathExpanded,
+  remapTreeExpansion,
+  removeTreeExpansionUnder,
+  sanitizeTreeExpansion,
+  setAllTreePathsExpanded,
+  toggleTreePath,
+  type TreeExpansion,
+} from "./treeExpansion.ts";
+import {
   appendLineToParts,
   appendTextToParts,
   appendToolToParts,
@@ -299,7 +309,9 @@ export function App() {
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"General" | "Agent" | "Providers" | "Shortcuts" | "Linting">("General");
-  const [expandedFiles, setExpandedFiles] = useState<Record<string, boolean>>({});
+  // Project tree expand/collapse choices, persisted per project.
+  const [treeExpansion, setTreeExpansion] = useState<TreeExpansion>({});
+  const [treeExpansionProject, setTreeExpansionProject] = useState("");
   const [newProjectName, setNewProjectName] = useState("");
   const [treeSearch, setTreeSearch] = useState("");
   const [selectedTreePath, setSelectedTreePath] = useState("");
@@ -455,6 +467,13 @@ export function App() {
       JSON.stringify({ tabs: openTabs, active: currentFile }),
     );
   }, [project, tabsProject, openTabs, currentFile]);
+
+  // Persist tree expand/collapse per project; the project guard stops a
+  // project switch from writing one project's choices over another's.
+  useEffect(() => {
+    if (!project || treeExpansionProject !== project) return;
+    localStorage.setItem(`codecelot.treeExpansion.${project}`, JSON.stringify(treeExpansion));
+  }, [project, treeExpansionProject, treeExpansion]);
 
   // Editing pins the preview tab and marks the file dirty; saving or
   // undoing back to the saved text clears the dot when no draft remains.
@@ -723,6 +742,13 @@ export function App() {
       setPreviewError(null);
       setPreviewOutput("");
       const loadedEntries = await loadEntries(projectName);
+      try {
+        const savedExpansion = JSON.parse(localStorage.getItem(`codecelot.treeExpansion.${projectName}`) ?? "{}") as unknown;
+        setTreeExpansion(sanitizeTreeExpansion(savedExpansion, expandableTreePaths(loadedEntries)));
+      } catch {
+        setTreeExpansion({});
+      }
+      setTreeExpansionProject(projectName);
       await loadMetadata(projectName);
       await loadProjectFiles(projectName, loadedEntries);
       const filePaths = loadedEntries.filter((entry) => entry.kind === "file").map((entry) => entry.path);
@@ -1115,6 +1141,7 @@ export function App() {
       log(`Deleted ${selectedTreePath}.`);
       const remainingTabs = removeTabsUnder(openTabs, selectedTreePath);
       setOpenTabs(remainingTabs);
+      setTreeExpansion((previous) => removeTreeExpansionUnder(previous, selectedTreePath));
       setDirtyFiles((previous) => previous.filter((path) => path !== selectedTreePath && !path.startsWith(`${selectedTreePath}/`)));
       if (currentFile === selectedTreePath || currentFile.startsWith(`${selectedTreePath}/`)) {
         const neighbour = remainingTabs[remainingTabs.length - 1]?.path ?? "";
@@ -1158,7 +1185,7 @@ export function App() {
       setOpenTabs((previous) => remapTabs(previous, sourcePath, result.moved));
       setDirtyFiles((previous) => previous.map(remap));
       setSelectedTreePath(result.moved);
-      setExpandedFiles((previous) => ({ ...previous, [result.moved]: previous[sourcePath] ?? true }));
+      setTreeExpansion((previous) => remapTreeExpansion(previous, sourcePath, result.moved));
       log(`Moved ${sourcePath} to ${result.moved}.`);
     } catch (error) {
       log(error instanceof Error ? error.message : "could not move entry");
@@ -3134,6 +3161,8 @@ export function App() {
                   <button type="button" disabled={!project} onClick={() => setNewEntryKind(newEntryKind === "file" ? "" : "file")}><i className="fa-solid fa-file-circle-plus treeIconFile" aria-hidden="true" /> New file</button>
                   <button type="button" disabled={!project} onClick={() => setNewEntryKind(newEntryKind === "folder" ? "" : "folder")}><i className="fa-solid fa-folder-plus treeIconFolder" aria-hidden="true" /> New folder</button>
                   <span className="treeActionsSpacer" />
+                  <button type="button" className="iconButton" title="Expand all folders and files" disabled={!project} onClick={() => setTreeExpansion(setAllTreePathsExpanded(expandableTreePaths(visibleEntries), true))}><i className="fa-solid fa-angles-down" aria-hidden="true" /></button>
+                  <button type="button" className="iconButton" title="Collapse all folders and files" disabled={!project} onClick={() => setTreeExpansion(setAllTreePathsExpanded(expandableTreePaths(visibleEntries), false))}><i className="fa-solid fa-angles-up" aria-hidden="true" /></button>
                   <button type="button" className="iconButton" title="Delete the selected file or folder" disabled={!selectedTreePath} onClick={() => void deleteTreeEntry()}><i className="fa-solid fa-trash" aria-hidden="true" /></button>
                 </div>
                 {newEntryKind ? (
@@ -3176,8 +3205,8 @@ export function App() {
                         search={treeSearch.trim().toLowerCase()}
                         blocksByFile={allBlocksByFile}
                         testCounts={testCounts}
-                        expandedFiles={expandedFiles}
-                        onToggleFile={(path) => setExpandedFiles((previous) => ({ ...previous, [path]: !(previous[path] ?? path === currentFile) }))}
+                        treeExpansion={treeExpansion}
+                        onTogglePath={(path, fallback) => setTreeExpansion((previous) => toggleTreePath(previous, path, fallback))}
                         onOpenFile={(path, pin) => { setSelectedTreePath(path); void openFile(project, path, pin ? "pin" : "preview").catch((error) => log(String(error))); }}
                         onSelectFolder={setSelectedTreePath}
                         onOpenBlock={(file, block) => {
@@ -4844,7 +4873,8 @@ function performanceRows(metadata: ProjectMeta) {
 
 // TreeRow renders folders, files, and each file's blocks nested under it,
 // like the Space Project panel: type labels, magenta test badges, export
-// arrows. Search expands matching files so matching blocks stay visible.
+// arrows. Chevron clicks expand/collapse without opening anything; search
+// auto-expands matching folders and files so matches stay visible.
 function TreeRow({
   node,
   depth,
@@ -4853,8 +4883,8 @@ function TreeRow({
   search,
   blocksByFile,
   testCounts,
-  expandedFiles,
-  onToggleFile,
+  treeExpansion,
+  onTogglePath,
   onOpenFile,
   onSelectFolder,
   onOpenBlock,
@@ -4874,8 +4904,8 @@ function TreeRow({
   search: string;
   blocksByFile: { file: string; blocks: CodeBlock[] }[];
   testCounts: Map<string, number>;
-  expandedFiles: Record<string, boolean>;
-  onToggleFile: (path: string) => void;
+  treeExpansion: TreeExpansion;
+  onTogglePath: (path: string, fallback: boolean) => void;
   onOpenFile: (path: string, pin: boolean) => void;
   onSelectFolder: (path: string) => void;
   onOpenBlock: (file: string, block: CodeBlock) => void;
@@ -4894,7 +4924,11 @@ function TreeRow({
   const visibleBlocks = search
     ? fileBlocks.filter((block) => block.name.toLowerCase().includes(search) || block.kind.includes(search) || node.path.toLowerCase().includes(search))
     : fileBlocks;
-  const expanded = search ? visibleBlocks.length > 0 : expandedFiles[node.path] ?? node.path === currentFile;
+  // Defaults: folders open, only the current file's blocks open. Search
+  // overrides saved choices so matching children/blocks are never hidden.
+  const expanded = search
+    ? node.kind === "folder" ? node.children.length > 0 : visibleBlocks.length > 0
+    : isTreePathExpanded(treeExpansion, node.path, node.kind === "folder" || node.path === currentFile);
   const language = /\.(ts|tsx)$/.test(node.path) ? "TYPESCRIPT" : /\.(js|jsx|mjs|cjs)$/.test(node.path) ? "JAVASCRIPT" : "";
   const companionTest = node.path.replace(/\.(js|mjs|cjs|ts|tsx)$/, ".test.$1");
   const hasCompanionTest = blocksByFile.some((entry) => entry.file === companionTest);
@@ -4930,13 +4964,32 @@ function TreeRow({
         } : undefined}
       >
         {node.kind === "folder" ? (
-          <button type="button" className="treeMain" title={node.path} onClick={() => onSelectFolder(node.path)}>
-            <i className="fa-solid fa-folder treeIconFolder" aria-hidden="true" /> <span className="treeFileName">{node.name}</span>
-          </button>
+          <>
+            {node.children.length > 0 ? (
+              <button
+                type="button"
+                className="treeChevron"
+                aria-expanded={expanded}
+                title={expanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
+                onClick={() => onTogglePath(node.path, true)}
+              >
+                <i className={`fa-solid ${expanded ? "fa-chevron-down" : "fa-chevron-right"}`} aria-hidden="true" />
+              </button>
+            ) : <span className="treeChevronSpacer" />}
+            <button type="button" className="treeMain" title={node.path} onClick={() => onSelectFolder(node.path)}>
+              <i className={`fa-solid ${expanded ? "fa-folder-open" : "fa-folder"} treeIconFolder`} aria-hidden="true" /> <span className="treeFileName">{node.name}</span>
+            </button>
+          </>
         ) : (
           <>
             {fileBlocks.length > 0 ? (
-              <button type="button" className="treeChevron" title={expanded ? "Hide blocks" : "Show blocks"} onClick={() => onToggleFile(node.path)}>
+              <button
+                type="button"
+                className="treeChevron"
+                aria-expanded={expanded}
+                title={expanded ? "Hide blocks" : "Show blocks"}
+                onClick={() => onTogglePath(node.path, node.path === currentFile)}
+              >
                 <i className={`fa-solid ${expanded ? "fa-chevron-down" : "fa-chevron-right"}`} aria-hidden="true" />
               </button>
             ) : <span className="treeChevronSpacer" />}
@@ -4950,7 +5003,7 @@ function TreeRow({
           </>
         )}
       </div>
-      {node.children.length > 0 ? (
+      {expanded && node.children.length > 0 ? (
         <ul className="tree">
           {node.children.map((child) => (
             <TreeRow
@@ -4962,8 +5015,8 @@ function TreeRow({
               search={search}
               blocksByFile={blocksByFile}
               testCounts={testCounts}
-              expandedFiles={expandedFiles}
-              onToggleFile={onToggleFile}
+              treeExpansion={treeExpansion}
+              onTogglePath={onTogglePath}
               onOpenFile={onOpenFile}
               onSelectFolder={onSelectFolder}
               onOpenBlock={onOpenBlock}
