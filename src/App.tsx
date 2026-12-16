@@ -5,11 +5,13 @@ import { applyProposalToText, proposalActionLabel, type ProposalMode } from "./p
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
 import { applyChainClick, chainCandidates } from "./chain.ts";
 import {
-  dataUseLabels, defaultTierModel, fetchedAgeLabel, filterModelRows, harnessModelOptions,
-  isLocalProvider, knownModelFor, migrateSavedProvider, modelPickerOptions, overlayModels,
-  providerCategoryOf, providerHost, resolveAgentTierChoices, sanitizeAgentTierChoices,
-  sanitizeHarnessTierModels, tierDefaultsFor, tierJobLabels, tierLabels, yesNoUnknown,
-  type AgentTierChoices, type DataUse, type FetchedModel, type ModelLimits, type ProviderCategory, type TaskTier,
+  buildFallbackChain, dataUseLabels, defaultTierModel, estimateTokenCount, fetchedAgeLabel,
+  filterModelRows, harnessModelOptions, isLocalProvider, knownModelFor, migrateSavedProvider,
+  modelPickerOptions, overlayModels, providerCategoryOf, providerHost, resolveAgentTierChoices,
+  sanitizeAgentTierChoices, sanitizeHarnessTierModels, tierDefaultsFor, tierJobLabels, tierLabels,
+  usageBadgeLabel, yesNoUnknown,
+  type AgentTierChoices, type AnsweredBy, type ChatUsage, type DataUse, type FetchedModel,
+  type ModelLimits, type ProviderCategory, type TaskTier, type UsageSummary,
 } from "./modelCatalog.ts";
 import {
   closeTab as closeFileTab,
@@ -208,6 +210,9 @@ interface ChatEntry {
   structured?: boolean;
   structuredFallback?: boolean;
   skillFiles?: string[];
+  answeredBy?: AnsweredBy;
+  fallbackNote?: string;
+  usage?: ChatUsage;
 }
 
 // Presets are named by company. Cloud and local are separate sections:
@@ -240,6 +245,8 @@ interface Settings {
   agentTiers: AgentTierChoices;
   harnessModel: string;
   harnessTierModels: Record<TaskTier, string>;
+  fallbackEnabled: boolean;
+  fallbackCrossProvider: boolean;
   loadProjectSkills: boolean;
   shortcuts: Record<ShortcutAction, string>;
   lint: LintSettings;
@@ -308,6 +315,8 @@ const defaultSettings: Settings = {
   },
   harnessModel: "opencode/muse-ember-1.1-free",
   harnessTierModels: { light: "", standard: "", heavy: "" },
+  fallbackEnabled: true,
+  fallbackCrossProvider: false,
   loadProjectSkills: true,
   shortcuts: defaultShortcuts,
   lint: defaultLint,
@@ -375,6 +384,8 @@ export function App() {
       agentModel: typeof loaded.agentModel === "string" ? loaded.agentModel : "",
       agentTiers: sanitizeAgentTierChoices(loaded.agentTiers),
       harnessTierModels: sanitizeHarnessTierModels(loaded.harnessTierModels),
+      fallbackEnabled: loaded.fallbackEnabled !== false,
+      fallbackCrossProvider: loaded.fallbackCrossProvider === true,
       shortcuts: { ...defaultShortcuts, ...(loaded.shortcuts ?? {}) },
       lint: { ...defaultLint, ...(loaded.lint ?? {}) },
     };
@@ -433,6 +444,8 @@ export function App() {
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"General" | "Agent" | "Providers" | "Shortcuts" | "Linting">("General");
+  const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null);
+  const [usageNote, setUsageNote] = useState("");
   // Project tree expand/collapse choices, persisted per project.
   const [treeExpansion, setTreeExpansion] = useState<TreeExpansion>({});
   const [treeExpansionProject, setTreeExpansionProject] = useState("");
@@ -668,6 +681,25 @@ export function App() {
   const consoleSink = useCallback((line: string) => {
     setConsoleLines((previous) => [...previous.slice(-199), truncateDisplayText(line)]);
   }, []);
+
+  // refreshUsageSummary loads today's ledger totals and active model
+  // cooldowns for Settings. "Today" is the browser's local day.
+  const refreshUsageSummary = useCallback(async () => {
+    try {
+      const now = new Date();
+      const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+      const summary = await apiJson<UsageSummary>(
+        `/api/agent/usage?date=${date}&tzOffsetMinutes=${now.getTimezoneOffset()}`,
+      );
+      setUsageSummary(summary);
+      setUsageNote("");
+    } catch (error) {
+      setUsageNote(error instanceof Error ? error.message : "usage unavailable");
+    }
+  }, []);
+  useEffect(() => {
+    if (settingsModalOpen) void refreshUsageSummary();
+  }, [settingsModalOpen, settingsTab, refreshUsageSummary]);
 
   // Persist settings and (when allowed) the session.
   useEffect(() => {
@@ -3995,11 +4027,14 @@ export function App() {
     expectedProposal?: ExpectedProposal,
     structured = false,
     tier: TaskTier = expectedProposal && expectedProposal.kind !== "node" ? "light" : "standard",
+    options: { task?: string; automatic?: boolean } = {},
   ): Promise<Proposal[]> {
     const trimmed = text.trim();
     if (!trimmed || chatBusy) return [];
+    const task = options.task
+      ?? (expectedProposal ? `draft-${expectedProposal.kind}` : "chat");
     if (settings.chatMode === "harness") {
-      await sendHarnessChat(trimmed, tier);
+      await sendHarnessChat(trimmed, tier, task, options.automatic === true);
       return [];
     }
     const choice = agentChoiceForTier(tier);
@@ -4013,12 +4048,32 @@ export function App() {
     setChatEntries(history);
     setChatBusy(true);
     try {
-      const result = await apiJson<{ reply: string; proposals: Omit<Proposal, "state">[]; structured?: boolean; structuredFallback?: boolean; skillFiles?: string[]; skillsTruncated?: boolean }>("/api/chat", {
+      const tierChoices = {
+        light: agentChoiceForTier("light"),
+        standard: agentChoiceForTier("standard"),
+        heavy: agentChoiceForTier("heavy"),
+      };
+      const fallbacks = buildFallbackChain(
+        tier,
+        {
+          light: { providerId: tierChoices.light?.provider.id ?? "", model: tierChoices.light?.model ?? "" },
+          standard: { providerId: tierChoices.standard?.provider.id ?? "", model: tierChoices.standard?.model ?? "" },
+          heavy: { providerId: tierChoices.heavy?.provider.id ?? "", model: tierChoices.heavy?.model ?? "" },
+        },
+        { enabled: settings.fallbackEnabled, allowCrossProvider: settings.fallbackCrossProvider },
+      );
+      const result = await apiJson<{ reply: string; proposals: Omit<Proposal, "state">[]; structured?: boolean; structuredFallback?: boolean; skillFiles?: string[]; skillsTruncated?: boolean; answeredBy?: AnsweredBy; fallbackNote?: string; usage?: ChatUsage }>("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           providerId: choice.provider.id,
           model: choice.model,
+          tier,
+          task,
+          automatic: options.automatic === true,
+          fallbacks,
+          fallbackEnabled: settings.fallbackEnabled,
+          allowCrossProvider: settings.fallbackCrossProvider,
           project,
           loadSkills: settings.loadProjectSkills,
           messages: history.map((entry) => ({ role: entry.role, content: entry.text })),
@@ -4037,6 +4092,9 @@ export function App() {
           structured: result.structured,
           structuredFallback: result.structuredFallback,
           skillFiles: result.skillFiles,
+          answeredBy: result.answeredBy,
+          fallbackNote: result.fallbackNote,
+          usage: result.usage,
           retryDraft:
             expectedProposal && proposals.length === 0
               ? { prompt: trimmed, expectedProposal }
@@ -4044,6 +4102,8 @@ export function App() {
         },
       ];
       setChatEntries(chatEntriesRef.current);
+      if (result.fallbackNote) log(result.fallbackNote);
+      void refreshUsageSummary();
       if (result.structuredFallback) {
         log(`${choice.provider.name} rejected structured output; retried without it and will skip it this session.`);
       }
@@ -4053,7 +4113,8 @@ export function App() {
       return proposals;
     } catch (error) {
       const message = error instanceof Error ? error.message : "agent request failed";
-      chatEntriesRef.current = [...history, { role: "assistant", text: `Could not reach ${choice.provider.name}: ${message}` }];
+      chatEntriesRef.current = [...history, { role: "assistant", text: message }];
+      void refreshUsageSummary();
       setChatEntries(chatEntriesRef.current);
       log(message);
       return [];
@@ -4075,6 +4136,7 @@ export function App() {
       `Explain this bug to me: ${errorAnnotation.blockName} failed in ${errorAnnotation.file}` +
       `${annotationFileLine > 0 ? ` at line ${annotationFileLine}` : ""}: ${errorAnnotation.message}` +
       (snippet ? `\n\nThe code around the error${displayDirty ? " (with my unsaved edits)" : ""}:\n\`\`\`\n${snippet}\n\`\`\`` : ""),
+      undefined, false, "standard", { task: "ask-agent" },
     );
   }
 
@@ -4111,7 +4173,12 @@ export function App() {
   // sendHarnessChat streams ACP events into one assistant entry, then
   // refreshes files and rechecks tests/rules: the harness edits directly,
   // inside its container, after a checkpoint.
-  async function sendHarnessChat(text: string, tier: TaskTier = "standard"): Promise<void> {
+  async function sendHarnessChat(
+    text: string,
+    tier: TaskTier = "standard",
+    task = "chat",
+    automatic = false,
+  ): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed || chatBusy || !project) return;
     const history: ChatEntry[] = [...chatEntriesRef.current, { role: "user", text: trimmed }];
@@ -4129,6 +4196,9 @@ export function App() {
       setChatEntries(entries);
     };
     const appendLine = (line: string) => updateParts((parts) => appendLineToParts(parts, line));
+    const startedAt = Date.now();
+    const promptText = `${settings.loadProjectSkills ? "Before starting, read SKILLS.md in the project root and any skills/*.md files if present, and follow them.\n\n" : ""}${trimmed}\n\nContext:\n${chatContext().detail}`;
+    let harnessOk = false;
     try {
       const response = await fetch("/api/agent/prompt", {
         method: "POST",
@@ -4136,7 +4206,7 @@ export function App() {
         body: JSON.stringify({
           project,
           model: harnessModelForTier(tier),
-          prompt: `${settings.loadProjectSkills ? "Before starting, read SKILLS.md in the project root and any skills/*.md files if present, and follow them.\n\n" : ""}${trimmed}\n\nContext:\n${chatContext().detail}`,
+          prompt: promptText,
         }),
       });
       if (!response.ok || !response.body) {
@@ -4184,6 +4254,7 @@ export function App() {
           }
         }
       }
+      harnessOk = true;
       await loadEntries(project);
       const loaded = await loadProjectFiles(project);
       if (currentFile && !isDirty) await openFile(project, currentFile, "activate").catch(() => {});
@@ -4193,6 +4264,21 @@ export function App() {
     } catch (error) {
       appendLine(error instanceof Error ? error.message : "agent harness failed");
     } finally {
+      // Harness turns report no token counts, so this entry is estimated
+      // from text length and labelled that way in the ledger.
+      const answerText = chatEntriesRef.current[chatEntriesRef.current.length - 1]?.text ?? "";
+      void apiJson("/api/agent/usage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          providerId: "harness", provider: "OpenCode harness",
+          model: harnessModelForTier(tier) || "harness model",
+          tier, task, automatic,
+          inputTokens: estimateTokenCount(promptText),
+          outputTokens: estimateTokenCount(answerText),
+          ok: harnessOk, milliseconds: Date.now() - startedAt,
+        }),
+      }).then(() => refreshUsageSummary()).catch(() => {});
       setChatBusy(false);
     }
   }
@@ -4410,6 +4496,7 @@ export function App() {
           undefined,
           true,
           "heavy",
+          { task: "auto-fix", automatic: true },
         );
         if (autoFixStopRef.current) break;
         if (proposals.length === 0) {
@@ -5763,7 +5850,7 @@ export function App() {
                       <pre className="stackTrace">{previewError.stack}</pre>
                     </details>
                     <div className="panelActions">
-                      <button type="button" disabled={chatBusy} onClick={() => { setActiveTab("Chat with your agent"); void sendChat(`Explain this bug to me: ${previewError.block} failed: ${previewError.message}`); }}>
+                      <button type="button" disabled={chatBusy} onClick={() => { setActiveTab("Chat with your agent"); void sendChat(`Explain this bug to me: ${previewError.block} failed: ${previewError.message}`, undefined, false, "standard", { task: "ask-agent" }); }}>
                         Ask your agent for help
                       </button>
                       {settings.autoFixEnabled ? (
@@ -5946,6 +6033,7 @@ export function App() {
                           ) : (
                             <p>{entry.text}</p>
                           )}
+                          {entry.answeredBy ? <span className="structuredChip answeredByChip" title="Model that actually answered this turn, its tier, and token count. Measured means the provider reported it; estimated means counted from text length.">{usageBadgeLabel(entry.answeredBy, entry.usage, entry.fallbackNote)}</span> : null}
                           {entry.structured ? <span className="structuredChip" title="The provider answered in the enforced reply + proposals format.">structured output</span> : null}
                           {entry.structuredFallback ? <span className="structuredChip" title="This provider rejected structured output, so Codecelot retried without it.">structured output rejected — plain reply</span> : null}
                           {entry.skillFiles && entry.skillFiles.length > 0 ? <span className="structuredChip" title="Project skill files sent to the agent with this turn.">skills: {entry.skillFiles.join(", ")}</span> : null}
@@ -6960,6 +7048,24 @@ export function App() {
                         </fieldset>
                       );
                     })}
+                    <h3>Automatic fallback</h3>
+                    <label className="checkRow">
+                      <input
+                        type="checkbox"
+                        checked={settings.fallbackEnabled}
+                        onChange={(event) => setSettings((previous) => ({ ...previous, fallbackEnabled: event.target.checked }))}
+                      />
+                      Fall back to the next smaller tier on 429/503 <span className="lightbulb" title="Only capacity failures fall back: rate-limited (429) or busy/unavailable (503). Heavy falls to Standard then Light; Standard falls to Light. A bad key or refused prompt stops and shows the real error. The answer badge names the model that actually answered, and a busy model cools down before it is tried again."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                    </label>
+                    <label className="checkRow">
+                      <input
+                        type="checkbox"
+                        checked={settings.fallbackCrossProvider}
+                        disabled={!settings.fallbackEnabled}
+                        onChange={(event) => setSettings((previous) => ({ ...previous, fallbackCrossProvider: event.target.checked }))}
+                      />
+                      Allow fallback to another saved provider <span className="lightbulb" title="Off by default: fallback stays on the same provider. Turn this on only if the smaller tiers use a provider you are happy to spend on when the first provider is busy."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                    </label>
                   </>
                 )}
               </>
@@ -6991,6 +7097,43 @@ export function App() {
                 ))}
               </>
             )}
+            <h3>Usage today <span className="lightbulb" title="Codecelot's own count from its usage ledger in the config folder. Measured means the provider reported token counts; estimated means counted from text length. Other tools using the same key are not counted here."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            {usageNote ? <p className="panelText">Usage unavailable: {usageNote}</p> : null}
+            {usageSummary ? (
+              <div className="usageSummary">
+                <p className="panelText">
+                  {usageSummary.today.requests} requests · {usageSummary.today.totalTokens.toLocaleString()} tokens
+                  ({usageSummary.today.inputTokens.toLocaleString()} in, {usageSummary.today.outputTokens.toLocaleString()} out) ·
+                  {" "}{usageSummary.today.measuredRequests} measured, {usageSummary.today.estimatedRequests} estimated ·
+                  {" "}{usageSummary.today.fallbacks} fallback answers, {usageSummary.today.failures} failed calls
+                </p>
+                {usageSummary.byModel.length === 0 ? <p className="panelText">No agent calls counted today yet.</p> : null}
+                {usageSummary.byModel.map((row) => (
+                  <p key={row.key} className="panelText usageRow">
+                    <strong>{row.model}</strong> · {row.provider} · {row.requests} requests · {row.totalTokens.toLocaleString()} tokens
+                    {row.fallbacks ? ` · ${row.fallbacks} fallback` : ""}
+                    {row.failures ? ` · ${row.failures} failed` : ""}
+                  </p>
+                ))}
+                {usageSummary.byTier.length > 0 ? (
+                  <p className="panelText">By tier: {usageSummary.byTier.map((row) => `${tierLabels[row.tier as TaskTier] ?? row.tier} ${row.requests}`).join(" · ")}</p>
+                ) : null}
+                {usageSummary.byTask.length > 0 ? (
+                  <p className="panelText">By task: {usageSummary.byTask.map((row) => `${row.task} ${row.requests}`).join(" · ")}</p>
+                ) : null}
+                {usageSummary.cooldowns.length > 0 ? (
+                  <>
+                    <h4>Cooling down</h4>
+                    {usageSummary.cooldowns.map((cooldown) => (
+                      <p key={`${cooldown.providerId}|${cooldown.model}`} className="providerWarning">
+                        ⚠ {cooldown.model} ({cooldown.provider}) is {cooldown.reason}; retry after {new Date(cooldown.until).toLocaleTimeString()}.
+                      </p>
+                    ))}
+                  </>
+                ) : null}
+                <button type="button" onClick={() => void refreshUsageSummary()}>Refresh usage</button>
+              </div>
+            ) : <p className="panelText">Loading usage…</p>}
               </div>
             ) : null}
             {settingsTab === "Providers" ? (

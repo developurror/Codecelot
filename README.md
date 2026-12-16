@@ -110,6 +110,9 @@ then pick it in the project picker.
 4. Test connection, then Save providers.
 5. Open Settings ▸ Agent. Pick Direct API, a saved provider, and a model.
    Light, Standard, and Heavy jobs can each use a different provider/model.
+   If a model is rate-limited or busy, Codecelot falls back to the next
+   smaller tier and the answer says which model answered. Settings ▸
+   Agent shows today's token use and any models cooling down.
 6. Open Chat with your agent and ask. Draft and fix replies use structured
    output when the provider supports it (Settings per provider: Auto/On/Off).
    Most providers use API style "Chat completions"; pick "Responses"

@@ -584,22 +584,29 @@ func providerHTTPClient(local bool) *http.Client {
 // callProvider performs one authenticated request and returns status + body.
 // The key is only ever in the Authorization header, never in errors.
 func callProvider(ctx context.Context, provider storedProvider, method, path string, payload any) (int, []byte, error) {
+	status, data, _, err := callProviderWithHeaders(ctx, provider, method, path, payload)
+	return status, data, err
+}
+
+// callProviderWithHeaders also returns response headers, so a capacity
+// failure can read Retry-After for the model cooldown.
+func callProviderWithHeaders(ctx context.Context, provider storedProvider, method, path string, payload any) (int, []byte, http.Header, error) {
 	base, err := parseProviderBaseURL(provider.BaseURL, provider.Local)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	target := strings.TrimRight(base.String(), "/") + path
 	var bodyReader io.Reader
 	if payload != nil {
 		data, err := json.Marshal(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		bodyReader = bytes.NewReader(data)
 	}
 	request, err := http.NewRequestWithContext(ctx, method, target, bodyReader)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	key, _ := providerKey(provider)
 	if key != "" {
@@ -610,35 +617,72 @@ func callProvider(ctx context.Context, provider storedProvider, method, path str
 	}
 	response, err := providerHTTPClient(provider.Local).Do(request)
 	if err != nil {
-		return 0, nil, fmt.Errorf("could not reach %s: %w", base.Host, err)
+		return 0, nil, nil, fmt.Errorf("could not reach %s", base.Host)
 	}
 	defer response.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxProviderBodyBytes))
 	if err != nil {
-		return response.StatusCode, nil, err
+		return response.StatusCode, nil, response.Header, err
 	}
-	return response.StatusCode, data, nil
+	return response.StatusCode, data, response.Header, nil
 }
 
-// providerErrorMessage turns a provider failure into one plain line.
-func providerErrorMessage(provider storedProvider, status int, data []byte) string {
-	key, _ := providerKey(provider)
-	text := strings.TrimSpace(string(data))
-	if key != "" {
-		text = strings.ReplaceAll(text, key, "[key hidden]")
-	}
-	var parsed struct {
+// providerErrorDetail extracts the human message from common provider
+// error shapes, including Google's array-wrapped error. Raw JSON is
+// never shown to the user.
+func providerErrorDetail(data []byte) string {
+	type errorShape struct {
 		Error struct {
 			Message string `json:"message"`
+			Status  string `json:"status"`
 		} `json:"error"`
 		Message string `json:"message"`
 	}
-	if json.Unmarshal(data, &parsed) == nil {
-		if parsed.Error.Message != "" {
-			text = parsed.Error.Message
-		} else if parsed.Message != "" {
-			text = parsed.Message
+	var single errorShape
+	if json.Unmarshal(data, &single) == nil {
+		if single.Error.Message != "" {
+			return single.Error.Message
 		}
+		if single.Message != "" {
+			return single.Message
+		}
+	}
+	var list []errorShape
+	if json.Unmarshal(data, &list) == nil {
+		for _, item := range list {
+			if item.Error.Message != "" {
+				return item.Error.Message
+			}
+			if item.Message != "" {
+				return item.Message
+			}
+		}
+	}
+	text := strings.TrimSpace(string(data))
+	if strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[") {
+		return ""
+	}
+	return text
+}
+
+// providerErrorMessage turns a provider failure into one plain line.
+// Capacity failures say what to do next instead of dumping provider JSON.
+func providerErrorMessage(provider storedProvider, status int, data []byte) string {
+	name := provider.Name
+	if name == "" {
+		name = "The provider"
+	}
+	model := provider.Model
+	if capacityFailure(status) {
+		if status == http.StatusTooManyRequests {
+			return fmt.Sprintf("%s model %s is rate-limited right now (429). Wait a little, or check the free-tier limit in Settings.", name, model)
+		}
+		return fmt.Sprintf("%s model %s is busy right now (%d). This is usually temporary; try again shortly.", name, model, status)
+	}
+	key, _ := providerKey(provider)
+	text := providerErrorDetail(data)
+	if key != "" {
+		text = strings.ReplaceAll(text, key, "[key hidden]")
 	}
 	if len(text) > 300 {
 		text = text[:300] + "…"
@@ -649,13 +693,11 @@ func providerErrorMessage(provider storedProvider, status int, data []byte) stri
 		hint = " Check the API key."
 	case http.StatusNotFound:
 		hint = " Check the address and model name."
-	case http.StatusTooManyRequests:
-		hint = " Rate limited; wait or check the free-tier limit."
 	}
 	if text == "" {
-		return fmt.Sprintf("provider answered %d.%s", status, hint)
+		return fmt.Sprintf("%s answered %d.%s", name, status, hint)
 	}
-	return fmt.Sprintf("provider answered %d: %s%s", status, text, hint)
+	return fmt.Sprintf("%s answered %d: %s%s", name, status, text, hint)
 }
 
 // handleTestProvider checks one draft or saved provider: GET /models first,
@@ -1073,18 +1115,50 @@ func parseStructuredReply(reply string) (string, []proposal, bool) {
 	return cleanReply, valid, true
 }
 
+// chatCandidate is one stop in a fallback chain: a saved provider and
+// the model to ask it for, with the tier that model normally serves.
+type chatCandidate struct {
+	ProviderID string `json:"providerId"`
+	Model      string `json:"model"`
+	Tier       string `json:"tier,omitempty"`
+}
+
+// chatAttempt is what the badge and Settings show about one chain stop.
+type chatAttempt struct {
+	ProviderID string `json:"providerId"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
+	Tier       string `json:"tier,omitempty"`
+	Status     int    `json:"status,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	RetryAt    string `json:"retryAt,omitempty"`
+	Skipped    bool   `json:"skipped,omitempty"`
+}
+
+func validModelName(model string) bool {
+	return model != "" && len(model) <= 200 && !strings.ContainsAny(model, " \t\r\n")
+}
+
 // handleChat sends one turn to the chosen provider and returns the reply,
-// any proposals, and the same content as Codecelot events.
+// any proposals, and the same content as Codecelot events. Capacity
+// failures (429/503) walk the tier-down fallback chain the browser sent;
+// crossing to another provider only happens when the user opted in.
 func (config serverConfig) handleChat(response http.ResponseWriter, request *http.Request) {
 	var body struct {
-		ProviderID       string            `json:"providerId"`
-		Model            string            `json:"model,omitempty"` // tier picker override; empty uses the provider model
-		Project          string            `json:"project,omitempty"`
-		LoadSkills       *bool             `json:"loadSkills,omitempty"` // absent means on
-		Messages         []chatMessage     `json:"messages"`
-		Context          string            `json:"context"`
-		ExpectedProposal *expectedProposal `json:"expectedProposal,omitempty"`
-		Structured       bool              `json:"structured,omitempty"`
+		ProviderID         string            `json:"providerId"`
+		Model              string            `json:"model,omitempty"` // tier picker override; empty uses the provider model
+		Tier               string            `json:"tier,omitempty"`
+		Task               string            `json:"task,omitempty"`
+		Automatic          bool              `json:"automatic,omitempty"`
+		Fallbacks          []chatCandidate   `json:"fallbacks,omitempty"`
+		FallbackEnabled    *bool             `json:"fallbackEnabled,omitempty"` // absent means on
+		AllowCrossProvider bool              `json:"allowCrossProvider,omitempty"`
+		Project            string            `json:"project,omitempty"`
+		LoadSkills         *bool             `json:"loadSkills,omitempty"` // absent means on
+		Messages           []chatMessage     `json:"messages"`
+		Context            string            `json:"context"`
+		ExpectedProposal   *expectedProposal `json:"expectedProposal,omitempty"`
+		Structured         bool              `json:"structured,omitempty"`
 	}
 	if err := decodeJSONBody(request, &body); err != nil {
 		writeError(response, http.StatusBadRequest, err)
@@ -1096,7 +1170,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		return
 	}
 	if model := strings.TrimSpace(body.Model); model != "" {
-		if len(model) > 200 || strings.ContainsAny(model, " \t\r\n") {
+		if !validModelName(model) {
 			writeError(response, http.StatusBadRequest, fmt.Errorf("model name is not valid"))
 			return
 		}
@@ -1106,6 +1180,43 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		writeError(response, http.StatusBadRequest, fmt.Errorf("no message to send"))
 		return
 	}
+	tier := sanitizeTier(body.Tier)
+	task := sanitizeUsageLabel(body.Task, "chat")
+
+	// Build the chain: chosen model first, then tier-down fallbacks.
+	// Duplicates drop out; another provider needs the explicit opt-in.
+	type resolvedCandidate struct {
+		provider storedProvider
+		tier     string
+	}
+	chain := []resolvedCandidate{{provider: provider, tier: tier}}
+	seen := map[string]bool{provider.ID + "|" + provider.Model: true}
+	if body.FallbackEnabled == nil || *body.FallbackEnabled {
+		for _, fallback := range body.Fallbacks {
+			if len(chain) >= 4 {
+				break
+			}
+			model := strings.TrimSpace(fallback.Model)
+			if !validModelName(model) {
+				continue
+			}
+			if fallback.ProviderID != provider.ID && !body.AllowCrossProvider {
+				continue
+			}
+			key := fallback.ProviderID + "|" + model
+			if seen[key] {
+				continue
+			}
+			next, err := config.findProvider(fallback.ProviderID)
+			if err != nil {
+				continue
+			}
+			next.Model = model
+			seen[key] = true
+			chain = append(chain, resolvedCandidate{provider: next, tier: sanitizeTier(fallback.Tier)})
+		}
+	}
+
 	// Project skills (SKILLS.md + skills/*.md) join the system prompt,
 	// unless the user turned loading off in Settings.
 	skills := loadedSkills{Files: []string{}}
@@ -1137,79 +1248,182 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		}
 		messages = append(messages, chatMessage{Role: message.Role, Content: content})
 	}
-	// Structured output for draft/auto-fix/proposal turns, per provider
-	// setting. Auto tries it, retries plain once on a schema rejection, and
-	// remembers the rejection for the session. On surfaces the error. Off
-	// is the prompt-only path.
+	inputText := ""
+	for _, message := range messages {
+		inputText += message.Content + "\n"
+	}
+	estimatedInput := estimateTokens(inputText)
 	wantStructured := body.ExpectedProposal != nil || body.Structured
-	mode := normalizeStructuredOutput(provider.StructuredOutput)
-	useStructured := wantStructured && mode != "off" &&
-		(mode == "on" || !structuredKnownUnsupported(provider))
-	structuredUsed := false
-	structuredFallback := false
-	send := func(structured bool) (int, []byte, error) {
-		if effectiveAPIStyle(provider) == "responses" {
-			instructions, input := responsesPrompt(messages)
+
+	attempts := []chatAttempt{}
+	var lastPlainError string
+	for index, candidate := range chain {
+		current := candidate.provider
+		fellBackFrom := ""
+		if index > 0 {
+			fellBackFrom = chain[0].provider.Model
+		}
+		if cooldown, cooling := config.cooldownFor(current.ID, current.Model, time.Now().UTC()); cooling {
+			attempts = append(attempts, chatAttempt{
+				ProviderID: current.ID, Provider: current.Name, Model: current.Model,
+				Tier: candidate.tier, Status: cooldown.Status,
+				Reason: cooldown.Reason + " (cooling down)", RetryAt: cooldown.Until, Skipped: true,
+			})
+			lastPlainError = fmt.Sprintf("%s model %s is %s and cooling down until %s.", current.Name, current.Model, cooldown.Reason, cooldown.Until)
+			continue
+		}
+		// Structured output per provider setting. Auto tries it, retries
+		// plain once on a schema rejection, remembers the rejection.
+		mode := normalizeStructuredOutput(current.StructuredOutput)
+		useStructured := wantStructured && mode != "off" &&
+			(mode == "on" || !structuredKnownUnsupported(current))
+		structuredUsed := false
+		structuredFallback := false
+		send := func(structured bool) (int, []byte, http.Header, error) {
+			if effectiveAPIStyle(current) == "responses" {
+				instructions, input := responsesPrompt(messages)
+				payload := map[string]any{
+					"model": current.Model, "instructions": instructions,
+					"input": input, "stream": false,
+				}
+				if structured {
+					payload["text"] = structuredResponsesText()
+				}
+				return callProviderWithHeaders(request.Context(), current, http.MethodPost, "/responses", payload)
+			}
 			payload := map[string]any{
-				"model": provider.Model, "instructions": instructions,
-				"input": input, "stream": false,
+				"model": current.Model, "messages": messages, "temperature": 0.2,
 			}
 			if structured {
-				payload["text"] = structuredResponsesText()
+				payload["response_format"] = structuredReplyFormat()
 			}
-			return callProvider(request.Context(), provider, http.MethodPost, "/responses", payload)
+			return callProviderWithHeaders(request.Context(), current, http.MethodPost, "/chat/completions", payload)
 		}
-		payload := map[string]any{
-			"model": provider.Model, "messages": messages, "temperature": 0.2,
+		record := func(status int, data []byte, reply string, ok bool, started time.Time) usageEntry {
+			input, output, total, measured := providerUsageTokens(data)
+			if !measured {
+				input = estimatedInput
+				output = estimateTokens(reply)
+				total = input + output
+			}
+			return config.recordUsage(usageEntry{
+				Route: "direct", ProviderID: current.ID, Provider: current.Name,
+				Model: current.Model, Tier: tier, Task: task, Automatic: body.Automatic,
+				InputTokens: input, OutputTokens: output, TotalTokens: total,
+				Measured: measured, Status: status, OK: ok,
+				FellBackFrom: fellBackFrom,
+				Milliseconds: time.Since(started).Milliseconds(),
+			})
 		}
-		if structured {
-			payload["response_format"] = structuredReplyFormat()
+		started := time.Now()
+		status, data, headers, callErr := send(useStructured)
+		if callErr == nil && useStructured && mode == "auto" && structuredRejected(status, data) {
+			record(status, data, "", false, started)
+			rememberStructuredUnsupported(current)
+			structuredFallback = true
+			started = time.Now()
+			status, data, headers, callErr = send(false)
+		} else if useStructured && callErr == nil && status >= 200 && status < 300 {
+			structuredUsed = true
 		}
-		return callProvider(request.Context(), provider, http.MethodPost, "/chat/completions", payload)
-	}
-	status, data, err := send(useStructured)
-	if err != nil {
-		writeError(response, http.StatusBadGateway, err)
-		return
-	}
-	if useStructured && mode == "auto" && structuredRejected(status, data) {
-		rememberStructuredUnsupported(provider)
-		structuredFallback = true
-		status, data, err = send(false)
-		if err != nil {
-			writeError(response, http.StatusBadGateway, err)
+		if callErr != nil {
+			record(0, nil, "", false, started)
+			writeJSON(response, http.StatusBadGateway, map[string]any{
+				"error":    fmt.Sprintf("Could not reach %s. Check the provider address and your connection, then try again.", current.Name),
+				"attempts": attempts, "cooldowns": config.activeCooldowns(time.Now().UTC()),
+			})
 			return
 		}
-	} else if useStructured && status >= 200 && status < 300 {
-		structuredUsed = true
-	}
-	if status < 200 || status >= 300 {
-		writeError(response, http.StatusBadGateway, fmt.Errorf("%s", providerErrorMessage(provider, status, data)))
+		if status < 200 || status >= 300 {
+			record(status, data, "", false, started)
+			plain := providerErrorMessage(current, status, data)
+			lastPlainError = plain
+			if capacityFailure(status) {
+				retryAt := time.Now().UTC().Add(retryAfterDelay(headers.Get("Retry-After"), status, time.Now().UTC()))
+				config.setCooldown(modelCooldown{
+					ProviderID: current.ID, Provider: current.Name, Model: current.Model,
+					Until: retryAt.Format(time.RFC3339), Reason: capacityReason(status), Status: status,
+				})
+				attempts = append(attempts, chatAttempt{
+					ProviderID: current.ID, Provider: current.Name, Model: current.Model,
+					Tier: candidate.tier, Status: status, Reason: capacityReason(status),
+					RetryAt: retryAt.Format(time.RFC3339),
+				})
+				continue
+			}
+			// Not capacity: a bad key or refused prompt fails everywhere.
+			writeJSON(response, http.StatusBadGateway, map[string]any{
+				"error": plain, "attempts": attempts,
+				"cooldowns": config.activeCooldowns(time.Now().UTC()),
+			})
+			return
+		}
+		reply, replyErr := providerReplyText(current, data)
+		if replyErr != nil {
+			record(status, data, "", false, started)
+			writeJSON(response, http.StatusBadGateway, map[string]any{
+				"error":    fmt.Sprintf("%s answered, but the reply was not in the expected shape. Try again or pick another model.", current.Name),
+				"attempts": attempts, "cooldowns": config.activeCooldowns(time.Now().UTC()),
+			})
+			return
+		}
+		usage := record(status, data, reply, true, started)
+		config.clearCooldown(current.ID, current.Model)
+		cleanReply, proposals, structuredParsed := parseStructuredReply(reply)
+		if !structuredParsed {
+			cleanReply, proposals = parseProposals(reply)
+		}
+		if len(proposals) == 0 && body.ExpectedProposal != nil {
+			cleanReply, proposals = recoverDraftProposal(reply, *body.ExpectedProposal)
+		}
+		proposals = applyExpectedProposal(proposals, body.ExpectedProposal)
+		answeredBy := map[string]any{
+			"providerId": current.ID, "provider": current.Name,
+			"model": current.Model, "tier": candidate.tier,
+		}
+		fallbackUsed := index > 0 || len(attempts) > 0
+		fallbackNote := ""
+		if fallbackUsed && len(attempts) > 0 {
+			first := attempts[0]
+			fallbackNote = fmt.Sprintf("Answered by %s — %s was %s.", current.Model, first.Model, first.Reason)
+		}
+		events := []map[string]any{{"type": "message", "text": cleanReply}}
+		for _, item := range proposals {
+			events = append(events, map[string]any{"type": "proposal", "proposal": item})
+		}
+		events = append(events, map[string]any{
+			"type": "turn-done", "provider": current.Name, "model": current.Model,
+			"answeredBy": answeredBy, "fallbackUsed": fallbackUsed,
+			"fallbackNote": fallbackNote, "attempts": attempts, "usage": usage,
+			"structured": structuredUsed, "structuredFallback": structuredFallback,
+			"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
+		})
+		writeJSON(response, http.StatusOK, map[string]any{
+			"reply": cleanReply, "proposals": proposals, "events": events,
+			"provider": current.Name, "providerId": current.ID, "model": current.Model,
+			"answeredBy": answeredBy, "fallbackUsed": fallbackUsed,
+			"fallbackNote": fallbackNote, "attempts": attempts, "usage": usage,
+			"cooldowns": config.activeCooldowns(time.Now().UTC()),
+			"structured": structuredUsed, "structuredFallback": structuredFallback,
+			"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
+		})
 		return
 	}
-	reply, err := providerReplyText(provider, data)
-	if err != nil {
-		writeError(response, http.StatusBadGateway, err)
-		return
+	// Every chain stop was capacity-limited or cooling down.
+	tried := []string{}
+	for _, attempt := range attempts {
+		tried = append(tried, fmt.Sprintf("%s (%s)", attempt.Model, attempt.Reason))
 	}
-	cleanReply, proposals, structuredParsed := parseStructuredReply(reply)
-	if !structuredParsed {
-		cleanReply, proposals = parseProposals(reply)
+	message := lastPlainError
+	if len(tried) > 0 {
+		message = fmt.Sprintf("No model could answer right now. Tried: %s. Wait a little and try again, or pick another model in Settings ▸ Agent.", strings.Join(tried, ", "))
 	}
-	if len(proposals) == 0 && body.ExpectedProposal != nil {
-		cleanReply, proposals = recoverDraftProposal(reply, *body.ExpectedProposal)
+	if message == "" {
+		message = "No model could answer right now. Try again shortly."
 	}
-	proposals = applyExpectedProposal(proposals, body.ExpectedProposal)
-	events := []map[string]any{{"type": "message", "text": cleanReply}}
-	for _, item := range proposals {
-		events = append(events, map[string]any{"type": "proposal", "proposal": item})
-	}
-	events = append(events, map[string]any{"type": "turn-done", "provider": provider.Name, "model": provider.Model, "structured": structuredUsed, "structuredFallback": structuredFallback, "skillFiles": skills.Files, "skillsTruncated": skills.Truncated})
-	writeJSON(response, http.StatusOK, map[string]any{
-		"reply": cleanReply, "proposals": proposals, "events": events,
-		"provider": provider.Name, "model": provider.Model,
-		"structured": structuredUsed, "structuredFallback": structuredFallback,
-		"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
+	writeJSON(response, http.StatusBadGateway, map[string]any{
+		"error": message, "attempts": attempts,
+		"cooldowns": config.activeCooldowns(time.Now().UTC()),
 	})
 }
 

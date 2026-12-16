@@ -1009,3 +1009,5 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 }
 .agentTier legend { padding: 0 6px; font-weight: 600; }
 .agentTier .panelText { margin: 0; }
+.answeredByChip { display: block; width: fit-content; max-width: 100%; }
+.usageSummary .usageRow { margin: 4px 0; overflow-wrap: anywhere; }
