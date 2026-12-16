@@ -171,16 +171,22 @@ local model; it has no Docker socket, home folder, or SSH keys.
 
 ## Project run and monitor
 
-Preview also lists how the project says it can run, detected in
-`src/projectRun.ts` from `package.json` scripts (dev/start/preview/serve,
-including nested client/server folders), compose files (services and
-published ports), and Dockerfiles (EXPOSE/CMD). Package scripts can
-start/stop in the agent container through the sidecar process registry
-(checkpoint first, capped logs, process-group kill); their ports stay on
+Preview lists how the project says it can run, detected in
+`src/projectRun.ts` from `package.json` scripts (dev variants plus
+start/preview/serve, including nested client/server folders), compose
+files (services and published ports), and Dockerfiles (EXPOSE/CMD).
+The list is dev-first: a **Dev only** toggle (on by default, remembered
+per project) keeps dev scripts and dev compose files/services and hides
+preview/start/production entries; a search box filters by keywords.
+Package scripts and user-entered manual commands (command, project
+folder, monitor address, saved per project) run in the agent container
+through the sidecar process registry — checkpoint first, capped logs,
+process-group kill, folder confined to the project. Their ports stay on
 the agent network and are not published to the host. Compose and
 Dockerfile entries are never executed by Codecelot — there is no Docker
-socket in either container — they produce the exact host command to copy.
-The monitor polls a user-entered localhost address through
+socket in either container — they produce the exact host command to
+copy, plainly labelled. Running a command points the monitor at its
+address; the monitor polls a localhost address through
 `GET /api/project-health`, which refuses every non-localhost host, and
 shows up/down, status, and latency, with open-in-new-tab and an embedded
 frame (apps sending X-Frame-Options will stay blank there).

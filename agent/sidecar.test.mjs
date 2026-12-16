@@ -48,7 +48,7 @@ async function runPrompt(mode, port, body) {
   const root = await mkdtemp(path.join(tmpdir(), "codecelot-sidecar-"));
   const workspace = path.join(root, "workspace");
   const project = path.join(workspace, "demo");
-  await mkdir(project, { recursive: true });
+  await mkdir(path.join(project, "client"), { recursive: true });
   await writeFile(path.join(project, "main.js"), "export const x = 1;\n");
   await writeFile(path.join(project, "fake-mode.txt"), mode);
   const fakeBin = path.join(root, "fake-opencode.mjs");
@@ -119,7 +119,7 @@ test("package script process starts, logs, and stops", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "codecelot-sidecar-"));
   const workspace = path.join(root, "workspace");
   const project = path.join(workspace, "demo");
-  await mkdir(project, { recursive: true });
+  await mkdir(path.join(project, "client"), { recursive: true });
   await writeFile(path.join(project, "package.json"), JSON.stringify({
     scripts: { dev: "node -e \"console.log('dev up'); setInterval(() => {}, 1000)\"" },
   }));
@@ -157,6 +157,34 @@ test("package script process starts, logs, and stops", async () => {
     assert.match(logs, /dev up/);
     const stopped = await call("POST", "/process/stop", { id: started.body.process.id });
     assert.equal(stopped.body.process.status, "stopped");
+    const escape = await call("POST", "/process/start", {
+      project: "demo", dir: "../outside", command: "echo nope",
+    });
+    assert.equal(escape.status, 400);
+    const manual = await call("POST", "/process/start", {
+      project: "demo",
+      dir: "client",
+      command: "node -e \"console.log('manual up'); setInterval(() => {}, 1000)\"",
+    });
+    assert.equal(manual.body.process.status, "running");
+    assert.equal(manual.body.process.dir, "client");
+    assert.match(manual.body.process.command, /manual up/);
+    assert.ok(manual.body.checkpoint.id);
+    const manualDuplicate = await call("POST", "/process/start", {
+      project: "demo",
+      dir: "client",
+      command: "node -e \"console.log('manual up'); setInterval(() => {}, 1000)\"",
+    });
+    assert.equal(manualDuplicate.status, 400);
+    let manualLogs = "";
+    for (let attempt = 0; attempt < 50 && !manualLogs.includes("manual up"); attempt++) {
+      const listed = await call("GET", "/process?project=demo");
+      manualLogs = listed.body.processes.find((entry) => entry.id === manual.body.process.id)?.logs ?? "";
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.match(manualLogs, /manual up/);
+    const manualStopped = await call("POST", "/process/stop", { id: manual.body.process.id });
+    assert.equal(manualStopped.body.process.status, "stopped");
   } finally {
     sidecar.kill("SIGKILL");
   }

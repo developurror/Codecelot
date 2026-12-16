@@ -4,7 +4,7 @@
 // No dependencies: Node standard library only.
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
@@ -330,7 +330,8 @@ async function runAcpPrompt(project, prompt, model, emit, isGone) {
 
 
 // --- Long-running project processes ---------------------------------------
-// Package scripts (npm run dev) started inside the agent container only:
+// Package scripts and user-entered manual commands started inside the
+// agent container only:
 // workspace folder as cwd, scrubbed env, checkpoint first, logs capped.
 // Ports they open live on the agent network, not the host; the UI states
 // that plainly and the monitor watches host-run apps instead.
@@ -345,6 +346,7 @@ function processView(entry) {
     id: entry.id,
     project: entry.project,
     script: entry.script,
+    command: entry.command,
     dir: entry.dir,
     status: entry.status,
     startedAt: entry.startedAt,
@@ -353,36 +355,57 @@ function processView(entry) {
   };
 }
 
-// startProcess validates the script against the project's package.json,
-// checkpoints, then spawns npm run <script> in its own process group so
-// stop can kill the whole tree (npm plus the dev server it launches).
-async function startProcess(project, dir, script) {
-  if (!/^[\w:.-]{1,64}$/.test(script || "")) throw new Error("bad script name");
-  if (dir && (dir.includes("..") || dir.startsWith("/") || !/^[\w./-]+$/.test(dir))) {
-    throw new Error("bad script folder");
+// startProcess validates a package script or a user-entered manual
+// command, checkpoints, then spawns it in its own process group so stop
+// can kill the whole tree. Manual commands run through sh -c inside the
+// agent container only, in a folder confined to the project.
+async function startProcess(project, dir, script, command) {
+  const manualCommand = String(command || "").trim();
+  if (Boolean(script) === Boolean(manualCommand)) {
+    throw new Error("give either a package script or a manual command");
   }
-  const root = projectDir(project);
-  const cwd = dir ? path.join(root, dir) : root;
-  if (cwd !== root && !cwd.startsWith(root + path.sep)) throw new Error("script folder escapes the project");
-  let manifest;
+  if (script && !/^[\w:.-]{1,64}$/.test(script)) throw new Error("bad script name");
+  if (manualCommand && (manualCommand.length > 1000 || /[\0\r\n]/.test(manualCommand))) {
+    throw new Error("manual command must be one line, at most 1000 characters");
+  }
+  if (dir && (dir.startsWith("/") || dir.split("/").includes("..") || /[\0\r\n]/.test(dir))) {
+    throw new Error("bad command folder");
+  }
+  const root = await realpath(projectDir(project));
+  let cwd;
   try {
-    manifest = JSON.parse(await readFile(path.join(cwd, "package.json"), "utf8"));
+    cwd = await realpath(dir ? path.join(root, dir) : root);
+    if (!(await stat(cwd)).isDirectory()) throw new Error("not a folder");
   } catch {
-    throw new Error(`no readable package.json in ${dir || "project root"}`);
+    throw new Error(`command folder not found: ${dir || "project root"}`);
   }
-  if (!manifest.scripts?.[script]) throw new Error(`package.json has no "${script}" script`);
+  if (cwd !== root && !cwd.startsWith(root + path.sep)) throw new Error("command folder escapes the project");
+  if (script) {
+    let manifest;
+    try {
+      manifest = JSON.parse(await readFile(path.join(cwd, "package.json"), "utf8"));
+    } catch {
+      throw new Error(`no readable package.json in ${dir || "project root"}`);
+    }
+    if (!manifest.scripts?.[script]) throw new Error(`package.json has no "${script}" script`);
+  }
+  const label = script ? `npm run ${script}` : manualCommand;
   const running = [...processes.values()].filter((entry) => entry.status === "running");
-  if (running.some((entry) => entry.project === project && entry.dir === dir && entry.script === script)) {
-    throw new Error(`"${script}" is already running for this project`);
+  if (running.some((entry) => entry.project === project && entry.dir === dir &&
+      entry.script === script && entry.command === manualCommand)) {
+    throw new Error(`"${label}" is already running for this project`);
   }
   if (running.length >= maxProcesses) throw new Error(`at most ${maxProcesses} project processes at once; stop one first`);
-  const checkpoint = await makeCheckpoint(project, `before npm run ${script}`);
-  const child = spawn("npm", ["run", script], { cwd, env: childEnv(), detached: true });
+  const checkpoint = await makeCheckpoint(project, `before ${label}`);
+  const child = script
+    ? spawn("npm", ["run", script], { cwd, env: childEnv(), detached: true })
+    : spawn("/bin/sh", ["-c", manualCommand], { cwd, env: childEnv(), detached: true });
   const entry = {
     id: nextProcessId++,
     project,
     dir,
     script,
+    command: manualCommand,
     status: "running",
     startedAt: new Date().toISOString(),
     exitCode: null,
@@ -481,7 +504,7 @@ const server = createServer(async (request, response) => {
       sendJson(response, 200, { ...result, checkpoint });
     } else if (request.method === "POST" && url.pathname === "/process/start") {
       const body = await readBody(request);
-      const entry = await startProcess(body.project, String(body.dir || ""), String(body.script || ""));
+      const entry = await startProcess(body.project, String(body.dir || ""), String(body.script || ""), String(body.command || ""));
       sendJson(response, 200, { process: processView(entry), checkpoint: entry.checkpoint });
     } else if (request.method === "POST" && url.pathname === "/process/stop") {
       const body = await readBody(request);
