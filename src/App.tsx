@@ -3325,7 +3325,13 @@ export function App() {
                 ? `${targets[0]?.file ?? codeError?.file}:${targets[0]?.line || codeError?.line}${codeError?.column ? `:${codeError.column}` : ""}`
                 : ""}
             </p>
-            {codeError?.frame ? <pre className="previewOutput networkBody">{codeError.frame}</pre> : null}
+            {codeError?.frames?.length
+              ? codeError.frames.map((entry, index) => (
+                <pre key={index} className="previewOutput networkBody">{entry.frame}</pre>
+              ))
+              : codeError?.frame
+                ? <pre className="previewOutput networkBody">{codeError.frame}</pre>
+                : null}
           </div>
         ) : null}
         <div className="networkDetailSection">

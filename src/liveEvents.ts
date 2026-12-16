@@ -1004,12 +1004,29 @@ export function stackTextOf(value: unknown): string {
 // the payload embedded as JSON, and plain text with a code frame.
 // Parse all of them to one shape so the detail view and the editor
 // annotation can name the exact faulty line.
+export interface CodeErrorFrame {
+  frame: string;
+  file: string; // raw path from the frame header, "" when none
+  line: number; // exact line from header loc / marker, 0 when unmarked
+  column: number;
+  startLine: number; // first numbered line in the frame
+  endLine: number; // last numbered line in the frame
+}
+
+export interface CodeErrorLocation {
+  file: string;
+  line: number;
+  column: number;
+}
+
 export interface CodeErrorInfo {
   message: string;
   file: string; // raw path as reported; resolve against project files
   line: number; // 1-based, 0 when unknown
   column: number;
-  frame: string;
+  frame: string; // all frames joined, for simple display
+  frames: CodeErrorFrame[]; // every frame in the payload, in order
+  locations: CodeErrorLocation[]; // every file:line:col in the payload
   stack: string;
   plugin: string;
 }
@@ -1045,7 +1062,9 @@ export function isMeaningfulErrorMessage(message: string): boolean {
 // htmlToText keeps <pre> diagnosis text, drops style/script payloads
 // (the embedded payload is parsed before this runs).
 function htmlToText(text: string): string {
-  if (!/<[a-z][\s\S]*>/i.test(text)) return text;
+  // Only a real HTML document is stripped: a plain-text overlay's
+  // template frame legitimately contains <v-btn> source lines.
+  if (!/<(?:html|head|body|style|script)\b/i.test(text)) return text;
   return text
     .replace(/<style\b[\s\S]*?<\/style>/gi, "\n")
     .replace(/<script\b[\s\S]*?<\/script>/gi, "\n")
@@ -1055,33 +1074,114 @@ function htmlToText(text: string): string {
     .replace(/\n{3,}/g, "\n\n");
 }
 
-// frameFromText reads a code frame:
+// framesFromText reads every code frame in a payload. Vite/Vue
+// overlays can carry two: the script frame around the faulty line
+// (112-116, often unmarked) and a template frame for the reported
+// loc (28-32, caret marked). Both are kept, in payload order:
 //   112 |   } catch { ... }
 // > 114 |   loading.value = "potato";
 //       |                     ^
-function frameFromText(text: string): { frame: string; line: number } {
+function framesFromText(text: string): CodeErrorFrame[] {
   const lines = text.split("\n");
   // Babel/Vue: "> 114 | code" + caret. esbuild: "114 │ code".
   // Checker: "114 code" + "    ~~~~~" underline. Only a marked line
-  // (>, caret, or underline) is exact; first context line is not.
+  // (>, caret, or underline) or a header loc is exact; the first
+  // context line of an unmarked frame is not.
   const frameLine = /^\s*(>?)\s*(\d+)\s*(?:[|│:]\s?|\s{1,})(.*)$/;
   const underline = /^\s*(?:[|│]\s*)?[\^~]{1,}\s*$/;
-  const frameLines: string[] = [];
+  const headerLoc = new RegExp(
+    String.raw`^\s*(${String.raw`[^\s():'"<>]+\.(?:[tj]sx?|mjs|cjs|vue|svelte)`})(?::(\d+)(?::(\d+))?)?\s*$`,
+  );
+  const frames: CodeErrorFrame[] = [];
+  let group: string[] = [];
+  let header = "";
+  let headerFile = "";
+  let headerLine = 0;
+  let headerColumn = 0;
   let marked = 0;
+  let lastNumbered = 0;
+  let startLine = 0;
+  let endLine = 0;
+  const flush = () => {
+    if (!group.length) return;
+    frames.push({
+      frame: (header ? [header, ...group] : group).join("\n"),
+      file: headerFile,
+      line: headerLine || marked,
+      column: headerColumn,
+      startLine,
+      endLine,
+    });
+    group = []; header = ""; headerFile = "";
+    headerLine = 0; headerColumn = 0; marked = 0;
+    lastNumbered = 0; startLine = 0; endLine = 0;
+  };
   for (let index = 0; index < lines.length; index += 1) {
-    const match = lines[index].match(frameLine);
-    const hasPipe = /^\s*>?\s*\d+\s*[|│]/.test(lines[index]);
+    const line = lines[index];
+    const match = line.match(frameLine);
+    const hasPipe = /^\s*>?\s*\d+\s*[|│]/.test(line);
     const nextUnderline = underline.test(lines[index + 1] ?? "");
     if (match && (hasPipe || match[1] === ">" || nextUnderline)) {
-      frameLines.push(lines[index]);
-      if (match[1] === ">" || nextUnderline) marked = Number(match[2]);
-    } else if (underline.test(lines[index]) && frameLines.length) {
-      frameLines.push(lines[index]);
-    } else if (frameLines.length && lines[index].trim() === "") {
-      break;
+      if (!group.length) {
+        // A path header directly above the frame names its file and,
+        // when present, the exact loc the frame illustrates.
+        const above = (lines[index - 1] ?? "").trim();
+        const headerMatch = above.match(headerLoc);
+        if (headerMatch && !headerMatch[1].includes("/node_modules/")) {
+          header = above;
+          headerFile = headerMatch[1];
+          headerLine = Number(headerMatch[2] ?? 0);
+          headerColumn = Number(headerMatch[3] ?? 0);
+        }
+      }
+      group.push(line);
+      lastNumbered = Number(match[2]);
+      if (!startLine) startLine = lastNumbered;
+      endLine = lastNumbered;
+      if (match[1] === ">" || nextUnderline) marked = lastNumbered;
+    } else if (underline.test(line) && group.length) {
+      group.push(line);
+      if (!marked) marked = lastNumbered;
+    } else if (group.length) {
+      flush();
     }
   }
-  return { frame: frameLines.join("\n"), line: marked };
+  flush();
+  // The same frame can arrive twice (message + frame field): dedupe.
+  const seen = new Set<string>();
+  return frames.filter((entry) => {
+    const key = entry.frame.replace(/\s+/g, " ").trim();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+// mergeFrames dedupes frames collected from several payload fields.
+function mergeFrames(...lists: CodeErrorFrame[][]): CodeErrorFrame[] {
+  const seen = new Set<string>();
+  const merged: CodeErrorFrame[] = [];
+  for (const entry of lists.flat()) {
+    const numbered = entry.frame.split("\n")
+      .filter((line) => /^\s*>?\s*\d+\s*[|│]/.test(line) || /^\s*[|│]\s*[\^~]+\s*$/.test(line))
+      .join("\n").replace(/\s+/g, " ").trim();
+    const key = numbered || entry.frame.replace(/\s+/g, " ").trim();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(entry);
+  }
+  return merged;
+}
+
+// frameFromText is the single-frame view older callers expect: the
+// first marked frame's line, else the first frame with no exact line.
+function frameFromText(text: string): { frame: string; line: number } {
+  const frames = framesFromText(text);
+  const marked = frames.find((entry) => entry.line > 0);
+  return {
+    frame: frames.map((entry) => entry.frame).join("\n\n"),
+    line: marked?.line ?? 0,
+  };
 }
 
 const codeFilePattern = String.raw`[^\s():'"<>]+\.(?:[tj]sx?|mjs|cjs|vue|svelte)`;
@@ -1114,6 +1214,40 @@ function locationFromText(text: string): { file: string; line: number; column: n
     if (line) return { file: file?.[1] ?? "", line: Number(line[1]), column: Number(column?.[1] ?? 0) };
   }
   return { file: "", line: 0, column: 0 };
+}
+
+// locationsFromText reads every file:line:col in a payload (frame
+// headers, checker lines, stack frames), deduped, node_modules out.
+function locationsFromText(text: string): CodeErrorLocation[] {
+  const pattern = new RegExp(String.raw`(${codeFilePattern}):(\d+)(?::(\d+))?`, "g");
+  const seen = new Set<string>();
+  const locations: CodeErrorLocation[] = [];
+  for (const match of text.matchAll(pattern)) {
+    if (match[1].includes("/node_modules/")) continue;
+    const location = {
+      file: match[1],
+      line: Number(match[2]),
+      column: Number(match[3] ?? 0),
+    };
+    if (!location.line) continue;
+    const key = `${location.file}:${location.line}:${location.column}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    locations.push(location);
+  }
+  return locations;
+}
+
+function mergeLocations(...lists: CodeErrorLocation[][]): CodeErrorLocation[] {
+  const seen = new Set<string>();
+  const merged: CodeErrorLocation[] = [];
+  for (const entry of lists.flat()) {
+    const key = `${entry.file}:${entry.line}:${entry.column}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(entry);
+  }
+  return merged;
 }
 
 // messageFromText picks the human first line out of Vite/log text.
@@ -1152,9 +1286,20 @@ export function parseViteErrorText(text: string, fallbackFile = ""): CodeErrorIn
   const cleaned = cleanErrorText(text);
   if (!cleaned.trim()) return null;
   const embedded = embeddedCodeError(cleaned, fallbackFile);
-  if (embedded && (embedded.line || isMeaningfulErrorMessage(embedded.message))) return embedded;
   const plain = htmlToText(cleaned);
+  if (embedded && (embedded.line || isMeaningfulErrorMessage(embedded.message))) {
+    // The rendered page text can carry frames the payload fields
+    // split apart; keep every frame/location from both.
+    const frames = mergeFrames(embedded.frames, framesFromText(plain));
+    return {
+      ...embedded,
+      frame: frames.map((entry) => entry.frame).join("\n\n") || embedded.frame,
+      frames,
+      locations: mergeLocations(embedded.locations, locationsFromText(plain)),
+    };
+  }
   const location = locationFromText(plain);
+  const frames = mergeFrames(framesFromText(plain), embedded?.frames ?? []);
   const frame = frameFromText(plain);
   const plugin = plain.match(/(?:^|\n)\s*Plugin:\s*([^\n]+)/)?.[1]?.trim()
     ?? plain.match(/\[plugin:([^\]]+)\]/)?.[1]?.trim() ?? "";
@@ -1166,7 +1311,9 @@ export function parseViteErrorText(text: string, fallbackFile = ""): CodeErrorIn
     file: location.file || embedded?.file || (line ? fallbackFile : ""),
     line,
     column: location.column || (embedded?.column ?? 0),
-    frame: frame.frame || (embedded?.frame ?? ""),
+    frame: frames.map((entry) => entry.frame).join("\n\n") || frame.frame || (embedded?.frame ?? ""),
+    frames,
+    locations: mergeLocations(locationsFromText(plain), embedded?.locations ?? []),
     stack: /\bat\s+\S+/.test(plain) ? plain.trim().slice(0, 4000) : (embedded?.stack ?? ""),
     plugin: plugin || (embedded?.plugin ?? ""),
   };
@@ -1240,8 +1387,11 @@ function codeErrorFromJsLiteral(text: string, fallbackFile: string): CodeErrorIn
     line = Number(locText.match(/\bline\s*:\s*(\d+)/)?.[1] ?? 0);
     column = Number(locText.match(/\bcolumn\s*:\s*(\d+)/)?.[1] ?? 0);
   }
+  const frames = mergeFrames(
+    framesFromText(frameText), framesFromText(message), framesFromText(stack),
+  );
   const frame = frameText ? frameFromText(frameText) : { frame: "", line: 0 };
-  if (!line) line = frame.line;
+  if (!line) line = frame.line || frames.find((entry) => entry.line > 0)?.line || 0;
   if (!line) {
     const location = locationFromText(`${message}\n${stack}`);
     if (location.line) { file = file || location.file; line = location.line; column = column || location.column; }
@@ -1251,7 +1401,13 @@ function codeErrorFromJsLiteral(text: string, fallbackFile: string): CodeErrorIn
     message: (isMeaningfulErrorMessage(message) ? messageFromText(message) || message : messageFromText(stack)).slice(0, 300),
     file: file || (line ? fallbackFile : ""),
     line, column,
-    frame: frameText || frame.frame || (message ? frameFromText(message).frame : ""),
+    frame: frames.map((entry) => entry.frame).join("\n\n")
+      || frameText || frame.frame || (message ? frameFromText(message).frame : ""),
+    frames,
+    locations: mergeLocations(
+      locationsFromText(message), locationsFromText(frameText), locationsFromText(stack),
+      line ? [{ file: file || fallbackFile, line, column }] : [],
+    ),
     stack: stack.slice(0, 4000),
     plugin,
   };
@@ -1371,8 +1527,14 @@ function codeErrorFromRecord(
     : "";
   const stack = stringField(record, ["stack"]);
   const frameText = stringField(record, ["frame", "codeFrame"]);
+  // The message itself can be the whole overlay text (script frame +
+  // template frame); the frame field often holds only one of them.
+  const frames = mergeFrames(
+    framesFromText(rawMessage), framesFromText(frameText), framesFromText(stack),
+  );
   const frame = frameText ? frameFromText(frameText) : { frame: "", line: 0 };
   if (!line && frame.line) line = frame.line;
+  if (!line) line = frames.find((entry) => entry.line > 0)?.line ?? 0;
   if (!line && rawMessage) {
     const messageFrame = frameFromText(rawMessage);
     if (messageFrame.line) line = messageFrame.line;
@@ -1397,7 +1559,13 @@ function codeErrorFromRecord(
     file: file || (line ? fallbackFile : ""),
     line,
     column,
-    frame: frameText || frame.frame || (rawMessage ? frameFromText(rawMessage).frame : ""),
+    frame: frames.map((entry) => entry.frame).join("\n\n")
+      || frameText || frame.frame || (rawMessage ? frameFromText(rawMessage).frame : ""),
+    frames,
+    locations: mergeLocations(
+      locationsFromText(rawMessage), locationsFromText(frameText), locationsFromText(stack),
+      line ? [{ file: file || fallbackFile, line, column }] : [],
+    ),
     stack: stack.slice(0, 4000),
     plugin: stringField(record, ["plugin", "pluginName"]),
   };
@@ -1437,7 +1605,10 @@ export function codeErrorForEvent(
     file: fromBody.file || fromLogs.file,
     line: fromBody.line || fromLogs.line,
     column: fromBody.column || fromLogs.column,
-    frame: fromBody.frame || fromLogs.frame,
+    frame: mergeFrames(fromBody.frames, fromLogs.frames)
+      .map((entry) => entry.frame).join("\n\n") || fromBody.frame || fromLogs.frame,
+    frames: mergeFrames(fromBody.frames, fromLogs.frames),
+    locations: mergeLocations(fromBody.locations, fromLogs.locations),
     stack: fromBody.stack || fromLogs.stack,
     plugin: fromBody.plugin || fromLogs.plugin,
   };
@@ -1469,8 +1640,36 @@ function resolveLiveFile(rawPath: string, files: LiveFile[]): LiveFile | undefin
   return candidates.length === 1 ? candidates[0] : undefined;
 }
 
-// viteErrorTargets is the exact jump target from a Vite/code error:
-// loc/frame line first, then stack frames from the same payload.
+// scriptLineRanges lists the <script> sections of a Vue/Svelte file
+// as whole-file line ranges, so a target line can be classed as
+// script (code) or template.
+function scriptLineRanges(entry: LiveFile): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  const lines = entry.text.split("\n");
+  let open = 0;
+  lines.forEach((line, index) => {
+    if (!open && /<script\b[^>]*>/.test(line)) open = index + 1;
+    else if (open && /<\/script>/.test(line)) {
+      ranges.push([open, index + 1]);
+      open = 0;
+    }
+  });
+  if (open) ranges.push([open, lines.length]);
+  return ranges;
+}
+
+function lineKind(entry: LiveFile, line: number): "script" | "template" | "code" {
+  if (!/\.(?:vue|svelte)$/i.test(entry.file)) return "code";
+  return scriptLineRanges(entry).some(([from, to]) => line >= from && line <= to)
+    ? "script" : "template";
+}
+
+// viteErrorTargets is every jump target from a Vite/code error: all
+// frame/loc locations in the payload, deduped, script/code frames
+// first and template frames secondary. Vue compiler locs can be
+// script-relative: "(31:26)" with <script> at line 84 is file line
+// 114, which the script frame (112-116) confirms; the same loc read
+// as a template line (31) stays listed, but never primary.
 export function viteErrorTargets(
   event: LiveRequestEvent,
   files: LiveFile[],
@@ -1478,32 +1677,80 @@ export function viteErrorTargets(
 ): NetworkTarget[] {
   const info = codeErrorForEvent(event, extraText);
   if (!info) return [];
-  const targets: NetworkTarget[] = [];
-  const seen = new Set<string>();
-  const add = (target: NetworkTarget) => {
-    const key = `${target.file}:${target.line}:${target.blockId}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    targets.push(target);
-  };
   // A stack-only API error keeps its stack-frame targets below; the
-  // exact loc target is for module/Vite errors (plugin or frame).
+  // exact loc targets are for module/Vite errors (plugin or frame).
   const exactLoc = networkEventKind(event) === "module" || Boolean(info.plugin || info.frame);
-  if (info.line && exactLoc) {
-    const entry = resolveLiveFile(info.file || cleanPath(event.path), files);
-    if (entry) {
-      const block = blockAtLine(entry, info.line);
-      add({
+  const scored: Array<{ target: NetworkTarget; score: number; order: number }> = [];
+  let order = 0;
+  const add = (rawFile: string, line: number, column: number, reason: string, score: number) => {
+    if (!line) return;
+    const entry = resolveLiveFile(rawFile || info.file || cleanPath(event.path), files);
+    if (!entry) return;
+    const block = blockAtLine(entry, line);
+    scored.push({
+      target: {
         file: entry.file,
         blockId: block?.id ?? "",
         blockName: block?.name ?? (entry.file.split("/").pop() ?? entry.file),
-        line: info.line,
-        reason: `Vite error ${entry.file}:${info.line}${info.column ? `:${info.column}` : ""}`,
-      });
+        line,
+        reason,
+      },
+      score,
+      order: order++,
+    });
+    void column;
+  };
+  if (exactLoc) {
+    // Script-relative loc confirmed by a script frame's range wins.
+    const entry = resolveLiveFile(info.file || cleanPath(event.path), files);
+    if (entry && info.line && /\.(?:vue|svelte)$/i.test(entry.file)) {
+      for (const [scriptStart] of scriptLineRanges(entry)) {
+        const candidate = scriptStart + info.line - 1;
+        const inFrame = info.frames.some((frame) =>
+          candidate >= frame.startLine && candidate <= frame.endLine
+          && lineKind(entry, frame.startLine) === "script");
+        if (candidate !== info.line && inFrame) {
+          add(entry.file, candidate, info.column,
+            `script frame ${entry.file}:${candidate} (loc ${info.line}:${info.column} is script-relative, <script> at line ${scriptStart})`,
+            0);
+        }
+      }
+    }
+    for (const frame of info.frames) {
+      if (!frame.line) continue;
+      const frameEntry = resolveLiveFile(frame.file || info.file || cleanPath(event.path), files);
+      const kind = frameEntry ? lineKind(frameEntry, frame.line) : "code";
+      add(frame.file, frame.line, frame.column,
+        `${kind} frame ${frameEntry?.file ?? frame.file}:${frame.line}`,
+        kind === "template" ? 3 : 1);
+    }
+    if (info.line) {
+      const kind = entry ? lineKind(entry, info.line) : "code";
+      add(info.file, info.line, info.column,
+        `Vite error ${entry?.file ?? info.file}:${info.line}${info.column ? `:${info.column}` : ""}`,
+        kind === "template" ? 3 : 1);
+    }
+    for (const location of info.locations) {
+      const locEntry = resolveLiveFile(location.file, files);
+      const kind = locEntry ? lineKind(locEntry, location.line) : "code";
+      add(location.file, location.line, location.column,
+        `${kind} location ${locEntry?.file ?? location.file}:${location.line}`,
+        kind === "template" ? 3 : 2);
     }
   }
   if (info.stack) {
-    for (const target of stackTraceTargets(info.stack, files)) add(target);
+    for (const target of stackTraceTargets(info.stack, files)) {
+      scored.push({ target, score: 4, order: order++ });
+    }
+  }
+  scored.sort((left, right) => left.score - right.score || left.order - right.order);
+  const targets: NetworkTarget[] = [];
+  const seen = new Set<string>();
+  for (const { target } of scored) {
+    const key = `${target.file}:${target.line}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push(target);
   }
   return targets;
 }
@@ -1568,33 +1815,37 @@ export function networkTargets(
   const seen = new Set<string>();
   const targets: NetworkTarget[] = [];
   for (const target of [...exact, ...stack]) {
-    const key = `${target.file}:${target.line}:${target.blockId}`;
+    const key = `${target.file}:${target.line}`;
     if (seen.has(key)) continue;
     seen.add(key);
     targets.push(target);
   }
   if (networkEventKind(event) === "module" && isLiveEventError(event)) {
-    // Exact loc wins. When the payload gave no loc, or only the
-    // component/script-tag line, scan the failed file for a primitive
-    // type mismatch (loading.value = "potato" on ref(false)): that is
-    // the faulty line Vite/checker refused, with a real message.
+    // Scan the failed file for a primitive type mismatch
+    // (loading.value = "potato" on ref(false)) even when the payload
+    // carried a loc: Vue locs can land on a template line while the
+    // script frame holds the real fault. A mismatch is the primary
+    // annotation, with a real message; every other frame/loc target
+    // stays listed after it, deduped.
     const entry = resolveLiveFile(cleanPath(event.path), files)
       ?? (targets[0] ? files.find((file) => file.file === targets[0].file) : undefined);
-    const scriptLine = entry?.blocks.find((block) =>
-      block.name.toLowerCase() === (entry.file.split("/").pop() ?? "").replace(/\.[^.]+$/, "").toLowerCase())?.startLine ?? 0;
-    const exact = targets.find((target) => target.line > 0 && target.line !== scriptLine);
-    if (entry && !exact) {
+    if (entry) {
       const issue = findTypeMismatches(entry.text)[0];
       if (issue) {
         const block = blockAtLine(entry, issue.line);
-        return [{
+        const primary: NetworkTarget = {
           file: entry.file,
           blockId: block?.id ?? "",
           blockName: block?.name ?? (entry.file.split("/").pop() ?? entry.file),
           line: issue.line,
           reason: `type check in failed module ${entry.file}:${issue.line}`,
           message: `Type error: ${issue.message}`,
-        }];
+        };
+        return [
+          primary,
+          ...targets.filter((target) =>
+            !(target.file === primary.file && target.line === primary.line)),
+        ];
       }
     }
     if (targets.length) return targets;
@@ -1616,7 +1867,7 @@ export function networkTargets(
   if (networkEventKind(event) === "module") return targets;
   for (const match of matchLiveEvent(event, files)) {
     const line = faultyLineForMatch(event, match, files);
-    const key = `${match.file}:${line}:${match.blockId}`;
+    const key = `${match.file}:${line}`;
     if (seen.has(key)) continue;
     seen.add(key);
     targets.push({
