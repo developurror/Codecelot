@@ -38,7 +38,7 @@ export interface RunProcessState {
   logs: string;
 }
 
-export type RunStatusKind = "idle" | "booting" | "running" | "crashed" | "stopped";
+export type RunStatusKind = "idle" | "booting" | "running" | "crashed" | "stopped" | "installed";
 
 export interface RunStatus {
   kind: RunStatusKind;
@@ -309,4 +309,118 @@ export function filterRunConfigs(
     ].join(" ").toLowerCase();
     return keywords.every((keyword) => text.includes(keyword));
   });
+}
+
+// --- Project install -------------------------------------------------------
+// One target per package.json folder. The lockfile picks the manager;
+// packageManager in package.json wins when present. Installs run in the
+// agent container through the same process registry as run commands, so
+// node_modules lands in the workspace folder on disk.
+
+export type InstallManager = "npm" | "pnpm" | "yarn" | "bun";
+
+export interface InstallTarget {
+  id: string;
+  dir: string; // folder holding package.json, "" for project root
+  label: string;
+  manager: InstallManager;
+  lockfile: string; // "" when none found
+  command: string; // exact command run in the agent container
+  installed: boolean; // node_modules folder present beside package.json
+  detail: string;
+}
+
+// Lockfile name to manager, in the order checked when several exist.
+const lockfileManagers: [string, InstallManager][] = [
+  ["pnpm-lock.yaml", "pnpm"],
+  ["yarn.lock", "yarn"],
+  ["bun.lockb", "bun"],
+  ["bun.lock", "bun"],
+  ["package-lock.json", "npm"],
+];
+
+// installCommand is what the agent container runs. pnpm/yarn go through
+// corepack (ships with Node, honours packageManager); bun is fetched as an
+// npm package because the agent image has no bun binary.
+export function installCommand(manager: InstallManager): string {
+  if (manager === "pnpm") return "corepack pnpm install";
+  if (manager === "yarn") return "corepack yarn install";
+  if (manager === "bun") return "npm exec --yes --package=bun -- bun install";
+  return "npm install";
+}
+
+function declaredManager(text: string | undefined): InstallManager | undefined {
+  if (!text) return undefined;
+  try {
+    const parsed = JSON.parse(text) as { packageManager?: string };
+    const name = (parsed.packageManager ?? "").split("@")[0];
+    return (["npm", "pnpm", "yarn", "bun"] as const).find((manager) => manager === name);
+  } catch {
+    return undefined;
+  }
+}
+
+// detectInstallTargets lists installable package.json folders from the
+// project file paths, the package.json texts already fetched for run
+// configs, and the folders the server saw a node_modules in.
+export function detectInstallTargets(
+  paths: string[],
+  packageFiles: RunConfigFile[] = [],
+  nodeModulesDirs: string[] = [],
+): InstallTarget[] {
+  const pathSet = new Set(paths);
+  const textByPath = new Map(packageFiles.map((file) => [file.path, file.text]));
+  const installedDirs = new Set(nodeModulesDirs);
+  const targets: InstallTarget[] = [];
+  for (const path of paths) {
+    if (!path.endsWith("package.json") || path.includes("node_modules/")) continue;
+    const dir = dirOf(path);
+    const inDir = (name: string) => (dir ? `${dir}/${name}` : name);
+    const lock = lockfileManagers.find(([name]) => pathSet.has(inDir(name)));
+    const manager = declaredManager(textByPath.get(path)) ?? lock?.[1] ?? "npm";
+    const installed = installedDirs.has(dir);
+    targets.push({
+      id: `install:${path}`,
+      dir,
+      label: dir || "project root",
+      manager,
+      lockfile: lock?.[0] ?? "",
+      command: installCommand(manager),
+      installed,
+      detail: [
+        lock ? lock[0] : "no lockfile, npm default",
+        installed ? "node_modules present" : "node_modules missing",
+      ].join(" · "),
+    });
+  }
+  return targets.sort((left, right) => left.dir.localeCompare(right.dir));
+}
+
+// installStatusOf maps an install process onto the run-card gear colours:
+// yellow spinning while installing, green installed, red failed.
+export function installStatusOf(
+  process: RunProcessState | null | undefined,
+  options: { starting?: boolean; installed?: boolean } = {},
+): RunStatus {
+  if (options.starting || process?.status === "running") {
+    return { kind: "booting", label: "Installing", message: "Installing in the agent container…", errorLines: [] };
+  }
+  if (process?.status === "failed") {
+    return {
+      kind: "crashed",
+      label: "Install failed",
+      message: process.exitCode !== null ? `Exited with code ${process.exitCode}.` : "The install failed.",
+      errorLines: lastLogLines(process.logs, 4),
+    };
+  }
+  if (process?.status === "exited" && process.exitCode === 0) {
+    return { kind: "installed", label: "Installed", message: "Dependencies installed into node_modules on disk.", errorLines: [] };
+  }
+  if (process?.status === "stopped") {
+    return { kind: "stopped", label: "Stopped", message: "Install stopped from Codecelot.", errorLines: [] };
+  }
+  if (options.installed) {
+    return { kind: "installed", label: "Installed", message: "node_modules is present.", errorLines: [] };
+  }
+  return { kind: "idle", label: "Not installed", message: "Run Install before the dev command.", errorLines: [] };
 }

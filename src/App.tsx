@@ -62,7 +62,7 @@ import {
   type TestResult,
 } from "./runner.ts";
 import type { StepRun } from "./runner.ts";
-import { detectRunConfigs, filterRunConfigs, isRunConfigPath, runStatusOf, type ManualRunCommand, type RunConfig, type RunStatus } from "./projectRun.ts";
+import { detectInstallTargets, detectRunConfigs, filterRunConfigs, installStatusOf, isRunConfigPath, runStatusOf, type InstallTarget, type ManualRunCommand, type RunConfig, type RunStatus } from "./projectRun.ts";
 
 interface AgentProcess {
   id: number;
@@ -365,6 +365,8 @@ export function App() {
   // Project run/monitor: configs detected from package.json/compose/
   // Dockerfile, localhost health, agent-container script processes.
   const [runConfigs, setRunConfigs] = useState<RunConfig[]>([]);
+  const [installTargets, setInstallTargets] = useState<InstallTarget[]>([]);
+  const [nodeModulesDirs, setNodeModulesDirs] = useState<string[]>([]);
   const [monitorUrl, setMonitorUrl] = useState("");
   const [monitorHealth, setMonitorHealth] = useState<{ up: boolean; status?: number; latencyMs?: number; error?: string } | null>(null);
   const [monitorFrame, setMonitorFrame] = useState(false);
@@ -419,6 +421,7 @@ export function App() {
   const autoFixStopRef = useRef(false);
   const autoFixRunningRef = useRef(false);
   const chatBodyRef = useRef<HTMLDivElement>(null);
+  const refreshedInstallIdsRef = useRef(new Set<number>());
   const chatEntriesRef = useRef<ChatEntry[]>([]);
   // Unsaved editor drafts, keyed project::file::block (or ::whole / test path).
   // Selecting or deselecting never silently throws a draft away.
@@ -685,10 +688,11 @@ export function App() {
   }, [project]);
 
   const loadEntries = useCallback(async (projectName: string) => {
-    const result = await apiJson<{ entries: FileEntry[] }>(
+    const result = await apiJson<{ entries: FileEntry[]; nodeModulesDirs?: string[] }>(
       `/api/files?project=${encodeURIComponent(projectName)}`,
     );
     setEntries(result.entries);
+    setNodeModulesDirs(result.nodeModulesDirs ?? []);
     return result.entries;
   }, []);
 
@@ -2198,9 +2202,9 @@ export function App() {
   }
 
 
-  // Load run configs whenever the project file list changes.
+  // Load run configs and install targets whenever the file list changes.
   useEffect(() => {
-    if (!project) { setRunConfigs([]); return; }
+    if (!project) { setRunConfigs([]); setInstallTargets([]); return; }
     let cancelled = false;
     void (async () => {
       const paths = entries.filter((entry) => entry.kind === "file" && isRunConfigPath(entry.path)).map((entry) => entry.path);
@@ -2212,11 +2216,16 @@ export function App() {
       if (cancelled) return;
       const configs = detectRunConfigs(project, files);
       setRunConfigs(configs);
+      setInstallTargets(detectInstallTargets(
+        entries.filter((entry) => entry.kind === "file").map((entry) => entry.path),
+        files,
+        nodeModulesDirs,
+      ));
       const saved = localStorage.getItem(`codecelot.monitorUrl.${project}`) ?? "";
       setMonitorUrl(saved || configs.find((config) => config.url)?.url || "");
     })();
     return () => { cancelled = true; };
-  }, [project, entries]);
+  }, [project, entries, nodeModulesDirs]);
 
   useEffect(() => {
     if (!project) { setManualCommands([]); return; }
@@ -2254,6 +2263,19 @@ export function App() {
     const timer = window.setInterval(() => void poll(), 2000);
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [activeTab, project, monitorUrl]);
+
+  // A finished install creates node_modules on disk; reload the file list
+  // once per finished install so the card flips to Installed for real.
+  useEffect(() => {
+    if (!project) return;
+    const finished = agentProcesses.filter((entry) =>
+      entry.status === "exited" && entry.exitCode === 0 && entry.command &&
+      installTargets.some((target) => target.command === entry.command && target.dir === entry.dir) &&
+      !refreshedInstallIdsRef.current.has(entry.id));
+    if (finished.length === 0) return;
+    for (const entry of finished) refreshedInstallIdsRef.current.add(entry.id);
+    void loadEntries(project);
+  }, [agentProcesses, installTargets, project, loadEntries]);
 
   async function copyHostCommand(command: string) {
     try {
@@ -2333,6 +2355,38 @@ export function App() {
     }
   }
 
+  // Install runs through the manual-command process path: checkpoint
+  // first, logs and Stop on the card, node_modules lands in the workspace.
+  async function startInstall(target: InstallTarget) {
+    setProcessBusy(true);
+    setStartingRunKey(target.id);
+    setRunStartErrors((previous) => ({ ...previous, [target.id]: "" }));
+    try {
+      const result = await apiJson<{ process: AgentProcess }>("/api/agent/process/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, dir: target.dir, command: target.command }),
+      });
+      setAgentProcesses((previous) => [...previous.filter((item) => item.id !== result.process.id), result.process]);
+      log(`Installing ${target.label} dependencies in the agent container (checkpoint saved). node_modules lands in the workspace folder on disk.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setRunStartErrors((previous) => ({ ...previous, [target.id]: message }));
+      log(message);
+    } finally {
+      setProcessBusy(false);
+      setStartingRunKey("");
+    }
+  }
+
+  async function installAll() {
+    for (const target of installTargets) {
+      const running = agentProcesses.some((entry) =>
+        entry.status === "running" && entry.command === target.command && entry.dir === target.dir);
+      if (!running) await startInstall(target);
+    }
+  }
+
   async function stopAgentScript(id: number, key = "") {
     setProcessBusy(true);
     try {
@@ -2390,6 +2444,52 @@ export function App() {
       );
     return (
       <div className="projectRun">
+        <div className="panelHeading">
+          <span><i className="fa-solid fa-screwdriver-wrench runPlayIcon" aria-hidden="true" /> Project install</span>
+          <span className="lightbulb" title="Install dependencies before running. The lockfile picks the manager; installs run in the agent container and node_modules lands in the workspace folder on disk. A custom install command can go in Manual dev commands below."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+        </div>
+        {installTargets.length === 0 ? (
+          <p className="panelText">No package.json found in this project, nothing to install.</p>
+        ) : (
+          <>
+            <div className="panelActions runConfigActions installAllActions">
+              <button type="button" disabled={processBusy} title="Install every package.json folder, one after another. Checkpoint first." onClick={() => void installAll()}>
+                <i className="fa-solid fa-screwdriver-wrench runPlayIcon" aria-hidden="true" /> Install all
+              </button>
+            </div>
+            {installTargets.map((target) => {
+              const latest = latestProcess((entry) => entry.command === target.command && entry.dir === target.dir);
+              const running = latest?.status === "running" ? latest : undefined;
+              const status = installStatusOf(latest, {
+                starting: startingRunKey === target.id,
+                installed: target.installed,
+              });
+              return (
+                <div className={`runConfig runConfig-${status.kind}`} key={target.id}>
+                  <div className="runConfigHead">
+                    <strong>{target.label}</strong>
+                    <span className="runConfigKind">{target.manager} install</span>
+                  </div>
+                  <p className="panelText runConfigDetail">{target.detail}</p>
+                  {renderRunStatus(status, runStartErrors[target.id] ?? "")}
+                  <div className="panelActions runConfigActions">
+                    {running ? (
+                      <button type="button" disabled={processBusy} onClick={() => void stopAgentScript(running.id, target.id)}>
+                        <i className="fa-solid fa-stop runStopIcon" aria-hidden="true" /> Stop install
+                      </button>
+                    ) : (
+                      <button type="button" disabled={processBusy} title="Install in the agent container. Checkpoint first; node_modules lands in the workspace folder on disk." onClick={() => void startInstall(target)}>
+                        {startingRunKey === target.id ? <span className="spinner" /> : <i className="fa-solid fa-screwdriver-wrench runPlayIcon" aria-hidden="true" />}
+                        {" "}{target.installed || status.kind === "installed" ? "Reinstall" : "Install"}
+                      </button>
+                    )}
+                  </div>
+                  <code className="hostCommand">{target.command}</code>
+                </div>
+              );
+            })}
+          </>
+        )}
         <div className="panelHeading">
           <span>Project run</span>
           <span className="lightbulb" title="Development commands first. Package and manual commands run in the agent container; compose and Dockerfile commands run on your host, then the monitor watches the localhost address."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
