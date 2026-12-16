@@ -1646,7 +1646,8 @@ export function App() {
       }
       setBlockResults({});
       setFailedBlockId("");
-      setErrorAnnotation(null);
+      setErrorAnnotation((previous) =>
+        previous && (previous.source === "live" || previous.source === "type") ? previous : null);
       log(`Stepping ${stepRunRef.current.order.length} blocks in dependency order. Click Step for each one.`);
     }
     const stepRun = stepRunRef.current;
@@ -1670,8 +1671,26 @@ export function App() {
     if (!result.ok) {
       setFailedBlockId(block?.id ?? "");
       const located = locateInStack(result.stack, projectFiles);
-      setErrorAnnotation({ file: located?.file ?? currentFile, blockName: result.blockName, message: result.error, line: located?.line });
+      // A stack frame in another file (or generated code) must not move
+      // the annotation off the stepped block in the open file.
+      const useLocated = located && located.file === currentFile;
+      setErrorAnnotation({
+        file: currentFile,
+        blockName: result.blockName,
+        message: result.error,
+        line: useLocated ? located.line : block?.startLine,
+        source: "run",
+      });
       log(`Step failed in ${result.blockName}: ${result.error}`);
+    } else {
+      // This block ran clean now: its old run annotation is stale.
+      // Live/type annotations and other blocks' failures stay.
+      setErrorAnnotation((previous) =>
+        previous && previous.source !== "live" && previous.source !== "type"
+          && previous.blockName === result.blockName
+          ? null
+          : previous);
+      setFailedBlockId((previous) => (previous === block?.id ? "" : previous));
     }
     if (stepRun.results.length >= stepRun.order.length) {
       const timings: Record<string, number> = {};
@@ -1686,6 +1705,9 @@ export function App() {
     stepRunRef.current = null;
     setStepState(null);
     setHighlightBlockId("");
+    setFailedBlockId("");
+    setErrorAnnotation((previous) =>
+      previous && previous.source !== "live" && previous.source !== "type" ? null : previous);
     log("Step run reset.");
   }
 

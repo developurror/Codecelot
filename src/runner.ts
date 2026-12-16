@@ -244,13 +244,61 @@ export function loadRegistry(files: ProjectFile[], sink: ConsoleSink): Registry 
 }
 
 
+// stripGenericCalls removes type arguments from calls: inject<...>(...),
+// ref<Post[]>(...), api.get<Post>(...). The angle scan honours nested
+// generics and function types (=> contains a > that must not close it).
+// Only type-looking contents strip, so a comparison like a < b > (c)
+// passes through untouched.
+function stripGenericCalls(code: string): string {
+  let result = "";
+  let index = 0;
+  const callPattern = /[A-Za-z_$][\w$]*\s*</y;
+  while (index < code.length) {
+    callPattern.lastIndex = index;
+    const match = callPattern.exec(code);
+    if (!match) {
+      result += code[index];
+      index += 1;
+      continue;
+    }
+    const openIndex = index + match[0].length - 1;
+    let depth = 0;
+    let cursor = openIndex;
+    while (cursor < code.length) {
+      const pair = code.slice(cursor, cursor + 2);
+      if (pair === "=>") { cursor += 2; continue; }
+      if (code[cursor] === "<") depth += 1;
+      if (code[cursor] === ">") {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+      cursor += 1;
+    }
+    const generic = code.slice(openIndex + 1, cursor);
+    const after = code.slice(cursor + 1).match(/^\s*\(/);
+    const callee = match[0].replace(/\s*<$/, "");
+    const knownGeneric = /^(?:ref|reactive|computed|shallowRef|inject|provide|defineProps|defineEmits|defineModel|withDefaults)$/.test(callee);
+    const typeLooking = knownGeneric
+      || /=>|:|\?|\||\[\]|,|\b(?:string|number|boolean|void|unknown|never|any|object)\b/.test(generic)
+      || /^[A-Z]/.test(generic.trim());
+    if (cursor < code.length && after && typeLooking) {
+      result += match[0].slice(0, match[0].lastIndexOf("<")).trimEnd();
+      index = cursor + 1;
+    } else {
+      result += code[index];
+      index += 1;
+    }
+  }
+  return result;
+}
+
 // stripTypes removes the TypeScript syntax isolated Vue/TS blocks carry:
 // as-casts, parameter/variable/return annotations, generic call arguments.
 // Heuristic, like the parser; plain JS passes through unchanged.
 export function stripTypes(code: string): string {
   let text = code;
   text = text.replace(/\s+as\s+[A-Za-z_$][\w$]*(?:<[^>]*>)?(?:\[\])?/g, "");
-  text = text.replace(/\b(ref|reactive|computed|shallowRef|defineProps|defineEmits)\s*<[^>]*>\s*\(/g, "$1(");
+  text = stripGenericCalls(text);
   text = text.replace(/\b(const|let|var)\s+([A-Za-z_$][\w$]*)\s*:\s*[^=;]+=/g, "$1 $2 =");
   text = text.replace(/\)\s*:\s*[A-Za-z_$][\w$<>\[\]| ]*\s*(\{|=>)/g, ") $1");
   text = text.replace(/\(([^()]*)\)(\s*(?:\{|=>))/g, (whole, params: string, tail: string) => {
@@ -368,9 +416,15 @@ export function loadPreviewRegistry(
       try {
         env[block.name] = evaluate(block);
       } catch {
+        // A notify-like or inject-declared block must stay callable even
+        // when its declaration could not evaluate: sibling blocks call it.
         env[block.name] = /\b(?:ref|shallowRef)\b/.test(block.code)
           ? { value: refInitial(block) }
-          : primitiveFor(block.name);
+          : /^(notify|toast|showToast|showMessage|snackbar|alertUser)$/i.test(block.name)
+              || /\binject\s*(?:<|\()/.test(block.code)
+            ? (message?: unknown, status?: unknown) =>
+                ({ message: String(message ?? "mock"), status: String(status ?? "ok") })
+            : primitiveFor(block.name);
       }
     }
     if (focusBlocks.some((entry) => entry.calls.includes(block.name)
@@ -1247,7 +1301,22 @@ export function createStepRun(
   runInput: unknown,
   sink: ConsoleSink,
 ): StepRun {
-  const registry = loadRegistry(files, sink);
+  // The plain registry only holds runnable JS files, so stepping a Vue/TS
+  // file found none of its blocks ("Block notify was not found"). Those
+  // step through the isolated preview registry with mocks, like a chain;
+  // plain JS keeps the strict registry so load errors still surface.
+  let registry: Registry;
+  if (isScriptPath(filePath)) {
+    registry = loadRegistry(files, sink);
+    const missing = blocks.some(
+      (block) => block.kind !== "import" && registry[block.name] === undefined,
+    );
+    if (missing) {
+      registry = loadPreviewRegistry(files, filePath, blocks, blocks, {}, sink).registry;
+    }
+  } else {
+    registry = loadPreviewRegistry(files, filePath, blocks, blocks, {}, sink).registry;
+  }
   const order = dependencyOrder(blocks);
   const outputs = new Map<string, unknown>();
   const results: RunResult[] = [];

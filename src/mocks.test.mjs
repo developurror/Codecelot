@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseBlocks } from "./blocks.ts";
 import { buildMockEnvironment, collectMockNames, mockForName, primitiveFor } from "./mocks.ts";
-import { loadPreviewRegistry, runChain, stripTypes } from "./runner.ts";
+import { createStepRun, loadPreviewRegistry, runChain, stripTypes } from "./runner.ts";
 
 const feedVue = `<template><div>{{ posts.length }}</div></template>
 <script setup lang="ts">
@@ -64,6 +64,58 @@ test("primitive, store, router, and notify mocks follow names and use", async ()
 test("stripTypes removes casts and annotations", () => {
   assert.equal(stripTypes("notify((error as Error).message)"), "notify((error).message)");
   assert.match(stripTypes("async function f(page: number): Promise<void> {}"), /function f\(page\)/);
+  // Generic call with a function type: the => must not close the angle scan.
+  assert.equal(
+    stripTypes("const notify = inject<(message: string, color?: string) => void>('notify', () => {});"),
+    "const notify = inject('notify', () => {});",
+  );
+  assert.equal(stripTypes("const posts = ref<Post[]>([]);"), "const posts = ref([]);");
+  // A plain comparison is not a generic call and stays untouched.
+  assert.equal(stripTypes("const ok = a < b > (c);"), "const ok = a < b > (c);");
+});
+
+test("inject generic notify is callable and steps clean in a Vue file", async () => {
+  const source = `<template><div>{{ posts.length }}</div></template>
+<script setup lang="ts">
+import { inject, ref } from "vue";
+// const auth = useAuth();
+const notify = inject<(message: string, color?: string) => void>('notify', () => {});
+const posts = ref([]);
+async function loadFeed() {
+  posts.value.push({ id: 1 });
+  notify('loaded', 'success');
+  return posts.value.length;
+}
+</script>`;
+  const files = [{ path: "client/src/views/Feed.vue", text: source }];
+  const blocks = parseBlocks(source, files[0].path);
+  const notifyBlock = blocks.find((block) => block.name === "notify");
+  assert.ok(notifyBlock, "notify parses as a block");
+  assert.equal(notifyBlock.kind, "data");
+
+  const inject = mockForName("inject", source);
+  const fallback = () => {};
+  assert.equal(inject.value("notify", fallback), fallback);
+  assert.deepEqual(inject.value("notify")("hi", "error"), { message: "hi", status: "error" });
+
+  const { registry } = loadPreviewRegistry(files, files[0].path, blocks, blocks, {}, () => {});
+  assert.equal(typeof registry.notify, "function", "notify mock is callable");
+
+  // Stepping the Vue file must find every block, notify included: no
+  // "Block notify was not found in the project" annotation.
+  const stepRun = createStepRun(files, files[0].path, blocks, {}, () => {});
+  const results = [];
+  let result = await stepRun.next();
+  while (result) {
+    results.push(result);
+    result = await stepRun.next();
+  }
+  assert.ok(results.some((entry) => entry.blockName === "notify"));
+  for (const entry of results) {
+    assert.equal(entry.ok, true, `${entry.blockName}: ${entry.error}`);
+    assert.doesNotMatch(entry.error, /was not found/);
+  }
+  assert.equal(results.find((entry) => entry.blockName === "loadFeed").output, 1);
 });
 
 test("Feed component and loadFeed run isolated with mocks, no not-found", async () => {
