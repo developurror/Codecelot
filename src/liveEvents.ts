@@ -1827,6 +1827,124 @@ function runtimeScriptRange(entry: LiveFile): [number, number] | undefined {
   return first;
 }
 
+// sectionLineRanges lists one SFC section's whole-file line ranges.
+function sectionLineRanges(entry: LiveFile, tag: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  const lines = entry.text.split("\n");
+  let open = 0;
+  lines.forEach((line, index) => {
+    if (!open && new RegExp(`<${tag}\\b[^>]*>`).test(line)) open = index + 1;
+    else if (open && new RegExp(`</${tag}>`).test(line)) {
+      ranges.push([open, index + 1]);
+      open = 0;
+    }
+  });
+  if (open) ranges.push([open, lines.length]);
+  return ranges;
+}
+
+// templateRuntimeTargets maps a Vue render error naming _ctx.<name>
+// (compiled template code) back to the template line using <name>.
+// The render stack frame points at end-of-file (past </script>), so
+// it must never be the annotation. A commented-out or missing script
+// declaration is the secondary target / named in the reason.
+function templateRuntimeTargets(
+  event: LiveRequestEvent,
+  files: LiveFile[],
+): NetworkTarget[] {
+  const text = `${event.message ?? ""}\n${event.stack ?? ""}`;
+  const context = text.match(/(?:_ctx|\$setup)\.([A-Za-z_$][\w$]*)/);
+  if (!context) return [];
+  const name = context[1];
+  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const property = text.match(/can't access property "([^"]+)"/i)?.[1]
+    ?? text.match(/Cannot read propert(?:y|ies) of undefined \(reading '([^']+)'\)/)?.[1]
+    ?? text.match(new RegExp(`(?:_ctx|\\$setup)\\.${escapedName}\\.([A-Za-z_$][\\w$]*)`))?.[1]
+    ?? "";
+  const stackFile = stackTraceTargets(event.stack ?? "", files)[0]?.file ?? "";
+  const entry = resolveLiveFile(event.sourceFile || event.path, files)
+    ?? files.find((file) => file.file === stackFile);
+  if (!entry || !/\.vue$/i.test(entry.file)) return [];
+  const lines = entry.text.split("\n");
+  const scriptRanges = scriptLineRanges(entry);
+  const styleRanges = sectionLineRanges(entry, "style");
+  const inRanges = (ranges: Array<[number, number]>, line: number) =>
+    ranges.some(([from, to]) => line >= from && line <= to);
+  const usagePattern = property
+    ? new RegExp(`\\b${escapedName}\\s*\\.\\s*${property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`)
+    : new RegExp(`\\b${escapedName}\\b`);
+  const namePattern = new RegExp(`\\b${escapedName}\\b`);
+  const templateLines = lines
+    .map((lineText, index) => ({ lineText, line: index + 1 }))
+    .filter(({ lineText, line }) => !inRanges(scriptRanges, line)
+      && !inRanges(styleRanges, line)
+      && !/^\s*<!--/.test(lineText));
+  const usage = templateLines.find(({ lineText }) => usagePattern.test(lineText))
+    ?? templateLines.find(({ lineText }) => namePattern.test(lineText));
+  let commentedLine = 0;
+  let declaredLine = 0;
+  for (const [from, to] of scriptRanges) {
+    for (let line = from; line <= to; line += 1) {
+      const lineText = lines[line - 1] ?? "";
+      if (!commentedLine && new RegExp(
+        `^\\s*(?://+|/\\*+|\\*)\\s*(?:export\\s+)?(?:const|let|var|function|class)\\s+${escapedName}\\b`,
+      ).test(lineText)) commentedLine = line;
+      if (!declaredLine && (new RegExp(
+        `^\\s*(?:export\\s+)?(?:const|let|var|function|class)\\s+${escapedName}\\b`,
+      ).test(lineText)
+        || new RegExp(`^\\s*(?:const|let|var)\\s*\\{[^}]*\\b${escapedName}\\b`).test(lineText)
+        || new RegExp(`^\\s*import\\b[^;]*\\b${escapedName}\\b[^;]*\\bfrom\\b`).test(lineText))) {
+        declaredLine = line;
+      }
+    }
+  }
+  const base = (entry.file.split("/").pop() ?? "").replace(/\.[^.]+$/, "");
+  const component = entry.blocks.find((block) =>
+    block.name.toLowerCase() === base.toLowerCase());
+  const declarationNote = commentedLine
+    ? `its declaration is commented out at line ${commentedLine}`
+    : declaredLine
+      ? `it is declared at line ${declaredLine} but undefined at render`
+      : "no declaration for it exists in the script";
+  const targets: NetworkTarget[] = [];
+  if (usage) {
+    targets.push({
+      file: entry.file,
+      blockId: component?.id ?? "",
+      blockName: component?.name ?? base,
+      line: usage.line,
+      reason: `template uses ${name}${property ? `.${property}` : ""} `
+        + `but ${name} is undefined: ${declarationNote}`,
+      message: event.message,
+    });
+  }
+  const secondaryLine = commentedLine || declaredLine;
+  if (secondaryLine && secondaryLine !== usage?.line) {
+    targets.push({
+      file: entry.file,
+      blockId: component?.id ?? "",
+      blockName: name,
+      line: secondaryLine,
+      reason: commentedLine
+        ? `declaration of ${name} is commented out here`
+        : `${name} is declared here but undefined at render`,
+      message: event.message,
+    });
+  }
+  return targets;
+}
+
+// isEndOfFileLine reports a target on the closing </script> / last
+// line: a compiled render frame, never a useful annotation.
+function isEndOfFileLine(files: LiveFile[], target: NetworkTarget): boolean {
+  const entry = files.find((file) => file.file === target.file);
+  if (!entry) return false;
+  const lines = entry.text.split("\n");
+  if (target.line >= lines.length) return true;
+  return /^<\/script>$/.test((lines[target.line - 1] ?? "").trim())
+    && lines.slice(target.line).every((line) => !line.trim());
+}
+
 // runtimeTarget maps a browser runtime error to its exact block/line.
 // The stack frame wins when it resolves into the project: live, the
 // reported line was Feed.vue?t=...:6:18 (script-relative) while the
@@ -1837,6 +1955,8 @@ function runtimeTarget(
   event: LiveRequestEvent,
   files: LiveFile[],
 ): NetworkTarget | null {
+  const templateTargets = templateRuntimeTargets(event, files);
+  if (templateTargets.length) return templateTargets[0];
   const entry = resolveLiveFile(event.sourceFile || event.path, files);
   const stackTargets = stackTraceTargets(event.stack ?? "", files);
   if (stackTargets.length) {
@@ -2047,10 +2167,15 @@ export function networkTargets(
   extraStackText = "",
 ): NetworkTarget[] {
   if (isRuntimeEvent(event)) {
-    const targets: NetworkTarget[] = [];
-    const primary = runtimeTarget(event, files);
-    if (primary) targets.push(primary);
+    const targets: NetworkTarget[] = [...templateRuntimeTargets(event, files)];
+    if (!targets.length) {
+      const primary = runtimeTarget(event, files);
+      if (primary) targets.push(primary);
+    }
     for (const target of stackTraceTargets(event.stack ?? "", files)) {
+      // A template render frame lands on </script>/end-of-file: with a
+      // template usage target in hand, that frame adds nothing.
+      if (targets.length && isEndOfFileLine(files, target)) continue;
       if (!targets.some((entry2) => entry2.file === target.file && entry2.line === target.line)) {
         targets.push(target);
       }
