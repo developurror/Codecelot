@@ -271,10 +271,31 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
       { headers: { Accept: "text/html" } },
     )).text();
     assert.match(captureHtml, /var capture=true/);
-    const plainHtml = await (await fetch(`http://127.0.0.1:18105/preview/${appPort}/`, {
+    // SPA navigation/reload drops the query: capture choice is
+    // remembered for this port until an explicit =0 turns it off.
+    const rememberedHtml = await (await fetch(`http://127.0.0.1:18105/preview/${appPort}/`, {
+      headers: { Accept: "text/html" },
+    })).text();
+    assert.match(rememberedHtml, /var capture=true/);
+    const plainHtml = await (await fetch(`http://127.0.0.1:18105/preview/${appPort}/?__codecelot_capture=0`, {
       headers: { Accept: "text/html" },
     })).text();
     assert.match(plainHtml, /var capture=false/);
+    // Proxy + browser seeing the same call merge into one event that
+    // keeps the captured body.
+    await fetch(`http://127.0.0.1:18105/preview/${appPort}/api/merge-check`);
+    await fetch(`http://127.0.0.1:18105/preview/${appPort}/__codecelot/live-event`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "GET", path: "/api/merge-check", status: 200, durationMs: 3, port: 3000,
+        responseBody: { merged: true },
+      }),
+    });
+    const merged = await (await fetch("http://127.0.0.1:18105/preview-events?since=0")).json();
+    const mergeEvents = merged.events.filter((entry) => entry.path === "/api/merge-check");
+    assert.equal(mergeEvents.length, 1);
+    assert.deepEqual(mergeEvents[0].responseBody, { merged: true });
     const bodyReport = await fetch(`http://127.0.0.1:18105/preview/${appPort}/__codecelot/live-event`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

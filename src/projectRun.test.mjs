@@ -193,10 +193,14 @@ test("agent preview URL uses localhost subdomain, path fallback elsewhere", () =
   assert.equal(portFromUrl("not a url"), undefined);
   assert.equal(
     agentPreviewUrl(5173, { protocol: "http:", hostname: "127.0.0.1", port: "18080" }),
-    "http://agent-preview-5173.localhost:18080/",
+    "http://agent-preview-5173.localhost:18080/?__codecelot_capture=0",
+  );
+  assert.equal(
+    agentPreviewUrl(5173, { protocol: "http:", hostname: "localhost", port: "18080" }, true),
+    "http://agent-preview-5173.localhost:18080/?__codecelot_capture=1",
   );
   assert.equal(
     agentPreviewUrl(5173, { protocol: "https:", hostname: "codecelot.example", port: "" }),
-    "/api/agent-preview/5173/",
+    "/api/agent-preview/5173/?__codecelot_capture=0",
   );
 });

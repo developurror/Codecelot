@@ -464,9 +464,9 @@ function recordPreviewEvent(method, appPath, status, port, startedAt, source = "
   // The browser interceptor and the proxy can both see one API call
   // (relative /api through Vite's own proxy); keep one copy, merging
   // captured bodies into it when the browser report carries them.
-  const duplicate = previewEvents.slice(-8).find((entry) =>
+  const duplicate = previewEvents.slice(-30).find((entry) =>
     entry.source !== source && entry.method === method && entry.path === appPath &&
-    entry.status === status && Date.now() - Date.parse(entry.at) < 1000);
+    entry.status === status && Date.now() - Date.parse(entry.at) < 5000);
   if (duplicate) {
     if (bodies?.requestBody !== undefined) duplicate.requestBody = bodies.requestBody;
     if (bodies?.responseBody !== undefined) duplicate.responseBody = bodies.responseBody;
@@ -545,6 +545,11 @@ function previewFailure(response, target, error) {
 // host, which the sidecar records instead of forwarding. No app code
 // changes; removing the preview removes the script.
 const liveReportPath = "/__codecelot/live-event";
+// Ports whose preview page opted into body capture. The flag rides the
+// first preview URL, but SPA navigation/reload drops the query string,
+// so the choice is remembered here (memory only) until an explicit
+// __codecelot_capture=0 preview URL turns it back off.
+const capturePorts = new Set();
 // Body capture is opt-in: the preview URL carries __codecelot_capture=1
 // only when the user enabled it in Settings. Bodies can contain tokens
 // or passwords, so capture is bounded (16 KiB each), JSON/text only,
@@ -555,7 +560,7 @@ function liveInterceptor(captureBodies) {
 var capture=${captureBodies ? "true" : "false"};
 function parseBody(text){if(typeof text!=="string"||!text)return undefined;var truncated=text.length>${maxCapturedBodyChars};var kept=truncated?text.slice(0,${maxCapturedBodyChars}):text;
 try{return{value:JSON.parse(kept),truncated:truncated};}catch(e){return{value:kept,truncated:truncated};}}
-function report(method,url,status,started,requestBody,responseBody,truncated){try{var u=new URL(url,location.href);var local=["localhost","127.0.0.1","::1","[::1]"].indexOf(u.hostname)>=0;
+function report(method,url,status,started,requestBody,responseBody,truncated){try{var u=new URL(url,location.href);var local=["localhost","127.0.0.1","::1","[::1]"].indexOf(u.hostname)>=0||/\.localhost$/.test(u.hostname);
 if(u.pathname.indexOf("/__codecelot/")===0)return;if(u.pathname.indexOf("/api/")!==0&&!local)return;
 var payload={method:String(method||"GET").toUpperCase(),path:u.pathname,status:status||0,durationMs:Math.round(performance.now()-started),port:Number(u.port)||0};
 if(capture){if(requestBody!==undefined)payload.requestBody=requestBody;if(responseBody!==undefined)payload.responseBody=responseBody;if(truncated)payload.bodyTruncated=true;}
@@ -653,8 +658,11 @@ async function proxyPreviewHttp(request, response, target, search) {
   // Opt-in body capture rides on the preview URL; strip it before the
   // app sees the request, and inject the capturing interceptor variant.
   const searchParams = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
-  const captureBodies = searchParams.get("__codecelot_capture") === "1";
-  if (captureBodies) {
+  const captureFlag = searchParams.get("__codecelot_capture");
+  if (captureFlag === "1") capturePorts.add(target.port);
+  if (captureFlag === "0") capturePorts.delete(target.port);
+  const captureBodies = capturePorts.has(target.port);
+  if (captureFlag !== null) {
     searchParams.delete("__codecelot_capture");
     const rest = searchParams.toString();
     search = rest ? `?${rest}` : "";

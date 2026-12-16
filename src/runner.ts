@@ -320,6 +320,7 @@ export function loadPreviewRegistry(
   options: {
     overrides?: Record<string, unknown>;
     realResponse?: unknown;
+    realResponses?: Record<string, unknown>;
     realBlockValues?: Record<string, unknown>;
   },
   sink: ConsoleSink,
@@ -338,6 +339,7 @@ export function loadPreviewRegistry(
   const environment = buildMockEnvironment(names, usageCode, {
     overrides: options.overrides,
     realResponse: options.realResponse,
+    realResponses: options.realResponses,
     props,
   });
   const env: Record<string, unknown> = { ...environment.values };
