@@ -90,12 +90,13 @@ scope this round.
 
 Space screenshot vs standalone, item by item:
 
-- **Inspector icon rail.** The two rows of text tabs are now a vertical
-  icon rail on the inspector's outer edge (right edge when the panel is
-  right, left edge when the panel is left — the Left/Right setting is
-  kept). Icons carry the tab name plus its lightbulb text as a tooltip;
-  the active view is highlighted; pop-out and collapse sit at the rail
-  bottom; clicking an icon while collapsed reopens that view.
+- **Inspector tabs.** Open: horizontal icon row across the panel top,
+  like Space. Collapsed: vertical icon rail on the outer edge. The
+  Left/Right panel setting is kept either way. Icons are Font Awesome
+  Free solid; each carries the tab name plus its lightbulb text as a
+  tooltip; the active view is highlighted; pop-out and collapse sit at
+  the right end (open) or rail bottom (collapsed); clicking an icon
+  while collapsed reopens that view.
 - **Project tree nested like Space.** Folders, then files expandable to
   their blocks in one tree (the separate flat Blocks list is gone).
   Block rows show name, TYPE label, a magenta `N tests` badge, and the

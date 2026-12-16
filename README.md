@@ -183,3 +183,6 @@ Copyright (C) 2026 the developurror.
 
 AGPL version 3 or later, copyleft. If you host a changed version, you must
 share your source code too. See [LICENSE](LICENSE).
+
+Icons: Font Awesome Free (solid), by Fonticons, Inc. — CC BY 4.0 for the
+icons, SIL OFL 1.1 for the font.
