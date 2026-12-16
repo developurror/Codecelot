@@ -187,3 +187,17 @@ Space screenshot vs standalone, item by item:
 - UI behaviour (step clicks, draft restore, chat restore, inline rename)
   is built and type-checked but not live-tested in a browser here;
   Semy's next run is the proof.
+
+## Run panel round (2026-12-15, later)
+
+- **Run selected block is kind-aware** (Preview tab, under the Todo app
+  when present). A function gets one JSON field per parameter, prefilled
+  from Sample input by name (a generic `input` parameter gets the whole
+  sample). A class gets constructor fields plus a method picker
+  (Constructor only, or each method); picking a method shows its
+  parameter fields, and Run constructs the instance, calls the method,
+  and shows instance state plus the return value. Selecting a member
+  preselects that method. A data block just shows its value. Bad JSON
+  names the field and nothing runs. Sample input still feeds Run graph
+  for the whole file. (`runExample`, `exampleFieldTexts`,
+  `parseExampleFields` in `src/runner.ts`.)
