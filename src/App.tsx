@@ -86,7 +86,7 @@ import {
   type SlotId,
   type ViewId,
 } from "./layoutSlots.ts";
-import { apiMethodCalls, buildLiveFiles, buildLiveHits, captureDiagnostics, capturedBodyBytes, dedupeLiveEvents, diagnoseRealInputForBlocks, isLiveEventError, isLiveSourcePath, liveEventLabel, matchLiveEvent, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, type LiveHit, type LiveMatch, type LiveRequestEvent } from "./liveEvents.ts";
+import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, capturedBodyBytes, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, liveEventLabel, matchLiveEvent, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, statusExplanation, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 
 interface AgentProcess {
@@ -480,6 +480,9 @@ export function App() {
   // verifiable in Debugger / Run project instead of a guess.
   const [liveEventsSeen, setLiveEventsSeen] = useState(0);
   const [livePollError, setLivePollError] = useState("");
+  // Network inspector: filter + inspected event (source:id key).
+  const [networkFilter, setNetworkFilter] = useState<NetworkFilter>("all");
+  const [selectedNetworkKey, setSelectedNetworkKey] = useState("");
   const chainFieldKeyRef = useRef("");
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerForms, setProviderForms] = useState<ProviderForm[]>([]);
@@ -3056,8 +3059,80 @@ export function App() {
     );
   }
 
-  // renderCaptureStatus is the compact live-capture summary. Detail and
-  // recovery hints live in the tooltip / details, not designer-note text.
+  // inspectNetworkEvent selects one Network row. A failed event keeps
+  // its matched blocks red (no 3s expiry) while it is being inspected.
+  function inspectNetworkEvent(event: LiveRequestEvent) {
+    setSelectedNetworkKey(`${event.source}:${event.id}`);
+    if (!isLiveEventError(event)) return;
+    const targets = networkTargets(event, liveFiles);
+    const at = Date.now();
+    setLiveHits((previous) => {
+      const next = { ...previous };
+      for (const target of targets) {
+        if (target.blockId) next[`${target.file}::${target.blockId}`] = { at, label: liveEventLabel(event), ok: false };
+      }
+      return next;
+    });
+    const matches = matchLiveEvent(event, liveFiles);
+    if (matches.length) setLastLive({ event, matches });
+  }
+
+  // jumpToNetworkTarget opens the target file/block and sandwiches the
+  // failure annotation under the faulty call/handler/stack line.
+  async function jumpToNetworkTarget(event: LiveRequestEvent, target: NetworkTarget) {
+    if (!project) return;
+    try {
+      if (target.file !== currentFile) await openFile(project, target.file, "pin");
+      else stashDraft();
+    } catch (error) {
+      log(error instanceof Error ? error.message : `could not open ${target.file}`);
+      return;
+    }
+    const entry = liveFiles.find((file) => file.file === target.file);
+    const block = entry?.blocks.find((candidate) => candidate.id === target.blockId)
+      ?? entry?.blocks.find((candidate) => candidate.name === target.blockName);
+    setSelectedGroupId("");
+    setSelectedMember(null);
+    if (block) {
+      setSelectedBlockId(block.id);
+      setEditorMode("block");
+      setSavedEditorText(block.code);
+      setEditorText(draftsRef.current.get(`${project}::${target.file}::${block.id}`) ?? block.code);
+    } else {
+      setSelectedBlockId("");
+      setEditorMode("whole");
+      if (entry) { setSavedEditorText(entry.text); setEditorText(entry.text); }
+    }
+    const failed = isLiveEventError(event);
+    setFailedBlockId(failed && block ? block.id : "");
+    if (failed) {
+      const excerpt = bodyExcerpt(event.responseBody) || bodyExcerpt(event.requestBody);
+      setErrorAnnotation({
+        file: target.file,
+        blockName: block?.name ?? target.blockName,
+        message: `${liveEventLabel(event)}${excerpt ? ` — ${excerpt}` : ` — ${statusExplanation(event)}`}`,
+        line: target.line || block?.startLine,
+      });
+      if (block) {
+        setLiveHits((previous) => ({
+          ...previous,
+          [`${target.file}::${block.id}`]: { at: Date.now(), label: liveEventLabel(event), ok: false },
+        }));
+      }
+    }
+    log(`Network: ${liveEventLabel(event)} → ${target.file}${target.line ? `:${target.line}` : ""} (${target.blockName})`);
+    window.setTimeout(() => {
+      const area = editorRef.current;
+      if (!area || !target.line) return;
+      const displayLine = block ? target.line - block.startLine + 1 : target.line;
+      const lineHeight = Number.parseFloat(window.getComputedStyle(area).lineHeight) || 21;
+      area.scrollTop = Math.max(0, (displayLine - 3) * lineHeight);
+    }, 60);
+  }
+
+  // renderCaptureStatus is the Network inspector: capture summary, a
+  // filterable request list, and per-request detail (headers, bodies,
+  // status meaning, matched blocks / stack frames to jump to).
   function renderCaptureStatus() {
     const diagnostics = captureDiagnostics(capturedEvents, liveEventsSeen);
     const formatTime = (at: string) => {
@@ -3065,20 +3140,132 @@ export function App() {
       const date = new Date(at);
       return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString();
     };
+    const formatSize = (bytes?: number) => bytes === undefined ? "—"
+      : bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KiB`;
+    const eventSize = (event: LiveRequestEvent) =>
+      event.responseSize ?? (event.responseBody !== undefined ? capturedBodyBytes(event.responseBody) : undefined);
+    // Log request lines join the list when the preview did not already
+    // report the same call, so server-side failures are inspectable too.
+    const capturedKeys = new Set(capturedEvents.map((event) =>
+      `${event.method} ${event.path} ${event.status}`));
+    const logEvents = agentProcesses.flatMap((entry) => parseLogRequestEvents(entry.logs, entry.id))
+      .filter((event) => !capturedKeys.has(`${event.method} ${event.path} ${event.status}`));
+    const allEvents = [...capturedEvents, ...logEvents];
+    const visibleEvents = filterNetworkEvents(allEvents, networkFilter).slice(0, 60);
+    const selectedEvent = allEvents.find((event) =>
+      `${event.source}:${event.id}` === selectedNetworkKey) ?? null;
     const noBodies = settings.captureLiveBodies && diagnostics.eventsSeen > 0 && diagnostics.bodiesCaptured === 0;
+    const filters: { id: NetworkFilter; label: string }[] = [
+      { id: "all", label: "All" },
+      { id: "errors", label: "Errors" },
+      { id: "api", label: "API" },
+      { id: "modules", label: "Modules" },
+    ];
+    const renderHeaders = (title: string, headers?: Record<string, string>) => (
+      <div className="networkDetailSection">
+        <strong>{title}</strong>
+        {headers && Object.keys(headers).length ? (
+          <table className="networkHeaders">
+            <tbody>
+              {Object.entries(headers).map(([name, value]) => (
+                <tr key={name}><th>{name}</th><td>{value}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <p className="panelText">No headers captured. Headers ride with opt-in body capture (Settings ▸ General); reopen the agent preview after enabling it. Cookie/auth values are always redacted.</p>
+        )}
+      </div>
+    );
+    const renderBody = (
+      title: string,
+      value: unknown,
+      headers: Record<string, string> | undefined,
+      malformedFlag: boolean | undefined,
+      size: number | undefined,
+    ) => {
+      const formatted = formatCapturedBody(value, headers, malformedFlag);
+      return (
+        <div className="networkDetailSection">
+          <strong>{title}{size !== undefined ? ` · ${formatSize(size)}` : ""}</strong>
+          {formatted.malformed ? <span className="networkMalformed">malformed JSON</span> : null}
+          {value === undefined ? (
+            <p className="panelText">
+              {settings.captureLiveBodies
+                ? "No body captured for this event (empty body, module/asset load, or the page loaded before capture was enabled). Reopen the agent preview, then poke the app."
+                : "Body capture is off. Enable it in Settings ▸ General, reopen the agent preview, then poke the app. Bodies stay in memory only."}
+            </p>
+          ) : (
+            <>
+              {formatted.note ? <p className="runFieldError">{formatted.note}</p> : null}
+              <pre className="previewOutput networkBody">{formatted.text}</pre>
+            </>
+          )}
+        </div>
+      );
+    };
+    const renderDetail = (event: LiveRequestEvent) => {
+      const failed = isLiveEventError(event);
+      // Stack frames from server logs count when the logs mention this
+      // call; body stack fields always count.
+      const logText = agentProcesses.map((entry) => entry.logs).join("\n");
+      const relevantLogs = failed && (logText.includes(event.path) || logText.includes(String(event.status)))
+        ? logText : "";
+      const targets = networkTargets(event, liveFiles, relevantLogs);
+      return (
+        <div className={`networkDetail${failed ? " networkDetailError" : ""}`}>
+          <p className="networkDetailTitle">
+            <code>{event.method} {event.path}{event.query ? `?${event.query}` : ""}</code>
+          </p>
+          <p className="panelText">
+            {statusExplanation(event)} Source: {event.source}
+            {event.port ? ` · port ${event.port}` : ""}
+            {event.durationMs ? ` · ${Math.round(event.durationMs)} ms` : ""}
+            {formatTime(event.at) ? ` · ${formatTime(event.at)}` : ""}
+            {event.bodyTruncated ? " · body truncated at capture limit" : ""}
+          </p>
+          <div className="networkDetailSection">
+            <strong>{failed ? "Faulty blocks / stack frames" : "Matched blocks"}</strong>
+            {targets.length ? (
+              <ul className="networkTargets">
+                {targets.map((target) => (
+                  <li key={`${target.file}:${target.line}:${target.blockId}`}>
+                    <button
+                      type="button"
+                      className={failed ? "networkTargetError" : ""}
+                      title={`Open ${target.file} at line ${target.line} and highlight it in the editor.`}
+                      onClick={() => void jumpToNetworkTarget(event, target)}
+                    >
+                      {target.blockName} · {target.file}{target.line ? `:${target.line}` : ""}
+                    </button>
+                    <span className="usedByFile">{target.reason}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="panelText">No block matched this request yet. Open the file that calls or serves it, or check the path against its route registration.</p>
+            )}
+          </div>
+          {renderHeaders("Request headers", event.requestHeaders)}
+          {renderBody("Request body", event.requestBody, event.requestHeaders, event.requestBodyMalformed, event.requestSize)}
+          {renderHeaders("Response headers", event.responseHeaders)}
+          {renderBody("Response body", event.responseBody, event.responseHeaders, event.responseBodyMalformed, event.responseSize)}
+        </div>
+      );
+    };
     return (
-      <div className="captureStatus">
+      <div className="captureStatus networkInspector">
         <div className="panelHeading">
-          <span>Capture status</span>
+          <span>Network</span>
           <span
             className="lightbulb"
-            title="Live traffic from the running app. Capture is opt-in in Settings ▸ General. If events arrive without bodies, reopen the agent preview after enabling capture, then use the app so a fetch/XHR call happens."
+            title="Requests from the running app, like a browser network tab. Click a row to inspect headers and bodies and jump to the faulty block/line. Body and header capture is opt-in in Settings ▸ General; cookie/auth values are redacted, bodies stay in memory."
           >
             <i className="fa-solid fa-lightbulb" aria-hidden="true" />
           </span>
         </div>
         <p className="panelText">
-          {settings.captureLiveBodies ? "On" : "Off"} · {diagnostics.eventsSeen} events · {diagnostics.bodiesCaptured} with bodies
+          Capture {settings.captureLiveBodies ? "on" : "off"} · {diagnostics.eventsSeen} events · {diagnostics.bodiesCaptured} with bodies
           {" "}· {liveMatched.events} matched / {liveMatched.blocks} block hits
           {noBodies ? " · no bodies yet" : ""}
           {lastLive ? <> · last {liveEventLabel(lastLive.event)} → {lastLive.matches.map((match) => match.blockName).join(", ")}</> : " · no graph match yet"}
@@ -3086,31 +3273,58 @@ export function App() {
         {livePollError ? (
           <p className="runFieldError">Capture poll failing: {livePollError}</p>
         ) : null}
+        <div className="panelActions networkFilters" role="group" aria-label="Network filter">
+          {filters.map((filter) => (
+            <button
+              key={filter.id}
+              type="button"
+              className={networkFilter === filter.id ? "networkFilterActive" : ""}
+              aria-pressed={networkFilter === filter.id}
+              onClick={() => setNetworkFilter(filter.id)}
+            >
+              {filter.label} ({filterNetworkEvents(allEvents, filter.id).length})
+            </button>
+          ))}
+        </div>
+        {visibleEvents.length === 0 ? (
+          <p className="panelText">No {networkFilter === "all" ? "" : `${networkFilter} `}requests yet. Run the project, open the agent preview, and poke the app.</p>
+        ) : (
+          <ul className="networkEventList">
+            {visibleEvents.map((event) => {
+              const failed = isLiveEventError(event);
+              const key = `${event.source}:${event.id}`;
+              return (
+                <li key={key}>
+                  <button
+                    type="button"
+                    className={`networkEventRow${failed ? " networkEventError" : ""}${key === selectedNetworkKey ? " networkEventSelected" : ""}`}
+                    title="Inspect this request: status, headers, bodies, matched blocks."
+                    onClick={() => inspectNetworkEvent(event)}
+                  >
+                    <span className="networkStatus">{event.status || (failed ? "0" : "—")}</span>
+                    <span className="networkMethod">{event.method}</span>
+                    <span className="networkPath">{event.path}{event.query ? `?${event.query}` : ""}</span>
+                    <span className="networkMeta">
+                      {event.durationMs ? `${Math.round(event.durationMs)} ms · ` : ""}
+                      {formatSize(eventSize(event))}
+                      {formatTime(event.at) ? ` · ${formatTime(event.at)}` : ""}
+                    </span>
+                  </button>
+                  {key === selectedNetworkKey ? renderDetail(event) : null}
+                </li>
+              );
+            })}
+          </ul>
+        )}
         <details className="captureDetails">
-          <summary>Latest events</summary>
+          <summary>Capture detail</summary>
           <p className="panelText">
             {diagnostics.requestBodies} request bodies · {diagnostics.responseBodies} response bodies · {liveFiles.length} files / {liveBlocksConsidered} blocks considered
           </p>
-          {diagnostics.latest.length === 0 ? (
-            <p className="panelText">No events yet.</p>
-          ) : (
-            <ul className="captureEventList">
-              {diagnostics.latest.map((event) => (
-                <li key={`${event.source}-${event.id}`}>
-                  <code>{liveEventLabel(event)}</code>
-                  <span className="usedByFile">
-                    {event.source}
-                    {event.requestBody !== undefined ? ` · req ${capturedBodyBytes(event.requestBody)} B` : ""}
-                    {event.responseBody !== undefined ? ` · res ${capturedBodyBytes(event.responseBody)} B` : ""}
-                    {event.requestBody === undefined && event.responseBody === undefined ? " · no body" : ""}
-                    {event.bodyTruncated ? " · truncated" : ""}
-                    {formatTime(event.at) ? ` · ${formatTime(event.at)}` : ""}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
         </details>
+        {selectedEvent && !visibleEvents.some((event) => `${event.source}:${event.id}` === selectedNetworkKey)
+          ? renderDetail(selectedEvent)
+          : null}
       </div>
     );
   }
@@ -6052,7 +6266,7 @@ export function App() {
                   setSettings((previous) => ({ ...previous, captureLiveBodies: event.target.checked }))
                 }
               />
-              Capture live request/response bodies <span className="lightbulb" title="Opt-in. The agent preview interceptor also reports JSON request/response bodies (16 KiB each, memory only, never written to disk) so Debugger can feed real captured inputs instead of mocks. Bodies can contain tokens or passwords; only enable for your own local app, then reopen the agent preview."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+              Capture live request/response bodies and headers <span className="lightbulb" title="Opt-in. The agent preview interceptor also reports JSON request/response bodies and safe headers (16 KiB bodies, memory only, never written to disk; cookie/auth values redacted) so Debugger Network can inspect requests and feed real captured inputs instead of mocks. Bodies can contain tokens or passwords; only enable for your own local app, then reopen the agent preview."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
             </label>
 
               </>

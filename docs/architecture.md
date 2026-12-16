@@ -175,8 +175,12 @@ local model; it has no Docker socket, home folder, or SSH keys.
 Project install, Project run, manual commands, Monitor, and agent
 preview live in their own **Run project** Tool tab. **Debugger** is
 the visual debugger: one graph chain panel (a selected block is a chain
-of one; Shift-click connected blocks to extend it) plus compact live
-capture status. Isolated runs build
+of one; Shift-click connected blocks to extend it) plus a **Network**
+inspector: filterable request list (all/errors/API/modules), per-request
+detail with status meaning, safe headers (cookie/auth values redacted),
+pretty request/response bodies with malformed-JSON flagging, and matched
+blocks/stack frames that jump to the faulty editor line with the error
+annotation. Isolated runs build
 input mocks from how the code uses each name (`api.feed()` returns the
 fields read off its result, refs keep shared `{ value }` state, router
 and store stubs, primitives by name); Debugger lists every mock with a
@@ -184,7 +188,7 @@ JSON override field, and each step log names the mocks it touched, so a
 Vue component and its script-setup functions run without the project
 running. With opt-in live body capture (Settings, off by default;
 16 KiB JSON bodies, memory only), the preview interceptor also reports
-request/response bodies, and Debugger can feed the latest captured real
+request/response bodies and safe headers, and Debugger can feed the latest captured real
 input matching the block instead, labelled real versus mock.
 
 Above Project run, **Project install** lists one card per `package.json`

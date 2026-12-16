@@ -277,6 +277,24 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
       headers: { Accept: "text/html" },
     })).text();
     assert.match(rememberedHtml, /var capture=true/);
+    assert.match(captureHtml, /requestHeaders/);
+    // The injected script must parse as browser JS (template-literal
+    // escapes included), or capture silently never runs.
+    const injected = captureHtml.match(/<script data-codecelot="live-events">([\s\S]*?)<\/script>/)[1];
+    assert.doesNotThrow(() => new Function(injected));
+    assert.match(captureHtml, /\[redacted\]/);
+    // Proxy capture: safe headers + query, cookie/auth/token redacted.
+    await fetch(`http://127.0.0.1:18105/preview/${appPort}/api/header-check?token=sekrit&page=1`, {
+      headers: { Cookie: "palette.sid=sekrit", Authorization: "Bearer sekrit", "X-Test": "visible" },
+    });
+    const headerEvents = await (await fetch("http://127.0.0.1:18105/preview-events?since=0")).json();
+    const headerEvent = headerEvents.events.find((entry) => entry.path === "/api/header-check");
+    assert.equal(headerEvent.requestHeaders.cookie, "[redacted]");
+    assert.equal(headerEvent.requestHeaders.authorization, "[redacted]");
+    assert.equal(headerEvent.requestHeaders["x-test"], "visible");
+    assert.match(headerEvent.query, /token=%5Bredacted%5D/);
+    assert.match(headerEvent.query, /page=1/);
+    assert.ok(!JSON.stringify(headerEvent).includes("sekrit"));
     const plainHtml = await (await fetch(`http://127.0.0.1:18105/preview/${appPort}/?__codecelot_capture=0`, {
       headers: { Accept: "text/html" },
     })).text();
@@ -301,6 +319,10 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         method: "GET", path: "/api/feed", status: 200, durationMs: 4, port: 3000,
+        query: "page=1&token=sekrit",
+        requestHeaders: { cookie: "palette.sid=sekrit", accept: "application/json" },
+        responseHeaders: { "content-type": "application/json", "set-cookie": "palette.sid=sekrit" },
+        requestSize: 0, responseSize: 42,
         responseBody: { posts: [{ id: 9, title: "Real" }], total: 1 },
       }),
     });
@@ -308,6 +330,13 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
     const withBodies = await (await fetch("http://127.0.0.1:18105/preview-events?since=0")).json();
     const feedEvent = withBodies.events.find((entry) => entry.path === "/api/feed");
     assert.deepEqual(feedEvent.responseBody, { posts: [{ id: 9, title: "Real" }], total: 1 });
+    // Browser-reported headers/query are re-redacted server-side.
+    assert.equal(feedEvent.requestHeaders.cookie, "[redacted]");
+    assert.equal(feedEvent.responseHeaders["set-cookie"], "[redacted]");
+    assert.equal(feedEvent.responseHeaders["content-type"], "application/json");
+    assert.match(feedEvent.query, /token=%5Bredacted%5D/);
+    assert.equal(feedEvent.responseSize, 42);
+    assert.ok(!JSON.stringify(feedEvent).includes("sekrit"));
     const echoed = await new Promise((resolve, reject) => {
       const upgrade = httpRequest({
         host: "127.0.0.1", port: 18105, path: `/preview/${appPort}/hmr`,

@@ -378,3 +378,88 @@ test("failed live hits are errors and win a mixed batch", () => {
   assert.equal(pickLiveChip([moduleOk, apiOk]).event.path, "/api/feed");
   assert.equal(pickLiveChip([]), null);
 });
+
+test("network inspector filters, explains status, flags malformed json", async () => {
+  const { filterNetworkEvents, formatCapturedBody, statusExplanation, bodyExcerpt } =
+    await import("./liveEvents.ts");
+  const events = [
+    { id: 1, method: "GET", path: "/src/views/Feed.vue", status: 304, durationMs: 2, at: "2026-12-16T18:00:01Z", port: 5173, source: "preview" },
+    { id: 2, method: "GET", path: "/api/feed", status: 500, durationMs: 3, at: "2026-12-16T18:00:02Z", port: 3000, source: "browser", responseBody: { error: "boom" } },
+    { id: 3, method: "POST", path: "/api/posts", status: 201, durationMs: 4, at: "2026-12-16T18:00:03Z", port: 3000, source: "browser" },
+    { id: 4, method: "GET", path: "/api/auth/me", status: 0, durationMs: 1, at: "2026-12-16T18:00:04Z", port: 3000, source: "browser" },
+  ];
+  assert.deepEqual(filterNetworkEvents(events, "all").map((e) => e.id), [4, 3, 2, 1]);
+  assert.deepEqual(filterNetworkEvents(events, "errors").map((e) => e.id), [4, 2]);
+  assert.deepEqual(filterNetworkEvents(events, "api").map((e) => e.id), [4, 3, 2]);
+  assert.deepEqual(filterNetworkEvents(events, "modules").map((e) => e.id), [1]);
+  assert.match(statusExplanation(events[1]), /500 Internal Server Error/);
+  assert.match(statusExplanation(events[3]), /Network failure/);
+  assert.match(statusExplanation({ ...events[1], status: 401 }), /401 Unauthorized/);
+  assert.equal(bodyExcerpt(events[1].responseBody), "boom");
+  // Pretty JSON, malformed JSON-shaped text, declared-json plain text,
+  // and honest plain text.
+  assert.equal(formatCapturedBody({ a: 1 }).text, '{\n  "a": 1\n}');
+  const malformed = formatCapturedBody('{"title": }', { "content-type": "application/json" });
+  assert.equal(malformed.malformed, true);
+  assert.match(malformed.note, /Malformed JSON/);
+  assert.equal(formatCapturedBody("not json", { "content-type": "application/json" }).malformed, true);
+  assert.equal(formatCapturedBody("plain error text", { "content-type": "text/plain" }).malformed, false);
+  assert.equal(formatCapturedBody(undefined).text, "");
+});
+
+test("network targets find call line, handler, and stack frames", async () => {
+  const { networkTargets, stackTraceTargets, faultyLineForMatch } = await import("./liveEvents.ts");
+  const feedVue = [
+    "<template><main /></template>",          // 1
+    "<script setup>",                          // 2
+    "import { api } from '../api.ts';",        // 3
+    "const posts = ref([]);",                  // 4
+    "async function loadFeed() {",             // 5
+    "  const r = await api.feed(1);",          // 6
+    "  posts.value.push(...r.posts);",         // 7
+    "}",                                       // 8
+    "</script>",                               // 9
+  ].join("\n");
+  const feedRoute = [
+    "async function getFeed(req, res) {",      // 1
+    "  throw new Error('db down');",           // 2
+    "}",                                       // 3
+    "router.get('/', getFeed);",               // 4
+  ].join("\n");
+  const project = [
+    { file: "client/src/views/Feed.vue", text: feedVue },
+    { file: "server/src/routes/feed.ts", text: feedRoute },
+  ].map((entry) => ({ ...entry, blocks: parseBlocks(entry.text, entry.file) }));
+  const failed = {
+    id: 9, method: "GET", path: "/api/feed", status: 500, durationMs: 3,
+    at: "", port: 3000, source: "browser",
+    responseBody: {
+      error: "db down",
+      stack: "Error: db down\n    at getFeed (/app/server/src/routes/feed.ts:2:9)\n    at Layer.handle (/app/node_modules/express/lib/router/layer.js:95:5)",
+    },
+  };
+  const targets = networkTargets(failed, project);
+  // Stack frame first (exact throw line), then client caller call line,
+  // component, and server handler. node_modules frame dropped.
+  assert.deepEqual(
+    targets.map((target) => [target.blockName, target.file, target.line]),
+    [
+      ["getFeed", "server/src/routes/feed.ts", 2],
+      ["getFeed", "server/src/routes/feed.ts", 1],
+      ["Feed", "client/src/views/Feed.vue", 2],
+      ["loadFeed", "client/src/views/Feed.vue", 6],
+    ],
+  );
+  assert.match(targets[0].reason, /stack frame/);
+  // Log stack text resolves the same way; unknown files stay out.
+  const fromLogs = stackTraceTargets(
+    "Error at loadFeed (client/src/views/Feed.vue:6:21) at other (/elsewhere/nope.ts:1:1)",
+    project,
+  );
+  assert.deepEqual(fromLogs.map((target) => [target.blockName, target.line]), [["loadFeed", 6]]);
+  const loadFeed = project[0].blocks.find((block) => block.name === "loadFeed");
+  assert.equal(
+    faultyLineForMatch(failed, { file: project[0].file, blockId: loadFeed.id, blockName: "loadFeed", reason: "api.feed() caller" }, project),
+    6,
+  );
+});
