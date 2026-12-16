@@ -574,3 +574,15 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .settingsTabs { display: flex; gap: 4px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: 8px; margin-bottom: 12px; }
 .settingsTab { background: transparent; border-color: transparent; color: var(--muted); }
 .settingsTab.active { background: var(--surfaceRaised); border-color: var(--accent); color: var(--text); }
+
+/* Sticky inspector tab headers: controls stay visible while the tab scrolls. */
+.stickyPanelHeader, .chatStickyHeader {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--surface);
+}
+.stickyPanelHeader { border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+.chatStickyHeader { border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+.chatHeaderActions { align-items: center; padding-top: 8px; padding-bottom: 6px; }
+.chatHealthStatus { color: var(--muted); font-size: 12px; }
