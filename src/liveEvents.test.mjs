@@ -1030,6 +1030,69 @@ test("runtime errors match exact block/line and scope into Debugger", async () =
     [["auth", 86]],
   );
 
+  // Template render error: const auth commented out at line 86, the
+  // template reads auth.me, and the compiled render frame points at
+  // line 165 (end of file, past </script>). The annotation belongs on
+  // the template usage, with the commented declaration secondary —
+  // never end-of-file.
+  const templateLines = [
+    "<template>",                                       // 1
+    "  <main>",                                         // 2
+    "    <p v-if=\"auth.me\">Signed in</p>",            // 3
+    "  </main>",                                        // 4
+    "</template>",                                      // 5
+    ...Array.from({ length: 73 }, () => ""),            // 6-78
+    "<script setup lang=\"ts\">",                       // 79
+    "import { ref } from 'vue';",                       // 80
+    "import { useAuth } from '../stores/auth';",        // 81
+    "", "", "", "",                                     // 82-85
+    "// const auth = useAuth();",                       // 86
+    "const posts = ref([]);",                           // 87
+    ...Array.from({ length: 76 }, () => ""),            // 88-163
+    "</script>",                                        // 164
+    "",                                                 // 165
+  ];
+  assert.equal(templateLines[2].includes("auth.me"), true);
+  assert.equal(templateLines[85], "// const auth = useAuth();");
+  assert.equal(templateLines.length, 165);
+  const templateFiles = buildLiveFiles([
+    { path: "client/src/views/Feed.vue", text: templateLines.join("\n") },
+  ]);
+  const templateRuntime = {
+    ...runtime,
+    id: 105,
+    message: "TypeError: can't access property \"me\", _ctx.auth is undefined",
+    stack: "TypeError: can't access property \"me\", _ctx.auth is undefined\n"
+      + "    at render (http://agent-preview-5173.localhost:18080/src/views/Feed.vue:165:9)",
+    line: 165, column: 9,
+  };
+  const templateTargets = networkTargets(templateRuntime, templateFiles);
+  assert.deepEqual(
+    templateTargets.map((target) => [target.blockName, target.line]),
+    [["Feed", 3], ["auth", 86]],
+  );
+  assert.match(templateTargets[0].reason, /template uses auth\.me/);
+  assert.match(templateTargets[0].reason, /commented out at line 86/);
+  assert.match(templateTargets[1].reason, /commented out here/);
+  assert.deepEqual(
+    matchLiveEvent(templateRuntime, templateFiles).map((match) => match.blockName),
+    ["Feed"],
+  );
+
+  // Same error with the declaration deleted outright: template usage
+  // stays primary and the reason names the missing declaration.
+  const missingLines = templateLines.map((line, index) =>
+    index === 85 ? "" : line);
+  const missingFiles = buildLiveFiles([
+    { path: "client/src/views/Feed.vue", text: missingLines.join("\n") },
+  ]);
+  const missingTargets = networkTargets(templateRuntime, missingFiles);
+  assert.deepEqual(
+    missingTargets.map((target) => [target.blockName, target.line]),
+    [["Feed", 3]],
+  );
+  assert.match(missingTargets[0].reason, /no declaration for it exists/);
+
   // HTML error bodies never feed real inputs / api mocks, even newest.
   const html = "<!DOCTYPE html><html><head><title>Error</title></head><body>[vue/compiler-sfc] Unterminated string constant.</body></html>";
   const events = [
