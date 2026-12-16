@@ -233,6 +233,7 @@ function apiMock(
   usageCode: string,
   realResponse: unknown,
   override: unknown,
+  realResponses?: Record<string, unknown>,
 ): { value: unknown; preview: unknown; description: string } {
   const methods = new Set<string>();
   for (const match of blankNoise(usageCode).matchAll(new RegExp(`\\b${name}\\s*\\.\\s*([A-Za-z_$][\\w$]*)\\s*\\(`, "g"))) {
@@ -244,7 +245,12 @@ function apiMock(
   for (const method of methods) {
     const fields = accessedFields(usageCode, new RegExp(`\\b${name}\\s*\\.\\s*${method}\\s*\\(`, "g"));
     let shape: unknown = shapeForFields(fields, method);
-    if (realResponse !== undefined) shape = realResponse;
+    // Per-method captured responses win: api.feed() gets the real
+    // /api/feed body, other methods keep their guessed shapes. The
+    // single realResponse fallback only applies when no per-method
+    // map was given at all.
+    if (realResponses && method in realResponses) shape = realResponses[method];
+    else if (!realResponses && realResponse !== undefined) shape = realResponse;
     if (override && typeof override === "object" && !Array.isArray(override)
       && method in (override as Record<string, unknown>)) {
       shape = (override as Record<string, unknown>)[method];
@@ -343,12 +349,16 @@ export function refInitial(block: CodeBlock): unknown {
 export function mockForName(
   name: string,
   usageCode: string,
-  options: { override?: unknown; realResponse?: unknown; props?: string[] } = {},
+  options: { override?: unknown; realResponse?: unknown; realResponses?: Record<string, unknown>; props?: string[] } = {},
 ): { value: unknown; spec: MockSpec } {
   const lower = name.toLowerCase();
+  const apiLike = /^(api|client|http|service|request)$/i.test(name) || /(api|client|service)$/i.test(name);
+  const hasRealMethod = Boolean(options.realResponses
+    && Object.keys(options.realResponses).some((method) =>
+      new RegExp(`\\b${name}\\s*\\.\\s*${method}\\s*\\(`).test(blankNoise(usageCode))));
   const source: MockSource = options.override !== undefined
     ? "override"
-    : options.realResponse !== undefined && /^(api|client|http|service|request)$/i.test(name)
+    : apiLike && (hasRealMethod || (!options.realResponses && options.realResponse !== undefined))
       ? "real"
       : "mock";
   const finish = (kind: string, value: unknown, preview: unknown, description: string) => ({
@@ -392,7 +402,7 @@ export function mockForName(
     return finish("vue", () => ({ value: null }), "{ value: null }", `Vue ${name} stub`);
   }
   if (/^(api|client|http|service|request)$/i.test(name) || /(api|client|service)$/i.test(name)) {
-    const made = apiMock(name, usageCode, options.realResponse, options.override);
+    const made = apiMock(name, usageCode, options.realResponse, options.override, options.realResponses);
     return finish("api", made.value, made.preview, made.description);
   }
   if (/^(router|route|useRouter|useRoute)$/.test(name)) {
@@ -467,6 +477,7 @@ export function buildMockEnvironment(
   options: {
     overrides?: Record<string, unknown>;
     realResponse?: unknown;
+    realResponses?: Record<string, unknown>;
     props?: string[];
   } = {},
 ): MockEnvironment {
@@ -476,6 +487,7 @@ export function buildMockEnvironment(
     const made = mockForName(name, usageCode, {
       override: options.overrides?.[name],
       realResponse: options.realResponse,
+      realResponses: options.realResponses,
       props: options.props,
     });
     values[name] = made.value;

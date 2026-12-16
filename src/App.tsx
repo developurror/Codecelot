@@ -86,7 +86,7 @@ import {
   type SlotId,
   type ViewId,
 } from "./layoutSlots.ts";
-import { latestRealInputForBlock, liveEventLabel, matchLiveEvent, parseLogRequestEvents, type LiveMatch, type LiveRequestEvent } from "./liveEvents.ts";
+import { apiMethodCalls, captureDiagnostics, capturedBodyBytes, diagnoseRealInputForBlocks, liveEventLabel, matchLiveEvent, parseLogRequestEvents, realResponsesForApiMethods, type LiveMatch, type LiveRequestEvent } from "./liveEvents.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 
 interface AgentProcess {
@@ -457,6 +457,11 @@ export function App() {
   const [mockOverrideTexts, setMockOverrideTexts] = useState<Record<string, string>>({});
   const [inputSource, setInputSource] = useState<"mock" | "real">("mock");
   const [capturedEvents, setCapturedEvents] = useState<LiveRequestEvent[]>([]);
+  // Capture diagnostics: total preview events the sidecar has recorded
+  // (its latest id) and the last poll error, so "none captured" is
+  // verifiable in Preview / Run project instead of a guess.
+  const [liveEventsSeen, setLiveEventsSeen] = useState(0);
+  const [livePollError, setLivePollError] = useState("");
   const chainFieldKeyRef = useRef("");
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerForms, setProviderForms] = useState<ProviderForm[]>([]);
@@ -2103,14 +2108,31 @@ export function App() {
     return { overrides, error: "" };
   }
 
-  // realChoiceFor finds the latest captured real input for a block.
-  function realChoiceFor(block: CodeBlock) {
+  // realDiagnosisFor finds the latest captured real input for a block
+  // or chain (any block in it: Feed, loadFeed, its api.feed() call),
+  // with a plain reason when nothing captured matches.
+  function realDiagnosisFor(focus: CodeBlock[]) {
     const files = projectFiles.map((file) => ({
       file: file.path,
       text: file.text,
       blocks: parseBlocks(file.text, file.path),
     }));
-    return latestRealInputForBlock(block, currentFile, capturedEvents, files);
+    return diagnoseRealInputForBlocks(focus, currentFile, capturedEvents, files);
+  }
+
+  function realChoiceFor(block: CodeBlock, focus: CodeBlock[] = [block]) {
+    return realDiagnosisFor(focus).choice;
+  }
+
+  // realResponsesForFocus maps each api method used in this file to the
+  // newest captured response whose path matches it (api.feed -> the
+  // real /api/feed body), for api mocks in isolated runs.
+  function realResponsesForFocus(focus: CodeBlock[]) {
+    const methods = [...new Set([
+      ...apiMethodCalls(fileText),
+      ...focus.flatMap((block) => apiMethodCalls(block.code)),
+    ].map((call) => call.method))];
+    return realResponsesForApiMethods(methods, capturedEvents);
   }
 
   // previewRegistryFor builds the isolated registry with mocks (or the
@@ -2118,7 +2140,8 @@ export function App() {
   function previewRegistryFor(focus: CodeBlock[], firstBlock: CodeBlock | null) {
     const { overrides, error } = parseMockOverrides();
     if (error) throw new Error(error);
-    const real = inputSource === "real" && firstBlock ? realChoiceFor(firstBlock) : null;
+    const real = inputSource === "real" && firstBlock ? realChoiceFor(firstBlock, focus) : null;
+    const realResponses = inputSource === "real" ? realResponsesForFocus(focus) : undefined;
     const { registry } = loadPreviewRegistry(
       projectFiles,
       currentFile,
@@ -2127,6 +2150,7 @@ export function App() {
       {
         overrides,
         realResponse: real?.body,
+        realResponses,
         realBlockValues: real && firstBlock && firstBlock.kind === "data"
           ? { [firstBlock.name]: real.body }
           : undefined,
@@ -2967,6 +2991,7 @@ export function App() {
             <p className="panelText">Blank or broken assets usually mean the app expects a different base path or HMR host; check its logs, or run it on the host and monitor that address.</p>
           </>
         ) : null}
+        {renderCaptureStatus()}
         <div className="entryForm monitorForm">
           <input
             value={monitorUrl}
@@ -3110,10 +3135,64 @@ export function App() {
   }
 
 
+  // renderCaptureStatus shows whether live capture is actually seeing
+  // anything: on/off, events seen, bodies captured, latest events with
+  // body sizes and times. Shown in Preview and Run project Monitor.
+  function renderCaptureStatus() {
+    const diagnostics = captureDiagnostics(capturedEvents, liveEventsSeen);
+    const formatTime = (at: string) => {
+      if (!at) return "";
+      const date = new Date(at);
+      return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString();
+    };
+    return (
+      <div className="captureStatus">
+        <p className="panelText">
+          <strong>Capture status:</strong>{" "}
+          {settings.captureLiveBodies ? "on" : "off"} · {diagnostics.eventsSeen} event{diagnostics.eventsSeen === 1 ? "" : "s"} seen
+          {" "}· {diagnostics.bodiesCaptured} with bodies ({diagnostics.requestBodies} request, {diagnostics.responseBodies} response)
+        </p>
+        {livePollError ? (
+          <p className="runFieldError">Preview events poll failing: {livePollError}. Is the agent profile running?</p>
+        ) : null}
+        {diagnostics.latest.length === 0 ? (
+          <p className="panelText">
+            No preview events yet. Start the client, open the agent preview
+            {settings.captureLiveBodies ? "" : " after enabling capture in Settings ▸ General"}, then poke the app.
+          </p>
+        ) : (
+          <ul className="captureEventList">
+            {diagnostics.latest.map((event) => (
+              <li key={`${event.source}-${event.id}`}>
+                <code>{liveEventLabel(event)}</code>
+                <span className="usedByFile">
+                  {event.source}
+                  {event.requestBody !== undefined ? ` · req ${capturedBodyBytes(event.requestBody)} B` : ""}
+                  {event.responseBody !== undefined ? ` · res ${capturedBodyBytes(event.responseBody)} B` : ""}
+                  {event.requestBody === undefined && event.responseBody === undefined ? " · no body" : ""}
+                  {event.bodyTruncated ? " · truncated" : ""}
+                  {formatTime(event.at) ? ` · ${formatTime(event.at)}` : ""}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {settings.captureLiveBodies && diagnostics.eventsSeen > 0 && diagnostics.bodiesCaptured === 0 ? (
+          <p className="panelText">
+            Events are arriving without bodies: the open preview page loaded before capture
+            was enabled, or no fetch/XHR API call happened yet. Reopen the agent preview, then poke the app.
+          </p>
+        ) : null}
+      </div>
+    );
+  }
+
   // renderInputSource picks mock inputs or the latest captured real
-  // input for the first/selected block, labelled either way.
-  function renderInputSource(block: CodeBlock | null) {
-    const real = block ? realChoiceFor(block) : null;
+  // input for the first/selected block, labelled either way. The whole
+  // chain counts for matching, and no-match says why.
+  function renderInputSource(block: CodeBlock | null, focus: CodeBlock[] = block ? [block] : []) {
+    const diagnosis = block ? realDiagnosisFor(focus.length ? focus : [block]) : null;
+    const real = diagnosis?.choice ?? null;
     return (
       <div className="inputSource">
         <label className="runField">
@@ -3129,11 +3208,13 @@ export function App() {
             </option>
           </select>
         </label>
-        {inputSource === "real" && !real ? (
-          <p className="panelText">No captured real input matches this block yet; mocks will be used. Enable body capture in Settings, reopen the agent preview, and poke the app.</p>
+        {real ? (
+          <p className="panelText">Matched: {real.matchReason}.</p>
+        ) : diagnosis ? (
+          <p className="panelText">{diagnosis.reason}</p>
         ) : null}
         {!settings.captureLiveBodies ? (
-          <p className="panelText">Live body capture is off. Turn it on in Settings ▸ General to feed real inputs from the running app.</p>
+          <p className="panelText">Live body capture is off. Turn it on in Settings ▸ General, reopen the agent preview, then poke the app.</p>
         ) : null}
       </div>
     );
@@ -3144,11 +3225,16 @@ export function App() {
   function renderMocksPanel(focus: CodeBlock[]) {
     if (focus.length === 0) return null;
     const { overrides } = parseMockOverrides();
-    const real = inputSource === "real" ? realChoiceFor(focus[0]) : null;
+    const real = inputSource === "real" ? realChoiceFor(focus[0], focus) : null;
     const { specs } = buildMockEnvironment(
       collectMockNames(focus, blocks),
       fileText,
-      { overrides, realResponse: real?.body, props: focus[0]?.inputs ?? [] },
+      {
+        overrides,
+        realResponse: real?.body,
+        realResponses: inputSource === "real" ? realResponsesForFocus(focus) : undefined,
+        props: focus[0]?.inputs ?? [],
+      },
     );
     if (specs.length === 0) return null;
     return (
@@ -3262,7 +3348,7 @@ export function App() {
             ))}
           </>
         ) : null}
-        {renderInputSource(first)}
+        {renderInputSource(first, chainBlocks)}
         {renderMocksPanel(chainBlocks)}
         {chainFieldError ? <p className="runFieldError">{chainFieldError}</p> : null}
         {chainNote ? <p className="runFieldError">{chainNote}</p> : null}
@@ -4069,6 +4155,14 @@ export function App() {
         );
         if (cancelled) return;
         failures = 0;
+        setLivePollError("");
+        setLiveEventsSeen(listed.latest);
+        // Sidecar restarted: ids reset, old captured events are stale.
+        if (liveSinceRef.current !== null && listed.latest < liveSinceRef.current) {
+          setCapturedEvents([]);
+          liveSinceRef.current = null;
+          return;
+        }
         const baseline = liveSinceRef.current === null;
         liveSinceRef.current = listed.latest;
         if (listed.events.length) {
@@ -4079,7 +4173,10 @@ export function App() {
           });
         }
         if (!baseline) applyLiveEvents(listed.events);
-      } catch { failures += 1; /* agent profile off; nothing to light */ }
+      } catch (error) {
+        failures += 1;
+        if (!cancelled) setLivePollError(error instanceof Error ? error.message : "request failed");
+      }
     };
     void poll();
     const timer = window.setInterval(() => void poll(), 1000);
@@ -4900,6 +4997,7 @@ export function App() {
                     ) : null}
                   </div>
                 ) : null}
+                {renderCaptureStatus()}
                 {renderChainPanel()}
                 {renderRunPanel()}
               </div>

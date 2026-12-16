@@ -894,3 +894,10 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .mockRow { margin-top: 10px; }
 .mockHead { display: flex; gap: 8px; align-items: baseline; margin: 0 0 2px; }
 .mockRow .previewOutput { margin: 4px 0; max-height: 140px; }
+
+/* Live capture diagnostics (Preview + Run project Monitor) */
+.captureStatus { margin: 8px 14px 0; }
+.captureStatus .panelText { margin-left: 0; margin-right: 0; }
+.captureEventList { list-style: none; margin: 4px 0 8px; padding: 0; display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.captureEventList li { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; min-width: 0; }
+.captureEventList code { overflow-wrap: anywhere; }

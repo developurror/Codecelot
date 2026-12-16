@@ -174,3 +174,53 @@ test("latest real input matches by route/block and maps body fields", async () =
   assert.deepEqual(realInputValues(["input"], events[1]), { input: { title: "Real title" } });
   assert.equal(latestRealInputForBlock(block, files[0].file, [events[2]], files), null);
 });
+
+test("chain blocks match captured api route via api method call", async () => {
+  const {
+    apiMethodCalls, captureDiagnostics, capturedBodyBytes,
+    diagnoseRealInputForBlocks, realResponsesForApiMethods,
+  } = await import("./liveEvents.ts");
+  const feedVue = [
+    "<template><main /></template>",
+    "<script setup>",
+    "async function loadFeed() { const r = await api.feed(page.value); posts.value.push(...r.posts); }",
+    "</script>",
+  ].join("\n");
+  const chainFiles = [{
+    file: "client/src/views/Feed.vue",
+    text: feedVue,
+    blocks: parseBlocks(feedVue, "client/src/views/Feed.vue"),
+  }];
+  const feed = chainFiles[0].blocks.find((block) => block.name === "Feed");
+  const loadFeed = chainFiles[0].blocks.find((block) => block.name === "loadFeed");
+  assert.ok(feed && loadFeed);
+  assert.deepEqual(apiMethodCalls(loadFeed.code), [{ client: "api", method: "feed" }]);
+  const events = [
+    { id: 1, method: "GET", path: "/src/views/Feed.vue", status: 200, durationMs: 4, at: "2026-12-16T16:00:00Z", port: 5173, source: "preview" },
+    { id: 2, method: "GET", path: "/api/feed", status: 200, durationMs: 9, at: "2026-12-16T16:00:01Z", port: 3000, source: "browser", responseBody: { posts: [{ id: 9 }], total: 1 } },
+  ];
+  // First block is the component; the chain as a whole still matches.
+  const diagnosis = diagnoseRealInputForBlocks([feed, loadFeed], chainFiles[0].file, events, chainFiles);
+  assert.equal(diagnosis.choice.event.id, 2);
+  assert.match(diagnosis.choice.matchReason, /api\.feed/);
+  assert.deepEqual(
+    realResponsesForApiMethods(["feed", "login"], events),
+    { feed: { posts: [{ id: 9 }], total: 1 } },
+  );
+  const diagnostics = captureDiagnostics(events, 12);
+  assert.equal(diagnostics.eventsSeen, 12);
+  assert.equal(diagnostics.bodiesCaptured, 1);
+  assert.equal(diagnostics.responseBodies, 1);
+  assert.equal(diagnostics.latest[0].id, 2);
+  assert.ok(capturedBodyBytes(events[1].responseBody) > 10);
+  // No-match reasons distinguish no bodies from wrong route.
+  const noBodies = diagnoseRealInputForBlocks([feed, loadFeed], chainFiles[0].file, [events[0]], chainFiles);
+  assert.equal(noBodies.choice, null);
+  assert.match(noBodies.reason, /none carried a body/);
+  const wrongRoute = diagnoseRealInputForBlocks([feed, loadFeed], chainFiles[0].file, [
+    { ...events[1], id: 3, path: "/api/widgets", responseBody: { widgets: [] } },
+  ], chainFiles);
+  assert.equal(wrongRoute.choice, null);
+  assert.match(wrongRoute.reason, /none match Feed \/ loadFeed/);
+  assert.match(wrongRoute.reason, /api\.feed\(\)/);
+});

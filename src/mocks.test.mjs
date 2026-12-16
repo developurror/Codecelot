@@ -103,3 +103,16 @@ test("overrides and real responses replace mock values and relabel", async () =>
   assert.equal(environment.values.page, 3);
   assert.equal(environment.specs[0].source, "override");
 });
+
+test("per-method real responses only replace the matching api method", async () => {
+  const environment = buildMockEnvironment(
+    ["api"],
+    "await api.feed(1); await api.login({});",
+    { realResponses: { feed: { posts: [{ id: 9, title: "Real" }], total: 1 } } },
+  );
+  assert.equal(environment.specs[0].source, "real");
+  assert.deepEqual(await environment.values.api.feed(1), { posts: [{ id: 9, title: "Real" }], total: 1 });
+  const login = await environment.values.api.login({});
+  assert.notDeepEqual(login, { posts: [{ id: 9, title: "Real" }], total: 1 });
+  assert.ok(login.user || login.token || login.ok);
+});

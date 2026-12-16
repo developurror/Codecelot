@@ -408,6 +408,7 @@ export interface RealInputChoice {
   values: Record<string, unknown>;
   body: unknown; // response body when present, else request body
   label: string;
+  matchReason: string;
 }
 
 function plainRecord(value: unknown): Record<string, unknown> | null {
@@ -438,38 +439,223 @@ export function realInputValues(
   return values;
 }
 
+// capturedBodyBytes is the JSON size of one captured body, for the
+// capture status list. Zero means no body was captured.
+export function capturedBodyBytes(value: unknown): number {
+  if (value === undefined) return 0;
+  try {
+    return new TextEncoder().encode(JSON.stringify(value) ?? "").length;
+  } catch {
+    return 0;
+  }
+}
+
+export interface CaptureDiagnostics {
+  eventsSeen: number;
+  bodiesCaptured: number;
+  requestBodies: number;
+  responseBodies: number;
+  latest: LiveRequestEvent[];
+}
+
+// captureDiagnostics summarizes the events the UI has actually received,
+// so "none captured" can be checked instead of guessed at.
+export function captureDiagnostics(
+  events: LiveRequestEvent[],
+  eventsSeen = events.length,
+  latestCount = 6,
+): CaptureDiagnostics {
+  const sorted = [...events].sort((left, right) =>
+    right.id - left.id || String(right.at).localeCompare(String(left.at)));
+  return {
+    eventsSeen: Math.max(eventsSeen, events.length),
+    bodiesCaptured: events.filter((event) =>
+      event.requestBody !== undefined || event.responseBody !== undefined).length,
+    requestBodies: events.filter((event) => event.requestBody !== undefined).length,
+    responseBodies: events.filter((event) => event.responseBody !== undefined).length,
+    latest: sorted.slice(0, latestCount),
+  };
+}
+
+// nameTokens splits loadFeed / get_posts / Feed into lowercase words.
+function nameTokens(name: string): string[] {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(/[^A-Za-z0-9]+/)
+    .map((part) => part.toLowerCase())
+    .filter(Boolean);
+}
+
+const apiVerbTokens = new Set([
+  "get", "fetch", "load", "list", "read", "find", "show", "create", "add",
+  "new", "post", "update", "edit", "put", "patch", "delete", "remove",
+  "destroy", "save", "submit", "send", "request", "call",
+]);
+
+// meaningfulTokens drops verbs: loadFeed and api.getFeed both want "feed".
+function meaningfulTokens(name: string): string[] {
+  const tokens = nameTokens(name).filter((token) => !apiVerbTokens.has(token));
+  return tokens.length ? tokens : nameTokens(name);
+}
+
+export interface ApiMethodCall {
+  client: string;
+  method: string;
+}
+
+// apiMethodCalls reads api.feed(...) / client.getPosts(...) style calls
+// from block code. Those method names are the bridge between a client
+// block and the captured route that served it (/api/feed, /api/posts).
+export function apiMethodCalls(code: string): ApiMethodCall[] {
+  const calls: ApiMethodCall[] = [];
+  const pattern = /\b(api|client|http|service|request|[A-Za-z_$][\w$]*(?:Api|Client|Service))\s*\.\s*([A-Za-z_$][\w$]*)\s*\(/g;
+  for (const match of String(code || "").matchAll(pattern)) {
+    if (!calls.some((call) => call.client === match[1] && call.method === match[2])) {
+      calls.push({ client: match[1], method: match[2] });
+    }
+  }
+  return calls;
+}
+
+// eventMatchesApiMethod checks one captured path against an api method
+// name: api.feed matches /api/feed and /feed/2, api.getPosts matches
+// /api/posts, api.loadFeedPage matches /api/feed.
+export function eventMatchesApiMethod(event: LiveRequestEvent, method: string): boolean {
+  const parts = segments(event.path).map((part) => singular(part.toLowerCase()));
+  const wanted = meaningfulTokens(method).map((token) => singular(token));
+  if (wanted.length === 0) return false;
+  // Whole method as one segment (feed, posts, login), or every
+  // meaningful token present as a segment (user + profile).
+  return parts.includes(singular(method.toLowerCase()))
+    || wanted.every((token) => parts.includes(token))
+    || wanted.some((token) => token.length > 2 && parts.includes(token));
+}
+
+// realResponsesForApiMethods picks, per api method name, the newest
+// captured response body whose path matches that method. This is what
+// lets api.feed() return the real /api/feed body in an isolated run
+// even when the chain's first block is the Feed component itself.
+export function realResponsesForApiMethods(
+  methods: string[],
+  events: LiveRequestEvent[],
+): Record<string, unknown> {
+  const responses: Record<string, unknown> = {};
+  const candidates = events
+    .filter((event) => event.responseBody !== undefined)
+    .sort((left, right) => right.id - left.id);
+  for (const method of methods) {
+    const event = candidates.find((entry) => eventMatchesApiMethod(entry, method));
+    if (event) responses[method] = event.responseBody;
+  }
+  return responses;
+}
+
+export interface RealInputDiagnosis {
+  choice: RealInputChoice | null;
+  reason: string;
+  apiMethods: string[];
+  wantedTokens: string[];
+}
+
+// diagnoseRealInputForBlocks finds the newest captured event with a body
+// that can feed any block in a chain, and says plainly why not when
+// there is none. Matching, widest last: live graph match, route named
+// like a block/file, api method call in any chain block (api.feed ->
+// /api/feed), block-name tokens (loadFeed -> feed).
+export function diagnoseRealInputForBlocks(
+  blocks: CodeBlock[],
+  file: string,
+  events: LiveRequestEvent[],
+  files: LiveFile[],
+): RealInputDiagnosis {
+  const focus = blocks.length ? blocks : [];
+  const first = focus[0];
+  const base = singular((file.split("/").pop() ?? "").replace(/\.[^.]+$/, "").toLowerCase());
+  const calls = focus.flatMap((block) => apiMethodCalls(block.code));
+  const apiMethods = [...new Set(calls.map((call) => call.method))];
+  const wantedTokens = [...new Set([
+    ...focus.flatMap((block) => meaningfulTokens(block.name)),
+    ...(base ? [base] : []),
+    ...apiMethods.flatMap((method) => meaningfulTokens(method)),
+  ].map((token) => singular(token)))];
+  const withBodies = events
+    .filter((event) => event.requestBody !== undefined || event.responseBody !== undefined)
+    .sort((left, right) => right.id - left.id);
+
+  for (const event of withBodies) {
+    const matches = matchLiveEvent(event, files);
+    const pathParts = segments(event.path).map((part) => singular(part.toLowerCase()));
+    let matchReason = "";
+    const call = calls.find((entry) => eventMatchesApiMethod(event, entry.method));
+    if (call) matchReason = `${call.client}.${call.method}() call matches ${cleanPath(event.path)}`;
+    if (!matchReason) {
+      const graphMatch = matches.find((match) =>
+        focus.some((block) => match.blockName === block.name
+          && (match.file === file || match.blockId === block.id)));
+      if (graphMatch) matchReason = `graph match: ${graphMatch.reason}`;
+    }
+    if (!matchReason && wantedTokens.some((token) => pathParts.includes(token))) {
+      matchReason = `route names ${focus.map((block) => block.name).join(" / ") || base}`;
+    }
+    if (!matchReason && focus.some((block) => block.kind === "data")
+      && matches.some((match) => match.file === file)) {
+      matchReason = `captured call from ${file}`;
+    }
+    if (!matchReason || !first) continue;
+    return {
+      choice: {
+        event,
+        values: realInputValues(first.inputs, event),
+        body: event.responseBody ?? event.requestBody,
+        label: `real · ${liveEventLabel(event)}`,
+        matchReason,
+      },
+      reason: matchReason,
+      apiMethods,
+      wantedTokens,
+    };
+  }
+
+  const names = focus.map((block) => block.name).join(" / ") || base || "this block";
+  const lookingFor = [
+    ...calls.map((call) => `${call.client}.${call.method}()`),
+    ...wantedTokens.map((token) => `/${token}`),
+  ];
+  let reason: string;
+  if (events.length === 0) {
+    reason = "No preview events seen yet. Open the agent preview and poke the app; requests should appear in Capture status.";
+  } else if (withBodies.length === 0) {
+    reason = `${events.length} preview event${events.length === 1 ? "" : "s"} seen, but none carried a body. `
+      + "The open preview page likely loaded before capture was enabled (non-capturing interceptor), "
+      + "or the app made no fetch/XHR API call. Reopen the agent preview, then poke the app.";
+  } else {
+    const seen = [...new Set(withBodies.slice(0, 4).map((event) => liveEventLabel(event)))].join(", ");
+    reason = `Captured bodies exist (${seen}), but none match ${names}`
+      + (lookingFor.length ? ` (looking for ${[...new Set(lookingFor)].join(", ")})` : "")
+      + ". Poke the part of the app that calls it, or check the path in Capture status.";
+  }
+  return { choice: null, reason, apiMethods, wantedTokens };
+}
+
+// latestRealInputForBlocks is the choice-only form of the diagnosis.
+export function latestRealInputForBlocks(
+  blocks: CodeBlock[],
+  file: string,
+  events: LiveRequestEvent[],
+  files: LiveFile[],
+): RealInputChoice | null {
+  return diagnoseRealInputForBlocks(blocks, file, events, files).choice;
+}
+
 // latestRealInputForBlock finds the newest captured event with a body
-// that matches the block (live match by file/block, or the block name /
-// file base appearing in the route). Null when nothing real was captured,
-// so the UI honestly falls back to mocks.
+// that matches one block. Null when nothing real was captured, so the
+// UI honestly falls back to mocks.
 export function latestRealInputForBlock(
   block: CodeBlock,
   file: string,
   events: LiveRequestEvent[],
   files: LiveFile[],
 ): RealInputChoice | null {
-  const base = singular((file.split("/").pop() ?? "").replace(/\.[^.]+$/, "").toLowerCase());
-  const candidates = events
-    .filter((event) => event.requestBody !== undefined || event.responseBody !== undefined)
-    .sort((left, right) => right.id - left.id);
-  for (const event of candidates) {
-    const matches = matchLiveEvent(event, files);
-    const matched = matches.some((match) =>
-      (match.file === file && (match.blockId === block.id || match.blockName === block.name))
-      || match.blockName === block.name);
-    const pathParts = segments(event.path).map((part) => singular(part.toLowerCase()));
-    const routeNamed = pathParts.includes(singular(block.name.toLowerCase()))
-      || (base !== "" && pathParts.includes(base));
-    // A component block matches any captured API call its file's
-    // functions would make; route-named or file-matched is enough there.
-    const fileMatched = matches.some((match) => match.file === file);
-    if (!matched && !routeNamed && !(block.kind === "data" && fileMatched)) continue;
-    return {
-      event,
-      values: realInputValues(block.inputs, event),
-      body: event.responseBody ?? event.requestBody,
-      label: `real · ${liveEventLabel(event)}`,
-    };
-  }
-  return null;
+  return latestRealInputForBlocks([block], file, events, files);
 }

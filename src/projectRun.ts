@@ -93,9 +93,12 @@ export function agentPreviewUrl(
   location: { protocol: string; hostname: string; port: string },
   captureBodies = false,
 ): string {
-  // Opt-in live body capture: the sidecar reads this flag, strips it
-  // before the app sees the request, and injects the capturing script.
-  const query = captureBodies ? "?__codecelot_capture=1" : "";
+  // Opt-in live body capture: always send the flag explicitly (1 or 0)
+  // so toggling the setting off also turns a remembered capture off.
+  // The sidecar strips it before the app sees the request, injects the
+  // capturing script, and remembers the choice for this port so SPA
+  // navigation/reload (which drops the query) keeps capturing.
+  const query = `?__codecelot_capture=${captureBodies ? "1" : "0"}`;
   if (location.hostname === "localhost" || location.hostname === "127.0.0.1" || location.hostname.endsWith(".localhost")) {
     const hostPort = location.port ? `:${location.port}` : "";
     return `${location.protocol}//agent-preview-${port}.localhost${hostPort}/${query}`;
