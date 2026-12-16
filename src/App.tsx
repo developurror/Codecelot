@@ -112,6 +112,7 @@ import {
   type SpecTest,
 } from "./specTests.ts";
 import {
+  appendCodeToFile,
   defaultLint,
   defaultShortcuts,
   deleteLine,
@@ -121,6 +122,7 @@ import {
   findTypeMismatches,
   formatBinding,
   indentLines,
+  insertImportStatement,
   insertLineSpacer,
   lintCode,
   matchesBinding,
@@ -4786,7 +4788,7 @@ export function App() {
         const names = listMatch[1].split(",").map((part) => part.trim()).filter(Boolean);
         next = next.replace(listMatch[0], `export { ${[...names, block.name].join(", ")} };`);
       } else {
-        next = `${next.replace(/\n*$/, "\n")}\nexport { ${block.name} };\n`;
+        next = appendCodeToFile(next, `export { ${block.name} };`);
       }
     }
     await writeProjectFile(filePath, next);
@@ -4812,7 +4814,7 @@ export function App() {
       return;
     }
     const statement = `import { ${block.name} } from "${relativeImportPath(currentFile, sourceFile)}";`;
-    await writeProjectFile(currentFile, `${statement}\n${file.text}`);
+    await writeProjectFile(currentFile, insertImportStatement(file.text, statement));
     log(`Imported ${block.name} into ${currentFile}.`);
   };
 
@@ -4830,7 +4832,7 @@ export function App() {
           : `function ${name}(${inputs}) {\n\treturn { ${newBlockForm.outputs.trim() || "result"}: null };\n}\n`;
     const file = projectFiles.find((entry) => entry.path === currentFile);
     const base = file?.text ?? fileText;
-    await writeProjectFile(currentFile, `${base.replace(/\n*$/, "\n")}\n${code}`);
+    await writeProjectFile(currentFile, appendCodeToFile(base, code));
     const key = metaKey(currentFile, name);
     await saveMetadata({
       ...metadata,
@@ -4878,7 +4880,7 @@ export function App() {
     if (!selectedBlock || !targetFile || targetFile === currentFile) return;
     const target = projectFiles.find((entry) => entry.path === targetFile);
     if (!target) return;
-    await writeProjectFile(targetFile, `${target.text.replace(/\n*$/, "\n")}\n${selectedBlock.code}\n`);
+    await writeProjectFile(targetFile, appendCodeToFile(target.text, selectedBlock.code));
     const remaining = (fileText.slice(0, selectedBlock.startOffset) + fileText.slice(selectedBlock.endOffset)).replace(/\n{3,}/g, "\n\n");
     await writeProjectFile(currentFile, remaining);
     setSelectedBlockId("");

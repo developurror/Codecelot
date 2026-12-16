@@ -129,3 +129,99 @@ test("annotation line mapping accounts for the Vue script offset", async () => {
   assert.equal(annotationDisplayLine(200, { startLine: 74, endLine: 161 }, 88), -1);
   assert.equal(annotationDisplayLine(114, null, 200), 114);
 });
+
+test("lint keeps Vue imports inside <script setup>, not at file top", async () => {
+  const { defaultLint, lintCode } = await import("./editor.ts");
+  const feed = [
+    "<template><main>{{ posts.length }}</main></template>",
+    "",
+    '<script setup lang="ts">',
+    'import { ref } from "vue";',
+    'import { useAuth } from "../stores/auth";',
+    "const auth = useAuth();",
+    "</script>",
+    "",
+  ].join("\n");
+  assert.equal(lintCode(feed, defaultLint), feed);
+});
+
+test("lint moves stray imports above the template back into the script", async () => {
+  const { defaultLint, lintCode } = await import("./editor.ts");
+  // The broken Feed.vue shape: imports at lines 1-2, script far below.
+  const broken = [
+    'import { ref } from "vue";',
+    'import { useAuth } from "../stores/auth";',
+    "",
+    "<template><main>{{ posts.length }}</main></template>",
+    "",
+    '<script setup lang="ts">',
+    "const auth = useAuth();",
+    "const loading = ref(false);",
+    "</script>",
+    "",
+  ].join("\n");
+  const fixed = lintCode(broken, defaultLint);
+  assert.equal(fixed, [
+    "<template><main>{{ posts.length }}</main></template>",
+    "",
+    '<script setup lang="ts">',
+    'import { ref } from "vue";',
+    'import { useAuth } from "../stores/auth";',
+    "const auth = useAuth();",
+    "const loading = ref(false);",
+    "</script>",
+    "",
+  ].join("\n"));
+  assert.equal(lintCode(fixed, defaultLint), fixed);
+});
+
+test("lint moves a late import to the top of its script section only", async () => {
+  const { defaultLint, lintCode } = await import("./editor.ts");
+  const source = [
+    "<template><main /></template>",
+    "<script setup>",
+    "const auth = useAuth();",
+    'import { useAuth } from "../stores/auth";',
+    "</script>",
+    "",
+  ].join("\n");
+  assert.equal(lintCode(source, defaultLint), [
+    "<template><main /></template>",
+    "<script setup>",
+    'import { useAuth } from "../stores/auth";',
+    "const auth = useAuth();",
+    "</script>",
+    "",
+  ].join("\n"));
+});
+
+test("lint still moves imports to the top of a plain file", async () => {
+  const { defaultLint, lintCode } = await import("./editor.ts");
+  const source = 'const x = 1;\nimport { y } from "./y";\n';
+  assert.equal(lintCode(source, defaultLint), 'import { y } from "./y";\n\nconst x = 1;\n');
+  const alreadyTop = 'import { y } from "./y";\n\nconst x = 1;\n';
+  assert.equal(lintCode(alreadyTop, defaultLint), alreadyTop);
+});
+
+test("insertImportStatement and appendCodeToFile stay inside the script", async () => {
+  const { appendCodeToFile, insertImportStatement } = await import("./editor.ts");
+  const feed = [
+    "<template><main /></template>",
+    '<script setup lang="ts">',
+    'import { ref } from "vue";',
+    "const loading = ref(false);",
+    "</script>",
+    "<style>.x { color: red; }</style>",
+    "",
+  ].join("\n");
+  assert.equal(
+    insertImportStatement(feed, 'import { useAuth } from "../stores/auth";'),
+    feed.replace('<script setup lang="ts">\n', '<script setup lang="ts">\nimport { useAuth } from "../stores/auth";\n'),
+  );
+  assert.equal(
+    appendCodeToFile(feed, "const page = ref(1);"),
+    feed.replace("const loading = ref(false);\n</script>", "const loading = ref(false);\n\nconst page = ref(1);\n</script>"),
+  );
+  assert.equal(insertImportStatement("const x = 1;\n", 'import { y } from "./y";'), 'import { y } from "./y";\nconst x = 1;\n');
+  assert.equal(appendCodeToFile("const x = 1;\n", "const y = 2;"), "const x = 1;\n\nconst y = 2;\n");
+});

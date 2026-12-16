@@ -1,6 +1,7 @@
 // Pure proposal-apply logic: text in, new text out. Append proposals
 // never replace an existing block; replace proposals swap one named block.
 import { parseBlocks } from "./blocks.ts";
+import { appendCodeToFile } from "./editor.ts";
 
 export type ProposalMode = "append" | "replace";
 
@@ -56,8 +57,7 @@ function appendCode(baseText: string, proposal: ProposalChange): string {
       `Rename the new block, or ask for a replacement proposal instead. Nothing was changed.`,
     );
   }
-  const separator = !baseText ? "" : baseText.endsWith("\n\n") ? "" : baseText.endsWith("\n") ? "\n" : "\n\n";
-  return baseText + separator + proposal.newCode.trimEnd() + "\n";
+  return appendCodeToFile(baseText, proposal.newCode);
 }
 
 // applyProposalToText returns the file text after accepting one proposal.
