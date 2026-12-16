@@ -470,7 +470,7 @@ const maxPreviewEvents = 400;
 // page's heartbeat, so the UI can say armed/waiting/connected instead
 // of guessing. Memory only, like the events themselves.
 const captureState = new Map();
-const interceptorVersion = 3;
+const interceptorVersion = 4;
 function captureEntry(port) {
   let entry = captureState.get(port);
   if (!entry) {
@@ -701,8 +701,9 @@ var payload={kind:"runtime",runtimeKind:kind,message:message,stack:stack,sourceF
 var body=JSON.stringify(payload);
 if(navigator.sendBeacon&&navigator.sendBeacon("${liveReportPath}",new Blob([body],{type:"application/json"})))return;
 fetch("${liveReportPath}",{method:"POST",headers:{"Content-Type":"application/json"},body:body,keepalive:true}).catch(function(){});}catch(e){}}
-function runtimeLocation(stack){var m=String(stack||"").match(/((?:https?:\\/\\/[^\\s()]+|\\/[^\\s()]+)\\.(?:vue|svelte|[tj]sx?|mjs|cjs)(?:\\?[^\\s():]*)?):(\\d+)(?::(\\d+))?/);
-return m?{file:m[1],line:Number(m[2]),column:Number(m[3]||0)}:{file:"",line:0,column:0};}
+function runtimeLocation(stack){var pattern=/((?:https?:\\/\\/[^\\s()]+|\\/[^\\s()]+)\\.(vue|svelte|[tj]sx?|mjs|cjs)(?:\\?[^\\s():]*)?):(\\d+)(?::(\\d+))?/g;var first=null;var m;
+while((m=pattern.exec(String(stack||"")))){var loc={file:m[1],line:Number(m[3]),column:Number(m[4]||0)};if(!first)first=loc;if(m[2]==="vue"||m[2]==="svelte"||m[2]==="ts"||m[2]==="tsx")return loc;}
+return first||{file:"",line:0,column:0};}
 window.addEventListener("error",function(event){try{
 if(!event||(!event.message&&!event.error))return;
 var err=event.error;var message=(err&&err.message)||event.message||"runtime error";
@@ -831,20 +832,43 @@ async function handleLiveReport(request, response, target) {
       const seenRuntime = captureEntry(target.port);
       seenRuntime.lastSeenAt = new Date().toISOString();
       if (!seenRuntime.interceptorVersion) seenRuntime.interceptorVersion = interceptorVersion;
+      const recentRuntime = (kind, windowMs) => previewEvents.slice(-30).some((entry) =>
+        entry.kind === "runtime" && entry.runtimeKind === kind
+        && Date.now() - Date.parse(entry.at) < windowMs);
+      if (runtimeKind === "vue-warn"
+        && (recentRuntime("error", 5000) || recentRuntime("unhandledrejection", 5000)
+          // One throw emits a burst of warns (setup, component update,
+          // scheduler flush) in the same tick: keep only the first.
+          || recentRuntime("vue-warn", 1500))) {
+        // A precise report already covers this throw, or this warn is
+        // part of a burst already recorded: drop it.
+        response.writeHead(204);
+        response.end();
+        return;
+      }
       if (duplicate) {
         if (message.length > duplicate.message.length
           && !/Unhandled error|error during/i.test(message)) duplicate.message = message;
         if (stack.length > (duplicate.stack || "").length) duplicate.stack = stack;
+        // A precise report merged into a warn upgrades it in place.
+        if (runtimeKind !== "vue-warn") {
+          duplicate.runtimeKind = runtimeKind;
+          if (line > 0) { duplicate.line = line; duplicate.column = column; }
+          if (sourceFile) duplicate.sourceFile = sourceFile;
+          duplicate.path = appPath;
+        }
         duplicate.rev = nextPreviewEventRev++;
         duplicate.at = new Date().toISOString();
       } else {
-        // A precise error supersedes the vague Vue unhandled warn that
-        // preceded it for the same throw (warn carries no source line).
+        // A precise error supersedes the vague Vue unhandled warns
+        // that preceded it for the same throw. Warn locations point
+        // into the runtime chunk, never the app line, so the warn's
+        // line must not protect it from superseding.
         if (runtimeKind !== "vue-warn" && line > 0) {
           for (let index = previewEvents.length - 1; index >= 0; index -= 1) {
             const entry = previewEvents[index];
             if (entry.kind === "runtime" && entry.runtimeKind === "vue-warn"
-              && !entry.line && Date.now() - Date.parse(entry.at) < 5000) {
+              && Date.now() - Date.parse(entry.at) < 5000) {
               previewEvents.splice(index, 1);
             }
           }

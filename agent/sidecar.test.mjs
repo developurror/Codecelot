@@ -380,7 +380,7 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
       },
     )).json();
     assert.equal(heartbeat.capture, true);
-    assert.equal(heartbeat.interceptorVersion, 3);
+    assert.equal(heartbeat.interceptorVersion, 4);
     const statusEvents = await (await fetch("http://127.0.0.1:18105/preview-events?since=0")).json();
     assert.ok(statusEvents.bootId);
     const portStatus = statusEvents.capture.ports.find((entry) => entry.port === appPort);
@@ -416,35 +416,50 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
     assert.match(captureHtml, /addEventListener\("error"/);
     assert.match(captureHtml, /unhandledrejection/);
     assert.match(captureHtml, /Vue warn/);
-    await fetch(`http://127.0.0.1:18105/preview/${appPort}/__codecelot/live-event`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        kind: "runtime", runtimeKind: "vue-warn",
-        message: "[Vue warn]: Unhandled error during execution of setup function",
-        stack: "", sourceFile: "", line: 0, column: 0, path: "/",
-      }),
-    });
-    const runtimeReport = await fetch(
+    const reportRuntime = (body) => fetch(
       `http://127.0.0.1:18105/preview/${appPort}/__codecelot/live-event`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          kind: "runtime", runtimeKind: "unhandledrejection",
-          message: "ReferenceError: useAuth is not defined",
-          stack: "ReferenceError: useAuth is not defined\n    at setup (http://agent-preview-5173.localhost:18080/src/views/Feed.vue:90:14)",
-          sourceFile: "http://agent-preview-5173.localhost:18080/src/views/Feed.vue",
-          line: 90, column: 14, path: "/",
-        }),
+        body: JSON.stringify(body),
       });
+    // Warn burst for one throw: locations point into the runtime
+    // chunk, and Vue emits several (setup, update, scheduler).
+    await reportRuntime({
+      kind: "runtime", runtimeKind: "vue-warn",
+      message: "[Vue warn]: Unhandled error during execution of setup function",
+      stack: "", sourceFile: "http://agent-preview-5173.localhost:18080/node_modules/.vite/deps/chunk-KOZD35AO.js?v=edcab98f",
+      line: 2278, column: 13, path: "/",
+    });
+    await reportRuntime({
+      kind: "runtime", runtimeKind: "vue-warn",
+      message: "[Vue warn]: Unhandled error during execution of component update",
+      stack: "", sourceFile: "http://agent-preview-5173.localhost:18080/node_modules/.vite/deps/chunk-KOZD35AO.js?v=edcab98f",
+      line: 2278, column: 13, path: "/",
+    });
+    // Precise report: reported line is script-relative with an HMR
+    // query stamp; the setup stack frame carries the exact line.
+    const runtimeReport = await reportRuntime({
+      kind: "runtime", runtimeKind: "unhandledrejection",
+      message: "ReferenceError: useAuth is not defined",
+      stack: "ReferenceError: useAuth is not defined\n    at setup (http://agent-preview-5173.localhost:18080/src/views/Feed.vue?t=1797452654542:86:14)",
+      sourceFile: "http://agent-preview-5173.localhost:18080/src/views/Feed.vue?t=1797452654542",
+      line: 6, column: 18, path: "/",
+    });
     assert.equal(runtimeReport.status, 204);
+    // A warn arriving after the precise report is dropped too.
+    await reportRuntime({
+      kind: "runtime", runtimeKind: "vue-warn",
+      message: "[Vue warn]: Unhandled error during execution of scheduler flush",
+      stack: "", sourceFile: "", line: 0, column: 0, path: "/",
+    });
     const runtimeEvents = (await (await fetch(
       "http://127.0.0.1:18105/preview-events?since=0",
     )).json()).events.filter((entry) => entry.kind === "runtime");
     assert.equal(runtimeEvents.length, 1);
     assert.equal(runtimeEvents[0].runtimeKind, "unhandledrejection");
     assert.equal(runtimeEvents[0].path, "/src/views/Feed.vue");
-    assert.equal(runtimeEvents[0].line, 90);
+    assert.equal(runtimeEvents[0].line, 6);
+    assert.match(runtimeEvents[0].stack, /Feed\.vue\?t=\d+:86:14/);
     assert.match(runtimeEvents[0].message, /useAuth is not defined/);
     const echoed = await new Promise((resolve, reject) => {
       const upgrade = httpRequest({
