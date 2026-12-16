@@ -225,3 +225,83 @@ test("insertImportStatement and appendCodeToFile stay inside the script", async 
   assert.equal(insertImportStatement("const x = 1;\n", 'import { y } from "./y";'), 'import { y } from "./y";\nconst x = 1;\n');
   assert.equal(appendCodeToFile("const x = 1;\n", "const y = 2;"), "const x = 1;\n\nconst y = 2;\n");
 });
+
+test("stray repair dedupes against the script and itself", async () => {
+  const { defaultLint, lintCode, repairStrayImports } = await import("./editor.ts");
+  // Broken Feed.vue shape, with useAuth already inside the script and the
+  // stray ref import written twice above the template.
+  const broken = [
+    'import { ref } from "vue";',
+    "import {useAuth} from '../stores/auth'",
+    'import { ref } from "vue";',
+    "",
+    "<template><main>{{ posts.length }}</main></template>",
+    "",
+    '<script setup lang="ts">',
+    'import { useAuth } from "../stores/auth";',
+    "const auth = useAuth();",
+    "const loading = ref(false);",
+    "</script>",
+    "",
+  ].join("\n");
+  const fixed = [
+    "<template><main>{{ posts.length }}</main></template>",
+    "",
+    '<script setup lang="ts">',
+    'import { ref } from "vue";',
+    'import { useAuth } from "../stores/auth";',
+    "const auth = useAuth();",
+    "const loading = ref(false);",
+    "</script>",
+    "",
+  ].join("\n");
+  assert.equal(repairStrayImports(broken), fixed);
+  assert.equal(lintCode(broken, defaultLint), fixed);
+  assert.equal(repairStrayImports(fixed), fixed);
+});
+
+test("stray repair runs with Imports first off, script order kept", async () => {
+  const { defaultLint, lintCode } = await import("./editor.ts");
+  const broken = [
+    'import { ref } from "vue";',
+    "",
+    "<template><main /></template>",
+    "<script setup>",
+    "const auth = useAuth();",
+    'import { useAuth } from "../stores/auth";',
+    "const loading = ref(false);",
+    "</script>",
+    "",
+  ].join("\n");
+  // The stray moves inside; the script's own late import is not reordered.
+  assert.equal(lintCode(broken, { ...defaultLint, importsFirst: false }), [
+    "<template><main /></template>",
+    "<script setup>",
+    'import { ref } from "vue";',
+    "const auth = useAuth();",
+    'import { useAuth } from "../stores/auth";',
+    "const loading = ref(false);",
+    "</script>",
+    "",
+  ].join("\n"));
+});
+
+test("import-shaped template and comment text is not a stray import", async () => {
+  const { defaultLint, lintCode, repairStrayImports } = await import("./editor.ts");
+  const feed = [
+    "<!-- import { example } from \"./example\"; -->",
+    "<template>",
+    "\t<pre>",
+    'import { example } from "./example";',
+    "\t</pre>",
+    "\t<template v-if=\"ready\"><main /></template>",
+    "</template>",
+    '<script setup lang="ts">',
+    'import { ref } from "vue";',
+    "const ready = ref(true);",
+    "</script>",
+    "",
+  ].join("\n");
+  assert.equal(repairStrayImports(feed), feed);
+  assert.equal(lintCode(feed, defaultLint), feed);
+});
