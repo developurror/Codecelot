@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseBlocks } from "./blocks.ts";
-import { buildLiveFiles, isIgnorablePath, isLiveSourcePath, matchLiveEvent, parseLogRequestEvents } from "./liveEvents.ts";
+import { buildLiveFiles, buildLiveHits, isIgnorablePath, isLiveEventError, isLiveSourcePath, liveEventLabel, matchLiveEvent, parseLogRequestEvents, pickLiveChip } from "./liveEvents.ts";
 
 // Palette-shaped project: Vue client under client/, Express server under
 // server/ with route files mounted at /api/<name>.
@@ -333,4 +333,48 @@ test("app-shaped loading: live sources include vue/ts, runnable js alone matches
     matchLiveEvent(event("GET", "/api/feed"), overlayOnly).map((match) => match.blockName),
     ["Feed", "loadFeed"],
   );
+});
+
+test("failed live hits are errors and win a mixed batch", () => {
+  const withStatus = (status, source = "browser", path = "/api/feed") => ({
+    id: status, method: "GET", path, status, durationMs: 7, at: "", port: 3000, source,
+  });
+  // Success stays green, including 304 module revalidation.
+  for (const status of [200, 201, 204, 301, 304]) {
+    assert.equal(isLiveEventError(withStatus(status)), false, `status ${status}`);
+  }
+  // 4xx/5xx, the preview proxy 502, and browser network status 0 fail.
+  for (const status of [400, 401, 404, 500, 502, 503]) {
+    assert.equal(isLiveEventError(withStatus(status)), true, `status ${status}`);
+  }
+  assert.equal(isLiveEventError(withStatus(0, "browser")), true);
+  assert.equal(isLiveEventError(withStatus(0, "preview")), true);
+  // Bare log lines carry status 0 for "not logged", not a network failure.
+  assert.equal(isLiveEventError(withStatus(0, "log")), false);
+  assert.equal(liveEventLabel(withStatus(0)), "GET /api/feed 0 network · 7 ms");
+  assert.equal(liveEventLabel(withStatus(502)), "GET /api/feed 502 · 7 ms");
+
+  const feedMatch = { file: "client/src/views/Feed.vue", blockId: "Feed", blockName: "Feed", reason: "test" };
+  const loadFeedMatch = { file: "client/src/views/Feed.vue", blockId: "loadFeed", blockName: "loadFeed", reason: "test" };
+  const moduleOk = {
+    event: withStatus(304, "preview", "/src/views/Feed.vue"),
+    matches: [feedMatch, loadFeedMatch],
+  };
+  const apiOk = { event: withStatus(200), matches: [feedMatch, loadFeedMatch] };
+  const apiDown = { event: withStatus(0), matches: [feedMatch, loadFeedMatch] };
+
+  // Server stopped, client still serving: successful module load plus
+  // failed API call in one batch pulses red, in either order.
+  for (const batch of [[moduleOk, apiDown], [apiDown, moduleOk], [apiOk, apiDown]]) {
+    const hits = buildLiveHits(batch, 1234);
+    assert.equal(hits["client/src/views/Feed.vue::Feed"].ok, false);
+    assert.equal(hits["client/src/views/Feed.vue::loadFeed"].ok, false);
+    assert.match(hits["client/src/views/Feed.vue::loadFeed"].label, /0 network/);
+    assert.equal(pickLiveChip(batch).event.status, 0);
+  }
+  // Pure success stays green and the chip prefers the API call.
+  const okHits = buildLiveHits([moduleOk, apiOk], 1234);
+  assert.equal(okHits["client/src/views/Feed.vue::Feed"].ok, true);
+  assert.equal(pickLiveChip([moduleOk, apiOk]).event.path, "/api/feed");
+  assert.equal(pickLiveChip([]), null);
 });

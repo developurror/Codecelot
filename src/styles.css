@@ -10,6 +10,7 @@
   --accent: #8b7cf6;
   --testMagenta: #d657c8;
   --okGreen: #57c98a;
+  --errorRed: #e06c6c;
   --amber: #e0a83e;
 }
 
@@ -202,6 +203,16 @@ button.active { border-color: var(--accent); color: var(--accent); }
   border-radius: 999px; padding: 3px 10px; white-space: nowrap;
   max-width: 420px; overflow: hidden; text-overflow: ellipsis;
 }
+/* Failed live request (4xx/5xx, proxy 502, network status 0): the same
+   pulse in red, so a stopped server does not light the graph green. */
+.block.liveHitError { border-color: var(--errorRed); animation-name: liveErrorPulse; }
+@keyframes liveErrorPulse {
+  0% { box-shadow: 0 0 0 0 rgba(224, 108, 108, 0.8); }
+  100% { box-shadow: 0 0 0 14px rgba(224, 108, 108, 0); }
+}
+.wire.liveWireError { stroke: var(--errorRed); stroke-width: 3; opacity: 1; }
+.liveStatusLineError { color: var(--errorRed); }
+.liveChipError { color: var(--errorRed); border-color: var(--errorRed); }
 .blockHeader { display: flex; justify-content: space-between; gap: 8px; font-family: ui-monospace, monospace; font-weight: 600; }
 .blockKind { color: var(--muted); font-size: 11px; text-transform: uppercase; text-align: right; }
 .blockDescription { color: var(--muted); font-size: 12px; min-height: 5em; margin: 0; }
@@ -879,6 +890,13 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 }
 .block.liveHit .blockHeader { color: var(--okGreen); }
 .wire.liveWire { stroke: var(--okGreen); stroke-width: 3.5; opacity: 1; }
+/* Error variant wins over the green rules above, selected/chained or not. */
+.block.liveHitError, .block.liveHitError.selected, .block.liveHitError.inChain, .block.liveHitError.failed {
+  border-color: var(--errorRed);
+  box-shadow: 0 0 0 2px rgba(224, 108, 108, 0.85), 0 0 18px rgba(224, 108, 108, 0.5);
+}
+.block.liveHitError .blockHeader { color: var(--errorRed); }
+.wire.liveWireError { stroke: var(--errorRed); stroke-width: 3.5; opacity: 1; }
 .chainBadge {
   display: inline-flex; align-items: center; justify-content: center;
   min-width: 20px; height: 20px; padding: 0 5px; margin-right: 7px;
