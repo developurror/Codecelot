@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseBlocks } from "./blocks.ts";
-import { isIgnorablePath, matchLiveEvent, parseLogRequestEvents } from "./liveEvents.ts";
+import { buildLiveFiles, isIgnorablePath, isLiveSourcePath, matchLiveEvent, parseLogRequestEvents } from "./liveEvents.ts";
 
 // Palette-shaped project: Vue client under client/, Express server under
 // server/ with route files mounted at /api/<name>.
@@ -257,4 +257,80 @@ test("api feed lights Feed component and loadFeed caller plus server handler", a
     { ...event("GET", "/src/views/Feed.vue"), id: 3 },
   ]);
   assert.deepEqual(deduped.map((entry) => entry.id), [2, 3]);
+});
+
+test("app-shaped loading: live sources include vue/ts, runnable js alone matches nothing", () => {
+  // Exactly what App.loadProjectFiles sees: file entries from /api/files,
+  // fetched { path, text } sources, projectFiles narrowed to runnable JS.
+  const feedVue = [
+    "<template><main /></template>",
+    "<script setup lang=\"ts\">",
+    "import { api } from '../api.ts';",
+    "const posts = ref([]);",
+    "async function loadFeed() { const r = await api.feed(1); posts.value.push(...r.posts); }",
+    "onMounted(loadFeed);",
+    "</script>",
+  ].join("\n");
+  const entries = [
+    { path: "client/src/views/Feed.vue", kind: "file" },
+    { path: "client/src/components/PostCard.vue", kind: "file" },
+    { path: "client/src/api.ts", kind: "file" },
+    { path: "server/src/routes/feed.ts", kind: "file" },
+    { path: "client/dist/assets/index-abc.js", kind: "file" },
+    { path: "client/src/main.js", kind: "file" },
+    { path: "README.md", kind: "file" },
+    { path: "client/src/views", kind: "folder" },
+  ];
+  const texts = {
+    "client/src/views/Feed.vue": feedVue,
+    "client/src/components/PostCard.vue": "<template><article /></template>\n<script setup>\nfunction open() {}\n</script>",
+    "client/src/api.ts": "export const api = { feed: (page) => fetch(`/api/feed?page=${page}`) };",
+    "server/src/routes/feed.ts": "async function getFeed(req, res) { res.json({}); }\nrouter.get('/', getFeed);",
+    "client/dist/assets/index-abc.js": "function bundled() {}",
+    "client/src/main.js": "function boot() {}",
+  };
+  const liveSourceFiles = entries
+    .filter((entry) => entry.kind === "file" && isLiveSourcePath(entry.path))
+    .map((entry) => ({ path: entry.path, text: texts[entry.path] }));
+  assert.deepEqual(liveSourceFiles.map((file) => file.path), [
+    "client/src/views/Feed.vue",
+    "client/src/components/PostCard.vue",
+    "client/src/api.ts",
+    "server/src/routes/feed.ts",
+    "client/src/main.js",
+  ]);
+  // The old matcher input: runnable JS only. Palette has none of the
+  // relevant blocks there, so /api/feed matched zero — the live bug.
+  const runnableOnly = buildLiveFiles(
+    liveSourceFiles.filter((file) => /\.(js|mjs|cjs)$/.test(file.path)),
+    null,
+  );
+  assert.deepEqual(matchLiveEvent(event("GET", "/api/feed"), runnableOnly), []);
+  // Live source set + open-file overlay (current blocks, as App passes).
+  const liveFiles = buildLiveFiles(liveSourceFiles, {
+    path: "client/src/views/Feed.vue",
+    text: feedVue,
+    blocks: parseBlocks(feedVue, "client/src/views/Feed.vue"),
+  });
+  const considered = liveFiles.reduce((sum, entry) => sum + entry.blocks.length, 0);
+  assert.ok(considered >= 6, `blocks considered: ${considered}`);
+  // Server handler, component, caller, and the api client block itself.
+  assert.deepEqual(
+    matchLiveEvent(event("GET", "/api/feed"), liveFiles).map((match) => match.blockName),
+    ["getFeed", "Feed", "loadFeed", "api"],
+  );
+  assert.ok(
+    matchLiveEvent(event("GET", "/src/components/PostCard.vue"), liveFiles)
+      .some((match) => match.blockName === "PostCard"),
+  );
+  // Open file is considered even if the source load has not landed yet.
+  const overlayOnly = buildLiveFiles([], {
+    path: "client/src/views/Feed.vue",
+    text: feedVue,
+    blocks: parseBlocks(feedVue, "client/src/views/Feed.vue"),
+  });
+  assert.deepEqual(
+    matchLiveEvent(event("GET", "/api/feed"), overlayOnly).map((match) => match.blockName),
+    ["Feed", "loadFeed"],
+  );
 });

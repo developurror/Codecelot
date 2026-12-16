@@ -86,7 +86,7 @@ import {
   type SlotId,
   type ViewId,
 } from "./layoutSlots.ts";
-import { apiMethodCalls, captureDiagnostics, cleanPath, capturedBodyBytes, dedupeLiveEvents, diagnoseRealInputForBlocks, liveEventLabel, matchLiveEvent, parseLogRequestEvents, realResponsesForApiMethods, type LiveMatch, type LiveRequestEvent } from "./liveEvents.ts";
+import { apiMethodCalls, buildLiveFiles, captureDiagnostics, cleanPath, capturedBodyBytes, dedupeLiveEvents, diagnoseRealInputForBlocks, isLiveSourcePath, liveEventLabel, matchLiveEvent, parseLogRequestEvents, realResponsesForApiMethods, type LiveMatch, type LiveRequestEvent } from "./liveEvents.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 
 interface AgentProcess {
@@ -397,6 +397,10 @@ export function App() {
   const [fitOn, setFitOn] = useState(false);
   const [propertyDraft, setPropertyDraft] = useState({ description: "", inputs: "", outputs: "" });
   const [projectFiles, setProjectFiles] = useState<ProjectFile[]>([]);
+  // Every source file (Vue/TS included) for live-traffic matching.
+  // projectFiles stays runnable JS only, which is what the runner wants;
+  // matching against that alone gave Vue/TS projects zero candidates.
+  const [liveSourceFiles, setLiveSourceFiles] = useState<ProjectFile[]>([]);
   const [busy, setBusy] = useState("");
   const [runInputText, setRunInputText] = useState('{ "title": "Buy milk", "todos": [], "id": 1 }');
   const [blockResults, setBlockResults] = useState<Record<string, RunResult>>({});
@@ -536,6 +540,16 @@ export function App() {
     () => (currentFile && /\.(js|jsx|ts|tsx|mjs|cjs|vue)$/.test(currentFile) ? parseBlocks(fileText, currentFile) : []),
     [currentFile, fileText],
   );
+  // Matcher input for live lighting / real-input diagnosis: all source
+  // files plus the open file's current blocks, never just runnable JS.
+  const liveFiles = useMemo(
+    () => buildLiveFiles(
+      liveSourceFiles.length ? liveSourceFiles : projectFiles,
+      currentFile ? { path: currentFile, text: fileText, blocks } : null,
+    ),
+    [liveSourceFiles, projectFiles, currentFile, fileText, blocks],
+  );
+  const liveBlocksConsidered = liveFiles.reduce((sum, entry) => sum + entry.blocks.length, 0);
   const selectedBlock = blocks.find((block) => block.id === selectedBlockId) ?? null;
   const scopeName = selectedMember ? `${selectedMember.className}.${selectedMember.memberName}` : selectedBlock?.name ?? "";
   const isDirty = editorText !== savedEditorText;
@@ -807,19 +821,23 @@ export function App() {
     return result.entries;
   }, []);
 
-  // loadProjectFiles reads every script file so the runner sees the project.
+  // loadProjectFiles reads every source file: runnable JS for the
+  // runner (projectFiles, returned), plus Vue/TS/etc. kept separately
+  // for live-traffic matching (liveSourceFiles).
   const loadProjectFiles = useCallback(async (projectName: string, knownEntries?: FileEntry[]) => {
     const entriesToUse = knownEntries ?? (await loadEntries(projectName));
-    const scripts = entriesToUse.filter(
-      (entry) => entry.kind === "file" && /\.(js|mjs|cjs)$/.test(entry.path) && !entry.path.startsWith(".codecelot"),
+    const sources = entriesToUse.filter(
+      (entry) => entry.kind === "file" && isLiveSourcePath(entry.path),
     );
-    const loaded: ProjectFile[] = [];
-    for (const entry of scripts) {
+    const fetched = await Promise.all(sources.map(async (entry) => {
       const response = await fetch(
         `/api/file?project=${encodeURIComponent(projectName)}&path=${encodeURIComponent(entry.path)}`,
       );
-      if (response.ok) loaded.push({ path: entry.path, text: await response.text() });
-    }
+      return response.ok ? { path: entry.path, text: await response.text() } : null;
+    }));
+    const allSources = fetched.filter((file): file is ProjectFile => file !== null);
+    setLiveSourceFiles(allSources);
+    const loaded = allSources.filter((file) => /\.(js|mjs|cjs)$/.test(file.path));
     setProjectFiles(loaded);
     return loaded;
   }, [loadEntries]);
@@ -2113,12 +2131,7 @@ export function App() {
   // or chain (any block in it: Feed, loadFeed, its api.feed() call),
   // with a plain reason when nothing captured matches.
   function realDiagnosisFor(focus: CodeBlock[]) {
-    const files = projectFiles.map((file) => ({
-      file: file.path,
-      text: file.text,
-      blocks: parseBlocks(file.text, file.path),
-    }));
-    return diagnoseRealInputForBlocks(focus, currentFile, capturedEvents, files);
+    return diagnoseRealInputForBlocks(focus, currentFile, capturedEvents, liveFiles);
   }
 
   function realChoiceFor(block: CodeBlock, focus: CodeBlock[] = [block]) {
@@ -3153,6 +3166,7 @@ export function App() {
           {settings.captureLiveBodies ? "on" : "off"} · {diagnostics.eventsSeen} event{diagnostics.eventsSeen === 1 ? "" : "s"} seen
           {" "}· {diagnostics.bodiesCaptured} with bodies ({diagnostics.requestBodies} request, {diagnostics.responseBodies} response)
           {" "}· {liveMatched.events} matched event{liveMatched.events === 1 ? "" : "s"} / {liveMatched.blocks} block hit{liveMatched.blocks === 1 ? "" : "s"}
+          {" "}· {liveFiles.length} file{liveFiles.length === 1 ? "" : "s"} / {liveBlocksConsidered} block{liveBlocksConsidered === 1 ? "" : "s"} considered
           {lastLive ? <> · last match {liveEventLabel(lastLive.event)} → {lastLive.matches.map((match) => match.blockName).join(", ")}</> : " · no graph match yet"}
         </p>
         {livePollError ? (
@@ -4111,12 +4125,8 @@ export function App() {
   // on screen) and light matching blocks. First poll only sets the
   // baseline, so old buffer entries do not flash on load. Process-log
   // request lines feed the same pipeline when processes refresh.
-  const liveFilesRef = useRef<{ file: string; text: string; blocks: CodeBlock[] }[]>([]);
-  liveFilesRef.current = allBlocksByFile.map((entry) => ({
-    file: entry.file,
-    blocks: entry.blocks,
-    text: projectFiles.find((file) => file.path === entry.file)?.text ?? "",
-  }));
+  const liveFilesRef = useRef(liveFiles);
+  liveFilesRef.current = liveFiles;
   const applyLiveEvents = useCallback((events: LiveRequestEvent[]) => {
     // One batch, one state update, one expiry timer. A reload lands
     // hundreds of module events (proxy + browser copies of the same
