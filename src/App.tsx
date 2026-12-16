@@ -35,6 +35,17 @@ import {
 } from "./runner.ts";
 import type { StepRun } from "./runner.ts";
 import {
+  appendSpecTest,
+  deleteSpecTest,
+  parseSpecTests,
+  replaceSpecTest,
+  specDraftOf,
+  testGroupLabel,
+  validateSpecDraft,
+  type SpecCardDraft,
+  type SpecTest,
+} from "./specTests.ts";
+import {
   defaultLint,
   defaultShortcuts,
   deleteLine,
@@ -286,6 +297,7 @@ export function App() {
   const [ruleResults, setRuleResults] = useState<RuleResult[]>([]);
   const [ruleDraft, setRuleDraft] = useState<Rule[]>([]);
   const [testEditor, setTestEditor] = useState<{ path: string; text: string; saved: string } | null>(null);
+  const [specDrafts, setSpecDrafts] = useState<Record<string, SpecCardDraft>>({});
   const [previewTodos, setPreviewTodos] = useState<{ id: number; title: string; done: boolean }[]>([]);
   const [previewTitle, setPreviewTitle] = useState("");
   const [previewError, setPreviewError] = useState<{ block: string; message: string; stack: string } | null>(null);
@@ -1065,7 +1077,7 @@ export function App() {
     try {
       return JSON.parse(runInputText) as unknown;
     } catch {
-      log("Run input is not valid JSON.");
+      log("Sample input is not valid JSON.");
       return null;
     }
   }
@@ -1173,8 +1185,7 @@ export function App() {
 
   // Tests grouped per block, with selected/file/all run scopes like Space.
   const collectedTests = useMemo(() => parseTestList(projectFiles), [projectFiles]);
-  const testGroupName = (test: TestCase) =>
-    test.blockName || blocks.find((block) => test.description.includes(block.name))?.name || "General";
+  const testGroupName = (test: TestCase) => testGroupLabel(test, blocks.map((block) => block.name));
   const selectedTests = scopeName
     ? collectedTests.filter((test) => test.blockName === scopeName || test.description.includes(scopeName))
     : [];
@@ -1189,14 +1200,150 @@ export function App() {
     return groups;
   }, new Map<string, TestCase[]>()).entries()];
 
-  async function runTestsAction(testsToRun: TestCase[] = visibleTests, scopeLabel = scopeName || currentFile || "file") {
+  // Spec cards for the selected block, read from the .test.js files where
+  // spec tests already live. Editing a card rewrites only that call.
+  const selectedSpecs = useMemo(
+    () => scopeName
+      ? projectFiles
+          .filter((file) => file.path.includes(".test."))
+          .flatMap((file) => parseSpecTests(file.path, file.text))
+          .filter((spec) => spec.blockName === scopeName)
+      : [],
+    [projectFiles, scopeName],
+  );
+  const specKey = (spec: SpecTest) => `${spec.file}:${spec.startOffset}:${spec.index}`;
+  const specDraft = (spec: SpecTest): SpecCardDraft => specDrafts[specKey(spec)] ?? specDraftOf(spec);
+
+  function updateSpecDraft(spec: SpecTest, patch: Partial<SpecCardDraft>) {
+    const key = specKey(spec);
+    setSpecDrafts((previous) => ({
+      ...previous,
+      [key]: { ...(previous[key] ?? specDraftOf(spec)), ...patch, error: undefined },
+    }));
+  }
+
+  // writeTestFile saves one test file, refusing to clobber unsaved editor
+  // text for that same file. Returns false when it refused.
+  async function writeTestFile(path: string, text: string): Promise<boolean> {
+    if (!project) return false;
+    if (testEditor?.path === path && testEditor.text !== testEditor.saved) {
+      log(`Save ${path} in the editor first, then edit its test cards.`);
+      return false;
+    }
+    await apiJson(
+      `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}`,
+      { method: "PUT", body: text },
+    );
+    if (testEditor?.path === path) setTestEditor({ path, text, saved: text });
+    return true;
+  }
+
+  // saveSpecCard validates and writes one edited card (on blur).
+  async function saveSpecCard(spec: SpecTest) {
+    const key = specKey(spec);
+    const draft = specDrafts[key];
+    if (!draft) return;
+    const saved = specDraftOf(spec);
+    if (draft.title === saved.title && draft.inputText === saved.inputText && draft.expectedText === saved.expectedText) {
+      setSpecDrafts((previous) => {
+        const next = { ...previous };
+        delete next[key];
+        return next;
+      });
+      return;
+    }
+    const checked = validateSpecDraft(draft);
+    if (!checked.ok) {
+      setSpecDrafts((previous) => ({ ...previous, [key]: { ...draft, error: checked.error } }));
+      log(checked.error);
+      return;
+    }
+    const file = projectFiles.find((entry) => entry.path === spec.file);
+    if (!file) return;
+    try {
+      if (!(await writeTestFile(spec.file, replaceSpecTest(file.text, spec, checked)))) return;
+      setSpecDrafts((previous) => {
+        const next = { ...previous };
+        delete next[key];
+        return next;
+      });
+      await loadProjectFiles(project);
+      log(`Saved test "${checked.description}" in ${spec.file}.`);
+    } catch (error) {
+      log(error instanceof Error ? error.message : "could not save test");
+    }
+  }
+
+  async function deleteSpecCard(spec: SpecTest) {
+    const file = projectFiles.find((entry) => entry.path === spec.file);
+    if (!file) return;
+    try {
+      if (!(await writeTestFile(spec.file, deleteSpecTest(file.text, spec)))) return;
+      setSpecDrafts((previous) => {
+        const next = { ...previous };
+        delete next[specKey(spec)];
+        return next;
+      });
+      await loadProjectFiles(project);
+      log(`Deleted test "${spec.description}" from ${spec.file}.`);
+    } catch (error) {
+      log(error instanceof Error ? error.message : "could not delete test");
+    }
+  }
+
+  // flushSpecDrafts writes every edited selected card before a run, so
+  // runs use what the cards show. Null means a card is invalid: no run.
+  async function flushSpecDrafts(): Promise<ProjectFile[] | null> {
+    const edited = selectedSpecs.filter((spec) => specDrafts[specKey(spec)]);
+    if (edited.length === 0) return projectFiles;
+    const checkedByKey = new Map<string, { description: string; input: unknown; expected: unknown }>();
+    for (const spec of edited) {
+      const draft = specDrafts[specKey(spec)];
+      const checked = validateSpecDraft(draft);
+      if (!checked.ok) {
+        setSpecDrafts((previous) => ({ ...previous, [specKey(spec)]: { ...draft, error: checked.error } }));
+        log(checked.error);
+        return null;
+      }
+      checkedByKey.set(specKey(spec), checked);
+    }
+    try {
+      const byFile = new Map<string, SpecTest[]>();
+      for (const spec of edited) byFile.set(spec.file, [...(byFile.get(spec.file) ?? []), spec]);
+      for (const [path, specs] of byFile) {
+        const file = projectFiles.find((entry) => entry.path === path);
+        if (!file) continue;
+        // Rewrite from the last call backwards so offsets stay valid.
+        let text = file.text;
+        for (const spec of [...specs].sort((a, b) => b.startOffset - a.startOffset)) {
+          text = replaceSpecTest(text, spec, checkedByKey.get(specKey(spec))!);
+        }
+        if (!(await writeTestFile(path, text))) return null;
+      }
+      setSpecDrafts((previous) => {
+        const next = { ...previous };
+        for (const spec of edited) delete next[specKey(spec)];
+        return next;
+      });
+      return await loadProjectFiles(project);
+    } catch (error) {
+      log(error instanceof Error ? error.message : "could not save test cards");
+      return null;
+    }
+  }
+
+  async function runTestsAction(
+    testsToRun: TestCase[] = visibleTests,
+    scopeLabel = scopeName || currentFile || "file",
+    files: ProjectFile[] = projectFiles,
+  ) {
     setBusy("Running unit tests");
     try {
       const wanted = new Set(testsToRun.map((test) => `${test.file}::${test.blockName}::${test.description}`));
-      const realTests = collectTests(projectFiles, consoleSink).filter((test) =>
+      const realTests = collectTests(files, consoleSink).filter((test) =>
         wanted.has(`${test.file}::${test.blockName}::${test.description}`),
       );
-      const results = await runTests(projectFiles, realTests, consoleSink);
+      const results = await runTests(files, realTests, consoleSink);
       setTestResults((previous) => {
         const merged = new Map(previous.map((result) => [`${result.test.file}::${result.test.blockName}::${result.test.description}`, result]));
         for (const result of results) merged.set(`${result.test.file}::${result.test.blockName}::${result.test.description}`, result);
@@ -1211,7 +1358,7 @@ export function App() {
       }
       const firstFailure = results.find((result) => !result.ok);
       if (firstFailure?.test.blockName) {
-        const located = locateInStack(firstFailure.stack, projectFiles);
+        const located = locateInStack(firstFailure.stack, files);
         setErrorAnnotation({
           file: located?.file ?? currentFile,
           blockName: firstFailure.test.blockName,
@@ -1232,6 +1379,23 @@ export function App() {
     }
   }
 
+  // runTestsScope flushes edited cards first, then runs one scope from
+  // the freshly loaded files.
+  async function runTestsScope(scope: "selected" | "file" | "all") {
+    const files = await flushSpecDrafts();
+    if (!files) return;
+    const all = parseTestList(files);
+    const testsToRun = scope === "all"
+      ? all
+      : scope === "selected"
+        ? all.filter((test) => test.blockName === scopeName || test.description.includes(scopeName))
+        : all.filter((test) => {
+            const base = currentFile.replace(/\.test\.(js|mjs|cjs)$/, "").replace(/\.(js|mjs|cjs)$/, "");
+            return test.file.replace(/\.test\.(js|mjs|cjs)$/, "") === base || blocks.some((block) => block.name === test.blockName);
+          });
+    await runTestsAction(testsToRun, scope === "selected" ? scopeName : scope === "file" ? currentFile : "all", files);
+  }
+
   // matchingTestFile names the test file for the open source file.
   const matchingTestFile = currentFile.includes(".test.")
     ? currentFile
@@ -1239,19 +1403,24 @@ export function App() {
 
   async function addTestAction() {
     if (!project || !currentFile) return;
-    const blockName = scopeName || (blocks.find((block) => block.kind === "function")?.name ?? "blockName");
-    const stub = `\ntest("${blockName}", "Describe what ${blockName} should do", {\n\tinput: {},\n\texpected: {},\n});\n`;
+    if (!scopeName) {
+      log("Select a block in the graph first, then Add test creates a card for it.");
+      return;
+    }
     setBusy("Adding test");
     try {
       const existing = projectFiles.find((file) => file.path === matchingTestFile);
-      await apiJson(
-        `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(matchingTestFile)}`,
-        { method: "PUT", body: (existing?.text ?? `// Unit tests for ${currentFile}.\n`) + stub },
-      );
+      const text = appendSpecTest(existing?.text ?? `// Unit tests for ${currentFile}.\n`, {
+        blockName: scopeName,
+        description: "New test",
+        input: {},
+        expected: {},
+      });
+      if (!(await writeTestFile(matchingTestFile, text))) return;
       const loaded = await loadProjectFiles(project);
       const updated = loaded.find((file) => file.path === matchingTestFile);
       if (updated) setTestEditor({ path: updated.path, text: updated.text, saved: updated.text });
-      log(`Test added to ${matchingTestFile}. Edit it in the editor, then Save tests.`);
+      log(`Test card added for ${scopeName} in ${matchingTestFile}. Edit its title, input, and expected output.`);
     } catch (error) {
       log(error instanceof Error ? error.message : "could not add test");
     } finally {
@@ -2616,28 +2785,80 @@ export function App() {
                 <p className="panelText">
                   {scopeName ? `Tests for ${scopeName}` : `Tests for ${currentFile || "this file"}`} · {matchingTestFile}
                 </p>
-                <label>
-                  Run input JSON
-                  <span className="lightbulb" title="Input handed to Run graph, Step, runtime rules, and Preview. Blocks pick the field matching their parameter name."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
-                  <input
-                    className="runInput"
-                    value={runInputText}
-                    onChange={(event) => setRunInputText(event.target.value)}
-                  />
-                </label>
                 <div className="panelActions testRunActions">
-                  <button type="button" className="magentaButton" disabled={Boolean(busy) || selectedTests.length === 0} title={scopeName ? `Run tests for ${scopeName}` : "Select a block first"} onClick={() => void runTestsAction(selectedTests, scopeName)}>
+                  <button type="button" className="magentaButton" disabled={Boolean(busy) || selectedTests.length === 0} title={scopeName ? `Run tests for ${scopeName}` : "Select a block first"} onClick={() => void runTestsScope("selected")}>
                     {busy === "Running unit tests" ? <span className="spinner" /> : <i className="fa-solid fa-flask" aria-hidden="true" />} Run selected
                   </button>
-                  <button type="button" className="magentaButton" disabled={Boolean(busy) || fileTests.length === 0} onClick={() => void runTestsAction(fileTests, currentFile)}>
+                  <button type="button" className="magentaButton" disabled={Boolean(busy) || fileTests.length === 0} onClick={() => void runTestsScope("file")}>
                     Run file
                   </button>
-                  <button type="button" className="magentaButton" disabled={Boolean(busy) || collectedTests.length === 0} onClick={() => void runTestsAction(collectedTests, "all")}>
+                  <button type="button" className="magentaButton" disabled={Boolean(busy) || collectedTests.length === 0} onClick={() => void runTestsScope("all")}>
                     Run all
                   </button>
-                  <button type="button" disabled={Boolean(busy) || !currentFile} onClick={() => void addTestAction()}>
-                    <i className="fa-solid fa-plus" aria-hidden="true" /> Add test
-                  </button>
+                </div>
+                <div className="selectedSpecSection">
+                  <div className="panelActions specSectionActions">
+                    <button
+                      type="button"
+                      className="magentaButton"
+                      disabled={Boolean(busy) || !scopeName || selectedTests.length === 0}
+                      title={scopeName ? `Run tests for ${scopeName}` : "Select a block first"}
+                      onClick={() => void runTestsScope("selected")}
+                    >
+                      {busy === "Running unit tests" ? <span className="spinner" /> : null} Run {scopeName || "block"}
+                    </button>
+                    <button type="button" disabled={Boolean(busy) || !currentFile} title={scopeName ? `Add a test card for ${scopeName}` : "Select a block first"} onClick={() => void addTestAction()}>
+                      <i className="fa-solid fa-plus" aria-hidden="true" /> Add test
+                    </button>
+                  </div>
+                  {!scopeName ? (
+                    <p className="panelText">Select a block in the graph to see its test cards here.</p>
+                  ) : selectedSpecs.length === 0 ? (
+                    <p className="panelText">No spec tests for {scopeName} yet. Add test creates a card.</p>
+                  ) : selectedSpecs.map((spec) => {
+                    const draft = specDraft(spec);
+                    return (
+                      <div key={specKey(spec)} className="specCard">
+                        <div className="specCardHeader">
+                          <input
+                            className="specCardTitle"
+                            value={draft.title}
+                            aria-label={`Test title for ${spec.blockName}`}
+                            onChange={(event) => updateSpecDraft(spec, { title: event.target.value })}
+                            onBlur={() => void saveSpecCard(spec)}
+                          />
+                          <button type="button" className="specDeleteButton" disabled={Boolean(busy)} onClick={() => void deleteSpecCard(spec)}>
+                            Delete
+                          </button>
+                        </div>
+                        <label>
+                          Input (JSON)
+                          <textarea
+                            className="specCardJson"
+                            rows={4}
+                            spellCheck={false}
+                            value={draft.inputText}
+                            onChange={(event) => updateSpecDraft(spec, { inputText: event.target.value })}
+                            onBlur={() => void saveSpecCard(spec)}
+                          />
+                        </label>
+                        <label>
+                          Expected output (JSON)
+                          <textarea
+                            className="specCardJson"
+                            rows={4}
+                            spellCheck={false}
+                            value={draft.expectedText}
+                            onChange={(event) => updateSpecDraft(spec, { expectedText: event.target.value })}
+                            onBlur={() => void saveSpecCard(spec)}
+                          />
+                        </label>
+                        {spec.expectedError ? <p className="panelText">Also expects an error containing “{spec.expectedError}” until Expected output is edited.</p> : null}
+                        {draft.error ? <p className="errorText">{draft.error}</p> : null}
+                        <p className="testFileLabel">{spec.file}</p>
+                      </div>
+                    );
+                  })}
                 </div>
                 <p className="panelText testSummary">
                   {visibleTests.length} shown · {fileTests.length} in file · {collectedTests.length} in project
@@ -2883,7 +3104,7 @@ export function App() {
                   </div>
                 ) : (
                   <div>
-                    <p className="panelText">Run the selected block with the Run input JSON from the Unit tests tab.</p>
+                    <p className="panelText">Run the selected block with the Sample input by the graph actions.</p>
                     <div className="panelActions">
                       <button type="button" disabled={Boolean(busy) || !selectedBlock} onClick={() => void previewRunSelected()}>
                         {busy === "Preview" ? <span className="spinner" /> : null} Run {selectedBlock?.name ?? "selected block"}
@@ -3151,7 +3372,7 @@ export function App() {
         <button
           type="button"
           disabled={Boolean(busy) || blocks.length === 0}
-          title="Run one block at a time, in dependency order. Input comes from Unit tests ▸ Run input JSON."
+          title="Run one block at a time, in dependency order. Input comes from Sample input by the graph actions."
           onClick={() => void stepGraphAction()}
         >
           {stepState ? `Step ${stepState.index}/${stepState.total} ▸` : "Step ▸"}
@@ -3161,7 +3382,7 @@ export function App() {
             Reset steps
           </button>
         ) : null}
-        <button type="button" className="magentaButton" disabled={Boolean(busy) || visibleTests.length === 0} onClick={() => void runTestsAction()}>
+        <button type="button" className="magentaButton" disabled={Boolean(busy) || visibleTests.length === 0} onClick={() => void runTestsScope(scopeName ? "selected" : "file")}>
           {busy === "Running unit tests" ? <span className="spinner" /> : null} Run unit tests
         </button>
         <button type="button" disabled={Boolean(busy)} onClick={() => void checkRulesAction()}>
@@ -3226,6 +3447,26 @@ export function App() {
                 ⬇ Import
               </button>
               <button type="button" className="graphAction groupAction" title="Draw a visual group around the selected block, or every block when none is selected" disabled={blocks.length === 0} onClick={() => void createGroup()}>▦ Group</button>
+              <details className="sampleInput">
+                <summary
+                  className="graphAction sampleInputSummary"
+                  title="Sample JSON given to every block on Run graph, Step, runtime rules, and Preview. Values wired from blocks it calls override these fields."
+                >
+                  Sample input
+                </summary>
+                <div className="sampleInputPanel">
+                  <label>
+                    Sample input (JSON)
+                    <textarea
+                      className="runInput"
+                      rows={4}
+                      spellCheck={false}
+                      value={runInputText}
+                      onChange={(event) => setRunInputText(event.target.value)}
+                    />
+                  </label>
+                </div>
+              </details>
               {duplicateBlocks(projectFiles).map((entry) => (
               <span key={entry.name} className="duplicateChip" title={`Declared in ${entry.files.join(" and ")}. Runs use ${entry.winner} (later file wins). Rename one to be sure.`}>
                 ⚠ {entry.name}: runs {entry.winner}

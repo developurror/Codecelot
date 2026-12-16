@@ -63,8 +63,9 @@ scope this round.
 
 - **Top bar.** Project, then Settings (opens the modal directly), then
   project/file, then Run graph / Step / Run unit tests / Check rules.
-  The JSON input box moved to the Unit tests tab as **Run input JSON**;
-  Run graph, Step, runtime rules, and Preview still read it.
+  The JSON input box later moved again (see below) to a closed
+  **Sample input** collapsible by the graph actions; Run graph, Step,
+  runtime rules, and Preview still read the same stored value.
 - **Class members are separate editable blocks.** The parser records
   member ranges; clicking a method inside a class edits just that
   method (Save method splices its range). Members carry their own
@@ -152,6 +153,19 @@ Space screenshot vs standalone, item by item:
   fails plainly naming the fields it needs. Generic `input`/`data`/
   `options`/`props` parameters still receive the whole object.
 - **Console label.** "Terminal (commands)" is now just "Terminal".
+- **Unit tests spec cards.** The selected block's spec tests show as
+  editable cards (title, Input JSON, Expected output JSON, Delete)
+  under Run <block> / Add test, like Space, above the grouped results
+  and draft box. Cards edit the existing `.test.js` spec calls in
+  place (that is standalone's spec storage; project metadata has no
+  test field), save on blur, refuse bad JSON with a plain error naming
+  the field, and every run scope flushes edited cards first. Add test
+  needs a selected block instead of writing the literal `blockName`
+  placeholder, and old placeholder tests group under their file.
+- **Sample input by the graph actions.** The run-input JSON left the
+  Unit tests tab for a closed-by-default **Sample input** collapsible
+  beside Node/Class/Export/Import/Group, tooltip explaining that
+  wired values override it. Same stored value, same behaviour.
 
 ## Left, with reasons
 - **Parser remains heuristic.** No AST: destructured declarations
@@ -163,9 +177,10 @@ Space screenshot vs standalone, item by item:
 
 ## Verification
 
-- Node suite (proposals, graph, runner, chatTools, sidecar) — 34/34
-  pass, including member ranges, dotted member calls, syntax-error
-  location, and duplicate winner. Wired into `npm test`.
+- Node suite (proposals, graph, runner, specTests, chatTools, sidecar)
+  — 42/42 pass, including member ranges, dotted member calls,
+  syntax-error location, duplicate winner, and spec-card parse/edit/
+  delete/append/validate/grouping. Wired into `npm test`.
 - `npm run build` passes.
 - No Go code touched; no Go toolchain in this environment, so
   `go test ./...` was not run.
