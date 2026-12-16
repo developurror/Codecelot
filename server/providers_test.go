@@ -634,3 +634,10 @@ func TestProviderAPIStyleDefaultAndInference(t *testing.T) {
 		t.Fatalf("unknown apiStyle: status %d, expected bad request", recorder.Code)
 	}
 }
+
+func TestProviderModelEntriesAndCache(t *testing.T) {
+	entries, total := parseProviderModelEntries([]byte(`{"data":[{"id":"b","context_length":1000,"pricing":{"prompt":"0","completion":"0"}},{"id":"a"}]}`))
+	if total != 2 || entries[0].ID != "a" || entries[1].ContextTokens != 1000 || !entries[1].PricingFree {
+		t.Fatalf("entries not parsed: %+v total %d", entries, total)
+	}
+}
