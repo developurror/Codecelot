@@ -86,7 +86,7 @@ import {
   type SlotId,
   type ViewId,
 } from "./layoutSlots.ts";
-import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, capturedBodyBytes, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, liveEventLabel, matchLiveEvent, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, statusExplanation, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
+import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, capturedBodyBytes, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, liveEventLabel, matchLiveEvent, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 
 interface AgentProcess {
@@ -255,7 +255,7 @@ const tabHelp: Record<InspectorTab, string> = {
   Project: "Project tree. Click a file to open it, manage files and folders, edit the selected block's description and ports.",
   "Unit tests": "Unit tests for the open file or selected block. Write test(\"block\", \"what it should do\", { input, expected }) or test(\"name\", () => { assertEqual(a, b); assertTrue(x); assertThrows(fn); }) in a .test.js file.",
   Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Results say how they were checked; none is a proof.",
-  Performance: "Speed numbers from graph and test runs. Slowest block is marked; save a baseline to see changes.",
+  Performance: "Speed numbers from graph and test runs, plus network response times per route. Slowest block is marked; save a baseline to see changes.",
   Preview: "Run and Debug: visual debugger. Run a graph chain (one selected block, or Shift-click connected blocks to add steps) and watch inputs, outputs, errors, mocks, and live capture from the running app.",
   "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API only proposes changes you accept or reject. Harness (OpenCode) edits inside its container after a checkpoint.",
@@ -3059,10 +3059,13 @@ export function App() {
     );
   }
 
-  // inspectNetworkEvent selects one Network row. A failed event keeps
-  // its matched blocks red (no 3s expiry) while it is being inspected.
+  // inspectNetworkEvent selects one Network row; clicking the selected
+  // row again collapses its detail. A failed event keeps its matched
+  // blocks red (no 3s expiry) while it is being inspected.
   function inspectNetworkEvent(event: LiveRequestEvent) {
-    setSelectedNetworkKey(`${event.source}:${event.id}`);
+    const nextKey = toggleNetworkSelection(selectedNetworkKey, event);
+    setSelectedNetworkKey(nextKey);
+    if (!nextKey) return;
     if (!isLiveEventError(event)) return;
     const targets = networkTargets(event, liveFiles);
     const at = Date.now();
@@ -3130,37 +3133,36 @@ export function App() {
     }, 60);
   }
 
-  // renderCaptureStatus is the Network inspector: capture summary, a
-  // filterable request list, and per-request detail (headers, bodies,
-  // status meaning, matched blocks / stack frames to jump to).
-  function renderCaptureStatus() {
-    const diagnostics = captureDiagnostics(capturedEvents, liveEventsSeen);
-    const formatTime = (at: string) => {
-      if (!at) return "";
-      const date = new Date(at);
-      return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString();
-    };
-    const formatSize = (bytes?: number) => bytes === undefined ? "—"
-      : bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KiB`;
-    const eventSize = (event: LiveRequestEvent) =>
-      event.responseSize ?? (event.responseBody !== undefined ? capturedBodyBytes(event.responseBody) : undefined);
-    // Log request lines join the list when the preview did not already
-    // report the same call, so server-side failures are inspectable too.
+  // allNetworkEvents merges preview/browser capture with request lines
+  // parsed from process logs, skipping log copies of captured calls.
+  function allNetworkEvents(): LiveRequestEvent[] {
     const capturedKeys = new Set(capturedEvents.map((event) =>
       `${event.method} ${event.path} ${event.status}`));
     const logEvents = agentProcesses.flatMap((entry) => parseLogRequestEvents(entry.logs, entry.id))
       .filter((event) => !capturedKeys.has(`${event.method} ${event.path} ${event.status}`));
-    const allEvents = [...capturedEvents, ...logEvents];
-    const visibleEvents = filterNetworkEvents(allEvents, networkFilter).slice(0, 60);
-    const selectedEvent = allEvents.find((event) =>
-      `${event.source}:${event.id}` === selectedNetworkKey) ?? null;
-    const noBodies = settings.captureLiveBodies && diagnostics.eventsSeen > 0 && diagnostics.bodiesCaptured === 0;
-    const filters: { id: NetworkFilter; label: string }[] = [
-      { id: "all", label: "All" },
-      { id: "errors", label: "Errors" },
-      { id: "api", label: "API" },
-      { id: "modules", label: "Modules" },
-    ];
+    return [...capturedEvents, ...logEvents];
+  }
+
+  function formatNetworkTime(at: string): string {
+    if (!at) return "";
+    const date = new Date(at);
+    return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString();
+  }
+
+  function formatNetworkSize(bytes?: number): string {
+    return bytes === undefined ? "—"
+      : bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KiB`;
+  }
+
+  function networkEventSize(event: LiveRequestEvent): number | undefined {
+    return event.responseSize
+      ?? (event.responseBody !== undefined ? capturedBodyBytes(event.responseBody) : undefined);
+  }
+
+  // renderNetworkDetail is the shared per-request detail: status meaning,
+  // matched blocks / stack frames to jump to, headers, and bodies.
+  // Monitor, Debugger, and Performance slowest rows all open this.
+  function renderNetworkDetail(event: LiveRequestEvent) {
     const renderHeaders = (title: string, headers?: Record<string, string>) => (
       <div className="networkDetailSection">
         <strong>{title}</strong>
@@ -3187,7 +3189,7 @@ export function App() {
       const formatted = formatCapturedBody(value, headers, malformedFlag);
       return (
         <div className="networkDetailSection">
-          <strong>{title}{size !== undefined ? ` · ${formatSize(size)}` : ""}</strong>
+          <strong>{title}{size !== undefined ? ` · ${formatNetworkSize(size)}` : ""}</strong>
           {formatted.malformed ? <span className="networkMalformed">malformed JSON</span> : null}
           {value === undefined ? (
             <p className="panelText">
@@ -3204,127 +3206,241 @@ export function App() {
         </div>
       );
     };
-    const renderDetail = (event: LiveRequestEvent) => {
-      const failed = isLiveEventError(event);
-      // Stack frames from server logs count when the logs mention this
-      // call; body stack fields always count.
-      const logText = agentProcesses.map((entry) => entry.logs).join("\n");
-      const relevantLogs = failed && (logText.includes(event.path) || logText.includes(String(event.status)))
-        ? logText : "";
-      const targets = networkTargets(event, liveFiles, relevantLogs);
-      return (
-        <div className={`networkDetail${failed ? " networkDetailError" : ""}`}>
-          <p className="networkDetailTitle">
-            <code>{event.method} {event.path}{event.query ? `?${event.query}` : ""}</code>
-          </p>
-          <p className="panelText">
-            {statusExplanation(event)} Source: {event.source}
-            {event.port ? ` · port ${event.port}` : ""}
-            {event.durationMs ? ` · ${Math.round(event.durationMs)} ms` : ""}
-            {formatTime(event.at) ? ` · ${formatTime(event.at)}` : ""}
-            {event.bodyTruncated ? " · body truncated at capture limit" : ""}
-          </p>
-          <div className="networkDetailSection">
-            <strong>{failed ? "Faulty blocks / stack frames" : "Matched blocks"}</strong>
-            {targets.length ? (
-              <ul className="networkTargets">
-                {targets.map((target) => (
-                  <li key={`${target.file}:${target.line}:${target.blockId}`}>
-                    <button
-                      type="button"
-                      className={failed ? "networkTargetError" : ""}
-                      title={`Open ${target.file} at line ${target.line} and highlight it in the editor.`}
-                      onClick={() => void jumpToNetworkTarget(event, target)}
-                    >
-                      {target.blockName} · {target.file}{target.line ? `:${target.line}` : ""}
-                    </button>
-                    <span className="usedByFile">{target.reason}</span>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="panelText">No block matched this request yet. Open the file that calls or serves it, or check the path against its route registration.</p>
-            )}
-          </div>
-          {renderHeaders("Request headers", event.requestHeaders)}
-          {renderBody("Request body", event.requestBody, event.requestHeaders, event.requestBodyMalformed, event.requestSize)}
-          {renderHeaders("Response headers", event.responseHeaders)}
-          {renderBody("Response body", event.responseBody, event.responseHeaders, event.responseBodyMalformed, event.responseSize)}
+    const failed = isLiveEventError(event);
+    // Stack frames from server logs count when the logs mention this
+    // call; body stack fields always count.
+    const logText = agentProcesses.map((entry) => entry.logs).join("\n");
+    const relevantLogs = failed && (logText.includes(event.path) || logText.includes(String(event.status)))
+      ? logText : "";
+    const targets = networkTargets(event, liveFiles, relevantLogs);
+    return (
+      <div className={`networkDetail${failed ? " networkDetailError" : ""}`}>
+        <p className="networkDetailTitle">
+          <code>{event.method} {event.path}{event.query ? `?${event.query}` : ""}</code>
+        </p>
+        <p className="panelText">
+          {statusExplanation(event)} Source: {event.source}
+          {event.port ? ` · port ${event.port}` : ""}
+          {event.durationMs ? ` · ${Math.round(event.durationMs)} ms` : ""}
+          {formatNetworkTime(event.at) ? ` · ${formatNetworkTime(event.at)}` : ""}
+          {event.bodyTruncated ? " · body truncated at capture limit" : ""}
+        </p>
+        <div className="networkDetailSection">
+          <strong>{failed ? "Faulty blocks / stack frames" : "Matched blocks"}</strong>
+          {targets.length ? (
+            <ul className="networkTargets">
+              {targets.map((target) => (
+                <li key={`${target.file}:${target.line}:${target.blockId}`}>
+                  <button
+                    type="button"
+                    className={failed ? "networkTargetError" : ""}
+                    title={`Open ${target.file} at line ${target.line} and highlight it in the editor.`}
+                    onClick={() => void jumpToNetworkTarget(event, target)}
+                  >
+                    {target.blockName} · {target.file}{target.line ? `:${target.line}` : ""}
+                  </button>
+                  <span className="usedByFile">{target.reason}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="panelText">No block matched this request yet. Open the file that calls or serves it, or check the path against its route registration.</p>
+          )}
         </div>
-      );
-    };
+        {renderHeaders("Request headers", event.requestHeaders)}
+        {renderBody("Request body", event.requestBody, event.requestHeaders, event.requestBodyMalformed, event.requestSize)}
+        {renderHeaders("Response headers", event.responseHeaders)}
+        {renderBody("Response body", event.responseBody, event.responseHeaders, event.responseBodyMalformed, event.responseSize)}
+      </div>
+    );
+  }
+
+  // renderNetworkRow is one request row plus its detail when selected.
+  // Clicking the selected row again collapses the detail, in every tab.
+  function renderNetworkRow(event: LiveRequestEvent) {
+    const failed = isLiveEventError(event);
+    const key = networkEventKey(event);
+    const selected = key === selectedNetworkKey;
+    return (
+      <li key={key}>
+        <button
+          type="button"
+          className={`networkEventRow${failed ? " networkEventError" : ""}${selected ? " networkEventSelected" : ""}`}
+          aria-expanded={selected}
+          title={selected
+            ? "Collapse this request detail."
+            : "Inspect this request: status, headers, bodies, matched blocks."}
+          onClick={() => inspectNetworkEvent(event)}
+        >
+          <span className="networkStatus">{event.status || (failed ? "0" : "—")}</span>
+          <span className="networkMethod">{event.method}</span>
+          <span className="networkPath">{event.path}{event.query ? `?${event.query}` : ""}</span>
+          <span className="networkMeta">
+            {event.durationMs ? `${Math.round(event.durationMs)} ms · ` : ""}
+            {formatNetworkSize(networkEventSize(event))}
+            {formatNetworkTime(event.at) ? ` · ${formatNetworkTime(event.at)}` : ""}
+          </span>
+        </button>
+        {selected ? renderNetworkDetail(event) : null}
+      </li>
+    );
+  }
+
+  // renderCaptureStatus is tab-specific on purpose. Monitor (Run
+  // project) keeps the full Network inspector: capture summary,
+  // filterable request list, capture detail. Debugger shows only
+  // network errors related to the active file or selected node/chain,
+  // so the same list is not duplicated in two tabs.
+  function renderCaptureStatus(mode: "monitor" | "debugger" = "monitor") {
+    const diagnostics = captureDiagnostics(capturedEvents, liveEventsSeen);
+    const allEvents = allNetworkEvents();
+    const debuggerScopeLabel = currentFile
+      ? `${currentFile}${chainBlocks.length ? ` · ${chainBlocks.map((block) => block.name).join(" → ")}` : ""}`
+      : "no file open";
+    const scopedErrors = mode === "debugger"
+      ? debuggerNetworkErrors(allEvents, liveFiles, {
+          file: currentFile,
+          blockIds: effectiveChainIds,
+        })
+      : [];
+    const visibleEvents = mode === "debugger"
+      ? scopedErrors.slice(0, 60)
+      : filterNetworkEvents(allEvents, networkFilter).slice(0, 60);
+    const selectedEvent = allEvents.find((event) =>
+      networkEventKey(event) === selectedNetworkKey) ?? null;
+    const noBodies = settings.captureLiveBodies && diagnostics.eventsSeen > 0 && diagnostics.bodiesCaptured === 0;
+    const filters: { id: NetworkFilter; label: string }[] = [
+      { id: "all", label: "All" },
+      { id: "errors", label: "Errors" },
+      { id: "api", label: "API" },
+      { id: "modules", label: "Modules" },
+    ];
     return (
       <div className="captureStatus networkInspector">
         <div className="panelHeading">
-          <span>Network</span>
+          <span>{mode === "debugger" ? "Network errors" : "Network"}</span>
           <span
             className="lightbulb"
-            title="Requests from the running app, like a browser network tab. Click a row to inspect headers and bodies and jump to the faulty block/line. Body and header capture is opt-in in Settings ▸ General; cookie/auth values are redacted, bodies stay in memory."
+            title={mode === "debugger"
+              ? "Failed requests related to the active file or selected node/chain only. Click a row to inspect headers and bodies and jump to the faulty block/line; click it again to collapse. The full request list lives in Run project ▸ Monitor, response times in Performance."
+              : "Requests from the running app, like a browser network tab. Click a row to inspect headers and bodies and jump to the faulty block/line; click it again to collapse. Body and header capture is opt-in in Settings ▸ General; cookie/auth values are redacted, bodies stay in memory."}
           >
             <i className="fa-solid fa-lightbulb" aria-hidden="true" />
           </span>
         </div>
-        <p className="panelText">
-          Capture {settings.captureLiveBodies ? "on" : "off"} · {diagnostics.eventsSeen} events · {diagnostics.bodiesCaptured} with bodies
-          {" "}· {liveMatched.events} matched / {liveMatched.blocks} block hits
-          {noBodies ? " · no bodies yet" : ""}
-          {lastLive ? <> · last {liveEventLabel(lastLive.event)} → {lastLive.matches.map((match) => match.blockName).join(", ")}</> : " · no graph match yet"}
-        </p>
+        {mode === "debugger" ? (
+          <p className="panelText">
+            Scope: {debuggerScopeLabel} · {scopedErrors.length} error{scopedErrors.length === 1 ? "" : "s"}
+            {" "}· capture {settings.captureLiveBodies ? "on" : "off"}
+          </p>
+        ) : (
+          <p className="panelText">
+            Capture {settings.captureLiveBodies ? "on" : "off"} · {diagnostics.eventsSeen} events · {diagnostics.bodiesCaptured} with bodies
+            {" "}· {liveMatched.events} matched / {liveMatched.blocks} block hits
+            {noBodies ? " · no bodies yet" : ""}
+            {lastLive ? <> · last {liveEventLabel(lastLive.event)} → {lastLive.matches.map((match) => match.blockName).join(", ")}</> : " · no graph match yet"}
+          </p>
+        )}
         {livePollError ? (
           <p className="runFieldError">Capture poll failing: {livePollError}</p>
         ) : null}
-        <div className="panelActions networkFilters" role="group" aria-label="Network filter">
-          {filters.map((filter) => (
-            <button
-              key={filter.id}
-              type="button"
-              className={networkFilter === filter.id ? "networkFilterActive" : ""}
-              aria-pressed={networkFilter === filter.id}
-              onClick={() => setNetworkFilter(filter.id)}
-            >
-              {filter.label} ({filterNetworkEvents(allEvents, filter.id).length})
-            </button>
-          ))}
-        </div>
+        {mode === "monitor" ? (
+          <div className="panelActions networkFilters" role="group" aria-label="Network filter">
+            {filters.map((filter) => (
+              <button
+                key={filter.id}
+                type="button"
+                className={networkFilter === filter.id ? "networkFilterActive" : ""}
+                aria-pressed={networkFilter === filter.id}
+                onClick={() => setNetworkFilter(filter.id)}
+              >
+                {filter.label} ({filterNetworkEvents(allEvents, filter.id).length})
+              </button>
+            ))}
+          </div>
+        ) : null}
         {visibleEvents.length === 0 ? (
-          <p className="panelText">No {networkFilter === "all" ? "" : `${networkFilter} `}requests yet. Run the project, open the agent preview, and poke the app.</p>
+          <p className="panelText">
+            {mode === "debugger"
+              ? `No network errors for ${debuggerScopeLabel} yet. Run the project, open the agent preview, and poke the app. The full request list is in Run project ▸ Monitor.`
+              : `No ${networkFilter === "all" ? "" : `${networkFilter} `}requests yet. Run the project, open the agent preview, and poke the app.`}
+          </p>
         ) : (
           <ul className="networkEventList">
-            {visibleEvents.map((event) => {
-              const failed = isLiveEventError(event);
-              const key = `${event.source}:${event.id}`;
-              return (
-                <li key={key}>
-                  <button
-                    type="button"
-                    className={`networkEventRow${failed ? " networkEventError" : ""}${key === selectedNetworkKey ? " networkEventSelected" : ""}`}
-                    title="Inspect this request: status, headers, bodies, matched blocks."
-                    onClick={() => inspectNetworkEvent(event)}
-                  >
-                    <span className="networkStatus">{event.status || (failed ? "0" : "—")}</span>
-                    <span className="networkMethod">{event.method}</span>
-                    <span className="networkPath">{event.path}{event.query ? `?${event.query}` : ""}</span>
-                    <span className="networkMeta">
-                      {event.durationMs ? `${Math.round(event.durationMs)} ms · ` : ""}
-                      {formatSize(eventSize(event))}
-                      {formatTime(event.at) ? ` · ${formatTime(event.at)}` : ""}
-                    </span>
-                  </button>
-                  {key === selectedNetworkKey ? renderDetail(event) : null}
-                </li>
-              );
-            })}
+            {visibleEvents.map((event) => renderNetworkRow(event))}
           </ul>
         )}
-        <details className="captureDetails">
-          <summary>Capture detail</summary>
-          <p className="panelText">
-            {diagnostics.requestBodies} request bodies · {diagnostics.responseBodies} response bodies · {liveFiles.length} files / {liveBlocksConsidered} blocks considered
-          </p>
-        </details>
-        {selectedEvent && !visibleEvents.some((event) => `${event.source}:${event.id}` === selectedNetworkKey)
-          ? renderDetail(selectedEvent)
-          : null}
+        {mode === "monitor" ? (
+          <>
+            <details className="captureDetails">
+              <summary>Capture detail</summary>
+              <p className="panelText">
+                {diagnostics.requestBodies} request bodies · {diagnostics.responseBodies} response bodies · {liveFiles.length} files / {liveBlocksConsidered} blocks considered
+              </p>
+            </details>
+            {selectedEvent && !visibleEvents.some((event) => networkEventKey(event) === selectedNetworkKey)
+              ? renderNetworkDetail(selectedEvent)
+              : null}
+          </>
+        ) : null}
+      </div>
+    );
+  }
+
+  // renderNetworkPerformance is the Performance tab's network view:
+  // response-time evidence per route, under call stack performance.
+  // Detail inspection is shared; the full list stays in Monitor.
+  function renderNetworkPerformance() {
+    const allEvents = allNetworkEvents();
+    const routes = networkPerformance(allEvents);
+    const slowest = slowestNetworkEvents(allEvents, 10);
+    const formatMs = (value: number) => value ? `${Math.round(value)} ms` : "—";
+    return (
+      <div className="captureStatus networkInspector networkPerformance">
+        <div className="panelHeading">
+          <span>Network performance</span>
+          <span
+            className="lightbulb"
+            title="Response times for captured requests from the running app, grouped by route. Avg/p95/max use requests that carry a duration; error rate counts every request in the route. Click a slowest request to inspect it, click again to collapse. Full request list: Run project ▸ Monitor."
+          >
+            <i className="fa-solid fa-lightbulb" aria-hidden="true" />
+          </span>
+        </div>
+        {allEvents.length === 0 ? (
+          <p className="panelText">No requests captured yet. Run the project, open the agent preview, and poke the app.</p>
+        ) : (
+          <>
+            <table className="perfTable networkPerfTable">
+              <thead>
+                <tr><th>Route</th><th>Avg</th><th>p95</th><th>Max</th><th>Calls</th><th>Errors</th></tr>
+              </thead>
+              <tbody>
+                {routes.slice(0, 20).map((route) => (
+                  <tr key={route.key} className={route.errors ? "networkPerfErrors" : ""}>
+                    <td>{route.method} {route.route}</td>
+                    <td>{formatMs(route.averageMs)}</td>
+                    <td>{formatMs(route.p95Ms)}</td>
+                    <td>{formatMs(route.maxMs)}</td>
+                    <td>{route.count}</td>
+                    <td>{route.errors} ({Math.round(route.errorRate * 100)}%)</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {slowest.length ? (
+              <>
+                <div className="panelHeading">
+                  <span>Slowest requests</span>
+                </div>
+                <ul className="networkEventList">
+                  {slowest.map((event) => renderNetworkRow(event))}
+                </ul>
+              </>
+            ) : (
+              <p className="panelText">No timed requests yet, so there are no response times to rank.</p>
+            )}
+          </>
+        )}
       </div>
     );
   }
@@ -5063,6 +5179,9 @@ export function App() {
                   <span>Performance</span>
                   <span className="lightbulb" title={tabHelp.Performance}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
+                <div className="panelHeading">
+                  <span>Call stack performance</span>
+                </div>
                 {metadata.performance.runs.length === 0 ? (
                   <p className="panelText">No runs yet. Run the graph or the unit tests.</p>
                 ) : (
@@ -5099,6 +5218,7 @@ export function App() {
                     <p className="panelText">{metadata.performance.runs.length} runs kept (last 50).</p>
                   </>
                 )}
+                {renderNetworkPerformance()}
               </div>
             ) : activeTab === "Preview" ? (
               <div>
@@ -5204,7 +5324,7 @@ export function App() {
                   </div>
                 ) : null}
                 {renderChainPanel()}
-                {renderCaptureStatus()}
+                {renderCaptureStatus("debugger")}
               </div>
             ) : activeTab === "Run project" ? (
               <div>

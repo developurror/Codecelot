@@ -936,7 +936,8 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .captureEventList li { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; min-width: 0; }
 .captureEventList code { overflow-wrap: anywhere; }
 
-/* Network inspector (Debugger + Run project Monitor) */
+/* Network views: full inspector in Monitor, scoped errors in Debugger,
+   response times in Performance. Detail/row styling is shared. */
 .networkFilters { margin: 6px 0; flex-wrap: wrap; }
 .networkFilterActive { border-color: var(--accent); color: var(--text); background: var(--surfaceRaised); }
 .networkEventList { list-style: none; margin: 4px 0 8px; padding: 0; display: flex; flex-direction: column; gap: 3px; }
@@ -975,3 +976,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .networkTargets { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .networkTargets li { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
 .networkTargetError { border-color: var(--errorRed); color: var(--errorRed); }
+
+.networkPerfTable { width: 100%; margin: 4px 0 8px; }
+.networkPerfTable td:first-child { overflow-wrap: anywhere; }
+.networkPerfErrors td:last-child { color: var(--errorRed); }

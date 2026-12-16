@@ -463,3 +463,79 @@ test("network targets find call line, handler, and stack frames", async () => {
     6,
   );
 });
+
+test("debugger network errors scope to active file or chain, toggle collapses", async () => {
+  const { debuggerNetworkErrors, toggleNetworkSelection, networkEventKey } =
+    await import("./liveEvents.ts");
+  const feedVue = [
+    "<template><main /></template>",
+    "<script setup>",
+    "async function loadFeed() { return api.feed(1); }",
+    "</script>",
+  ].join("\n");
+  const project = [
+    { file: "client/src/views/Feed.vue", text: feedVue },
+    { file: "server/src/routes/feed.ts", text: "async function getFeed(req, res) {}\nrouter.get('/', getFeed);" },
+    { file: "server/src/routes/posts.ts", text: "async function createPost(req, res) {}\nrouter.post('/', createPost);" },
+  ].map((entry) => ({ ...entry, blocks: parseBlocks(entry.text, entry.file) }));
+  const loadFeed = project[0].blocks.find((block) => block.name === "loadFeed");
+  const events = [
+    { id: 1, method: "GET", path: "/api/feed", status: 500, durationMs: 3, at: "2026-12-16T18:00:01Z", port: 3000, source: "browser" },
+    { id: 2, method: "GET", path: "/api/feed", status: 200, durationMs: 3, at: "2026-12-16T18:00:02Z", port: 3000, source: "browser" },
+    { id: 3, method: "POST", path: "/api/posts", status: 500, durationMs: 3, at: "2026-12-16T18:00:03Z", port: 3000, source: "browser" },
+    { id: 4, method: "GET", path: "/src/views/Feed.vue", status: 500, durationMs: 3, at: "2026-12-16T18:00:04Z", port: 5173, source: "preview" },
+  ];
+  // Active file scope: feed failure + Feed.vue module failure, not the
+  // unrelated posts failure, never the successful call.
+  assert.deepEqual(
+    debuggerNetworkErrors(events, project, { file: "client/src/views/Feed.vue" }).map((e) => e.id),
+    [4, 1],
+  );
+  // Chain scope from another file still catches the loadFeed caller
+  // (and the Feed.vue module load, which matches loadFeed too).
+  assert.deepEqual(
+    debuggerNetworkErrors(events, project, { file: "client/src/main.ts", blockIds: [loadFeed.id] }).map((e) => e.id),
+    [4, 1],
+  );
+  // No file, no chain: nothing is in scope.
+  assert.deepEqual(debuggerNetworkErrors(events, project, { file: "" }), []);
+  // Click selects, click again collapses, another row switches.
+  assert.equal(toggleNetworkSelection("", events[0]), networkEventKey(events[0]));
+  assert.equal(toggleNetworkSelection(networkEventKey(events[0]), events[0]), "");
+  assert.equal(toggleNetworkSelection(networkEventKey(events[0]), events[2]), networkEventKey(events[2]));
+});
+
+test("network performance aggregates routes with avg p95 max error rate", async () => {
+  const { networkPerformance, slowestNetworkEvents, networkRoutePattern } =
+    await import("./liveEvents.ts");
+  const make = (id, method, path, status, durationMs) => ({
+    id, method, path, status, durationMs, at: "", port: 3000, source: "browser",
+  });
+  const events = [
+    ...Array.from({ length: 20 }, (_, index) =>
+      make(index + 1, "GET", "/api/feed", index === 0 ? 500 : 200, (index + 1) * 10)),
+    make(21, "GET", "/api/posts/42", 200, 30),
+    make(22, "GET", "/api/posts/43", 404, 50),
+    make(23, "POST", "/api/posts", 201, 0),
+  ];
+  const routes = networkPerformance(events);
+  // Slowest p95 first; id segments fold into one route.
+  assert.equal(networkRoutePattern("/api/posts/42"), "/api/posts/:id");
+  assert.deepEqual(routes.map((route) => route.key), ["GET /api/feed", "GET /api/posts/:id", "POST /api/posts"]);
+  const feed = routes[0];
+  assert.equal(feed.count, 20);
+  assert.equal(feed.errors, 1);
+  assert.equal(feed.errorRate, 0.05);
+  assert.equal(feed.averageMs, 105);
+  assert.equal(feed.p95Ms, 190);
+  assert.equal(feed.maxMs, 200);
+  assert.equal(feed.slowest.id, 20);
+  const post = routes[1];
+  assert.equal(post.count, 2);
+  assert.equal(post.errorRate, 0.5);
+  assert.equal(post.averageMs, 40);
+  // Untimed route: counted, timings honestly zero.
+  assert.equal(routes[2].averageMs, 0);
+  assert.deepEqual(slowestNetworkEvents(events, 3).map((e) => e.id), [20, 19, 18]);
+  assert.deepEqual(networkPerformance([]), []);
+});

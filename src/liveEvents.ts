@@ -582,6 +582,135 @@ export function filterNetworkEvents(
   return sorted.filter((event) => networkEventKind(event) === (filter === "api" ? "api" : "module"));
 }
 
+// networkEventKey identifies one row across tabs; source matters because
+// preview, browser, and log ids come from different counters.
+export function networkEventKey(event: LiveRequestEvent): string {
+  return `${event.source}:${event.id}`;
+}
+
+// toggleNetworkSelection is click-to-inspect, click-again-to-collapse,
+// shared by Monitor, Debugger, and Performance slowest rows.
+export function toggleNetworkSelection(
+  currentKey: string,
+  event: LiveRequestEvent,
+): string {
+  const key = networkEventKey(event);
+  return currentKey === key ? "" : key;
+}
+
+export interface DebuggerNetworkScope {
+  file: string;
+  blockIds?: string[];
+}
+
+// debuggerNetworkErrors is the Debugger tab's scoped view: failed
+// requests only, and only ones related to the active file or the
+// selected node / graph chain. Related means a matched block lives in
+// the active file, a matched block is in the chain, or a stack frame in
+// the captured body points into the active file. The full list stays in
+// Run project ▸ Monitor; timings stay in Performance.
+export function debuggerNetworkErrors(
+  events: LiveRequestEvent[],
+  files: LiveFile[],
+  scope: DebuggerNetworkScope,
+): LiveRequestEvent[] {
+  const blockIds = new Set(scope.blockIds ?? []);
+  return filterNetworkEvents(events, "errors").filter((event) => {
+    const matches = matchLiveEvent(event, files);
+    if (matches.some((match) =>
+      (scope.file && match.file === scope.file)
+      || (match.blockId && blockIds.has(match.blockId)))) return true;
+    if (!scope.file) return false;
+    const stack = [
+      ...stackTraceTargets(stackTextOf(event.responseBody), files),
+      ...stackTraceTargets(stackTextOf(event.requestBody), files),
+    ];
+    return stack.some((target) => target.file === scope.file);
+  });
+}
+
+export interface NetworkRoutePerformance {
+  key: string;
+  method: string;
+  route: string;
+  count: number;
+  errors: number;
+  errorRate: number; // 0..1
+  averageMs: number;
+  p95Ms: number;
+  maxMs: number;
+  slowest: LiveRequestEvent | null;
+}
+
+// networkRoutePattern folds id-like segments so /api/posts/42 and
+// /api/posts/43 aggregate as one route: /api/posts/:id.
+export function networkRoutePattern(path: string): string {
+  return cleanPath(path).split("/").map((part) =>
+    /^\d+$/.test(part)
+    || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(part)
+    || /^[0-9a-f]{16,}$/i.test(part)
+      ? ":id"
+      : part,
+  ).join("/") || "/";
+}
+
+function percentile95(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((left, right) => left - right);
+  return sorted[Math.max(0, Math.ceil(0.95 * sorted.length) - 1)];
+}
+
+// networkPerformance aggregates captured requests per method+route for
+// the Performance tab. Timings use events that carry a duration; count
+// and error rate use every event in the route. Slowest route first.
+export function networkPerformance(
+  events: LiveRequestEvent[],
+): NetworkRoutePerformance[] {
+  const groups = new Map<string, LiveRequestEvent[]>();
+  for (const event of events) {
+    const key = `${event.method.toUpperCase()} ${networkRoutePattern(event.path)}`;
+    const group = groups.get(key) ?? [];
+    group.push(event);
+    groups.set(key, group);
+  }
+  return [...groups.entries()].map(([key, group]) => {
+    const durations = group
+      .map((event) => event.durationMs)
+      .filter((duration) => Number.isFinite(duration) && duration > 0);
+    const errors = group.filter((event) => isLiveEventError(event)).length;
+    const slowest = group.reduce<LiveRequestEvent | null>((best, event) =>
+      !best || event.durationMs > best.durationMs ? event : best, null);
+    const [method, ...routeParts] = key.split(" ");
+    return {
+      key,
+      method,
+      route: routeParts.join(" "),
+      count: group.length,
+      errors,
+      errorRate: group.length ? errors / group.length : 0,
+      averageMs: durations.length
+        ? durations.reduce((sum, duration) => sum + duration, 0) / durations.length
+        : 0,
+      p95Ms: percentile95(durations),
+      maxMs: durations.length ? Math.max(...durations) : 0,
+      slowest,
+    };
+  }).sort((left, right) =>
+    right.p95Ms - left.p95Ms || right.maxMs - left.maxMs || right.count - left.count);
+}
+
+// slowestNetworkEvents is the individual-request list under the route
+// table: slowest timed requests first.
+export function slowestNetworkEvents(
+  events: LiveRequestEvent[],
+  limit = 10,
+): LiveRequestEvent[] {
+  return events
+    .filter((event) => Number.isFinite(event.durationMs) && event.durationMs > 0)
+    .sort((left, right) => right.durationMs - left.durationMs || right.id - left.id)
+    .slice(0, limit);
+}
+
 const statusText: Record<number, string> = {
   0: "Network failure — no response arrived (server stopped, refused, or unreachable).",
   101: "101 Switching Protocols — websocket/HMR upgrade.",
