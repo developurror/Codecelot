@@ -39,3 +39,22 @@ test("popped-out view fills its window, not a slot cell", () => {
   assert.match(app, /const toolsCollapsed = !singleView && layout\.collapsed\.tools;/);
   assert.match(app, /const editorCollapsed = !singleView && layout\.collapsed\.editor;/);
 });
+
+// Regression: live matching was fed allBlocksByFile, built from
+// projectFiles — runnable JS only (.js/.mjs/.cjs). A Vue/TS project
+// (Palette) therefore had zero blocks considered and /api/feed matched
+// nothing, while synthetic matcher tests passed. The matcher must get
+// every source file plus the open file overlay.
+test("live matching considers vue/ts sources, not just runnable js", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /entry\.kind === "file" && isLiveSourcePath\(entry\.path\)/);
+  assert.match(app, /setLiveSourceFiles\(allSources\);/);
+  // Runner set stays runnable JS only.
+  assert.match(app, /const loaded = allSources\.filter\(\(file\) => \/\\\.\(js\|mjs\|cjs\)\$\/\.test\(file\.path\)\);/);
+  assert.match(app, /buildLiveFiles\(\s*liveSourceFiles\.length \? liveSourceFiles : projectFiles,/s);
+  assert.match(app, /liveFilesRef\.current = liveFiles;/);
+  assert.match(app, /diagnoseRealInputForBlocks\(focus, currentFile, capturedEvents, liveFiles\)/);
+  // Diagnostics say how much was considered, so zero is checkable.
+  assert.match(app, /liveBlocksConsidered\} block/);
+  assert.match(app, /considered/);
+});

@@ -6,7 +6,7 @@
 // registrations and handler names, and anything unsure matches nothing
 // rather than lighting the wrong box.
 
-import type { CodeBlock } from "./blocks.ts";
+import { parseBlocks, type CodeBlock } from "./blocks.ts";
 
 export interface LiveRequestEvent {
   id: number;
@@ -28,6 +28,42 @@ export interface LiveFile {
   file: string;
   text: string;
   blocks: CodeBlock[];
+}
+
+// isLiveSourcePath picks files worth matching live traffic against.
+// Wider than the runner's runnable set (.js/.mjs/.cjs): a Vue/TS app's
+// blocks live in .vue/.ts files, and matching only runnable JS left
+// Palette with zero candidates. Build output stays out.
+export function isLiveSourcePath(path: string): boolean {
+  if (!/\.(?:js|jsx|ts|tsx|mjs|cjs|vue|svelte)$/i.test(path)) return false;
+  if (/\.min\.(?:js|mjs|cjs)$/i.test(path)) return false;
+  return !/(?:^|\/)(?:node_modules|dist|build|coverage|vendor|\.git|\.codecelot)(?:\/|$)/.test(path);
+}
+
+// buildLiveFiles turns App-shaped project files ({ path, text }) into
+// matcher input, overlaying the open file's current text/blocks so the
+// file on screen is always considered even before a reload lands.
+export function buildLiveFiles(
+  files: { path: string; text: string }[],
+  current?: { path: string; text: string; blocks: CodeBlock[] } | null,
+): LiveFile[] {
+  const byPath = new Map<string, LiveFile>();
+  for (const file of files) {
+    if (!isLiveSourcePath(file.path)) continue;
+    byPath.set(file.path, {
+      file: file.path,
+      text: file.text,
+      blocks: parseBlocks(file.text, file.path),
+    });
+  }
+  if (current?.path && isLiveSourcePath(current.path)) {
+    byPath.set(current.path, {
+      file: current.path,
+      text: current.text,
+      blocks: current.blocks,
+    });
+  }
+  return [...byPath.values()];
 }
 
 export interface LiveMatch {
