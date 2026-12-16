@@ -7,6 +7,7 @@
 // rather than lighting the wrong box.
 
 import { parseBlocks, type CodeBlock } from "./blocks.ts";
+import { findTypeMismatches } from "./editor.ts";
 
 export interface LiveRequestEvent {
   id: number;
@@ -917,7 +918,7 @@ export function formatCapturedBody(
 export function bodyExcerpt(value: unknown, limit = 220): string {
   if (value === undefined) return "";
   const codeError = parseViteErrorBody(value);
-  if (codeError?.message) {
+  if (codeError?.message && isMeaningfulErrorMessage(codeError.message)) {
     const oneLine = codeError.message.replace(/\s+/g, " ").trim();
     return oneLine.length > limit ? `${oneLine.slice(0, limit - 1)}…` : oneLine;
   }
@@ -938,6 +939,7 @@ export interface NetworkTarget {
   blockName: string;
   line: number; // 1-based file line to highlight; 0 when unknown
   reason: string;
+  message?: string; // exact diagnosis when known (type-check fallback)
 }
 
 function blockAtLine(entry: LiveFile, line: number): CodeBlock | undefined {
@@ -1015,12 +1017,42 @@ export interface CodeErrorInfo {
 function cleanErrorText(text: string): string {
   return String(text || "")
     .replace(/\u001b\[[0-9;]*m/g, "")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
     .replace(/&quot;/g, '"')
     .replace(/&#39;|&apos;/g, "'")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
     .replace(/&amp;/g, "&")
     .replace(/\r\n?/g, "\n");
+}
+
+// isMeaningfulErrorMessage rejects source lines ("try {", "}", a frame
+// row) masquerading as a diagnosis in annotations.
+export function isMeaningfulErrorMessage(message: string): boolean {
+  const text = String(message || "").trim();
+  if (text.length < 4) return false;
+  if (/^(?:try|catch|finally|else|do)\s*\{?$/.test(text)) return false;
+  if (/^[{}();]+$/.test(text)) return false;
+  if (/^>?\s*\d+\s*[|│]/.test(text)) return false;
+  if (/^(?:import|export|const|let|var|function|return|await|throw)\b/.test(text)
+    && !/error|failed|cannot|not assignable/i.test(text)) return false;
+  if (/^<\/?[a-z][^>]*>$/i.test(text)) return false;
+  return true;
+}
+
+// htmlToText keeps <pre> diagnosis text, drops style/script payloads
+// (the embedded payload is parsed before this runs).
+function htmlToText(text: string): string {
+  if (!/<[a-z][\s\S]*>/i.test(text)) return text;
+  return text
+    .replace(/<style\b[\s\S]*?<\/style>/gi, "\n")
+    .replace(/<script\b[\s\S]*?<\/script>/gi, "\n")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|pre|li|h\d|tr)>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/\n{3,}/g, "\n\n");
 }
 
 // frameFromText reads a code frame:
@@ -1029,26 +1061,27 @@ function cleanErrorText(text: string): string {
 //       |                     ^
 function frameFromText(text: string): { frame: string; line: number } {
   const lines = text.split("\n");
-  const frameLine = /^\s*(>?)\s*(\d+)\s*[|│]/;
+  // Babel/Vue: "> 114 | code" + caret. esbuild: "114 │ code".
+  // Checker: "114 code" + "    ~~~~~" underline. Only a marked line
+  // (>, caret, or underline) is exact; first context line is not.
+  const frameLine = /^\s*(>?)\s*(\d+)\s*(?:[|│:]\s?|\s{1,})(.*)$/;
+  const underline = /^\s*(?:[|│]\s*)?[\^~]{1,}\s*$/;
   const frameLines: string[] = [];
   let marked = 0;
-  let first = 0;
   for (let index = 0; index < lines.length; index += 1) {
     const match = lines[index].match(frameLine);
-    const caret = /^\s*[|│]?\s*\^/.test(lines[index]);
-    if (match) {
+    const hasPipe = /^\s*>?\s*\d+\s*[|│]/.test(lines[index]);
+    const nextUnderline = underline.test(lines[index + 1] ?? "");
+    if (match && (hasPipe || match[1] === ">" || nextUnderline)) {
       frameLines.push(lines[index]);
-      if (!first) first = Number(match[2]);
-      if (match[1] === ">") marked = Number(match[2]);
-      const next = lines[index + 1] ?? "";
-      if (/^\s*[|│]?\s*\^/.test(next)) marked = Number(match[2]);
-    } else if (caret && frameLines.length) {
+      if (match[1] === ">" || nextUnderline) marked = Number(match[2]);
+    } else if (underline.test(lines[index]) && frameLines.length) {
       frameLines.push(lines[index]);
     } else if (frameLines.length && lines[index].trim() === "") {
       break;
     }
   }
-  return { frame: frameLines.join("\n"), line: marked || first };
+  return { frame: frameLines.join("\n"), line: marked };
 }
 
 const codeFilePattern = String.raw`[^\s():'"<>]+\.(?:[tj]sx?|mjs|cjs|vue|svelte)`;
@@ -1058,14 +1091,27 @@ const codeFilePattern = String.raw`[^\s():'"<>]+\.(?:[tj]sx?|mjs|cjs|vue|svelte)
 function locationFromText(text: string): { file: string; line: number; column: number } {
   const patterns = [
     new RegExp(String.raw`(?:^|\n)\s*(?:File|file|Location|location):\s*(${codeFilePattern}):(\d+)(?::(\d+))?`),
+    // Checker: client/src/views/Feed.vue:114:19 - error TS2322: ...
+    new RegExp(String.raw`(?:^|\n)\s*(${codeFilePattern}):(\d+):(\d+)\s*-\s*error\b`),
+    // Checker alt: Feed.vue(114,19): error TS2322
+    new RegExp(String.raw`(${codeFilePattern})\((\d+),(\d+)\)\s*:\s*error\b`),
     new RegExp(String.raw`(?:^|\n)\s*(${codeFilePattern}):(\d+):(\d+):`),
+    new RegExp(String.raw`\bat\s+[^\n()]*\((${codeFilePattern}):(\d+)(?::(\d+))?\)`),
     new RegExp(String.raw`(?:\(|\s|^)(${codeFilePattern}):(\d+)(?::(\d+))?\)?`),
   ];
   for (const pattern of patterns) {
-    const match = text.match(pattern);
-    if (match && !match[1].includes("/node_modules/")) {
+    for (const match of text.matchAll(new RegExp(pattern.source, "g"))) {
+      if (match[1].includes("/node_modules/")) continue;
       return { file: match[1], line: Number(match[2]), column: Number(match[3] ?? 0) };
     }
+  }
+  // JSON-ish loc embedded in text: "loc":{"file":"...","line":114}
+  const loc = text.match(/"?loc"?\s*:\s*\{[^}]*\}/);
+  if (loc) {
+    const line = loc[0].match(/"?line"?\s*:\s*(\d+)/);
+    const column = loc[0].match(/"?column"?\s*:\s*(\d+)/);
+    const file = loc[0].match(/"?(?:file|path|filename)"?\s*:\s*"([^"]+)"/);
+    if (line) return { file: file?.[1] ?? "", line: Number(line[1]), column: Number(column?.[1] ?? 0) };
   }
   return { file: "", line: 0, column: 0 };
 }
@@ -1077,15 +1123,25 @@ function messageFromText(text: string): string {
     const prefixed = line.match(
       /^(?:\[vite\]\s*)?(?:Internal server error|Pre-transform error|Transform error|Error)[:\s]+(.+)$/i,
     ) ?? line.match(/^(?:✘\s*)?\[ERROR\]\s*(.+)$/);
-    if (prefixed) return prefixed[1].trim().slice(0, 300);
+    if (prefixed && isMeaningfulErrorMessage(prefixed[1])) return prefixed[1].trim().slice(0, 300);
+  }
+  // Diagnostic lines beat generic first lines.
+  for (const line of lines) {
+    const diagnostic = line.match(/error\s+TS\d+:\s*(.+)$/i)
+      ?? line.match(/^(.*(?:not assignable|cannot find|is not defined|unexpected token|failed to (?:parse|transform|compile)|syntaxerror|typeerror|referenceerror).*)$/i);
+    if (diagnostic && isMeaningfulErrorMessage(diagnostic[1])) {
+      return diagnostic[1].replace(/^\[vite\]\s*/i, "").slice(0, 300);
+    }
   }
   for (const line of lines) {
-    if (/^\d+\s*[|│]/.test(line) || /^[|│]?\s*\^/.test(line)) continue;
+    if (/^>?\s*\d+\s*[|│]/.test(line) || /^[|│]?\s*[\^~]+$/.test(line)) continue;
+    if (/^\d+\s+\S.*[;{}]$/.test(line)) continue; // checker frame row
     if (/^(?:File|Plugin|Location):/i.test(line)) continue;
     if (new RegExp(String.raw`^${codeFilePattern}:\d+`).test(line)) continue;
     if (/^at\s+/.test(line)) continue;
-    if (/^<|^(?:import|export|const|let|var|function)\b/.test(line)) continue;
+    if (!isMeaningfulErrorMessage(line)) continue;
     if (/transform failed/i.test(line)) continue;
+    if (/^(?:document\.|window\.|new ErrorOverlay|ErrorOverlay\()/.test(line)) continue;
     return line.replace(/^\[vite\]\s*/i, "").slice(0, 300);
   }
   return "";
@@ -1096,22 +1152,23 @@ export function parseViteErrorText(text: string, fallbackFile = ""): CodeErrorIn
   const cleaned = cleanErrorText(text);
   if (!cleaned.trim()) return null;
   const embedded = embeddedCodeError(cleaned, fallbackFile);
-  if (embedded) return embedded;
-  const location = locationFromText(cleaned);
-  const frame = frameFromText(cleaned);
-  const plugin = cleaned.match(/(?:^|\n)\s*Plugin:\s*([^\n]+)/)?.[1]?.trim()
-    ?? cleaned.match(/\[plugin:([^\]]+)\]/)?.[1]?.trim() ?? "";
-  const message = messageFromText(cleaned);
+  if (embedded && (embedded.line || isMeaningfulErrorMessage(embedded.message))) return embedded;
+  const plain = htmlToText(cleaned);
+  const location = locationFromText(plain);
+  const frame = frameFromText(plain);
+  const plugin = plain.match(/(?:^|\n)\s*Plugin:\s*([^\n]+)/)?.[1]?.trim()
+    ?? plain.match(/\[plugin:([^\]]+)\]/)?.[1]?.trim() ?? "";
+  const message = messageFromText(plain) || (embedded?.message ?? "");
   const line = location.line || frame.line;
   if (!message && !line && !frame.frame) return null;
   return {
     message,
-    file: location.file || (line ? fallbackFile : ""),
+    file: location.file || embedded?.file || (line ? fallbackFile : ""),
     line,
-    column: location.column,
-    frame: frame.frame,
-    stack: /\bat\s+\S+/.test(cleaned) ? cleaned.trim().slice(0, 4000) : "",
-    plugin,
+    column: location.column || (embedded?.column ?? 0),
+    frame: frame.frame || (embedded?.frame ?? ""),
+    stack: /\bat\s+\S+/.test(plain) ? plain.trim().slice(0, 4000) : (embedded?.stack ?? ""),
+    plugin: plugin || (embedded?.plugin ?? ""),
   };
 }
 
@@ -1135,10 +1192,75 @@ function balancedJsonObject(text: string, start: number): string {
   return "";
 }
 
+// jsStringField reads one string field from a JS object literal
+// (unquoted keys, single quotes, undefined neighbours) that JSON.parse
+// refuses. Returns "" when absent.
+function jsStringField(text: string, name: string): string {
+  const key = new RegExp(String.raw`(?:"${name}"|'${name}'|\b${name})\s*:\s*`);
+  const at = text.search(key);
+  if (at < 0) return "";
+  let index = at + text.slice(at).match(key)![0].length;
+  const quote = text[index];
+  if (quote !== '"' && quote !== "'" && quote !== "`") return "";
+  index += 1;
+  let out = "";
+  while (index < text.length) {
+    const character = text[index];
+    if (character === "\\") {
+      const next = text[index + 1] ?? "";
+      if (next === "n") out += "\n";
+      else if (next === "t") out += "\t";
+      else if (next === "r") out += "\r";
+      else if (next === "u" && /^[0-9a-f]{4}$/i.test(text.slice(index + 2, index + 6))) {
+        out += String.fromCharCode(Number.parseInt(text.slice(index + 2, index + 6), 16));
+        index += 4;
+      } else out += next;
+      index += 2;
+    } else if (character === quote) break;
+    else { out += character; index += 1; }
+  }
+  return out;
+}
+
+// codeErrorFromJsLiteral extracts the diagnosis fields directly when
+// the overlay payload is a JS literal, not strict JSON.
+function codeErrorFromJsLiteral(text: string, fallbackFile: string): CodeErrorInfo | null {
+  const message = jsStringField(text, "message");
+  const frameText = jsStringField(text, "frame") || jsStringField(text, "codeFrame");
+  const stack = jsStringField(text, "stack");
+  const plugin = jsStringField(text, "plugin") || jsStringField(text, "pluginName");
+  let file = jsStringField(text, "id") || jsStringField(text, "file");
+  let line = 0;
+  let column = 0;
+  const locAt = text.search(/\bloc\s*:\s*\{/);
+  if (locAt >= 0) {
+    const brace = text.indexOf("{", locAt);
+    const locText = balancedJsonObject(text, brace);
+    file = jsStringField(locText, "file") || file;
+    line = Number(locText.match(/\bline\s*:\s*(\d+)/)?.[1] ?? 0);
+    column = Number(locText.match(/\bcolumn\s*:\s*(\d+)/)?.[1] ?? 0);
+  }
+  const frame = frameText ? frameFromText(frameText) : { frame: "", line: 0 };
+  if (!line) line = frame.line;
+  if (!line) {
+    const location = locationFromText(`${message}\n${stack}`);
+    if (location.line) { file = file || location.file; line = location.line; column = column || location.column; }
+  }
+  if (!message && !frameText && !line) return null;
+  return {
+    message: (isMeaningfulErrorMessage(message) ? messageFromText(message) || message : messageFromText(stack)).slice(0, 300),
+    file: file || (line ? fallbackFile : ""),
+    line, column,
+    frame: frameText || frame.frame || (message ? frameFromText(message).frame : ""),
+    stack: stack.slice(0, 4000),
+    plugin,
+  };
+}
+
 // embeddedCodeError finds the payload inside Vite's HTML error page:
 // new ErrorOverlay({ message, stack, id, frame, loc }) and friends.
 function embeddedCodeError(text: string, fallbackFile: string): CodeErrorInfo | null {
-  const markers = ["ErrorOverlay(", '"err":', "'err':", "err:", '"payload":'];
+  const markers = ["ErrorOverlay(", '"err":', "'err':", "err:", '"payload":', "payload:", "__vite__error", "createErrorOverlay("];
   for (const marker of markers) {
     let from = 0;
     while (from < text.length) {
@@ -1151,8 +1273,10 @@ function embeddedCodeError(text: string, fallbackFile: string): CodeErrorInfo | 
         try {
           const parsed = JSON.parse(json) as unknown;
           const info = codeErrorFromRecord(parsed, 0, fallbackFile);
-          if (info && (info.line || info.message)) return info;
-        } catch { /* keep looking */ }
+          if (info && (info.line || isMeaningfulErrorMessage(info.message))) return info;
+        } catch { /* JS literal: extract fields below */ }
+        const literal = codeErrorFromJsLiteral(json, fallbackFile);
+        if (literal && (literal.line || isMeaningfulErrorMessage(literal.message))) return literal;
       }
       from = at + marker.length;
     }
@@ -1163,6 +1287,11 @@ function embeddedCodeError(text: string, fallbackFile: string): CodeErrorInfo | 
       const inner = JSON.parse(jsonParse[1]) as string;
       return parseViteErrorBody(inner, fallbackFile);
     } catch { /* not embedded JSON */ }
+  }
+  // Any embedded object carrying message + loc/frame/plugin.
+  if (/"message"\s*:/.test(text) && /"(?:loc|frame|plugin)"\s*:/.test(text)) {
+    const literal = codeErrorFromJsLiteral(text, fallbackFile);
+    if (literal && (literal.line || isMeaningfulErrorMessage(literal.message))) return literal;
   }
   return null;
 }
@@ -1211,25 +1340,43 @@ function codeErrorFromRecord(
     }
   }
   const loc = plainRecord(record.loc) ?? plainRecord(record.location)
-    ?? plainRecord(record.position) ?? {};
+    ?? plainRecord(record.position) ?? plainRecord(record.range) ?? {};
+  const locStart = plainRecord(loc.start) ?? {};
   let file = stringField(record, ["file", "id", "path", "filename"])
     || stringField(loc, ["file", "path", "filename"]);
-  let line = numberField(loc, ["line", "lineno"]) || numberField(record, ["line", "lineno"]);
-  let column = numberField(loc, ["column", "col"]) || numberField(record, ["column", "col"]);
+  let line = numberField(loc, ["line", "lineno", "lineNumber"])
+    || numberField(locStart, ["line", "lineno", "lineNumber"])
+    || numberField(record, ["line", "lineno", "lineNumber"]);
+  let column = numberField(loc, ["column", "col", "columnNumber"])
+    || numberField(locStart, ["column", "col", "columnNumber"])
+    || numberField(record, ["column", "col", "columnNumber"]);
+  if (typeof record.loc === "string") {
+    const location = locationFromText(record.loc);
+    if (location.line) { file = file || location.file; line = line || location.line; column = column || location.column; }
+  }
+  if (Array.isArray(record.loc) && Number(record.loc[0]) > 0) {
+    line = line || Number(record.loc[0]);
+    column = column || Number(record.loc[1] ?? 0);
+  }
   const fileLocation = file.match(new RegExp(String.raw`^(${codeFilePattern}):(\d+)(?::(\d+))?$`));
   if (fileLocation) {
     file = fileLocation[1];
     line = line || Number(fileLocation[2]);
     column = column || Number(fileLocation[3] ?? 0);
   }
-  const message = stringField(record, ["message", "errorMessage", "title"])
+  const rawMessage = stringField(record, ["message", "errorMessage", "title"])
     || (typeof record.error === "string" ? record.error : "");
+  const message = isMeaningfulErrorMessage(rawMessage)
+    ? messageFromText(rawMessage) || rawMessage.split("\n")[0]
+    : "";
   const stack = stringField(record, ["stack"]);
   const frameText = stringField(record, ["frame", "codeFrame"]);
   const frame = frameText ? frameFromText(frameText) : { frame: "", line: 0 };
   if (!line && frame.line) line = frame.line;
-  if (!line && message) {
-    const location = locationFromText(message);
+  if (!line && rawMessage) {
+    const messageFrame = frameFromText(rawMessage);
+    if (messageFrame.line) line = messageFrame.line;
+    const location = locationFromText(rawMessage);
     if (location.line) {
       file = file || location.file;
       line = location.line;
@@ -1244,13 +1391,13 @@ function codeErrorFromRecord(
       column = column || location.column;
     }
   }
-  if (!message && !stack && !frameText && !line) return null;
+  if (!rawMessage && !stack && !frameText && !line) return null;
   return {
     message: (message || messageFromText(stack)).slice(0, 300),
     file: file || (line ? fallbackFile : ""),
     line,
     column,
-    frame: frameText || frame.frame,
+    frame: frameText || frame.frame || (rawMessage ? frameFromText(rawMessage).frame : ""),
     stack: stack.slice(0, 4000),
     plugin: stringField(record, ["plugin", "pluginName"]),
   };
@@ -1286,7 +1433,7 @@ export function codeErrorForEvent(
   if (!fromBody) return fromLogs;
   if (!fromLogs) return fromBody;
   return {
-    message: fromBody.message || fromLogs.message,
+    message: (isMeaningfulErrorMessage(fromBody.message) ? fromBody.message : "") || fromLogs.message || fromBody.message,
     file: fromBody.file || fromLogs.file,
     line: fromBody.line || fromLogs.line,
     column: fromBody.column || fromLogs.column,
@@ -1426,15 +1573,38 @@ export function networkTargets(
     seen.add(key);
     targets.push(target);
   }
-  if (networkEventKind(event) === "module") {
+  if (networkEventKind(event) === "module" && isLiveEventError(event)) {
+    // Exact loc wins. When the payload gave no loc, or only the
+    // component/script-tag line, scan the failed file for a primitive
+    // type mismatch (loading.value = "potato" on ref(false)): that is
+    // the faulty line Vite/checker refused, with a real message.
+    const entry = resolveLiveFile(cleanPath(event.path), files)
+      ?? (targets[0] ? files.find((file) => file.file === targets[0].file) : undefined);
+    const scriptLine = entry?.blocks.find((block) =>
+      block.name.toLowerCase() === (entry.file.split("/").pop() ?? "").replace(/\.[^.]+$/, "").toLowerCase())?.startLine ?? 0;
+    const exact = targets.find((target) => target.line > 0 && target.line !== scriptLine);
+    if (entry && !exact) {
+      const issue = findTypeMismatches(entry.text)[0];
+      if (issue) {
+        const block = blockAtLine(entry, issue.line);
+        return [{
+          file: entry.file,
+          blockId: block?.id ?? "",
+          blockName: block?.name ?? (entry.file.split("/").pop() ?? entry.file),
+          line: issue.line,
+          reason: `type check in failed module ${entry.file}:${issue.line}`,
+          message: `Type error: ${issue.message}`,
+        }];
+      }
+    }
     if (targets.length) return targets;
     // No loc/body: one honest file-level target (the component block),
     // not every block the module load lit.
     const matches = matchLiveEvent(event, files);
     const match = matches.find((entry) => entry.blockId) ?? matches[0];
     if (!match) return targets;
-    const entry = files.find((file) => file.file === match.file);
-    const block = entry?.blocks.find((candidate) => candidate.id === match.blockId);
+    const matchEntry = files.find((file) => file.file === match.file);
+    const block = matchEntry?.blocks.find((candidate) => candidate.id === match.blockId);
     return [{
       file: match.file,
       blockId: match.blockId,
@@ -1443,6 +1613,7 @@ export function networkTargets(
       reason: isLiveEventError(event) ? `module load failed: ${cleanPath(event.path)}` : match.reason,
     }];
   }
+  if (networkEventKind(event) === "module") return targets;
   for (const match of matchLiveEvent(event, files)) {
     const line = faultyLineForMatch(event, match, files);
     const key = `${match.file}:${line}:${match.blockId}`;
