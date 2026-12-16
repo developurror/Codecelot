@@ -2282,8 +2282,14 @@ export function App() {
       <div className="panelHeading"><span>{label}</span><span className="lightbulb" title="Ask your agent to draft this. It arrives as a proposal in Chat; nothing is applied until you accept."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></div>
       <textarea
         value={draftInputs[kind] ?? ""}
-        placeholder={placeholder}
+        placeholder={`${placeholder}. Enter sends, Shift+Enter adds a line.`}
         onChange={(event) => setDraftInputs({ ...draftInputs, [kind]: event.target.value })}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+            if (!chatBusy && (draftInputs[kind] ?? "").trim()) draftRequest(kind);
+          }
+        }}
       />
       <button type="button" disabled={chatBusy || !(draftInputs[kind] ?? "").trim()} onClick={() => draftRequest(kind)}>
         {chatBusy ? <span className="spinner" /> : null} Draft with agent
@@ -2337,7 +2343,7 @@ export function App() {
           <div className="inspectorBody">
             {activeTab === "Project" ? (
               <>
-                <div className="panelHeading projectHeading">
+                <div className="panelHeading projectHeading stickyPanelHeader">
                   <span>Project</span>
                   <span className="lightbulb" title={tabHelp.Project}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                   <span className="projectName">{project || "—"}</span>
@@ -2539,7 +2545,7 @@ export function App() {
               </>
             ) : activeTab === "Unit tests" ? (
               <div className="testPanel">
-                <div className="panelHeading">
+                <div className="panelHeading stickyPanelHeader">
                   <span>Unit tests</span>
                   <span className="lightbulb" title={tabHelp["Unit tests"]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
@@ -2589,7 +2595,7 @@ export function App() {
               </div>
             ) : activeTab === "Rules" ? (
               <div>
-                <div className="panelHeading">
+                <div className="panelHeading stickyPanelHeader">
                   <span>{scopeName ? `Rules · ${scopeName}` : "Project rules"}</span>
                   <span className="lightbulb" title={tabHelp.Rules}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
@@ -2644,7 +2650,7 @@ export function App() {
               </div>
             ) : activeTab === "Performance" ? (
               <div>
-                <div className="panelHeading">
+                <div className="panelHeading stickyPanelHeader">
                   <span>Performance</span>
                   <span className="lightbulb" title={tabHelp.Performance}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
@@ -2687,7 +2693,7 @@ export function App() {
               </div>
             ) : activeTab === "Preview" ? (
               <div>
-                <div className="panelHeading">
+                <div className="panelHeading stickyPanelHeader">
                   <span>Preview</span>
                   <span className="lightbulb" title={tabHelp.Preview}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
@@ -2801,12 +2807,13 @@ export function App() {
               </div>
                         ) : activeTab === "Chat with your agent" ? (
               <div className="chatPanel">
+                <div className="chatStickyHeader">
                 <div className="panelHeading">
                   <span>Chat with your agent</span>
                   <span className="lightbulb" title={tabHelp["Chat with your agent"]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 <label className="providerPicker">
-                  Agent kind
+                  Provider
                   <select
                     value={settings.chatMode}
                     onChange={(event) => {
@@ -2819,23 +2826,31 @@ export function App() {
                     <option value="harness">Harness (OpenCode)</option>
                   </select>
                 </label>
-                {settings.chatMode === "harness" ? (
-                  <p className="panelText">
-                    {agentHealth || "Harness runs in the agent container. Start it with: docker compose --profile agent up"}
-                    {" "}
-                    <button type="button" onClick={() => { void checkAgentHealth(); void refreshCheckpoints(); }}>Check agent</button>
-                  </p>
-                ) : null}
+                <div className="panelActions chatHeaderActions">
+                  {settings.chatMode === "harness" ? (
+                    <button type="button" title="Check the OpenCode harness in the agent container" onClick={() => { void checkAgentHealth(); void refreshCheckpoints(); }}>Check agent</button>
+                  ) : null}
+                  <button
+                    type="button"
+                    disabled={chatBusy || chatEntries.length === 0}
+                    title="Clear this project's chat history"
+                    onClick={() => { chatEntriesRef.current = []; setChatEntries([]); }}
+                  >
+                    Clear chat
+                  </button>
+                  {settings.chatMode === "harness" && agentHealth ? <span className="chatHealthStatus">{agentHealth}</span> : null}
+                </div>
+                </div>
                 {providers.length === 0 && settings.chatMode === "direct" ? (
                   <div className="chatEmpty">
-                    <p className="panelText">No agent provider yet. Add one in Settings. Local Ollama needs no key; free cloud tiers work too. Or switch Agent kind to Harness (OpenCode).</p>
+                    <p className="panelText">No agent provider yet. Add one in Settings. Local Ollama needs no key; free cloud tiers work too. Or switch Provider to Harness (OpenCode).</p>
                     <button type="button" onClick={() => { setSettingsSaved(false); setSettingsModalOpen(true); }}>Open Settings</button>
                   </div>
                 ) : (
                   <>
                     {settings.chatMode === "direct" ? (
                     <label className="providerPicker">
-                      Provider
+                      Model
                       <select value={activeProvider?.id ?? ""} onChange={(event) => setProviderId(event.target.value)}>
                         {providers.map((provider) => (
                           <option key={provider.id} value={provider.id}>
@@ -2955,7 +2970,7 @@ export function App() {
               </div>
 ) : activeTab === "Console" ? (
               <>
-                <div className="panelHeading">
+                <div className="panelHeading stickyPanelHeader">
                   <span>Console</span>
                   <span className="lightbulb" title={tabHelp.Console}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                   <button type="button" className="iconButton" title="Clear the console" onClick={() => setConsoleLines([])}>
@@ -2985,7 +3000,7 @@ export function App() {
               </>
             ) : activeTab === "About" ? (
               <>
-                <div className="panelHeading">
+                <div className="panelHeading stickyPanelHeader">
                   <span>About</span>
                   <span className="lightbulb" title={tabHelp.About}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
