@@ -191,6 +191,9 @@ function normalizeUpdate(params) {
     const edited = update.kind === "edit" && update.status === "completed";
     return {
       type: edited ? "file-changed" : "tool",
+      // toolCallId lets the UI fold pending/in_progress/completed updates
+      // of one call into a single row instead of flooding the chat.
+      id: update.toolCallId || "",
       title: update.title || update.kind || "tool",
       status: update.status || "",
       locations,
