@@ -634,7 +634,11 @@ test("vite module 500 body parses to exact faulty target and debugger scope", as
     durationMs: 6, at: "", port: 5173, source: "preview",
   };
   assert.equal(networkTargets(bare, project).length, 1);
-  assert.match(networkTargets(bare, project)[0].reason, /module load failed/);
+  // No loc in payload: type-check scan of the failed file finds the
+  // exact potato line instead of the <script> tag line.
+  assert.equal(networkTargets(bare, project)[0].line, 114);
+  assert.equal(networkTargets(bare, project)[0].blockName, "loadFeed");
+  assert.match(networkTargets(bare, project)[0].message, /loading\.value is boolean, but "potato" is string/);
   assert.deepEqual(
     debuggerNetworkErrors([bare], project, { file: "client/src/views/Feed.vue" })
       .map((entry) => entry.id),
@@ -644,6 +648,69 @@ test("vite module 500 body parses to exact faulty target and debugger scope", as
     debuggerNetworkErrors([bare], project, { file: "client/src/components/PostCard.vue" }),
     [],
   );
+});
+
+test("realistic vite overlay payloads parse to exact line, never try {", async () => {
+  const { bodyExcerpt, codeErrorForEvent, networkTargets, parseViteErrorBody } =
+    await import("./liveEvents.ts");
+  const lines = ["<template><main /></template>", "<script setup lang=\"ts\">",
+    "const loading = ref(false);", "async function loadFeed() {", "  try {"];
+  while (lines.length < 113) lines.push(`    // filler ${lines.length}`);
+  lines.push("    loading.value = \"potato\";"); // line 114
+  lines.push("  } catch {}", "}", "</script>");
+  const project = [{ file: "client/src/views/Feed.vue", text: lines.join("\n") }]
+    .map((entry) => ({ ...entry, blocks: parseBlocks(entry.text, entry.file) }));
+  const frame = [
+    "112 |     // filler",
+    "113 |     // filler",
+    "> 114 |     loading.value = \"potato\";",
+    "      |                     ^",
+  ].join("\n");
+  const payload = {
+    message: "Type 'string' is not assignable to type 'boolean'.",
+    stack: "Error: Type 'string' is not assignable to type 'boolean'.\n    at TransformPluginContext.error (file:///app/node_modules/vite/dist/node/chunks/dep.js:1:1)",
+    id: "/app/client/src/views/Feed.vue",
+    frame, plugin: "vite:vue",
+    loc: { file: "/app/client/src/views/Feed.vue", line: 114, column: 19 },
+  };
+  // Vite error page: style block + ErrorOverlay JSON with < escaped.
+  const overlayHtml = [
+    "<!DOCTYPE html><html><head><style>.overlay{color:red}</style></head><body>",
+    "<script type=\"module\">",
+    "import { ErrorOverlay } from '/@vite/client'",
+    `document.body.appendChild(new ErrorOverlay(${JSON.stringify(payload).replace(/</g, "\\u003c")}))`,
+    "</script></body></html>",
+  ].join("\n");
+  // JS-literal variant JSON.parse refuses: single quotes + undefined.
+  const jsLiteral = `<html><body><script>document.body.appendChild(new ErrorOverlay({` +
+    `message: 'Type \\'string\\' is not assignable to type \\'boolean\\'.', id: '/src/views/Feed.vue',` +
+    `plugin: 'vite:vue', pluginCode: undefined, frame: ${JSON.stringify(frame)},` +
+    `loc: { file: '/app/client/src/views/Feed.vue', line: 114, column: 19 }}))</script></body></html>`;
+  // Checker diagnostic text with tilde underline, no pipe frame.
+  const checker = [
+    "client/src/views/Feed.vue:114:19 - error TS2322: Type 'string' is not assignable to type 'boolean'.",
+    "",
+    "114     loading.value = \"potato\";",
+    "        ~~~~~~~~~~~~~",
+  ].join("\n");
+  // Unmarked frame + source-line message: no exact loc, fallback scan.
+  const vague = { err: { message: "try {", id: "/src/views/Feed.vue",
+    frame: "84 | <script setup lang=\"ts\">\n105 |   try {\n114 |   loading.value = \"potato\";" } };
+  [overlayHtml, jsLiteral, checker, vague].forEach((responseBody, index) => {
+    const failed = { id: 50 + index, method: "GET", path: "/src/views/Feed.vue",
+      status: 500, durationMs: 5, at: "", port: 5173, source: "preview", responseBody };
+    const targets = networkTargets(failed, project);
+    assert.equal(targets[0].line, 114, `body ${index}`);
+    assert.equal(targets[0].blockName, "loadFeed", `body ${index}`);
+    const info = codeErrorForEvent(failed);
+    assert.notEqual(info?.message, "try {");
+    assert.notEqual(bodyExcerpt(responseBody), "try {");
+  });
+  assert.equal(parseViteErrorBody(overlayHtml).line, 114);
+  assert.match(parseViteErrorBody(overlayHtml).message, /not assignable/);
+  assert.equal(parseViteErrorBody(jsLiteral).line, 114);
+  assert.equal(parseViteErrorBody(checker).line, 114);
+  assert.match(parseViteErrorBody(checker).message, /not assignable/);
 });
 
 test("merged bodies survive polls and module floods; capture status labels", async () => {

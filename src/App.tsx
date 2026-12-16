@@ -3188,7 +3188,7 @@ export function App() {
     setFailedBlockId(failed && block ? block.id : "");
     if (failed) {
       const codeError = codeErrorForEvent(event, extraText);
-      const excerpt = codeError?.message
+      const excerpt = target.message || codeError?.message
         || bodyExcerpt(event.responseBody) || bodyExcerpt(event.requestBody);
       setErrorAnnotation({
         file: target.file,
@@ -3301,7 +3301,7 @@ export function App() {
           ? logText : "";
     const targets = networkTargets(event, liveFiles, relevantLogs);
     const codeError = failed ? codeErrorForEvent(event, relevantLogs) : null;
-    const showCodeError = Boolean(codeError && (codeError.message || codeError.line));
+    const showCodeError = Boolean((codeError && (codeError.message || codeError.line)) || targets[0]?.message);
     return (
       <div className={`networkDetail${failed ? " networkDetailError" : ""}`}>
         <p className="networkDetailTitle">
@@ -3314,18 +3314,18 @@ export function App() {
           {formatNetworkTime(event.at) ? ` · ${formatNetworkTime(event.at)}` : ""}
           {event.bodyTruncated ? " · body truncated at capture limit" : ""}
         </p>
-        {showCodeError && codeError ? (
+        {showCodeError ? (
           <div className="networkDetailSection">
             <strong>Code error</strong>
-            {codeError.message ? <p className="runFieldError">{codeError.message}</p> : null}
+            {(targets[0]?.message || codeError?.message) ? <p className="runFieldError">{targets[0]?.message || codeError?.message}</p> : null}
             <p className="panelText">
-              {codeError.plugin ? `Plugin: ${codeError.plugin}` : ""}
-              {codeError.plugin && codeError.line ? " · " : ""}
-              {codeError.line
-                ? `${targets[0]?.file ?? codeError.file}:${codeError.line}${codeError.column ? `:${codeError.column}` : ""}`
+              {codeError?.plugin ? `Plugin: ${codeError.plugin}` : ""}
+              {codeError?.plugin && (targets[0]?.line || codeError.line) ? " · " : ""}
+              {(targets[0]?.line || codeError?.line)
+                ? `${targets[0]?.file ?? codeError?.file}:${targets[0]?.line || codeError?.line}${codeError?.column ? `:${codeError.column}` : ""}`
                 : ""}
             </p>
-            {codeError.frame ? <pre className="previewOutput networkBody">{codeError.frame}</pre> : null}
+            {codeError?.frame ? <pre className="previewOutput networkBody">{codeError.frame}</pre> : null}
           </div>
         ) : null}
         <div className="networkDetailSection">
@@ -4556,7 +4556,7 @@ export function App() {
         .find((entry) => entry.file === currentFileRef.current && entry.line > 0);
       if (target) {
         const codeError = codeErrorForEvent(liveError.event);
-        const excerpt = codeError?.message
+        const excerpt = target.message || codeError?.message
           || bodyExcerpt(liveError.event.responseBody)
           || bodyExcerpt(liveError.event.requestBody);
         setErrorAnnotation({
