@@ -188,7 +188,7 @@ button.active { border-color: var(--accent); color: var(--accent); }
 .block.highlighted { border-color: var(--amber); box-shadow: 0 0 0 1px var(--amber); }
 /* Live graph lighting: a request through the preview proxy just hit
    this block. Pulse once, hold the green edge while the hit is fresh. */
-.block.liveHit { border-color: var(--okGreen); animation: livePulse 0.9s ease-out; }
+.block.liveHit { border-color: var(--okGreen); animation: livePulse 1s ease-out 3; }
 @keyframes livePulse {
   0% { box-shadow: 0 0 0 0 rgba(87, 201, 138, 0.75); }
   100% { box-shadow: 0 0 0 14px rgba(87, 201, 138, 0); }
@@ -871,6 +871,14 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .block.chainCandidate { border-color: var(--okGreen); box-shadow: 0 0 0 2px rgba(87, 201, 138, 0.55); }
 .wire.chainWire { stroke: var(--amber); stroke-width: 3.5; opacity: 1; }
 .wire.chainCandidateWire { stroke: var(--okGreen); stroke-width: 3.5; opacity: 1; stroke-dasharray: 7 5; }
+/* Live hit wins over selected/chain borders while it pulses (3s), so a
+   chained or selected block still visibly lights on a real request. */
+.block.liveHit, .block.liveHit.selected, .block.liveHit.inChain, .block.liveHit.failed {
+  border-color: var(--okGreen);
+  box-shadow: 0 0 0 2px rgba(87, 201, 138, 0.8), 0 0 18px rgba(87, 201, 138, 0.45);
+}
+.block.liveHit .blockHeader { color: var(--okGreen); }
+.wire.liveWire { stroke: var(--okGreen); stroke-width: 3.5; opacity: 1; }
 .chainBadge {
   display: inline-flex; align-items: center; justify-content: center;
   min-width: 20px; height: 20px; padding: 0 5px; margin-right: 7px;

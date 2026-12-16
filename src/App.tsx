@@ -86,7 +86,7 @@ import {
   type SlotId,
   type ViewId,
 } from "./layoutSlots.ts";
-import { apiMethodCalls, captureDiagnostics, capturedBodyBytes, diagnoseRealInputForBlocks, liveEventLabel, matchLiveEvent, parseLogRequestEvents, realResponsesForApiMethods, type LiveMatch, type LiveRequestEvent } from "./liveEvents.ts";
+import { apiMethodCalls, captureDiagnostics, cleanPath, capturedBodyBytes, dedupeLiveEvents, diagnoseRealInputForBlocks, liveEventLabel, matchLiveEvent, parseLogRequestEvents, realResponsesForApiMethods, type LiveMatch, type LiveRequestEvent } from "./liveEvents.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 
 interface AgentProcess {
@@ -434,6 +434,7 @@ export function App() {
   // flash the blocks that served them. Hits keyed file::blockId.
   const [liveHits, setLiveHits] = useState<Record<string, { at: number; label: string }>>({});
   const [lastLive, setLastLive] = useState<{ event: LiveRequestEvent; matches: LiveMatch[] } | null>(null);
+  const [liveMatched, setLiveMatched] = useState({ events: 0, blocks: 0 });
   const liveSinceRef = useRef<number | null>(null);
   const seenLogEventsRef = useRef(new Set<number>());
   const [manualCommands, setManualCommands] = useState<ManualRunCommand[]>([]);
@@ -3151,6 +3152,8 @@ export function App() {
           <strong>Capture status:</strong>{" "}
           {settings.captureLiveBodies ? "on" : "off"} · {diagnostics.eventsSeen} event{diagnostics.eventsSeen === 1 ? "" : "s"} seen
           {" "}· {diagnostics.bodiesCaptured} with bodies ({diagnostics.requestBodies} request, {diagnostics.responseBodies} response)
+          {" "}· {liveMatched.events} matched event{liveMatched.events === 1 ? "" : "s"} / {liveMatched.blocks} block hit{liveMatched.blocks === 1 ? "" : "s"}
+          {lastLive ? <> · last match {liveEventLabel(lastLive.event)} → {lastLive.matches.map((match) => match.blockName).join(", ")}</> : " · no graph match yet"}
         </p>
         {livePollError ? (
           <p className="runFieldError">Preview events poll failing: {livePollError}. Is the agent profile running?</p>
@@ -4115,37 +4118,55 @@ export function App() {
     text: projectFiles.find((file) => file.path === entry.file)?.text ?? "",
   }));
   const applyLiveEvents = useCallback((events: LiveRequestEvent[]) => {
-    for (const event of events) {
+    // One batch, one state update, one expiry timer. A reload lands
+    // hundreds of module events (proxy + browser copies of the same
+    // calls); applying them one by one churned timers and could leave
+    // the pulse already expired by the time React rendered.
+    const matched: { event: LiveRequestEvent; matches: LiveMatch[] }[] = [];
+    for (const event of dedupeLiveEvents(events)) {
       const matches = matchLiveEvent(event, liveFilesRef.current);
-      if (matches.length === 0) continue;
-      const at = Date.now();
+      if (matches.length > 0) matched.push({ event, matches });
+    }
+    if (matched.length === 0) return;
+    const at = Date.now();
+    const hits: Record<string, { at: number; label: string }> = {};
+    for (const { event, matches } of matched) {
       const label = liveEventLabel(event);
-      setLastLive({ event, matches });
+      for (const match of matches) {
+        if (match.blockId) hits[`${match.file}::${match.blockId}`] = { at, label };
+      }
+    }
+    // Chip shows the most informative hit: an API call over a module load.
+    const chip = [...matched].reverse().find(({ event }) => cleanPath(event.path).startsWith("/api/"))
+      ?? matched[matched.length - 1];
+    setLastLive(chip);
+    setLiveMatched((previous) => ({
+      events: previous.events + matched.length,
+      blocks: previous.blocks + Object.keys(hits).length,
+    }));
+    setLiveHits((previous) => ({ ...previous, ...hits }));
+    window.setTimeout(() => {
       setLiveHits((previous) => {
         const next = { ...previous };
-        for (const match of matches) {
-          if (match.blockId) next[`${match.file}::${match.blockId}`] = { at, label };
+        for (const key of Object.keys(hits)) {
+          if (next[key]?.at === at) delete next[key];
         }
         return next;
       });
-      window.setTimeout(() => {
-        setLiveHits((previous) => {
-          const next = { ...previous };
-          for (const match of matches) {
-            const key = `${match.file}::${match.blockId}`;
-            if (next[key]?.at === at) delete next[key];
-          }
-          return next;
-        });
-      }, 2600);
-    }
+    }, 3000);
   }, []);
   useEffect(() => {
     if (!project) return;
     liveSinceRef.current = null;
     let cancelled = false;
     let failures = 0;
+    let inFlight = false;
     const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try { await pollOnce(); } finally { inFlight = false; }
+    };
+    const pollOnce = async () => {
       // Agent profile off: back off instead of a 502 every second.
       if (failures > 0 && failures % 10 !== 0) { failures += 1; return; }
       try {
