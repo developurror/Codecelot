@@ -30,6 +30,90 @@ export interface ManualRunCommand {
   url: string; // monitor address, "" when none
 }
 
+// RunProcessState is the part of an agent process the status needs.
+export interface RunProcessState {
+  status: string; // running | failed | exited | stopped
+  startedAt: string;
+  exitCode: number | null;
+  logs: string;
+}
+
+export type RunStatusKind = "idle" | "booting" | "running" | "crashed" | "stopped";
+
+export interface RunStatus {
+  kind: RunStatusKind;
+  label: string;
+  message: string;
+  errorLines: string[]; // last log lines, crashed only
+}
+
+// How long a live process may stay "booting" with no ready sign before
+// we call it running on process-alive alone. The agent container does
+// not publish its port to the host, so the monitor cannot be the only
+// ready sign for agent-run commands.
+export const bootWindowMs = 15000;
+
+const readyPattern = /(ready in|local:\s*https?:|listening|server (is )?running|compiled successfully|started server|app running|watching for)/i;
+
+function lastLogLines(logs: string, count: number): string[] {
+  return logs.split("\n").map((line) => line.trimEnd()).filter((line) => line.trim()).slice(-count);
+}
+
+// runStatusOf turns one agent process (or none) into the card status:
+// grey idle, yellow booting, green running, red crashed, neutral stopped.
+export function runStatusOf(
+  process: RunProcessState | null | undefined,
+  options: { starting?: boolean; monitorUp?: boolean | null; now?: number } = {},
+): RunStatus {
+  if (options.starting) {
+    return { kind: "booting", label: "Booting", message: "Starting in the agent container…", errorLines: [] };
+  }
+  if (!process) {
+    return { kind: "idle", label: "Not running", message: "", errorLines: [] };
+  }
+  if (process.status === "failed") {
+    return {
+      kind: "crashed",
+      label: "Crashed",
+      message: process.exitCode !== null ? `Exited with code ${process.exitCode}.` : "The command failed.",
+      errorLines: lastLogLines(process.logs, 4),
+    };
+  }
+  if (process.status === "stopped") {
+    return { kind: "stopped", label: "Stopped", message: "Stopped from Codecelot.", errorLines: [] };
+  }
+  if (process.status === "exited") {
+    return {
+      kind: "stopped",
+      label: "Finished",
+      message: process.exitCode !== null ? `Exited with code ${process.exitCode}.` : "The command finished.",
+      errorLines: [],
+    };
+  }
+  if (process.status !== "running") {
+    return { kind: "idle", label: "Not running", message: "", errorLines: [] };
+  }
+  const started = Date.parse(process.startedAt);
+  const age = Number.isNaN(started) ? bootWindowMs : (options.now ?? Date.now()) - started;
+  if (options.monitorUp) {
+    return { kind: "running", label: "Running", message: "Monitor is answering.", errorLines: [] };
+  }
+  if (readyPattern.test(process.logs)) {
+    return { kind: "running", label: "Running", message: "Ready line seen in the logs.", errorLines: [] };
+  }
+  if (age < bootWindowMs) {
+    return { kind: "booting", label: "Booting", message: "Process started, waiting for a ready sign…", errorLines: [] };
+  }
+  return {
+    kind: "running",
+    label: "Running",
+    message: options.monitorUp === false
+      ? "Process is alive; the monitor is not answering (agent ports stay on the agent network)."
+      : "Process is alive.",
+    errorLines: [],
+  };
+}
+
 // isRunConfigPath says whether a project file can describe how to run.
 export function isRunConfigPath(path: string): boolean {
   const base = path.split("/").pop() ?? "";

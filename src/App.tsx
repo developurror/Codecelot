@@ -62,7 +62,7 @@ import {
   type TestResult,
 } from "./runner.ts";
 import type { StepRun } from "./runner.ts";
-import { detectRunConfigs, filterRunConfigs, isRunConfigPath, type ManualRunCommand, type RunConfig } from "./projectRun.ts";
+import { detectRunConfigs, filterRunConfigs, isRunConfigPath, runStatusOf, type ManualRunCommand, type RunConfig, type RunStatus } from "./projectRun.ts";
 
 interface AgentProcess {
   id: number;
@@ -370,6 +370,8 @@ export function App() {
   const [monitorFrame, setMonitorFrame] = useState(false);
   const [agentProcesses, setAgentProcesses] = useState<AgentProcess[]>([]);
   const [processBusy, setProcessBusy] = useState(false);
+  const [startingRunKey, setStartingRunKey] = useState("");
+  const [runStartErrors, setRunStartErrors] = useState<Record<string, string>>({});
   const [runDevOnly, setRunDevOnly] = useState(true);
   const [runSearch, setRunSearch] = useState("");
   const [manualCommands, setManualCommands] = useState<ManualRunCommand[]>([]);
@@ -2249,7 +2251,7 @@ export function App() {
       } catch { /* agent profile off; section says so on start */ }
     };
     void poll();
-    const timer = window.setInterval(() => void poll(), 5000);
+    const timer = window.setInterval(() => void poll(), 2000);
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [activeTab, project, monitorUrl]);
 
@@ -2264,6 +2266,8 @@ export function App() {
 
   async function startAgentScript(config: RunConfig) {
     setProcessBusy(true);
+    setStartingRunKey(config.id);
+    setRunStartErrors((previous) => ({ ...previous, [config.id]: "" }));
     try {
       const result = await apiJson<{ process: AgentProcess }>("/api/agent/process/start", {
         method: "POST",
@@ -2277,9 +2281,12 @@ export function App() {
       }
       log(`Running ${config.label} in the agent container (checkpoint saved). Its port stays on the agent network; the monitor watches ${config.url || "the address you enter"} for a host-run app.`);
     } catch (error) {
-      log(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      setRunStartErrors((previous) => ({ ...previous, [config.id]: message }));
+      log(message);
     } finally {
       setProcessBusy(false);
+      setStartingRunKey("");
     }
   }
 
@@ -2302,6 +2309,8 @@ export function App() {
 
   async function startManualCommand(entry: ManualRunCommand) {
     setProcessBusy(true);
+    setStartingRunKey(entry.id);
+    setRunStartErrors((previous) => ({ ...previous, [entry.id]: "" }));
     try {
       const result = await apiJson<{ process: AgentProcess }>("/api/agent/process/start", {
         method: "POST",
@@ -2315,13 +2324,16 @@ export function App() {
       }
       log(`Running "${entry.command}" in the agent container (checkpoint saved). Monitor watches ${entry.url || "the address you enter"}.`);
     } catch (error) {
-      log(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      setRunStartErrors((previous) => ({ ...previous, [entry.id]: message }));
+      log(message);
     } finally {
       setProcessBusy(false);
+      setStartingRunKey("");
     }
   }
 
-  async function stopAgentScript(id: number) {
+  async function stopAgentScript(id: number, key = "") {
     setProcessBusy(true);
     try {
       const result = await apiJson<{ process: AgentProcess }>("/api/agent/process/stop", {
@@ -2331,7 +2343,9 @@ export function App() {
       });
       setAgentProcesses((previous) => previous.map((entry) => (entry.id === id ? result.process : entry)));
     } catch (error) {
-      log(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      if (key) setRunStartErrors((previous) => ({ ...previous, [key]: message }));
+      log(message);
     } finally {
       setProcessBusy(false);
     }
@@ -2345,6 +2359,35 @@ export function App() {
     const visibleConfigs = filterRunConfigs(runConfigs, { devOnly: runDevOnly, query: runSearch });
     const hiddenCount = runConfigs.length - visibleConfigs.length;
     const folders = [...new Set(entries.filter((entry) => entry.kind === "folder").map((entry) => entry.path))].sort();
+    const sameUrl = (left: string, right: string) =>
+      left.trim().replace(/\/+$/, "") === right.trim().replace(/\/+$/, "");
+    const monitorUpFor = (url: string) =>
+      url && sameUrl(url, monitorUrl) ? monitorHealth?.up ?? null : null;
+    const latestProcess = (match: (entry: AgentProcess) => boolean) =>
+      [...agentProcesses].sort((left, right) => right.id - left.id).find(match);
+    const renderRunStatus = (status: RunStatus, startError: string) => (
+      <>
+        <p className={`runStatus runStatus-${status.kind}`} role="status">
+          <i className="fa-solid fa-gear runStatusGear" aria-hidden="true" />
+          <strong>{status.label}</strong>
+          {status.message ? <span>{status.message}</span> : null}
+        </p>
+        {startError ? <p className="runError" role="alert">{startError}</p> : null}
+        {status.kind === "crashed" && status.errorLines.length > 0 ? (
+          <pre className="runError" role="alert">{status.errorLines.join("\n")}</pre>
+        ) : null}
+      </>
+    );
+    const runButtons = (key: string, running: AgentProcess | undefined, start: () => void) =>
+      running ? (
+        <button type="button" disabled={processBusy} onClick={() => void stopAgentScript(running.id, key)}>
+          <i className="fa-solid fa-stop runStopIcon" aria-hidden="true" /> Stop command
+        </button>
+      ) : (
+        <button type="button" disabled={processBusy} title="Run in the agent container, then monitor its address. Checkpoint first; its port is not published to your host." onClick={start}>
+          {startingRunKey === key ? <span className="spinner" /> : <i className="fa-solid fa-play runPlayIcon" aria-hidden="true" />} Run command
+        </button>
+      );
     return (
       <div className="projectRun">
         <div className="panelHeading">
@@ -2375,23 +2418,29 @@ export function App() {
         ) : visibleConfigs.length === 0 ? (
           <p className="panelText">No commands match. {hiddenCount} hidden by the filter.</p>
         ) : visibleConfigs.map((config) => {
-          const running = agentProcesses.find((entry) => entry.status === "running" && entry.script === config.script && entry.dir === config.dir);
+          const latest = config.kind === "package"
+            ? latestProcess((entry) => entry.script === config.script && entry.dir === config.dir && !entry.command)
+            : undefined;
+          const running = latest?.status === "running" ? latest : undefined;
+          const monitorUp = monitorUpFor(config.url);
+          const status: RunStatus = config.kind === "package"
+            ? runStatusOf(latest, { starting: startingRunKey === config.id, monitorUp })
+            : monitorUp
+              ? { kind: "running", label: "Running", message: "Monitor is answering.", errorLines: [] }
+              : monitorUp === false
+                ? { kind: "idle", label: "Not answering", message: "Run the host command, then the monitor watches this address.", errorLines: [] }
+                : runStatusOf(null);
           return (
-            <div className="runConfig" key={config.id}>
+            <div className={`runConfig runConfig-${status.kind}`} key={config.id}>
               <div className="runConfigHead">
                 <strong>{config.label}</strong>
                 <span className="runConfigKind">{config.kind}{config.dev ? " · dev" : ""}</span>
               </div>
               <p className="panelText runConfigDetail">{config.detail}</p>
+              {renderRunStatus(status, runStartErrors[config.id] ?? "")}
               <div className="panelActions runConfigActions">
                 {config.kind === "package" ? (
-                  running ? (
-                    <button type="button" disabled={processBusy} onClick={() => void stopAgentScript(running.id)}>Stop command</button>
-                  ) : (
-                    <button type="button" disabled={processBusy} title="Run in the agent container, then monitor its address. Checkpoint first; its port is not published to your host." onClick={() => void startAgentScript(config)}>
-                      {processBusy ? <span className="spinner" /> : null} Run command
-                    </button>
-                  )
+                  runButtons(config.id, running, () => void startAgentScript(config))
                 ) : (
                   <button type="button" title="Codecelot cannot run Docker on your host. Copy this command, run it there, then monitor the address." onClick={() => void copyHostCommand(config.hostCommand)}>Copy host command</button>
                 )}
@@ -2411,22 +2460,22 @@ export function App() {
           <span className="lightbulb" title="Your own command, run in the agent container in the chosen project folder. Checkpoint first, logs and Stop below. Saved for this project."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
         </div>
         {manualCommands.map((entry) => {
-          const running = agentProcesses.find((item) => item.status === "running" && item.command === entry.command && item.dir === entry.dir);
+          const latest = latestProcess((item) => item.command === entry.command && item.dir === entry.dir);
+          const running = latest?.status === "running" ? latest : undefined;
+          const status = runStatusOf(latest, {
+            starting: startingRunKey === entry.id,
+            monitorUp: monitorUpFor(entry.url),
+          });
           return (
-            <div className="runConfig" key={entry.id}>
+            <div className={`runConfig runConfig-${status.kind}`} key={entry.id}>
               <div className="runConfigHead">
                 <strong>{entry.command}</strong>
                 <span className="runConfigKind">manual</span>
               </div>
               <p className="panelText runConfigDetail">{entry.dir || "project root"}{entry.url ? ` · monitor ${entry.url}` : ""}</p>
+              {renderRunStatus(status, runStartErrors[entry.id] ?? "")}
               <div className="panelActions runConfigActions">
-                {running ? (
-                  <button type="button" disabled={processBusy} onClick={() => void stopAgentScript(running.id)}>Stop command</button>
-                ) : (
-                  <button type="button" disabled={processBusy} onClick={() => void startManualCommand(entry)}>
-                    {processBusy ? <span className="spinner" /> : null} Run command
-                  </button>
-                )}
+                {runButtons(entry.id, running, () => void startManualCommand(entry))}
                 <button type="button" onClick={() => saveManualCommands(manualCommands.filter((item) => item.id !== entry.id))}>Delete</button>
               </div>
             </div>
