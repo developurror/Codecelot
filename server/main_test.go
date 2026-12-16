@@ -162,6 +162,11 @@ func TestProjectHandlersEndToEnd(t *testing.T) {
 	if strings.Contains(recorder.Body.String(), "left-pad") {
 		t.Fatalf("file list leaked node_modules contents: %s", recorder.Body.String())
 	}
+	// Remove the fixture so src can become the empty folder deleted below;
+	// a folder holding node_modules is not empty and delete must refuse it.
+	if err := os.RemoveAll(filepath.Join(workspaceRoot, "demo", "src", "node_modules")); err != nil {
+		t.Fatal(err)
+	}
 
 	if recorder := doRequest(http.MethodDelete, "/api/file?project=demo&path=src", ""); recorder.Code != http.StatusConflict {
 		t.Fatalf("delete non-empty folder: status %d, expected conflict", recorder.Code)

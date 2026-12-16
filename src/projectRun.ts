@@ -55,6 +55,50 @@ export const bootWindowMs = 15000;
 
 const readyPattern = /(ready in|local:\s*https?:|listening|server (is )?running|compiled successfully|started server|app running|watching for)/i;
 
+// A watcher (tsx watch, nodemon) stays alive after the app itself dies,
+// so a fatal error in the logs means crashed even while status is
+// "running". Only clear fatal shapes count, and a later ready line
+// (watcher restarted the app) wins.
+const fatalPattern = /(Error: (ENOENT|EADDRINUSE|EACCES)|Cannot find module|ERR_MODULE_NOT_FOUND|UnhandledPromiseRejection|uncaught exception)/;
+
+function fatalLogLines(logs: string): string[] | null {
+  const lines = logs.split("\n").map((line) => line.trimEnd());
+  let fatalIndex = -1;
+  let readyIndex = -1;
+  lines.forEach((line, index) => {
+    if (fatalPattern.test(line)) fatalIndex = index;
+    if (readyPattern.test(line)) readyIndex = index;
+  });
+  if (fatalIndex < 0 || readyIndex > fatalIndex) return null;
+  return lines.slice(fatalIndex, fatalIndex + 4).filter((line) => line.trim());
+}
+
+// portFromUrl reads the explicit port from a monitor URL, "" port = none.
+export function portFromUrl(url: string): number | undefined {
+  try {
+    const port = Number(new URL(url).port);
+    return port >= 1024 && port <= 65535 ? port : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// agentPreviewUrl is where the browser opens an agent-run dev server.
+// The agent-preview-<port>.localhost host keeps the app path at the root,
+// so absolute asset URLs and HMR websockets work; *.localhost resolves to
+// this machine. When Codecelot itself is not on localhost, fall back to
+// the path route on the same origin.
+export function agentPreviewUrl(
+  port: number,
+  location: { protocol: string; hostname: string; port: string },
+): string {
+  if (location.hostname === "localhost" || location.hostname === "127.0.0.1" || location.hostname.endsWith(".localhost")) {
+    const hostPort = location.port ? `:${location.port}` : "";
+    return `${location.protocol}//agent-preview-${port}.localhost${hostPort}/`;
+  }
+  return `/api/agent-preview/${port}/`;
+}
+
 function lastLogLines(logs: string, count: number): string[] {
   return logs.split("\n").map((line) => line.trimEnd()).filter((line) => line.trim()).slice(-count);
 }
@@ -93,6 +137,15 @@ export function runStatusOf(
   if (process.status !== "running") {
     return { kind: "idle", label: "Not running", message: "", errorLines: [] };
   }
+  const fatal = fatalLogLines(process.logs);
+  if (fatal) {
+    return {
+      kind: "crashed",
+      label: "Crashed",
+      message: "Fatal error in the logs. A watcher may still be running; Stop command ends it.",
+      errorLines: fatal,
+    };
+  }
   const started = Date.parse(process.startedAt);
   const age = Number.isNaN(started) ? bootWindowMs : (options.now ?? Date.now()) - started;
   if (options.monitorUp) {
@@ -108,7 +161,7 @@ export function runStatusOf(
     kind: "running",
     label: "Running",
     message: options.monitorUp === false
-      ? "Process is alive; the monitor is not answering (agent ports stay on the agent network)."
+      ? "Process is alive; the host monitor is not answering. Use Open agent preview for agent-run apps."
       : "Process is alive.",
     errorLines: [],
   };

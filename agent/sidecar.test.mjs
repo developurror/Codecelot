@@ -189,3 +189,51 @@ test("package script process starts, logs, and stops", async () => {
     sidecar.kill("SIGKILL");
   }
 });
+
+test("preview proxy forwards HTTP and websocket upgrade to localhost app", async () => {
+  const { createServer, request: httpRequest } = await import("node:http");
+  const app = createServer((request, response) => {
+    response.writeHead(200, { "Content-Type": "text/plain" });
+    response.end(`app ${request.url} host=${request.headers.host}`);
+  });
+  app.on("upgrade", (request, socket) => {
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+    socket.on("data", (chunk) => socket.write(`echo:${chunk}`));
+  });
+  await new Promise((resolve) => app.listen(0, "127.0.0.1", resolve));
+  const appPort = app.address().port;
+  const root = await mkdtemp(path.join(tmpdir(), "codecelot-sidecar-"));
+  const workspace = path.join(root, "workspace");
+  await mkdir(path.join(workspace, "demo"), { recursive: true });
+  const sidecar = spawn(process.execPath, [sidecarPath], {
+    env: { ...process.env, CODECELOT_WORKSPACE_ROOT: workspace, AGENT_HOME: path.join(root, "agent-home"), AGENT_PORT: "18105" },
+    stdio: "ignore",
+  });
+  try {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try { if ((await fetch("http://127.0.0.1:18105/health")).ok) break; } catch { /* not up yet */ }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const page = await fetch(`http://127.0.0.1:18105/preview/${appPort}/src/main.ts?import`);
+    assert.equal(page.status, 200);
+    assert.equal(await page.text(), `app /src/main.ts?import host=localhost:${appPort}`);
+    const refused = await fetch("http://127.0.0.1:18105/preview/80/");
+    assert.equal(refused.status, 404);
+    const echoed = await new Promise((resolve, reject) => {
+      const upgrade = httpRequest({
+        host: "127.0.0.1", port: 18105, path: `/preview/${appPort}/hmr`,
+        headers: { Connection: "Upgrade", Upgrade: "websocket" },
+      });
+      upgrade.on("upgrade", (response, socket) => {
+        socket.write("ping");
+        socket.on("data", (chunk) => { socket.destroy(); resolve(String(chunk)); });
+      });
+      upgrade.on("error", reject);
+      upgrade.end();
+    });
+    assert.equal(echoed, "echo:ping");
+  } finally {
+    sidecar.kill("SIGKILL");
+    app.close();
+  }
+});
