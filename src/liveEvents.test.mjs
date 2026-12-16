@@ -868,3 +868,62 @@ test("merged bodies survive polls and module floods; capture status labels", asy
   assert.match(diagnosis.choice.label, /real · GET \/api\/feed 200/);
   assert.match(diagnosis.choice.label, /12m ago, may be stale/);
 });
+
+test("runtime errors match exact block/line and scope into Debugger", async () => {
+  const { debuggerNetworkErrors, formatCapturedBody, isRuntimeEvent, networkTargets,
+    realResponsesForApiMethods, statusExplanation } = await import("./liveEvents.ts");
+  const feedText = [
+    "<template><main /></template>",
+    "<script setup>",
+    "const auth = useAuuuuuuuuth();",
+    "async function loadFeed() { return api.feed(1); }",
+    "</script>",
+  ].join("\n");
+  const liveFiles = buildLiveFiles([{ path: "client/src/views/Feed.vue", text: feedText }]);
+  const runtime = {
+    id: 99, kind: "runtime", runtimeKind: "unhandledrejection",
+    method: "ERROR", path: "/src/views/Feed.vue", status: 0, durationMs: 0,
+    at: "2026-12-16T20:03:00Z", port: 5173, source: "browser",
+    message: "ReferenceError: useAuth is not defined",
+    stack: "ReferenceError: useAuth is not defined\n    at setup (http://agent-preview-5173.localhost:18080/src/views/Feed.vue:3:14)",
+    sourceFile: "http://agent-preview-5173.localhost:18080/src/views/Feed.vue",
+    line: 3, column: 14,
+  };
+  assert.equal(isRuntimeEvent(runtime), true);
+  assert.equal(isLiveEventError(runtime), true);
+  assert.match(liveEventLabel(runtime), /Runtime error · ReferenceError: useAuth is not defined · Feed\.vue:3:14/);
+  assert.match(statusExplanation(runtime), /Runtime error in the running app/);
+  assert.deepEqual(matchLiveEvent(runtime, liveFiles).map((match) => match.blockName), ["auth"]);
+  const targets = networkTargets(runtime, liveFiles);
+  assert.equal(targets[0].blockName, "auth");
+  assert.equal(targets[0].line, 3);
+  assert.match(targets[0].message, /useAuth is not defined/);
+  assert.deepEqual(
+    debuggerNetworkErrors([runtime], liveFiles, { file: "client/src/views/Feed.vue" }).map((e) => e.id),
+    [99],
+  );
+  assert.deepEqual(
+    debuggerNetworkErrors([runtime], liveFiles, { file: "client/src/views/Login.vue" }),
+    [],
+  );
+  const hits = buildLiveHits([{ event: runtime, matches: matchLiveEvent(runtime, liveFiles) }], 1);
+  assert.equal(Object.values(hits)[0].ok, false);
+
+  // HTML error bodies never feed real inputs / api mocks, even newest.
+  const html = "<!DOCTYPE html><html><head><title>Error</title></head><body>[vue/compiler-sfc] Unterminated string constant.</body></html>";
+  const events = [
+    { id: 1, method: "GET", path: "/api/feed", status: 200, durationMs: 5,
+      at: "2026-12-16T20:00:00Z", port: 3000, source: "browser",
+      responseBody: { posts: [{ id: 1 }], total: 1 } },
+    { id: 2, method: "GET", path: "/api/feed", status: 500, durationMs: 5,
+      at: "2026-12-16T20:01:00Z", port: 3000, source: "browser", responseBody: html },
+    { id: 3, method: "GET", path: "/api/search", status: 200, durationMs: 5,
+      at: "2026-12-16T20:02:00Z", port: 3000, source: "browser", responseBody: html },
+  ];
+  assert.deepEqual(realResponsesForApiMethods(["feed", "search"], events), {
+    feed: { posts: [{ id: 1 }], total: 1 },
+  });
+  const formatted = formatCapturedBody(html, { "content-type": "application/json" });
+  assert.match(formatted.text, /^HTML error page/);
+  assert.ok(!formatted.text.includes("<html"));
+});

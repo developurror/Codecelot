@@ -97,7 +97,7 @@ test("debugger tab has one graph chain panel and compact capture status", () => 
   assert.doesNotMatch(app, /Click a block, hold Shift, then shift-click highlighted connected blocks to build a chain\./);
   assert.doesNotMatch(app, /Select a block in the graph to run an example\./);
   assert.doesNotMatch(app, /Events are arriving without bodies:/);
-  assert.match(app, /mode === "debugger" \? "Network errors" : "Network"/);
+  assert.match(app, /mode === "debugger" \? "Network \+ runtime errors" : "Network"/);
   assert.match(app, /<details className="captureDetails">/);
   assert.match(styles, /\.debuggerTabPlay \{[^}]*position: absolute;/s);
 });
@@ -108,16 +108,16 @@ test("debugger tab has one graph chain panel and compact capture status", () => 
 test("network inspector lists, filters, inspects, and jumps to faulty line", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
-  assert.match(app, /mode === "debugger" \? "Network errors" : "Network"/);
+  assert.match(app, /mode === "debugger" \? "Network \+ runtime errors" : "Network"/);
   assert.match(app, /networkFilter/);
   assert.match(app, /filterNetworkEvents\(allEvents, networkFilter\)/);
   // Tab-specific network: Monitor full, Debugger scoped errors,
   // Performance route timings; re-click collapses everywhere.
   assert.match(app, /renderCaptureStatus\("debugger"\)/);
   assert.match(app, /debuggerNetworkErrors\(allEvents, liveFiles/);
-  assert.match(app, /Network errors/);
+  assert.match(app, /Network \+ runtime errors/);
   assert.match(app, /Scope: \{debuggerScopeLabel\}/);
-  assert.match(app, /No network errors for/);
+  assert.match(app, /No network or runtime errors for/);
   assert.match(app, /Call stack performance/);
   assert.match(app, /Network performance/);
   assert.match(app, /networkPerformance\(allEvents\)/);
@@ -151,7 +151,7 @@ test("save type check and vite code error detail are wired", () => {
   assert.match(app, /Already saved \(the potato line is on disk\)/);
   assert.match(app, /No simple type mismatches in/);
   assert.match(app, /codeErrorForEvent\(event, relevantLogs\)/);
-  assert.match(app, /<strong>Code error<\/strong>/);
+  assert.match(app, /isRuntimeEvent\(event\) \? "Runtime error" : "Code error"/);
   assert.match(app, /jumpToNetworkTarget\(event, target, relevantLogs\)/);
 });
 
@@ -171,4 +171,15 @@ test("auto capture arming, heartbeat status, and live annotation are wired", () 
   assert.match(app, /source: "live"/);
   assert.match(app, /previous\.source === "live" \|\| previous\.source === "type"/);
   assert.match(app, /annotationDisplayLineFor\(annotationFileLine, slice/);
+});
+
+// Runtime errors + truncation: display values are capped/summarized,
+// runtime events render with stack detail instead of headers/bodies.
+test("runtime error detail and display truncation are wired", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /displayValue\(blockResults\[block\.id\]\.output, 500\)/);
+  assert.match(app, /truncateDisplayText\(line\)/);
+  assert.doesNotMatch(app, /safeJson/);
+  assert.match(app, /isRuntimeEvent\(event\) \? "ERR"/);
+  assert.match(app, /<strong>Stack<\/strong>/);
 });

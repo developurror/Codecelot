@@ -380,13 +380,13 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
       },
     )).json();
     assert.equal(heartbeat.capture, true);
-    assert.equal(heartbeat.interceptorVersion, 2);
+    assert.equal(heartbeat.interceptorVersion, 3);
     const statusEvents = await (await fetch("http://127.0.0.1:18105/preview-events?since=0")).json();
     assert.ok(statusEvents.bootId);
     const portStatus = statusEvents.capture.ports.find((entry) => entry.port === appPort);
     assert.equal(portStatus.pageConnected, true);
     assert.equal(portStatus.pageCapture, false);
-    assert.equal(portStatus.interceptorVersion, 2);
+    assert.equal(portStatus.interceptorVersion, 2); // page-reported version
     // Merged body re-delivery: proxy event polled first, browser body
     // merges later under the same id with a new revision, so a poll
     // since the old latest receives it.
@@ -410,6 +410,42 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
     assert.equal(revAfter.id, revBefore.id);
     assert.ok(revAfter.rev > revBefore.rev);
     assert.deepEqual(revAfter.responseBody, { rev: true });
+    // Runtime errors: interceptor hooks window error/unhandledrejection
+    // and Vue unhandled warns; reports land as runtime events, and a
+    // precise error supersedes the vague Vue warn for the same throw.
+    assert.match(captureHtml, /addEventListener\("error"/);
+    assert.match(captureHtml, /unhandledrejection/);
+    assert.match(captureHtml, /Vue warn/);
+    await fetch(`http://127.0.0.1:18105/preview/${appPort}/__codecelot/live-event`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "runtime", runtimeKind: "vue-warn",
+        message: "[Vue warn]: Unhandled error during execution of setup function",
+        stack: "", sourceFile: "", line: 0, column: 0, path: "/",
+      }),
+    });
+    const runtimeReport = await fetch(
+      `http://127.0.0.1:18105/preview/${appPort}/__codecelot/live-event`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "runtime", runtimeKind: "unhandledrejection",
+          message: "ReferenceError: useAuth is not defined",
+          stack: "ReferenceError: useAuth is not defined\n    at setup (http://agent-preview-5173.localhost:18080/src/views/Feed.vue:90:14)",
+          sourceFile: "http://agent-preview-5173.localhost:18080/src/views/Feed.vue",
+          line: 90, column: 14, path: "/",
+        }),
+      });
+    assert.equal(runtimeReport.status, 204);
+    const runtimeEvents = (await (await fetch(
+      "http://127.0.0.1:18105/preview-events?since=0",
+    )).json()).events.filter((entry) => entry.kind === "runtime");
+    assert.equal(runtimeEvents.length, 1);
+    assert.equal(runtimeEvents[0].runtimeKind, "unhandledrejection");
+    assert.equal(runtimeEvents[0].path, "/src/views/Feed.vue");
+    assert.equal(runtimeEvents[0].line, 90);
+    assert.match(runtimeEvents[0].message, /useAuth is not defined/);
     const echoed = await new Promise((resolve, reject) => {
       const upgrade = httpRequest({
         host: "127.0.0.1", port: 18105, path: `/preview/${appPort}/hmr`,

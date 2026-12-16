@@ -4,6 +4,7 @@
 
 import { parseBlocks, type CodeBlock } from "./blocks.ts";
 import { chainInputValues } from "./chain.ts";
+import { displayValue } from "./displayValue.ts";
 import {
   buildMockEnvironment,
   collectMockNames,
@@ -152,7 +153,7 @@ function blockNames(source: string): string[] {
 // makeConsole forwards captured console calls to the Console tab.
 function makeConsole(sink: ConsoleSink) {
   const format = (values: unknown[]) =>
-    values.map((value) => (typeof value === "string" ? value : safeJson(value))).join(" ");
+    values.map((value) => displayValue(value)).join(" ");
   return {
     log: (...values: unknown[]) => sink(format(values)),
     info: (...values: unknown[]) => sink(format(values)),
@@ -1155,7 +1156,7 @@ export async function runDataConsumers(
     results.push({ consumer, result });
     sink(
       result.ok
-        ? `${consumer.label}(${dataBlock.name}) -> ${safeJson(result.output)}${consumer.leadsTo.length ? ` · leads to ${consumer.leadsTo.join(", ")}` : ""}`
+        ? `${consumer.label}(${dataBlock.name}) -> ${displayValue(result.output)}${consumer.leadsTo.length ? ` · leads to ${consumer.leadsTo.join(", ")}` : ""}`
         : `${consumer.label}(${dataBlock.name}) failed: ${result.error}`,
     );
   }
@@ -1274,7 +1275,7 @@ export function createStepRun(
       if (result.ok) outputs.set(block.name, result.output);
       sink(
         result.ok
-          ? `${block.name}(${safeJson(input)}) -> ${safeJson(result.output)} (${result.durationMs.toFixed(1)} ms)`
+          ? `${block.name}(${displayValue(input)}) -> ${displayValue(result.output)} (${result.durationMs.toFixed(1)} ms)`
           : `${block.name} failed: ${result.error}`,
       );
       return result;
@@ -1317,11 +1318,11 @@ export function deepEqual(left: unknown, right: unknown): boolean {
 // assert helpers handed to function-style tests.
 function assertEqual(actual: unknown, expected: unknown) {
   if (!deepEqual(actual, expected)) {
-    throw new Error(`Expected ${safeJson(expected)}, got ${safeJson(actual)}`);
+    throw new Error(`Expected ${displayValue(expected)}, got ${displayValue(actual)}`);
   }
 }
 function assertTrue(value: unknown) {
-  if (!value) throw new Error(`Expected a true value, got ${safeJson(value)}`);
+  if (!value) throw new Error(`Expected a true value, got ${displayValue(value)}`);
 }
 async function assertThrows(run: () => unknown) {
   try {
@@ -1406,7 +1407,7 @@ export async function runTests(
         } else if (!result.ok) {
           throw new Error(result.error);
         } else if (!deepEqual(result.output, test.expected)) {
-          throw new Error(`Expected ${safeJson(test.expected)}, got ${safeJson(result.output)}`);
+          throw new Error(`Expected ${displayValue(test.expected)}, got ${displayValue(result.output)}`);
         }
       }
       results.push({ test, ok: true, error: "", stack: "", durationMs: performance.now() - started });
@@ -1455,9 +1456,9 @@ async function checkOneRule(
   }
   for (const input of generatedInputs()) {
     const result = await callBlock(registry, block.name, adaptInput(block, input));
-    if (!result.ok) return { ok: false, detail: `threw on ${safeJson(input)}: ${result.error}` };
+    if (!result.ok) return { ok: false, detail: `threw on ${displayValue(input)}: ${result.error}` };
     if (rule.pattern && !(result.output && typeof result.output === "object" && rule.pattern in result.output)) {
-      return { ok: false, detail: `output for ${safeJson(input)} has no "${rule.pattern}"` };
+      return { ok: false, detail: `output for ${displayValue(input)} has no "${rule.pattern}"` };
     }
   }
   return { ok: true, detail: `held on ${generatedInputs().length} generated inputs` };
