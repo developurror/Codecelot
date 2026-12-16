@@ -276,3 +276,13 @@ which refuses every non-localhost host, and shows up/down, status, and
 latency, with open-in-new-window and an embedded frame (host apps
 sending X-Frame-Options will stay blank there; agent previews have that
 header stripped by the proxy).
+
+## Shelved ideas
+
+`docs/design-notes.md` holds ideas that are noted but not built. The
+first one: language support, linting, and agent markdown files should
+be configurable and follow existing conventions — ESLint, Prettier,
+`.editorconfig`, `tsconfig.json`, LSP language servers, VS Code
+settings, `AGENTS.md` / `SKILLS.md` — instead of Codecelot inventing
+its own. Not implemented; see the note for why and for the first step
+when it is unshelved.
