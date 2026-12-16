@@ -539,3 +539,109 @@ test("network performance aggregates routes with avg p95 max error rate", async 
   assert.deepEqual(slowestNetworkEvents(events, 3).map((e) => e.id), [20, 19, 18]);
   assert.deepEqual(networkPerformance([]), []);
 });
+
+
+test("vite module 500 body parses to exact faulty target and debugger scope", async () => {
+  const {
+    codeErrorForEvent, debuggerNetworkErrors, networkTargets,
+    parseViteErrorBody, statusExplanation,
+  } = await import("./liveEvents.ts");
+  const lines = [
+    "<template><main /></template>",
+    "<script setup lang=\"ts\">",
+    "const loading = ref(false);",
+    "async function loadFeed() {",
+  ];
+  while (lines.length < 113) lines.push(`  // filler ${lines.length}`);
+  lines.push("  loading.value = \"potato\";"); // line 114
+  lines.push("}", "</script>");
+  const feedVue = lines.join("\n");
+  const project = [
+    { file: "client/src/views/Feed.vue", text: feedVue },
+    { file: "client/src/components/PostCard.vue", text: "<template><article /></template>\n<script setup>\nfunction open() {}\n</script>" },
+  ].map((entry) => ({ ...entry, blocks: parseBlocks(entry.text, entry.file) }));
+  const frame = [
+    "112 |   // filler",
+    "113 |   // filler",
+    "> 114 |   loading.value = \"potato\";",
+    "      |                     ^",
+  ].join("\n");
+  const bodies = [
+    {
+      err: {
+        message: "Type 'string' is not assignable to type 'boolean'.",
+        id: "/app/client/src/views/Feed.vue",
+        plugin: "vite:vue",
+        frame,
+        loc: { file: "/app/client/src/views/Feed.vue", line: 114, column: 19 },
+        stack: "Error: bad type\n    at loadFeed (/app/client/src/views/Feed.vue:114:19)",
+      },
+    },
+    `<html><script>document.body.appendChild(new ErrorOverlay(${JSON.stringify({
+      message: "Type 'string' is not assignable to type 'boolean'.",
+      id: "/src/views/Feed.vue",
+      plugin: "vite:vue",
+      frame,
+      loc: { line: 114, column: 19 },
+    })}))</script></html>`,
+    [
+      "[vite] Internal server error: Type 'string' is not assignable to type 'boolean'.",
+      "  Plugin: vite:vue",
+      "  File: /app/client/src/views/Feed.vue:114:19",
+      frame,
+    ].join("\n"),
+  ];
+  bodies.forEach((responseBody, index) => {
+    const failed = {
+      id: 20 + index, method: "GET", path: "/src/views/Feed.vue", status: 500,
+      durationMs: 6, at: "2026-12-16T19:13:00Z", port: 5173,
+      source: "preview", responseBody,
+    };
+    const info = codeErrorForEvent(failed);
+    assert.match(info.message, /not assignable to type 'boolean'/);
+    assert.equal(info.line, 114);
+    assert.equal(info.column, 19);
+    assert.equal(info.plugin, "vite:vue");
+    assert.match(info.frame, /loading\.value = "potato"/);
+    // Exact target only: loadFeed at line 114, not every Feed block.
+    assert.deepEqual(
+      networkTargets(failed, project).map((target) =>
+        [target.blockName, target.file, target.line]),
+      [["loadFeed", "client/src/views/Feed.vue", 114]],
+    );
+    // Debugger scope: active Feed.vue file, and chain loadFeed.
+    assert.deepEqual(
+      debuggerNetworkErrors([failed], project, { file: "client/src/views/Feed.vue" })
+        .map((entry) => entry.id),
+      [failed.id],
+    );
+    const loadFeed = project[0].blocks.find((block) => block.name === "loadFeed");
+    assert.deepEqual(
+      debuggerNetworkErrors([failed], project, {
+        file: "client/src/components/PostCard.vue", blockIds: [loadFeed.id],
+      }).map((entry) => entry.id),
+      [failed.id],
+    );
+    assert.match(statusExplanation(failed), /Vite could not transform\/load this module/);
+  });
+  // Frame-only body: line from the frame, file from the module path.
+  const frameOnly = parseViteErrorBody(frame, "/src/views/Feed.vue");
+  assert.equal(frameOnly.line, 114);
+  assert.equal(frameOnly.file, "/src/views/Feed.vue");
+  // No body at all: one honest module target, still in Debugger scope.
+  const bare = {
+    id: 30, method: "GET", path: "/src/views/Feed.vue", status: 500,
+    durationMs: 6, at: "", port: 5173, source: "preview",
+  };
+  assert.equal(networkTargets(bare, project).length, 1);
+  assert.match(networkTargets(bare, project)[0].reason, /module load failed/);
+  assert.deepEqual(
+    debuggerNetworkErrors([bare], project, { file: "client/src/views/Feed.vue" })
+      .map((entry) => entry.id),
+    [30],
+  );
+  assert.deepEqual(
+    debuggerNetworkErrors([bare], project, { file: "client/src/components/PostCard.vue" }),
+    [],
+  );
+});

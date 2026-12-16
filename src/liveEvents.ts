@@ -606,8 +606,9 @@ export interface DebuggerNetworkScope {
 // debuggerNetworkErrors is the Debugger tab's scoped view: failed
 // requests only, and only ones related to the active file or the
 // selected node / graph chain. Related means a matched block lives in
-// the active file, a matched block is in the chain, or a stack frame in
-// the captured body points into the active file. The full list stays in
+// the active file, a matched block is in the chain, a Vite/code error
+// loc or stack frame points into the active file, or the failed module
+// path itself is the active file. The full list stays in
 // Run project ▸ Monitor; timings stay in Performance.
 export function debuggerNetworkErrors(
   events: LiveRequestEvent[],
@@ -620,12 +621,17 @@ export function debuggerNetworkErrors(
     if (matches.some((match) =>
       (scope.file && match.file === scope.file)
       || (match.blockId && blockIds.has(match.blockId)))) return true;
+    // Exact targets cover Vite loc/frame bodies and stack frames,
+    // including a module error whose graph match is another file.
+    const targets = networkTargets(event, files);
+    if (targets.some((target) =>
+      (scope.file && target.file === scope.file)
+      || (target.blockId && blockIds.has(target.blockId)))) return true;
     if (!scope.file) return false;
-    const stack = [
-      ...stackTraceTargets(stackTextOf(event.responseBody), files),
-      ...stackTraceTargets(stackTextOf(event.requestBody), files),
-    ];
-    return stack.some((target) => target.file === scope.file);
+    // Failed module for the active file, even before its blocks load.
+    const modulePath = cleanPath(event.path).replace(/^\//, "");
+    return networkEventKind(event) === "module"
+      && (scope.file === modulePath || scope.file.endsWith(`/${modulePath}`));
   });
 }
 
@@ -738,6 +744,11 @@ export function statusExplanation(event: LiveRequestEvent): string {
   if (event.status === 0 && event.source === "log") {
     return "Status not logged — this request line came from process logs without a status code.";
   }
+  if (networkEventKind(event) === "module" && event.status >= 400) {
+    return event.status === 404
+      ? "404 Not Found — Vite could not find this module. Check the import path."
+      : `${event.status} — Vite could not transform/load this module. Check the code error and faulty line below.`;
+  }
   return statusText[event.status]
     ?? (event.status >= 500 ? `${event.status} — server-side error. Check the response body and server logs.`
       : event.status >= 400 ? `${event.status} — client/request error. Check path, method, and request body.`
@@ -800,6 +811,11 @@ export function formatCapturedBody(
 // error/message field when present, else the first text line.
 export function bodyExcerpt(value: unknown, limit = 220): string {
   if (value === undefined) return "";
+  const codeError = parseViteErrorBody(value);
+  if (codeError?.message) {
+    const oneLine = codeError.message.replace(/\s+/g, " ").trim();
+    return oneLine.length > limit ? `${oneLine.slice(0, limit - 1)}…` : oneLine;
+  }
   const record = plainRecord(value);
   const picked = record
     ? [record.error, record.message, record.detail].find((entry) => typeof entry === "string" && entry.trim())
@@ -840,20 +856,7 @@ export function stackTraceTargets(text: string, files: LiveFile[]): NetworkTarge
     if (rawPath.includes("/node_modules/") || rawPath.startsWith("node:")) continue;
     const line = Number(match[2]);
     if (!line) continue;
-    // Longest project-file suffix the frame path ends with wins, so
-    // /app/server/src/routes/feed.ts resolves to server/src/routes/feed.ts.
-    let best: LiveFile | undefined;
-    for (const entry of files) {
-      if (rawPath === entry.file || rawPath.endsWith(`/${entry.file}`)) {
-        if (!best || entry.file.length > best.file.length) best = entry;
-      }
-    }
-    if (!best) {
-      // Fall back to a unique basename match (feed.ts) only when unique.
-      const base = rawPath.split("/").pop() ?? "";
-      const candidates = files.filter((entry) => entry.file.split("/").pop() === base);
-      if (candidates.length === 1) best = candidates[0];
-    }
+    const best = resolveLiveFile(rawPath, files);
     if (!best) continue;
     const block = blockAtLine(best, line);
     const key = `${best.file}:${line}`;
@@ -877,9 +880,380 @@ export function stackTextOf(value: unknown): string {
   if (typeof value === "string") return value;
   const record = plainRecord(value);
   if (!record) return "";
-  return [record.stack, record.error, record.message, record.detail]
-    .filter((entry): entry is string => typeof entry === "string")
+  return [
+    record.stack, record.error, record.message, record.detail,
+    stackTextOf(record.err),
+    typeof record.error === "object" ? stackTextOf(record.error) : "",
+  ]
+    .filter((entry): entry is string => typeof entry === "string" && Boolean(entry))
     .join("\n");
+}
+
+// --- Vite / code errors ---------------------------------------------------
+// A failed module load (GET /src/views/Feed.vue 500) carries the real
+// diagnosis in its body or the dev-server log: message, plugin, frame,
+// and loc { file, line, column }. Shapes seen in the wild: a plain
+// object, { err: {...} } HMR payloads, the HTML error-overlay page with
+// the payload embedded as JSON, and plain text with a code frame.
+// Parse all of them to one shape so the detail view and the editor
+// annotation can name the exact faulty line.
+export interface CodeErrorInfo {
+  message: string;
+  file: string; // raw path as reported; resolve against project files
+  line: number; // 1-based, 0 when unknown
+  column: number;
+  frame: string;
+  stack: string;
+  plugin: string;
+}
+
+function cleanErrorText(text: string): string {
+  return String(text || "")
+    .replace(/\u001b\[[0-9;]*m/g, "")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/\r\n?/g, "\n");
+}
+
+// frameFromText reads a code frame:
+//   112 |   } catch { ... }
+// > 114 |   loading.value = "potato";
+//       |                     ^
+function frameFromText(text: string): { frame: string; line: number } {
+  const lines = text.split("\n");
+  const frameLine = /^\s*(>?)\s*(\d+)\s*[|│]/;
+  const frameLines: string[] = [];
+  let marked = 0;
+  let first = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const match = lines[index].match(frameLine);
+    const caret = /^\s*[|│]?\s*\^/.test(lines[index]);
+    if (match) {
+      frameLines.push(lines[index]);
+      if (!first) first = Number(match[2]);
+      if (match[1] === ">") marked = Number(match[2]);
+      const next = lines[index + 1] ?? "";
+      if (/^\s*[|│]?\s*\^/.test(next)) marked = Number(match[2]);
+    } else if (caret && frameLines.length) {
+      frameLines.push(lines[index]);
+    } else if (frameLines.length && lines[index].trim() === "") {
+      break;
+    }
+  }
+  return { frame: frameLines.join("\n"), line: marked || first };
+}
+
+const codeFilePattern = String.raw`[^\s():'"<>]+\.(?:[tj]sx?|mjs|cjs|vue|svelte)`;
+
+// locationFromText reads "File: /app/.../Feed.vue:114:23", esbuild's
+// "src/views/Feed.vue:114:23:", and stack-frame paths.
+function locationFromText(text: string): { file: string; line: number; column: number } {
+  const patterns = [
+    new RegExp(String.raw`(?:^|\n)\s*(?:File|file|Location|location):\s*(${codeFilePattern}):(\d+)(?::(\d+))?`),
+    new RegExp(String.raw`(?:^|\n)\s*(${codeFilePattern}):(\d+):(\d+):`),
+    new RegExp(String.raw`(?:\(|\s|^)(${codeFilePattern}):(\d+)(?::(\d+))?\)?`),
+  ];
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (match && !match[1].includes("/node_modules/")) {
+      return { file: match[1], line: Number(match[2]), column: Number(match[3] ?? 0) };
+    }
+  }
+  return { file: "", line: 0, column: 0 };
+}
+
+// messageFromText picks the human first line out of Vite/log text.
+function messageFromText(text: string): string {
+  const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
+  for (const line of lines) {
+    const prefixed = line.match(
+      /^(?:\[vite\]\s*)?(?:Internal server error|Pre-transform error|Transform error|Error)[:\s]+(.+)$/i,
+    ) ?? line.match(/^(?:✘\s*)?\[ERROR\]\s*(.+)$/);
+    if (prefixed) return prefixed[1].trim().slice(0, 300);
+  }
+  for (const line of lines) {
+    if (/^\d+\s*[|│]/.test(line) || /^[|│]?\s*\^/.test(line)) continue;
+    if (/^(?:File|Plugin|Location):/i.test(line)) continue;
+    if (new RegExp(String.raw`^${codeFilePattern}:\d+`).test(line)) continue;
+    if (/^at\s+/.test(line)) continue;
+    if (/^<|^(?:import|export|const|let|var|function)\b/.test(line)) continue;
+    if (/transform failed/i.test(line)) continue;
+    return line.replace(/^\[vite\]\s*/i, "").slice(0, 300);
+  }
+  return "";
+}
+
+// parseViteErrorText parses plain-text / log Vite errors.
+export function parseViteErrorText(text: string, fallbackFile = ""): CodeErrorInfo | null {
+  const cleaned = cleanErrorText(text);
+  if (!cleaned.trim()) return null;
+  const embedded = embeddedCodeError(cleaned, fallbackFile);
+  if (embedded) return embedded;
+  const location = locationFromText(cleaned);
+  const frame = frameFromText(cleaned);
+  const plugin = cleaned.match(/(?:^|\n)\s*Plugin:\s*([^\n]+)/)?.[1]?.trim()
+    ?? cleaned.match(/\[plugin:([^\]]+)\]/)?.[1]?.trim() ?? "";
+  const message = messageFromText(cleaned);
+  const line = location.line || frame.line;
+  if (!message && !line && !frame.frame) return null;
+  return {
+    message,
+    file: location.file || (line ? fallbackFile : ""),
+    line,
+    column: location.column,
+    frame: frame.frame,
+    stack: /\bat\s+\S+/.test(cleaned) ? cleaned.trim().slice(0, 4000) : "",
+    plugin,
+  };
+}
+
+// balancedJsonObject extracts the {...} starting at start, honouring
+// strings, so an embedded overlay payload can be JSON.parsed.
+function balancedJsonObject(text: string, start: number): string {
+  let depth = 0;
+  let inString = false;
+  for (let index = start; index < text.length; index += 1) {
+    const character = text[index];
+    if (inString) {
+      if (character === "\\") index += 1;
+      else if (character === '"') inString = false;
+    } else if (character === '"') inString = true;
+    else if (character === "{") depth += 1;
+    else if (character === "}") {
+      depth -= 1;
+      if (depth === 0) return text.slice(start, index + 1);
+    }
+  }
+  return "";
+}
+
+// embeddedCodeError finds the payload inside Vite's HTML error page:
+// new ErrorOverlay({ message, stack, id, frame, loc }) and friends.
+function embeddedCodeError(text: string, fallbackFile: string): CodeErrorInfo | null {
+  const markers = ["ErrorOverlay(", '"err":', "'err':", "err:", '"payload":'];
+  for (const marker of markers) {
+    let from = 0;
+    while (from < text.length) {
+      const at = text.indexOf(marker, from);
+      if (at < 0) break;
+      const brace = text.indexOf("{", at + marker.length);
+      if (brace < 0) break;
+      const json = balancedJsonObject(text, brace);
+      if (json) {
+        try {
+          const parsed = JSON.parse(json) as unknown;
+          const info = codeErrorFromRecord(parsed, 0, fallbackFile);
+          if (info && (info.line || info.message)) return info;
+        } catch { /* keep looking */ }
+      }
+      from = at + marker.length;
+    }
+  }
+  const jsonParse = text.match(/JSON\.parse\(("(?:\\.|[^"\\])*")\)/);
+  if (jsonParse) {
+    try {
+      const inner = JSON.parse(jsonParse[1]) as string;
+      return parseViteErrorBody(inner, fallbackFile);
+    } catch { /* not embedded JSON */ }
+  }
+  return null;
+}
+
+function stringField(record: Record<string, unknown>, names: string[]): string {
+  for (const name of names) {
+    if (typeof record[name] === "string" && record[name].trim()) return record[name];
+  }
+  return "";
+}
+
+function numberField(record: Record<string, unknown>, names: string[]): number {
+  for (const name of names) {
+    const value = Number(record[name]);
+    if (Number.isFinite(value) && value > 0) return value;
+  }
+  return 0;
+}
+
+// codeErrorFromRecord reads { message, stack, id, frame, plugin,
+// loc: { file, line, column } } and nested { err } / { error } shapes.
+function codeErrorFromRecord(
+  value: unknown,
+  depth: number,
+  fallbackFile: string,
+): CodeErrorInfo | null {
+  if (depth > 4) return null;
+  if (typeof value === "string") return parseViteErrorText(value, fallbackFile);
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const info = codeErrorFromRecord(entry, depth + 1, fallbackFile);
+      if (info) return info;
+    }
+    return null;
+  }
+  const record = plainRecord(value);
+  if (!record) return null;
+  if (typeof record.__codecelotTruncated === "string") {
+    return parseViteErrorText(record.__codecelotTruncated, fallbackFile);
+  }
+  for (const key of ["err", "error", "payload", "cause"]) {
+    const nested = record[key];
+    if (nested && typeof nested === "object") {
+      const info = codeErrorFromRecord(nested, depth + 1, fallbackFile);
+      if (info && (info.line || info.message)) return info;
+    }
+  }
+  const loc = plainRecord(record.loc) ?? plainRecord(record.location)
+    ?? plainRecord(record.position) ?? {};
+  let file = stringField(record, ["file", "id", "path", "filename"])
+    || stringField(loc, ["file", "path", "filename"]);
+  let line = numberField(loc, ["line", "lineno"]) || numberField(record, ["line", "lineno"]);
+  let column = numberField(loc, ["column", "col"]) || numberField(record, ["column", "col"]);
+  const fileLocation = file.match(new RegExp(String.raw`^(${codeFilePattern}):(\d+)(?::(\d+))?$`));
+  if (fileLocation) {
+    file = fileLocation[1];
+    line = line || Number(fileLocation[2]);
+    column = column || Number(fileLocation[3] ?? 0);
+  }
+  const message = stringField(record, ["message", "errorMessage", "title"])
+    || (typeof record.error === "string" ? record.error : "");
+  const stack = stringField(record, ["stack"]);
+  const frameText = stringField(record, ["frame", "codeFrame"]);
+  const frame = frameText ? frameFromText(frameText) : { frame: "", line: 0 };
+  if (!line && frame.line) line = frame.line;
+  if (!line && message) {
+    const location = locationFromText(message);
+    if (location.line) {
+      file = file || location.file;
+      line = location.line;
+      column = column || location.column;
+    }
+  }
+  if (!line && stack) {
+    const location = locationFromText(stack);
+    if (location.line) {
+      file = file || location.file;
+      line = location.line;
+      column = column || location.column;
+    }
+  }
+  if (!message && !stack && !frameText && !line) return null;
+  return {
+    message: (message || messageFromText(stack)).slice(0, 300),
+    file: file || (line ? fallbackFile : ""),
+    line,
+    column,
+    frame: frameText || frame.frame,
+    stack: stack.slice(0, 4000),
+    plugin: stringField(record, ["plugin", "pluginName"]),
+  };
+}
+
+// parseViteErrorBody parses a captured response/request body of any
+// shape: object, JSON string, HTML overlay page, or plain text.
+export function parseViteErrorBody(value: unknown, fallbackFile = ""): CodeErrorInfo | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        return codeErrorFromRecord(JSON.parse(trimmed) as unknown, 0, fallbackFile);
+      } catch { /* fall through to text */ }
+    }
+    return parseViteErrorText(value, fallbackFile);
+  }
+  return codeErrorFromRecord(value, 0, fallbackFile);
+}
+
+// codeErrorForEvent is the parsed code error for one request: captured
+// body first, then relevant dev-server log text. Module events pass
+// their path as the fallback file for frame-only errors.
+export function codeErrorForEvent(
+  event: LiveRequestEvent,
+  extraText = "",
+): CodeErrorInfo | null {
+  const fallback = networkEventKind(event) === "module" ? cleanPath(event.path) : "";
+  const fromBody = parseViteErrorBody(event.responseBody, fallback)
+    ?? parseViteErrorBody(event.requestBody, fallback);
+  const fromLogs = extraText ? parseViteErrorText(extraText, fallback) : null;
+  if (!fromBody) return fromLogs;
+  if (!fromLogs) return fromBody;
+  return {
+    message: fromBody.message || fromLogs.message,
+    file: fromBody.file || fromLogs.file,
+    line: fromBody.line || fromLogs.line,
+    column: fromBody.column || fromLogs.column,
+    frame: fromBody.frame || fromLogs.frame,
+    stack: fromBody.stack || fromLogs.stack,
+    plugin: fromBody.plugin || fromLogs.plugin,
+  };
+}
+
+// resolveLiveFile maps a reported path (/app/client/src/views/Feed.vue,
+// /src/views/Feed.vue, file://..., /@fs/...) to a project file. Longest
+// suffix wins; a unique basename is the last resort.
+function resolveLiveFile(rawPath: string, files: LiveFile[]): LiveFile | undefined {
+  let raw = cleanErrorText(rawPath).trim().replace(/\\/g, "/");
+  try { raw = decodeURIComponent(raw); } catch { /* keep raw */ }
+  raw = raw.replace(/^file:\/\//, "").split(/[?#]/)[0];
+  if (/^https?:\/\//i.test(raw)) {
+    try { raw = new URL(raw).pathname; } catch { /* keep raw */ }
+  }
+  raw = raw.replace(/^\/@fs\//, "/").replace(/^\.\//, "");
+  if (!raw || raw.includes("/node_modules/") || raw.startsWith("node:")) return undefined;
+  const bare = raw.replace(/^\//, "");
+  let best: LiveFile | undefined;
+  for (const entry of files) {
+    if (raw === entry.file || raw.endsWith(`/${entry.file}`)
+      || entry.file.endsWith(`/${bare}`) || entry.file === bare) {
+      if (!best || entry.file.length > best.file.length) best = entry;
+    }
+  }
+  if (best) return best;
+  const base = bare.split("/").pop() ?? "";
+  const candidates = files.filter((entry) => entry.file.split("/").pop() === base);
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+// viteErrorTargets is the exact jump target from a Vite/code error:
+// loc/frame line first, then stack frames from the same payload.
+export function viteErrorTargets(
+  event: LiveRequestEvent,
+  files: LiveFile[],
+  extraText = "",
+): NetworkTarget[] {
+  const info = codeErrorForEvent(event, extraText);
+  if (!info) return [];
+  const targets: NetworkTarget[] = [];
+  const seen = new Set<string>();
+  const add = (target: NetworkTarget) => {
+    const key = `${target.file}:${target.line}:${target.blockId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    targets.push(target);
+  };
+  // A stack-only API error keeps its stack-frame targets below; the
+  // exact loc target is for module/Vite errors (plugin or frame).
+  const exactLoc = networkEventKind(event) === "module" || Boolean(info.plugin || info.frame);
+  if (info.line && exactLoc) {
+    const entry = resolveLiveFile(info.file || cleanPath(event.path), files);
+    if (entry) {
+      const block = blockAtLine(entry, info.line);
+      add({
+        file: entry.file,
+        blockId: block?.id ?? "",
+        blockName: block?.name ?? (entry.file.split("/").pop() ?? entry.file),
+        line: info.line,
+        reason: `Vite error ${entry.file}:${info.line}${info.column ? `:${info.column}` : ""}`,
+      });
+    }
+  }
+  if (info.stack) {
+    for (const target of stackTraceTargets(info.stack, files)) add(target);
+  }
+  return targets;
 }
 
 // faultyLineForMatch finds the exact line inside a matched block: the
@@ -924,20 +1298,46 @@ export function faultyLineForMatch(
   return block.startLine;
 }
 
-// networkTargets is every jump target for one event, stack frames first
-// (most exact), then matched blocks with their faulty line.
+// networkTargets is every jump target for one event: Vite/code error
+// loc first (most exact), then stack frames, then matched blocks with
+// their faulty line. A failed module with an exact loc lists only that
+// target, not every block in the file.
 export function networkTargets(
   event: LiveRequestEvent,
   files: LiveFile[],
   extraStackText = "",
 ): NetworkTarget[] {
+  const exact = viteErrorTargets(event, files, extraStackText);
   const stack = [
     ...stackTraceTargets(stackTextOf(event.responseBody), files),
     ...stackTraceTargets(stackTextOf(event.requestBody), files),
     ...stackTraceTargets(extraStackText, files),
   ];
-  const seen = new Set(stack.map((target) => `${target.file}:${target.line}:${target.blockId}`));
-  const targets = [...stack];
+  const seen = new Set<string>();
+  const targets: NetworkTarget[] = [];
+  for (const target of [...exact, ...stack]) {
+    const key = `${target.file}:${target.line}:${target.blockId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push(target);
+  }
+  if (networkEventKind(event) === "module") {
+    if (targets.length) return targets;
+    // No loc/body: one honest file-level target (the component block),
+    // not every block the module load lit.
+    const matches = matchLiveEvent(event, files);
+    const match = matches.find((entry) => entry.blockId) ?? matches[0];
+    if (!match) return targets;
+    const entry = files.find((file) => file.file === match.file);
+    const block = entry?.blocks.find((candidate) => candidate.id === match.blockId);
+    return [{
+      file: match.file,
+      blockId: match.blockId,
+      blockName: match.blockName,
+      line: block?.startLine ?? 0,
+      reason: isLiveEventError(event) ? `module load failed: ${cleanPath(event.path)}` : match.reason,
+    }];
+  }
   for (const match of matchLiveEvent(event, files)) {
     const line = faultyLineForMatch(event, match, files);
     const key = `${match.file}:${line}:${match.blockId}`;

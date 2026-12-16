@@ -28,7 +28,8 @@ Early. This repo has:
 - side panel on the right, or the left if you prefer (Settings)
 - Run graph: boxes show latest input, output or error, and time.
   Step runs one block at a time so you can watch values land.
-  Errors point at the exact line in the editor
+  Errors point at the exact line in the editor. Saving checks simple
+  type mistakes, like giving a true/false value a piece of text
 - unit tests in `.test.js` files, run from the Unit tests panel
 - rules per block and for the whole project, checked and labelled
   by how they were checked; none is a proof

@@ -137,3 +137,20 @@ test("network inspector lists, filters, inspects, and jumps to faulty line", () 
   assert.match(styles, /\.networkDetailError \{ border-color: var\(--errorRed\); \}/);
   assert.match(styles, /\.networkMalformed \{/);
 });
+
+
+// Code errors: save runs a simple type check (loading.value = "potato"
+// on ref(false)) with the sandwiched annotation + red block, Ctrl+S on
+// an already-saved file still checks, and a Vite module 500 detail
+// shows the parsed code error before the faulty-line jump.
+test("save type check and vite code error detail are wired", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /findTypeMismatches\(text\)/);
+  assert.match(app, /Type error: \$\{issue\.message\}/);
+  assert.match(app, /setFailedBlockId\(block\?\.id \?\? ""\)/);
+  assert.match(app, /Already saved \(the potato line is on disk\)/);
+  assert.match(app, /No simple type mismatches in/);
+  assert.match(app, /codeErrorForEvent\(event, relevantLogs\)/);
+  assert.match(app, /<strong>Code error<\/strong>/);
+  assert.match(app, /jumpToNetworkTarget\(event, target, relevantLogs\)/);
+});

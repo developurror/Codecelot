@@ -86,7 +86,7 @@ import {
   type SlotId,
   type ViewId,
 } from "./layoutSlots.ts";
-import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, capturedBodyBytes, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, liveEventLabel, matchLiveEvent, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
+import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, capturedBodyBytes, codeErrorForEvent, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, liveEventLabel, matchLiveEvent, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 
 interface AgentProcess {
@@ -117,6 +117,7 @@ import {
   deleteLine,
   duplicateLine,
   findMatches,
+  findTypeMismatches,
   formatBinding,
   indentLines,
   insertLineSpacer,
@@ -590,10 +591,12 @@ export function App() {
     if (!errorAnnotation || errorAnnotation.file !== currentFile || showingTests || annotationFileLine < 1) return -1;
     let line = annotationFileLine;
     if (editorMode === "member" && selectedMemberBlock) {
-      if (!selectedBlock || (errorAnnotation.blockName !== selectedBlock.name && !errorAnnotation.blockName.startsWith(`${selectedBlock.name}.`))) return -1;
+      // Range, not name: an error in loadFeed shows inside the Feed
+      // component block that wraps the whole script.
+      if (annotationFileLine < selectedMemberBlock.startLine || annotationFileLine > selectedMemberBlock.endLine) return -1;
       line = annotationFileLine - selectedMemberBlock.startLine + 1;
     } else if (editorMode === "block" && selectedBlock) {
-      if (errorAnnotation.blockName !== selectedBlock.name && !errorAnnotation.blockName.startsWith(`${selectedBlock.name}.`)) return -1;
+      if (annotationFileLine < selectedBlock.startLine || annotationFileLine > selectedBlock.endLine) return -1;
       line = annotationFileLine - selectedBlock.startLine + 1;
     }
     const lineCount = displayText.split("\n").length;
@@ -1111,7 +1114,72 @@ export function App() {
   }, [stashDraft, project, currentFile, selectBlock]);
 
   const saveEditor = useCallback(async () => {
-    if (!project || !currentFile || !isDirty) return;
+    if (!project || !currentFile) return;
+    // Save-time type check: primitive ref/typed variables assigned a
+    // literal of another type (loading.value = "potato" on ref(false)).
+    // The annotation sandwiches under the faulty line and its block
+    // goes red, instead of waiting for Vite's module 500.
+    const checkTypes = (text: string) => {
+      const issue = findTypeMismatches(text)[0] ?? null;
+      if (!issue) {
+        setErrorAnnotation(null);
+        setFailedBlockId("");
+        return null;
+      }
+      const savedBlocks = /\.(js|jsx|ts|tsx|mjs|cjs|vue)$/.test(currentFile)
+        ? parseBlocks(text, currentFile)
+        : [];
+      const block = savedBlocks
+        .filter((candidate) => candidate.kind !== "import"
+          && issue.line >= candidate.startLine && issue.line <= candidate.endLine)
+        .sort((left, right) =>
+          (left.endLine - left.startLine) - (right.endLine - right.startLine))[0] ?? null;
+      setErrorAnnotation({
+        file: currentFile,
+        blockName: block?.name ?? issue.target,
+        message: `Type error: ${issue.message}`,
+        line: issue.line,
+      });
+      setFailedBlockId(block?.id ?? "");
+      return { issue, block };
+    };
+    const issueDisplayLine = (line: number) => {
+      if (editorMode === "member" && selectedBlock && selectedMember) {
+        const member = selectedBlock.memberBlocks.find((entry) => entry.name === selectedMember.memberName);
+        return member && line >= member.startLine && line <= member.endLine
+          ? line - member.startLine + 1 : 0;
+      }
+      if (editorMode === "block" && selectedBlock) {
+        return line >= selectedBlock.startLine && line <= selectedBlock.endLine
+          ? line - selectedBlock.startLine + 1 : 0;
+      }
+      return line;
+    };
+    if (!isDirty) {
+      // Already saved (the potato line is on disk): Save still runs the
+      // type check, so Ctrl+S catches it without an edit first.
+      const found = checkTypes(fileText);
+      log(found
+        ? `Type error in ${currentFile}:${found.issue.line}: ${found.issue.message}`
+        : `No simple type mismatches in ${currentFile}.`);
+      if (found) {
+        const displayLine = issueDisplayLine(found.issue.line);
+        if (displayLine > 0) {
+          requestAnimationFrame(() => {
+            const area = editorRef.current;
+            if (!area) return;
+            const lines = editorText.split("\n");
+            const targetLine = Math.min(displayLine - 1, lines.length - 1);
+            const offset = lines.slice(0, targetLine).reduce((sum, line) => sum + line.length + 1, 0);
+            area.selectionStart = offset;
+            area.selectionEnd = offset;
+            area.scrollTop = Math.max(0, targetLine * 20 - 60);
+            setCaretLine(targetLine + 1);
+          });
+        }
+      }
+      return;
+    }
     setBusy("Saving");
     try {
       // Linting applies on save only, unless the user opted into typing mode.
@@ -1140,17 +1208,24 @@ export function App() {
       );
       setEditorText(lintedEditor);
       setSavedEditorText(lintedEditor);
-      setErrorAnnotation(null);
-      log(editorMode === "member" && selectedMember ? `Saved ${selectedMember.className}.${selectedMember.memberName} (linting applied).` : editorMode === "block" && selectedBlock ? `Saved block ${selectedBlock.name} (linting applied).` : `Saved ${currentFile} (linting applied).`);
+      const found = checkTypes(nextFileText);
+      const savedLabel = editorMode === "member" && selectedMember ? `Saved ${selectedMember.className}.${selectedMember.memberName} (linting applied).` : editorMode === "block" && selectedBlock ? `Saved block ${selectedBlock.name} (linting applied).` : `Saved ${currentFile} (linting applied).`;
+      log(found
+        ? `${savedLabel} Type error line ${found.issue.line}: ${found.issue.message}`
+        : savedLabel);
       await loadProjectFiles(project);
-      // Caret and view follow the worked-on line if linting moved it.
+      // Caret and view follow the type error, else the worked-on line
+      // if linting moved it.
       requestAnimationFrame(() => {
         const area = editorRef.current;
         if (!area) return;
         const trimmed = caretLineText.trim();
         const lines = lintedEditor.split("\n");
-        const found = trimmed ? lines.findIndex((line) => line.trim() === trimmed) : -1;
-        const targetLine = found >= 0 ? found : Math.min(caretLine - 1, lines.length - 1);
+        const foundLine = trimmed ? lines.findIndex((line) => line.trim() === trimmed) : -1;
+        const issueLine = found ? issueDisplayLine(found.issue.line) : 0;
+        const targetLine = issueLine > 0
+          ? Math.min(issueLine - 1, lines.length - 1)
+          : foundLine >= 0 ? foundLine : Math.min(caretLine - 1, lines.length - 1);
         const offset = lines.slice(0, targetLine).reduce((sum, line) => sum + line.length + 1, 0);
         area.selectionStart = offset;
         area.selectionEnd = offset;
@@ -3082,7 +3157,7 @@ export function App() {
 
   // jumpToNetworkTarget opens the target file/block and sandwiches the
   // failure annotation under the faulty call/handler/stack line.
-  async function jumpToNetworkTarget(event: LiveRequestEvent, target: NetworkTarget) {
+  async function jumpToNetworkTarget(event: LiveRequestEvent, target: NetworkTarget, extraText = "") {
     if (!project) return;
     try {
       if (target.file !== currentFile) await openFile(project, target.file, "pin");
@@ -3109,7 +3184,9 @@ export function App() {
     const failed = isLiveEventError(event);
     setFailedBlockId(failed && block ? block.id : "");
     if (failed) {
-      const excerpt = bodyExcerpt(event.responseBody) || bodyExcerpt(event.requestBody);
+      const codeError = codeErrorForEvent(event, extraText);
+      const excerpt = codeError?.message
+        || bodyExcerpt(event.responseBody) || bodyExcerpt(event.requestBody);
       setErrorAnnotation({
         file: target.file,
         blockName: block?.name ?? target.blockName,
@@ -3208,11 +3285,20 @@ export function App() {
     };
     const failed = isLiveEventError(event);
     // Stack frames from server logs count when the logs mention this
-    // call; body stack fields always count.
+    // call; body stack fields always count. For a failed module, take
+    // the log window around its last mention: Vite prints the code
+    // error (message/frame/loc) there, not a request line.
     const logText = agentProcesses.map((entry) => entry.logs).join("\n");
-    const relevantLogs = failed && (logText.includes(event.path) || logText.includes(String(event.status)))
-      ? logText : "";
+    const moduleBase = event.path.split("/").pop() ?? "";
+    const moduleAt = moduleBase ? logText.lastIndexOf(moduleBase) : -1;
+    const relevantLogs = !failed ? ""
+      : moduleAt >= 0 && /\.(?:vue|svelte|[tj]sx?|mjs|cjs)$/i.test(event.path)
+        ? logText.slice(Math.max(0, moduleAt - 1500), moduleAt + 4000)
+        : logText.includes(event.path) || logText.includes(String(event.status))
+          ? logText : "";
     const targets = networkTargets(event, liveFiles, relevantLogs);
+    const codeError = failed ? codeErrorForEvent(event, relevantLogs) : null;
+    const showCodeError = Boolean(codeError && (codeError.message || codeError.line));
     return (
       <div className={`networkDetail${failed ? " networkDetailError" : ""}`}>
         <p className="networkDetailTitle">
@@ -3225,6 +3311,20 @@ export function App() {
           {formatNetworkTime(event.at) ? ` · ${formatNetworkTime(event.at)}` : ""}
           {event.bodyTruncated ? " · body truncated at capture limit" : ""}
         </p>
+        {showCodeError && codeError ? (
+          <div className="networkDetailSection">
+            <strong>Code error</strong>
+            {codeError.message ? <p className="runFieldError">{codeError.message}</p> : null}
+            <p className="panelText">
+              {codeError.plugin ? `Plugin: ${codeError.plugin}` : ""}
+              {codeError.plugin && codeError.line ? " · " : ""}
+              {codeError.line
+                ? `${targets[0]?.file ?? codeError.file}:${codeError.line}${codeError.column ? `:${codeError.column}` : ""}`
+                : ""}
+            </p>
+            {codeError.frame ? <pre className="previewOutput networkBody">{codeError.frame}</pre> : null}
+          </div>
+        ) : null}
         <div className="networkDetailSection">
           <strong>{failed ? "Faulty blocks / stack frames" : "Matched blocks"}</strong>
           {targets.length ? (
@@ -3235,7 +3335,7 @@ export function App() {
                     type="button"
                     className={failed ? "networkTargetError" : ""}
                     title={`Open ${target.file} at line ${target.line} and highlight it in the editor.`}
-                    onClick={() => void jumpToNetworkTarget(event, target)}
+                    onClick={() => void jumpToNetworkTarget(event, target, relevantLogs)}
                   >
                     {target.blockName} · {target.file}{target.line ? `:${target.line}` : ""}
                   </button>
@@ -6023,12 +6123,13 @@ export function App() {
               {highlightBlockId && editorMode === "whole" ? ` · graph highlight: ${blocks.find((block) => block.id === highlightBlockId)?.name ?? ""}` : ""}
             </span>
           </span>
-          <span className="lightbulb" title="Text editor. Whole file by default; selecting a box shows only its block. Nothing is rewritten while you type; linting applies on save."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+          <span className="lightbulb" title="Text editor. Whole file by default; selecting a box shows only its block. Nothing is rewritten while you type; linting and a simple type check apply on save."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
           {popOutButton("editor", "the Text editor")}
           <button
             type="button"
             className={showingTests ? "magentaButton" : ""}
-            disabled={showingTests ? !displayDirty || Boolean(busy) : !currentFile || !isDirty || Boolean(busy)}
+            title={showingTests ? undefined : "Save, apply linting, and check simple type mismatches. On an already-saved file, Save runs the type check."}
+            disabled={showingTests ? !displayDirty || Boolean(busy) : !currentFile || Boolean(busy)}
             onClick={() => void (showingTests ? saveTestEditor() : saveEditor())}
           >
             {busy === "Saving" || busy === "Saving tests" ? <span className="spinner" /> : null}

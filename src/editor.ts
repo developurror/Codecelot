@@ -106,6 +106,387 @@ export function lintCode(source: string, lint: LintSettings): string {
   return lines.join("\n");
 }
 
+// A simple save-time type check for the mistakes a dev server reports
+// only as a failed module load: a boolean/number/string ref or typed
+// variable assigned a literal of another primitive type. This is not a
+// TypeScript compiler; unsure shapes (unions of primitives, ambiguous
+// redeclarations, non-literal values) are left alone.
+export interface TypeMismatch {
+  line: number; // 1-based file line
+  name: string;
+  target: string; // "loading.value" or "count"
+  expected: string;
+  actual: string;
+  literal: string;
+  message: string;
+}
+
+type PrimitiveType = "boolean" | "number" | "string";
+
+interface DeclaredType {
+  name: string;
+  target: "direct" | "value";
+  expected: PrimitiveType;
+  allowsNull: boolean;
+  line: number;
+}
+
+interface LiteralValue {
+  type: PrimitiveType | "null" | "undefined" | "array" | "object" | "bigint";
+  text: string;
+}
+
+// scriptOnly blanks everything outside <script> sections (Vue/Svelte
+// template and style), preserving line numbers.
+function scriptOnly(source: string): string {
+  if (!/<script\b/i.test(source)) {
+    return /^\s*</.test(source) ? source.replace(/[^\n]/g, " ") : source;
+  }
+  const chars = source.split("");
+  const blank = (from: number, to: number) => {
+    for (let index = from; index < to; index += 1) {
+      if (chars[index] !== "\n") chars[index] = " ";
+    }
+  };
+  let cursor = 0;
+  for (const match of source.matchAll(/<script\b[^>]*>/gi)) {
+    const contentStart = (match.index ?? 0) + match[0].length;
+    blank(cursor, contentStart);
+    const close = source.toLowerCase().indexOf("</script", contentStart);
+    cursor = close >= 0 ? close : source.length;
+    if (close < 0) break;
+  }
+  blank(cursor, source.length);
+  return chars.join("");
+}
+
+// maskCommentsAndTemplates blanks comments, template literals, and
+// regex literals so assignment-shaped text inside them is not checked.
+// Quoted strings stay: they are the literals being type-checked.
+function maskCommentsAndTemplates(source: string): string {
+  const chars = source.split("");
+  const blank = (from: number, to: number) => {
+    for (let index = from; index < to; index += 1) {
+      if (chars[index] !== "\n") chars[index] = " ";
+    }
+  };
+  let index = 0;
+  while (index < source.length) {
+    const pair = source.slice(index, index + 2);
+    if (pair === "//") {
+      const end = source.indexOf("\n", index);
+      blank(index, end >= 0 ? end : source.length);
+      index = end >= 0 ? end : source.length;
+    } else if (pair === "/*") {
+      const end = source.indexOf("*/", index + 2);
+      const stop = end >= 0 ? end + 2 : source.length;
+      blank(index, stop);
+      index = stop;
+    } else if (source[index] === '"' || source[index] === "'") {
+      const quote = source[index];
+      index += 1;
+      while (index < source.length && source[index] !== quote && source[index] !== "\n") {
+        if (source[index] === "\\") index += 1;
+        index += 1;
+      }
+      index += 1;
+    } else if (source[index] === "`") {
+      const start = index;
+      index += 1;
+      while (index < source.length) {
+        if (source[index] === "\\") index += 2;
+        else if (source[index] === "`") { index += 1; break; }
+        else index += 1;
+      }
+      blank(start, index);
+    } else if (source[index] === "/"
+      && /(?:^|[=(,:[!&|?;]|return\s*)$/.test(source.slice(0, index).trimEnd())) {
+      const start = index;
+      index += 1;
+      let inClass = false;
+      while (index < source.length && source[index] !== "\n") {
+        if (source[index] === "\\") index += 1;
+        else if (source[index] === "[") inClass = true;
+        else if (source[index] === "]") inClass = false;
+        else if (source[index] === "/" && !inClass) { index += 1; break; }
+        index += 1;
+      }
+      blank(start, index);
+    } else {
+      index += 1;
+    }
+  }
+  return chars.join("");
+}
+
+function lineAtOffset(source: string, offset: number): number {
+  return source.slice(0, offset).split("\n").length;
+}
+
+// literalValue reads a literal at the start of an expression, or null
+// when the value is not a plain literal this check understands.
+function literalValue(raw: string): LiteralValue | null {
+  let text = raw.trim();
+  // Parenthesized literal: ("potato").
+  while (text.startsWith("(")) {
+    const inner = literalValue(text.slice(1));
+    if (!inner) return null;
+    return inner;
+  }
+  const castAfter = (token: string) => /^\s+as\s+/.test(text.slice(token.length));
+  let match = text.match(/^"(?:\\.|[^"\\\n])*"|^'(?:\\.|[^'\\\n])*'|^`(?:\\.|[^`\\$])*`/);
+  if (match) return castAfter(match[0]) ? null : { type: "string", text: match[0] };
+  match = text.match(/^[+-]?(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|(?:\d[\d_]*)?\.\d[\d_]*(?:[eE][+-]?\d+)?|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)(n)?\b/);
+  if (match) {
+    return castAfter(match[0]) ? null : { type: match[1] ? "bigint" : "number", text: match[0] };
+  }
+  match = text.match(/^(true|false|null|undefined)\b/);
+  if (match) {
+    if (castAfter(match[0])) return null;
+    const type = match[1] === "true" || match[1] === "false" ? "boolean" : match[1];
+    return { type: type as LiteralValue["type"], text: match[0] };
+  }
+  if (text.startsWith("[")) return { type: "array", text: "[...]" };
+  if (text.startsWith("{")) return { type: "object", text: "{...}" };
+  return null;
+}
+
+// primitiveUnion reads "boolean", "boolean | null", "string | undefined".
+// A union of two primitives is unsure, so it returns null.
+function primitiveUnion(text: string): { expected: PrimitiveType; allowsNull: boolean } | null {
+  const parts = text.split("|").map((part) => part.trim()).filter(Boolean);
+  const primitives = parts.filter((part) => ["boolean", "number", "string"].includes(part));
+  const rest = parts.filter((part) => !["boolean", "number", "string"].includes(part));
+  if (primitives.length !== 1 || rest.some((part) => part !== "null" && part !== "undefined")) {
+    return null;
+  }
+  return {
+    expected: primitives[0] as PrimitiveType,
+    allowsNull: rest.length > 0,
+  };
+}
+
+// annotationType reads ": boolean" and ": Ref<boolean>" annotations.
+function annotationType(annotation: string): Omit<DeclaredType, "name" | "line"> | null {
+  const text = annotation.trim().replace(/;$/, "");
+  const ref = text.match(/^(?:Readonly\s*<\s*)?Ref\s*<\s*([^>]+)>/);
+  if (ref) {
+    const inner = primitiveUnion(ref[1]);
+    return inner ? { target: "value", ...inner } : null;
+  }
+  const direct = primitiveUnion(text);
+  return direct ? { target: "direct", ...direct } : null;
+}
+
+interface RefInitializer {
+  expected: PrimitiveType | null;
+  allowsNull: boolean;
+  literal: LiteralValue | null;
+}
+
+// refInitializer reads ref(false), ref<boolean>("potato"), shallowRef(0).
+function refInitializer(initializer: string): RefInitializer | null {
+  const match = initializer.trim().match(/^(?:ref|shallowRef)\s*(?:<([^>]+)>)?\s*\(/);
+  if (!match) return null;
+  const generic = match[1] ? primitiveUnion(match[1]) : null;
+  if (match[1] && !generic) return null;
+  const args = initializer.trim().slice(match[0].length);
+  const literal = literalValue(args);
+  const inferred = !generic && literal
+    && ["boolean", "number", "string"].includes(literal.type)
+    ? { expected: literal.type as PrimitiveType, allowsNull: false }
+    : null;
+  return {
+    expected: generic?.expected ?? inferred?.expected ?? null,
+    allowsNull: generic?.allowsNull ?? false,
+    literal,
+  };
+}
+
+// statementEnd finds where a declaration statement ends: the top-level
+// semicolon, or a newline that does not continue the expression.
+function statementEnd(source: string, start: number): number {
+  let depth = 0;
+  let index = start;
+  while (index < source.length) {
+    const character = source[index];
+    if (character === '"' || character === "'") {
+      index += 1;
+      while (index < source.length && source[index] !== character && source[index] !== "\n") {
+        if (source[index] === "\\") index += 1;
+        index += 1;
+      }
+    } else if ("([{".includes(character)) depth += 1;
+    else if (")]}".includes(character)) {
+      if (depth === 0) return index;
+      depth -= 1;
+    } else if (character === ";" && depth === 0) return index;
+    else if (character === "\n" && depth === 0) {
+      const before = source.slice(start, index).trimEnd();
+      const after = source.slice(index + 1).trimStart();
+      const continues = /[=+\-*/%.,?:&|]$/.test(before) || /^[.+\-*/%?:&|]/.test(after);
+      if (!continues) return index;
+    }
+    index += 1;
+  }
+  return source.length;
+}
+
+// splitDeclarators splits "a = 1, b = ref(false)" on top-level commas.
+function splitDeclarators(statement: string, offset: number): { text: string; offset: number }[] {
+  const parts: { text: string; offset: number }[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < statement.length; index += 1) {
+    const character = statement[index];
+    if (character === '"' || character === "'") {
+      index += 1;
+      while (index < statement.length && statement[index] !== character) {
+        if (statement[index] === "\\") index += 1;
+        index += 1;
+      }
+    } else if ("([{<".includes(character)) depth += 1;
+    else if (")]}>".includes(character)) depth = Math.max(0, depth - 1);
+    else if (character === "," && depth === 0) {
+      parts.push({ text: statement.slice(start, index), offset: offset + start });
+      start = index + 1;
+    }
+  }
+  parts.push({ text: statement.slice(start), offset: offset + start });
+  return parts;
+}
+
+function mismatchIssue(
+  declared: DeclaredType,
+  line: number,
+  literal: LiteralValue,
+): TypeMismatch | null {
+  if (literal.type === declared.expected) return null;
+  if ((literal.type === "null" || literal.type === "undefined") && declared.allowsNull) {
+    return null;
+  }
+  const target = declared.target === "value" ? `${declared.name}.value` : declared.name;
+  return {
+    line,
+    name: declared.name,
+    target,
+    expected: declared.expected,
+    actual: literal.type,
+    literal: literal.text,
+    message: `${target} is ${declared.expected}, but ${literal.text} is ${literal.type}.`,
+  };
+}
+
+// findTypeMismatches checks primitive ref/typed declarations and literal
+// assignments in one file's script. Line numbers are whole-file lines,
+// so a Vue SFC assignment reports its real editor line.
+export function findTypeMismatches(source: string): TypeMismatch[] {
+  const masked = maskCommentsAndTemplates(scriptOnly(source));
+  // Quoted strings stay for literal reading, so remember their ranges:
+  // assignment-shaped text inside a string is not an assignment.
+  const stringRanges: { start: number; end: number }[] = [];
+  for (let index = 0; index < masked.length; index += 1) {
+    if (masked[index] !== '"' && masked[index] !== "'") continue;
+    const quote = masked[index];
+    const start = index;
+    index += 1;
+    while (index < masked.length && masked[index] !== quote && masked[index] !== "\n") {
+      if (masked[index] === "\\") index += 1;
+      index += 1;
+    }
+    stringRanges.push({ start, end: index });
+  }
+  const insideString = (offset: number) =>
+    stringRanges.some((range) => offset > range.start && offset < range.end);
+  const declared = new Map<string, DeclaredType | null>();
+  const declarationNameOffsets = new Set<number>();
+  const issues: TypeMismatch[] = [];
+
+  for (const match of masked.matchAll(/\b(?:export\s+)?(?:const|let|var)\s+/g)) {
+    const start = match.index ?? 0;
+    if (insideString(start)) continue;
+    if (start > 0 && /[\w$.]/.test(masked[start - 1])) continue;
+    const bodyStart = start + match[0].length;
+    const end = statementEnd(masked, bodyStart);
+    const statement = masked.slice(bodyStart, end);
+    for (const part of splitDeclarators(statement, bodyStart)) {
+      const declarator = part.text.match(
+        /^\s*([A-Za-z_$][\w$]*)\s*(?::\s*([^=]+?))?\s*(?:=(?![=>])\s*([\s\S]*))?$/,
+      );
+      if (!declarator) continue;
+      const [, name, annotation, initializer] = declarator;
+      if (initializer && /^(?:of|in)\b/.test(initializer.trim())) continue;
+      const nameOffset = part.offset + part.text.indexOf(name);
+      declarationNameOffsets.add(nameOffset);
+      const line = lineAtOffset(masked, nameOffset);
+      const annotated = annotation ? annotationType(annotation) : null;
+      const ref = initializer ? refInitializer(initializer) : null;
+      const literal = initializer ? literalValue(initializer) : null;
+
+      let type: DeclaredType | null = null;
+      if (annotated) {
+        type = { name, line, ...annotated };
+        // Declaration initializer of the wrong literal type.
+        if (annotated.target === "value" && ref?.literal) {
+          const issue = mismatchIssue(type, line, ref.literal);
+          if (issue) issues.push(issue);
+        } else if (annotated.target === "direct" && literal) {
+          const issue = mismatchIssue(type, line, literal);
+          if (issue) issues.push(issue);
+        }
+      } else if (!annotation && ref?.expected) {
+        type = {
+          name, line, target: "value",
+          expected: ref.expected, allowsNull: ref.allowsNull,
+        };
+        if (ref.literal) {
+          const issue = mismatchIssue(type, line, ref.literal);
+          if (issue) issues.push(issue);
+        }
+      } else if (!annotation && literal && ["boolean", "number", "string"].includes(literal.type)) {
+        type = {
+          name, line, target: "direct",
+          expected: literal.type as PrimitiveType, allowsNull: false,
+        };
+      }
+      if (!type) continue;
+      const previous = declared.get(name);
+      if (previous === undefined) declared.set(name, type);
+      else if (previous && (previous.target !== type.target || previous.expected !== type.expected)) {
+        // Same name declared with two types (shadowing): unsure, skip it.
+        declared.set(name, null);
+      }
+    }
+  }
+
+  for (const type of declared.values()) {
+    if (!type) continue;
+    const escaped = type.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = type.target === "value"
+      ? new RegExp(`(?<![\\w$.])${escaped}\\s*\\.\\s*value\\s*=(?![=>])\\s*([^\\n]+)`, "g")
+      : new RegExp(`(?<![\\w$.])${escaped}\\s*=(?![=>])\\s*([^\\n]+)`, "g");
+    for (const match of masked.matchAll(pattern)) {
+      const offset = match.index ?? 0;
+      if (insideString(offset)) continue;
+      if (type.target === "direct" && declarationNameOffsets.has(offset)) continue;
+      const literal = literalValue(match[1]);
+      if (!literal) continue;
+      const issue = mismatchIssue(type, lineAtOffset(masked, offset), literal);
+      if (issue) issues.push(issue);
+    }
+  }
+
+  const seen = new Set<string>();
+  return issues
+    .sort((left, right) => left.line - right.line)
+    .filter((issue) => {
+      const key = `${issue.line}:${issue.target}:${issue.literal}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
 export type ShortcutAction =
   | "find" | "replace" | "save" | "comment" | "duplicateLine" | "moveLineUp"
   | "moveLineDown" | "deleteLine" | "indent" | "outdent" | "goToLine" | "closeDialog";
