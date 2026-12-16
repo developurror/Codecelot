@@ -3794,20 +3794,21 @@ export function App() {
       <header className="topBar">
         <span className="logo">Codecelot</span>
         <button type="button" onClick={() => setProjectModalOpen(true)}>
-          Project ▾
+          <i className="fa-solid fa-diagram-project" aria-hidden="true" /> Project
+          <i className="fa-solid fa-chevron-down" aria-hidden="true" />
         </button>
         <button
           type="button"
           title="Providers, panel side, shortcuts, linting, auto-fix"
           onClick={() => { setSettingsSaved(false); setSettingsModalOpen(true); }}
         >
-          Settings
+          <i className="fa-solid fa-gear" aria-hidden="true" /> Settings
         </button>
         <span className="topStatus">
           {project ? `${project}${currentFile ? ` · ${currentFile}` : ""}` : "no project open"}
         </span>
         <button type="button" disabled={Boolean(busy) || blocks.length === 0} onClick={() => void runGraphAction()}>
-          {busy === "Running graph" ? <span className="spinner" /> : null} Run graph
+          {busy === "Running graph" ? <span className="spinner" /> : <i className="fa-solid fa-play" aria-hidden="true" />} Run graph
         </button>
         <button
           type="button"
@@ -3815,18 +3816,19 @@ export function App() {
           title="Run one block at a time, in dependency order. Input comes from Sample input by the graph actions."
           onClick={() => void stepGraphAction()}
         >
-          {stepState ? `Step ${stepState.index}/${stepState.total} ▸` : "Step ▸"}
+          <i className="fa-solid fa-forward-step" aria-hidden="true" />
+          {stepState ? `Step ${stepState.index}/${stepState.total}` : "Step"}
         </button>
         {stepState ? (
           <button type="button" title="Stop stepping and start over next time." onClick={resetStepRun}>
-            Reset steps
+            <i className="fa-solid fa-rotate-left" aria-hidden="true" /> Reset steps
           </button>
         ) : null}
         <button type="button" className="magentaButton" disabled={Boolean(busy) || visibleTests.length === 0} onClick={() => void runTestsScope(scopeName ? "selected" : "file")}>
-          {busy === "Running unit tests" ? <span className="spinner" /> : null} Run unit tests
+          {busy === "Running unit tests" ? <span className="spinner" /> : <i className="fa-solid fa-flask" aria-hidden="true" />} Run unit tests
         </button>
         <button type="button" disabled={Boolean(busy)} onClick={() => void checkRulesAction()}>
-          {busy === "Checking rules" ? <span className="spinner" /> : null} Check rules
+          {busy === "Checking rules" ? <span className="spinner" /> : <i className="fa-solid fa-shield-halved" aria-hidden="true" />} Check rules
         </button>
         {busy ? <span className="busyNote"><span className="spinner" /> {busy}…</span> : null}
         <span className="serverState">
@@ -3866,8 +3868,8 @@ export function App() {
               {fileTabs.length === 0 ? <span className="muted">no files yet</span> : null}
             </div>
             <div className="graphCreate">
-              <button type="button" className="graphAction nodeAction" title="Add a new code block to the open file" disabled={!currentFile} onClick={() => { setActiveTab("Project"); setNewBlockForm({ name: "", kind: "function", description: "", inputs: "input", outputs: "result" }); }}>▦ Node</button>
-              <button type="button" className="graphAction classAction" title="Add a class with constructor and method to the open file" disabled={!currentFile} onClick={() => { setActiveTab("Project"); setNewBlockForm({ name: "NewClass", kind: "class", description: "", inputs: "name", outputs: "instance" }); }}>⬡ Class</button>
+              <button type="button" className="graphAction nodeAction" title="Add a new code block to the open file" disabled={!currentFile} onClick={() => { setActiveTab("Project"); setNewBlockForm({ name: "", kind: "function", description: "", inputs: "input", outputs: "result" }); }}><i className="fa-solid fa-square-plus" aria-hidden="true" /> Node</button>
+              <button type="button" className="graphAction classAction" title="Add a class with constructor and method to the open file" disabled={!currentFile} onClick={() => { setActiveTab("Project"); setNewBlockForm({ name: "NewClass", kind: "class", description: "", inputs: "name", outputs: "instance" }); }}><i className="fa-solid fa-cubes" aria-hidden="true" /> Class</button>
               <button
                 type="button"
                 className="graphAction exportAction"
@@ -3875,24 +3877,25 @@ export function App() {
                 disabled={!selectedBlock || selectedBlock.kind === "import"}
                 onClick={() => { if (selectedBlock) void toggleExport(currentFile, selectedBlock); }}
               >
-                ⬆ Export
+                <i className="fa-solid fa-upload" aria-hidden="true" /> Export
               </button>
               <button
                 type="button"
                 className="graphAction importAction"
-                title="Import another file's exported block: use the ⬇ arrow beside it in the Project tree"
+                title="Import another file's exported block: use the down arrow beside it in the Project tree"
                 disabled={!currentFile}
                 onClick={() => { setActiveTab("Project"); setSettings((previous) => ({ ...previous, inspectorCollapsed: false })); }}
               >
-                ⬇ Import
+                <i className="fa-solid fa-download" aria-hidden="true" /> Import
               </button>
-              <button type="button" className="graphAction groupAction" title="Draw a visual group around the selected block, or every block when none is selected" disabled={blocks.length === 0} onClick={() => void createGroup()}>▦ Group</button>
+              <button type="button" className="graphAction groupAction" title="Draw a visual group around the selected block, or every block when none is selected" disabled={blocks.length === 0} onClick={() => void createGroup()}><i className="fa-solid fa-object-group" aria-hidden="true" /> Group</button>
               <details className="sampleInput">
                 <summary
                   className="graphAction sampleInputSummary"
                   title="Sample JSON given to every block on Run graph, Step, runtime rules, and Preview. Values wired from blocks it calls override these fields."
                 >
-                  Sample input
+                  <i className="fa-solid fa-flask" aria-hidden="true" /> Sample input
+                  <i className="fa-solid fa-chevron-right sampleInputChevron" aria-hidden="true" />
                 </summary>
                 <div className="sampleInputPanel">
                   <label>
@@ -3909,10 +3912,10 @@ export function App() {
               </details>
               {duplicateBlocks(projectFiles).map((entry) => (
               <span key={entry.name} className="duplicateChip" title={`Declared in ${entry.files.join(" and ")}. Runs use ${entry.winner} (later file wins). Rename one to be sure.`}>
-                ⚠ {entry.name}: runs {entry.winner}
+                <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" /> {entry.name}: runs {entry.winner}
               </span>
             ))}
-            {classInside ? <button type="button" title="Back to the whole file graph" onClick={() => setClassInside("")}>← {classInside} inside</button> : null}
+            {classInside ? <button type="button" title="Back to the whole file graph" onClick={() => setClassInside("")}><i className="fa-solid fa-arrow-left" aria-hidden="true" /> {classInside} inside</button> : null}
             </div>
             <span className="lightbulb" title="Graph of the open file's code blocks. Click a box to edit it, drag to move it, right-drag to pan, Shift+scroll to zoom.">
               <i className="fa-solid fa-lightbulb" aria-hidden="true" />
@@ -3986,7 +3989,7 @@ export function App() {
                         dragRef.current = { kind: "group", groupId: group.id, startX: event.clientX, startY: event.clientY, origins };
                       }}
                     >
-                      ▦ {group.name}
+                      <i className="fa-solid fa-object-group" aria-hidden="true" /> {group.name}
                     </div>
                   </div>
                 );
@@ -3999,7 +4002,7 @@ export function App() {
                     <div className="panelHeading">
                       <span>{classBlock.name} inside</span>
                       <span className="blockKind">API out: instance{classBlock.members.length ? `, ${classBlock.members.join(", ")}` : ""}</span>
-                      <button type="button" className="iconButton" onClick={() => setClassInside("")}>← File</button>
+                      <button type="button" className="iconButton" onClick={() => setClassInside("")}><i className="fa-solid fa-arrow-left" aria-hidden="true" /> File</button>
                     </div>
                     <div className="classMembers">
                       {classBlock.memberBlocks.map((member, index) => (
@@ -4094,8 +4097,8 @@ export function App() {
               {!currentFile ? <p className="graphEmpty">Open a project file to see its blocks.</p> : null}
             </div>
             <div className="graphControls">
-              <button type="button" title="Zoom out" onClick={() => { setFitOn(false); setZoom((value) => Math.max(0.2, value * 0.9)); }}>−</button>
-              <button type="button" title="Zoom in" onClick={() => { setFitOn(false); setZoom((value) => Math.min(2.5, value * 1.1)); }}>+</button>
+              <button type="button" title="Zoom out" aria-label="Zoom out" onClick={() => { setFitOn(false); setZoom((value) => Math.max(0.2, value * 0.9)); }}><i className="fa-solid fa-magnifying-glass-minus" aria-hidden="true" /></button>
+              <button type="button" title="Zoom in" aria-label="Zoom in" onClick={() => { setFitOn(false); setZoom((value) => Math.min(2.5, value * 1.1)); }}><i className="fa-solid fa-magnifying-glass-plus" aria-hidden="true" /></button>
               <button
                 type="button"
                 title="Fit view. When on, the graph refits when the panel resizes."
@@ -4106,7 +4109,7 @@ export function App() {
                   if (next) fitView();
                 }}
               >
-                Fit view{fitOn ? " ✓" : ""}
+                <i className="fa-solid fa-expand" aria-hidden="true" /> Fit view{fitOn ? <> <i className="fa-solid fa-check" aria-hidden="true" /></> : null}
               </button>
               {popOutButton("graph", "the graph")}
             </div>
