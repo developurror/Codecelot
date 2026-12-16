@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseBlocks, type CodeBlock } from "./blocks";
 import { applyProposalToText, proposalActionLabel, type ProposalMode } from "./proposals.ts";
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
@@ -81,10 +81,15 @@ import {
   findMatches,
   formatBinding,
   indentLines,
+  insertLineSpacer,
   lintCode,
   matchesBinding,
   moveLine,
+  paddedOffsetToReal,
+  realOffsetToPadded,
   shortcutLabels,
+  spacerForLine,
+  stripLineSpacer,
   tokensByLine,
   toggleComment,
   type LintSettings,
@@ -95,6 +100,10 @@ import {
 // Standalone parity slice 2: Space-matching layout (graph centre, inspector
 // right by default, editor bottom), a real block graph parsed from the open
 // file, whole-file/block editing, and per-block metadata in a sidecar file.
+
+// Blank textarea lines reserved under the error line for the annotation
+// panel, so it sandwiches between editor lines like the Space version.
+const ANNOTATION_SPACER_LINES = 4;
 
 interface ProjectInfo { name: string; fileCount: number }
 interface FileEntry { path: string; kind: "file" | "folder" }
@@ -375,6 +384,8 @@ export function App() {
   const [shortcutCapture, setShortcutCapture] = useState<ShortcutAction | "">("");
   const [titleSlide, setTitleSlide] = useState(0);
   const highlightRef = useRef<HTMLPreElement>(null);
+  const prevCaretRef = useRef(0);
+  const annotationPanelRef = useRef<HTMLDivElement>(null);
   const syncStampRef = useRef(0);
   const runSyncStampRef = useRef(0);
   const applyingRunSyncRef = useRef(false);
@@ -423,6 +434,37 @@ export function App() {
   const showingTests = activeTab === "Unit tests" && testEditor !== null;
   const displayText = showingTests ? testEditor.text : editorText;
   const displayDirty = showingTests ? testEditor.text !== testEditor.saved : isDirty;
+  // Error annotation position in the text currently shown. Block and member
+  // views show a slice of the file, so the file line becomes relative.
+  const annotationBlock = errorAnnotation
+    ? blocks.find((block) => block.name === errorAnnotation.blockName || errorAnnotation.blockName.startsWith(`${block.name}.`))
+    : undefined;
+  const annotationMember = annotationBlock && errorAnnotation?.blockName.includes(".")
+    ? annotationBlock.memberBlocks.find((member) => member.name === errorAnnotation.blockName.split(".").slice(1).join("."))
+    : undefined;
+  const annotationFileLine = errorAnnotation
+    ? errorAnnotation.line ?? annotationMember?.startLine ?? annotationBlock?.startLine ?? -1
+    : -1;
+  const selectedMemberBlock = selectedMember
+    ? selectedBlock?.memberBlocks.find((member) => member.name === selectedMember.memberName)
+    : undefined;
+  const annotationDisplayLine = (() => {
+    if (!errorAnnotation || errorAnnotation.file !== currentFile || showingTests || annotationFileLine < 1) return -1;
+    let line = annotationFileLine;
+    if (editorMode === "member" && selectedMemberBlock) {
+      if (!selectedBlock || (errorAnnotation.blockName !== selectedBlock.name && !errorAnnotation.blockName.startsWith(`${selectedBlock.name}.`))) return -1;
+      line = annotationFileLine - selectedMemberBlock.startLine + 1;
+    } else if (editorMode === "block" && selectedBlock) {
+      if (errorAnnotation.blockName !== selectedBlock.name && !errorAnnotation.blockName.startsWith(`${selectedBlock.name}.`)) return -1;
+      line = annotationFileLine - selectedBlock.startLine + 1;
+    }
+    const lineCount = displayText.split("\n").length;
+    return line >= 1 && line <= lineCount ? line : -1;
+  })();
+  const annotationSpacer = annotationDisplayLine > 0
+    ? spacerForLine(displayText, annotationDisplayLine, ANNOTATION_SPACER_LINES)
+    : null;
+  const paddedDisplayText = annotationSpacer ? insertLineSpacer(displayText, annotationSpacer) : displayText;
   const visibleEntries = entries.filter((entry) => !entry.path.startsWith(".codecelot"));
   const allFiles = visibleEntries.filter((entry) => entry.kind === "file");
   const tree = useMemo(() => {
@@ -897,7 +939,11 @@ export function App() {
     setBusy("Saving");
     try {
       // Linting applies on save only, unless the user opted into typing mode.
-      const caret = editorRef.current?.selectionStart ?? 0;
+      // The textarea offset may include the annotation spacer; translate it.
+      const rawCaret = editorRef.current?.selectionStart ?? 0;
+      const caret = annotationDisplayLine > 0
+        ? paddedOffsetToReal(rawCaret, spacerForLine(editorText, annotationDisplayLine, ANNOTATION_SPACER_LINES))
+        : rawCaret;
       const caretLineText = editorText.slice(0, caret).split("\n").pop() ?? "";
       const lintedEditor = lintCode(editorText, settings.lint);
       let nextFileText = lintedEditor;
@@ -940,7 +986,7 @@ export function App() {
     } finally {
       setBusy("");
     }
-  }, [project, currentFile, isDirty, editorMode, selectedBlock, selectedMember, editorText, fileText, loadProjectFiles, log, settings.lint, caretLine]);
+  }, [project, currentFile, isDirty, editorMode, selectedBlock, selectedMember, editorText, fileText, loadProjectFiles, log, settings.lint, caretLine, annotationDisplayLine]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -1210,7 +1256,21 @@ export function App() {
     const area = editorRef.current;
     if (!area) return;
     const text = showingTests ? testEditor.text : editorText;
-    const line = text.slice(0, area.selectionStart).split("\n").length;
+    // Arrow keys can land the caret in the annotation spacer, where the
+    // panel covers it. Snap through to the next real line, or back up.
+    if (annotationSpacer && area.selectionStart === area.selectionEnd) {
+      const caret = area.selectionStart;
+      if (caret > annotationSpacer.start && caret <= annotationSpacer.start + annotationSpacer.length) {
+        const target = prevCaretRef.current <= annotationSpacer.start
+          ? Math.min(area.value.length, annotationSpacer.start + annotationSpacer.length + 1)
+          : annotationSpacer.start;
+        area.selectionStart = target;
+        area.selectionEnd = target;
+      }
+    }
+    prevCaretRef.current = area.selectionStart;
+    const realCaret = annotationSpacer ? paddedOffsetToReal(area.selectionStart, annotationSpacer) : area.selectionStart;
+    const line = text.slice(0, realCaret).split("\n").length;
     setCaretLine(line);
     if (editorMode !== "whole") return;
     const block = blocks.find((entry) => line >= entry.startLine && line <= entry.endLine);
@@ -2312,6 +2372,21 @@ export function App() {
   }
 
 
+  // askAgentAboutError sends the editor annotation to Chat, through the
+  // selected provider or harness, with the faulty lines as context.
+  function askAgentAboutError() {
+    if (!errorAnnotation || chatBusy) return;
+    const lines = displayText.split("\n");
+    const from = Math.max(0, annotationDisplayLine - 4);
+    const snippet = lines.slice(from, annotationDisplayLine + 3).join("\n").slice(0, 2000);
+    setActiveTab("Chat with your agent");
+    void sendChat(
+      `Explain this bug to me: ${errorAnnotation.blockName} failed in ${errorAnnotation.file}` +
+      `${annotationFileLine > 0 ? ` at line ${annotationFileLine}` : ""}: ${errorAnnotation.message}` +
+      (snippet ? `\n\nThe code around the error${displayDirty ? " (with my unsaved edits)" : ""}:\n\`\`\`\n${snippet}\n\`\`\`` : ""),
+    );
+  }
+
   // --- Agent harness (OpenCode in its container, over ACP) ---
 
   async function refreshCheckpoints() {
@@ -2813,14 +2888,23 @@ export function App() {
       const area = editorRef.current;
       if (!area) return;
       area.focus();
-      area.selectionStart = edit.selectionStart;
-      area.selectionEnd = edit.selectionEnd;
+      // Selection offsets are real-text; the textarea value may be padded
+      // with the annotation spacer.
+      const spacer = annotationDisplayLine > 0
+        ? spacerForLine(edit.text, annotationDisplayLine, ANNOTATION_SPACER_LINES)
+        : null;
+      area.selectionStart = spacer ? realOffsetToPadded(edit.selectionStart, spacer) : edit.selectionStart;
+      area.selectionEnd = spacer ? realOffsetToPadded(edit.selectionEnd, spacer) : edit.selectionEnd;
+      prevCaretRef.current = area.selectionStart;
       setCaretLine(edit.text.slice(0, edit.selectionStart).split("\n").length);
     });
   };
   const editorSelection = () => {
     const area = editorRef.current;
-    return { start: area?.selectionStart ?? 0, end: area?.selectionEnd ?? 0 };
+    const start = area?.selectionStart ?? 0;
+    const end = area?.selectionEnd ?? 0;
+    if (!annotationSpacer) return { start, end };
+    return { start: paddedOffsetToReal(start, annotationSpacer), end: paddedOffsetToReal(end, annotationSpacer) };
   };
   const lineOp = (op: (text: string, start: number, end: number) => TextEdit) => {
     const { start, end } = editorSelection();
@@ -2839,10 +2923,12 @@ export function App() {
       const area = editorRef.current;
       if (!area) return;
       area.focus();
-      area.selectionStart = match.start;
-      area.selectionEnd = match.end;
+      area.selectionStart = annotationSpacer ? realOffsetToPadded(match.start, annotationSpacer) : match.start;
+      area.selectionEnd = annotationSpacer ? realOffsetToPadded(match.end, annotationSpacer) : match.end;
+      prevCaretRef.current = area.selectionStart;
       const line = displayText.slice(0, match.start).split("\n").length;
-      area.scrollTop = Math.max(0, (line - 3) * 20);
+      const paddedLine = line + (annotationDisplayLine > 0 && line > annotationDisplayLine ? ANNOTATION_SPACER_LINES : 0);
+      area.scrollTop = Math.max(0, (paddedLine - 3) * 20);
       setCaretLine(line);
     });
   };
@@ -2868,7 +2954,8 @@ export function App() {
     const offset = lines.slice(0, line - 1).reduce((sum, entry) => sum + entry.length + 1, 0);
     applyTextEdit({ text: displayText, selectionStart: offset, selectionEnd: offset });
     requestAnimationFrame(() => {
-      if (editorRef.current) editorRef.current.scrollTop = Math.max(0, (line - 3) * 20);
+      const paddedLine = line + (annotationDisplayLine > 0 && line > annotationDisplayLine ? ANNOTATION_SPACER_LINES : 0);
+      if (editorRef.current) editorRef.current.scrollTop = Math.max(0, (paddedLine - 3) * 20);
     });
   };
   const openPopOut = (view: string) => {
@@ -4386,7 +4473,12 @@ export function App() {
             <div className="editorBody">
               <div className="lineNumbers" ref={gutterRef} aria-hidden="true">
                 {displayText.split("\n").map((_, index) => (
-                  <span key={index} className={index + 1 === caretLine ? "currentLineNumber" : ""}>{index + 1}</span>
+                  <Fragment key={index}>
+                    <span className={index + 1 === caretLine ? "currentLineNumber" : ""}>{index + 1}</span>
+                    {index + 1 === annotationDisplayLine ? (
+                      <span className="annotationGutterSpacer" />
+                    ) : null}
+                  </Fragment>
                 ))}
               </div>
               <div className="editorStack">
@@ -4397,28 +4489,23 @@ export function App() {
                         const parts: React.ReactNode[] = [];
                         let cursor = 0;
                         matches.forEach((match, matchIndex) => {
-                          parts.push(displayText.slice(cursor, match.start));
-                          parts.push(<mark key={matchIndex} className={matchIndex === findIndex ? "findMatch current" : "findMatch"}>{displayText.slice(match.start, match.end)}</mark>);
-                          cursor = match.end;
+                          const start = annotationSpacer ? realOffsetToPadded(match.start, annotationSpacer) : match.start;
+                          const end = annotationSpacer ? realOffsetToPadded(match.end, annotationSpacer) : match.end;
+                          parts.push(paddedDisplayText.slice(cursor, start));
+                          parts.push(<mark key={matchIndex} className={matchIndex === findIndex ? "findMatch current" : "findMatch"}>{paddedDisplayText.slice(start, end)}</mark>);
+                          cursor = end;
                         });
-                        parts.push(displayText.slice(cursor));
+                        parts.push(paddedDisplayText.slice(cursor));
                         return parts;
                       })()}
                     </span>
-                  ) : tokensByLine(displayText).map((lineTokens, lineIndex) => {
-                    const annotationLine = errorAnnotation && errorAnnotation.file === currentFile && !showingTests
-                      ? editorMode === "block" && selectedBlock?.name === errorAnnotation.blockName
-                        ? Math.max(1, (errorAnnotation.line ?? selectedBlock.startLine) - selectedBlock.startLine + 1)
-                        : errorAnnotation.line ?? blocks.find((block) => block.name === errorAnnotation.blockName)?.startLine ?? -1
-                      : -1;
+                  ) : tokensByLine(paddedDisplayText).map((lineTokens, lineIndex) => {
+                    const paddedCaretLine = caretLine + (annotationDisplayLine > 0 && caretLine > annotationDisplayLine ? ANNOTATION_SPACER_LINES : 0);
                     return (
-                      <span key={lineIndex} className={`codeLine${lineIndex + 1 === caretLine ? " currentLine" : ""}${lineIndex + 1 === annotationLine ? " errorLine" : ""}`}>
+                      <span key={lineIndex} className={`codeLine${lineIndex + 1 === paddedCaretLine ? " currentLine" : ""}${lineIndex + 1 === annotationDisplayLine ? " errorLine" : ""}`}>
                         {lineTokens.length ? lineTokens.map((token, tokenIndex) => (
                           <span key={tokenIndex} className={token.className}>{token.text}</span>
                         )) : " "}
-                        {lineIndex + 1 === annotationLine && errorAnnotation ? (
-                          <span className="errorAnnotation">✕ {errorAnnotation.blockName}: {errorAnnotation.message}</span>
-                        ) : null}
                       </span>
                     );
                   })}
@@ -4426,15 +4513,41 @@ export function App() {
                 <textarea
                   ref={editorRef}
                   className="editor"
-                  value={displayText}
+                  value={paddedDisplayText}
                   disabled={!currentFile && !showingTests}
                   spellCheck={false}
                   placeholder={currentFile ? "" : "Open a file from the Project tree."}
-                  onChange={(event) => setDisplayText(event.target.value)}
+                  onChange={(event) => {
+                    const area = event.currentTarget;
+                    if (!annotationSpacer) {
+                      setDisplayText(area.value);
+                      return;
+                    }
+                    const nextReal = stripLineSpacer(paddedDisplayText, area.value, annotationSpacer);
+                    setDisplayText(nextReal);
+                    // If the edit reshaped the padded value (Enter above the
+                    // panel, joining lines), React resetting the value would
+                    // lose the caret; restore it in the new padded coords.
+                    const nextSpacer = spacerForLine(nextReal, annotationDisplayLine, ANNOTATION_SPACER_LINES);
+                    if (insertLineSpacer(nextReal, nextSpacer) !== area.value) {
+                      const realStart = paddedOffsetToReal(area.selectionStart, annotationSpacer);
+                      const realEnd = paddedOffsetToReal(area.selectionEnd, annotationSpacer);
+                      requestAnimationFrame(() => {
+                        if (document.activeElement !== area) return;
+                        area.selectionStart = realOffsetToPadded(realStart, nextSpacer);
+                        area.selectionEnd = realOffsetToPadded(realEnd, nextSpacer);
+                        prevCaretRef.current = area.selectionStart;
+                      });
+                    }
+                  }}
                   onClick={onEditorCaret}
                   onKeyUp={onEditorCaret}
                   onScroll={(event) => {
                     const area = event.currentTarget;
+                    if (annotationPanelRef.current) {
+                      annotationPanelRef.current.style.top =
+                        `calc(12px + ${annotationDisplayLine} * 1.55em - ${area.scrollTop}px)`;
+                    }
                     if (gutterRef.current) gutterRef.current.scrollTop = area.scrollTop;
                     if (highlightRef.current) {
                       highlightRef.current.scrollTop = area.scrollTop;
@@ -4443,7 +4556,12 @@ export function App() {
                   }}
                   onKeyDown={(event) => {
                     const area = event.currentTarget;
-                    const { start, end } = { start: area.selectionStart, end: area.selectionEnd };
+                    const { start, end } = annotationSpacer
+                      ? {
+                          start: paddedOffsetToReal(area.selectionStart, annotationSpacer),
+                          end: paddedOffsetToReal(area.selectionEnd, annotationSpacer),
+                        }
+                      : { start: area.selectionStart, end: area.selectionEnd };
                     const shortcuts = settings.shortcuts;
                     const run = (edit: TextEdit) => { event.preventDefault(); applyTextEdit(edit); };
                     if (matchesBinding(event, shortcuts.find)) { event.preventDefault(); setFindOpen(true); setReplaceOpen(false); return; }
@@ -4475,8 +4593,10 @@ export function App() {
                       const lineStart = displayText.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
                       const firstText = lineStart + (displayText.slice(lineStart).match(/^[ \t]*/)?.[0].length ?? 0);
                       const target = start === firstText ? lineStart : firstText;
-                      area.selectionStart = target;
-                      area.selectionEnd = target;
+                      const paddedTarget = annotationSpacer ? realOffsetToPadded(target, annotationSpacer) : target;
+                      area.selectionStart = paddedTarget;
+                      area.selectionEnd = paddedTarget;
+                      prevCaretRef.current = paddedTarget;
                       return;
                     }
                     const pairs: Record<string, string> = { "(": ")", "[": "]", "{": "}", '"': '"', "'": "'", "`": "`" };
@@ -4486,6 +4606,22 @@ export function App() {
                     }
                   }}
                 />
+                {errorAnnotation && annotationDisplayLine > 0 ? (
+                  <div
+                    ref={annotationPanelRef}
+                    className="errorAnnotationPanel"
+                    role="alert"
+                    style={{ top: `calc(12px + ${annotationDisplayLine} * 1.55em - ${editorRef.current?.scrollTop ?? 0}px)` }}
+                  >
+                    <div className="errorAnnotationText">
+                      ✕ <strong>Line {annotationFileLine > 0 ? annotationFileLine : annotationDisplayLine} {errorAnnotation.blockName}:</strong>{" "}
+                      {errorAnnotation.message}
+                    </div>
+                    <button type="button" disabled={chatBusy} onClick={askAgentAboutError}>
+                      {chatBusy ? <span className="spinner" /> : null} Ask your agent for help
+                    </button>
+                  </div>
+                ) : null}
               </div>
             </div>
           </>

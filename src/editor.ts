@@ -1,7 +1,7 @@
 // Editor helpers: syntax highlighting, linting on save, shortcut bindings,
 // and line operations. Pure text in, text out — no React, no dependencies.
 
-import { parseBlocks } from "./blocks";
+import { parseBlocks } from "./blocks.ts";
 
 export interface Token { text: string; className: string }
 
@@ -175,6 +175,59 @@ export function formatBinding(binding: string): string {
 }
 
 export interface TextEdit { text: string; selectionStart: number; selectionEnd: number }
+
+// A line spacer is blank lines inserted into the textarea value only, so an
+// error panel can sit between editor lines while the native caret, clicks,
+// and selection stay aligned with the highlight layer. The real text never
+// contains the spacer; these helpers translate between the two.
+export interface LineSpacer { start: number; length: number }
+
+// spacerForLine locates where blank lines go: the end of the given line.
+export function spacerForLine(text: string, line: number, count: number): LineSpacer {
+  const lines = text.split("\n");
+  const wanted = Math.min(Math.max(1, line), lines.length);
+  const start = lines.slice(0, wanted).reduce((sum, entry) => sum + entry.length + 1, 0) - 1;
+  return { start, length: count };
+}
+
+// insertLineSpacer returns the padded textarea value for a spacer.
+export function insertLineSpacer(text: string, spacer: LineSpacer): string {
+  return text.slice(0, spacer.start) + "\n".repeat(spacer.length) + text.slice(spacer.start);
+}
+
+// paddedOffsetToReal maps a textarea offset back to the real text. Offsets
+// inside the spacer collapse to the end of the line above it.
+export function paddedOffsetToReal(offset: number, spacer: LineSpacer): number {
+  if (offset <= spacer.start) return offset;
+  if (offset >= spacer.start + spacer.length) return offset - spacer.length;
+  return spacer.start;
+}
+
+// realOffsetToPadded maps a real-text offset into the padded value.
+export function realOffsetToPadded(offset: number, spacer: LineSpacer): number {
+  return offset <= spacer.start ? offset : offset + spacer.length;
+}
+
+// stripLineSpacer recovers the real text after an edit to the padded value,
+// by diffing old and new padded text and replaying the edit on the real
+// text. Typing inside the spacer inserts at the end of the line above it.
+export function stripLineSpacer(oldPadded: string, newPadded: string, spacer: LineSpacer): string {
+  const realOld = oldPadded.slice(0, spacer.start) + oldPadded.slice(spacer.start + spacer.length);
+  if (oldPadded === newPadded) return realOld;
+  let prefix = 0;
+  const shortest = Math.min(oldPadded.length, newPadded.length);
+  while (prefix < shortest && oldPadded[prefix] === newPadded[prefix]) prefix += 1;
+  let suffix = 0;
+  while (
+    suffix < shortest - prefix &&
+    oldPadded[oldPadded.length - 1 - suffix] === newPadded[newPadded.length - 1 - suffix]
+  ) suffix += 1;
+  const editEnd = oldPadded.length - suffix;
+  const replacement = newPadded.slice(prefix, newPadded.length - suffix);
+  const realStart = paddedOffsetToReal(prefix, spacer);
+  const realEnd = paddedOffsetToReal(editEnd, spacer);
+  return realOld.slice(0, realStart) + replacement + realOld.slice(realEnd);
+}
 
 // lineRange finds the start/end offsets of the lines a selection touches.
 function lineRange(text: string, start: number, end: number): { from: number; to: number } {
