@@ -102,10 +102,11 @@ then pick it in the project picker.
 ## Add an agent (optional)
 
 1. Open Project ▸ Settings ▸ Agent providers.
-2. Add a provider: Gemini, OpenRouter, Groq, Meta, Local Ollama, or
-   Custom. Add more than one to compare models.
+2. Add a cloud provider (Google AI Studio, OpenRouter, Groq, Meta, or
+   Custom cloud) or a local one (Ollama, llama.cpp, LM Studio). Add more
+   than one to compare models.
 3. Paste the API key once, or name an environment variable that holds it.
-   Local Ollama needs no key.
+   Local providers need no key.
 4. Test connection, then Save providers.
 5. Open Chat with your agent and ask. Draft and fix replies use structured
    output when the provider supports it (Settings per provider: Auto/On/Off).

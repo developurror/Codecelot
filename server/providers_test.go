@@ -30,7 +30,7 @@ func doProviderRequest(handler http.Handler, method, target, body string) *httpt
 
 func TestProviderKeyStoredOwnerOnlyAndNeverEchoed(t *testing.T) {
 	handler, configDir := providerTestHandler(t)
-	save := `{"providers":[{"id":"gemini","name":"Gemini free","kind":"direct-api","baseUrl":"https://example.com/v1","model":"some-model","apiKey":"test-key-value"}]}`
+	save := `{"providers":[{"id":"gemini","name":"Google AI Studio","kind":"direct-api","baseUrl":"https://example.com/v1","model":"some-model","apiKey":"test-key-value"}]}`
 	recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("save providers: status %d, body %s", recorder.Code, recorder.Body.String())
@@ -54,29 +54,38 @@ func TestProviderKeyStoredOwnerOnlyAndNeverEchoed(t *testing.T) {
 	}
 
 	// Resubmitting with an empty key keeps the stored one.
-	resave := `{"providers":[{"id":"gemini","name":"Gemini free","kind":"direct-api","baseUrl":"https://example.com/v1","model":"other-model"}]}`
+	resave := `{"providers":[{"id":"gemini","name":"Google AI Studio","kind":"direct-api","baseUrl":"https://example.com/v1","model":"other-model"}]}`
 	recorder = doProviderRequest(handler, http.MethodPut, "/api/providers", resave)
 	if !strings.Contains(recorder.Body.String(), `"hasKey":true`) {
 		t.Fatalf("empty key field should keep the stored key: %s", recorder.Body.String())
 	}
 
 	// clearKey removes it.
-	clear := `{"providers":[{"id":"gemini","name":"Gemini free","kind":"direct-api","baseUrl":"https://example.com/v1","model":"other-model","clearKey":true}]}`
+	clear := `{"providers":[{"id":"gemini","name":"Google AI Studio","kind":"direct-api","baseUrl":"https://example.com/v1","model":"other-model","clearKey":true}]}`
 	recorder = doProviderRequest(handler, http.MethodPut, "/api/providers", clear)
 	if !strings.Contains(recorder.Body.String(), `"hasKey":false`) {
 		t.Fatalf("clearKey should remove the key: %s", recorder.Body.String())
 	}
 }
 
-func TestProviderPrivateAddressNeedsLocalFlag(t *testing.T) {
+func TestProviderPrivateAddressNeedsLocalCategory(t *testing.T) {
 	handler, _ := providerTestHandler(t)
 	body := `{"providers":[{"id":"sneaky","name":"Sneaky","kind":"direct-api","baseUrl":"http://127.0.0.1:11434/v1","model":"m"}]}`
 	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", body); recorder.Code != http.StatusBadRequest {
-		t.Fatalf("private address without local flag: status %d, expected bad request", recorder.Code)
+		t.Fatalf("private address in cloud category: status %d, expected bad request", recorder.Code)
 	}
-	body = `{"providers":[{"id":"ollama","name":"Local Ollama","kind":"direct-api","baseUrl":"http://127.0.0.1:11434/v1","model":"m","local":true}]}`
-	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", body); recorder.Code != http.StatusOK {
-		t.Fatalf("private address with local flag: status %d, body %s", recorder.Code, recorder.Body.String())
+	body = `{"providers":[{"id":"ollama","name":"Ollama","kind":"direct-api","category":"local","baseUrl":"http://127.0.0.1:11434/v1","model":"m"}]}`
+	recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", body)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("private address in local category: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), `"category":"local"`) {
+		t.Fatalf("local category should round-trip: %s", recorder.Body.String())
+	}
+	// Category wins over a stale local tick from an older client.
+	body = `{"providers":[{"id":"sneaky","name":"Sneaky","kind":"direct-api","category":"cloud","local":true,"baseUrl":"http://127.0.0.1:11434/v1","model":"m"}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", body); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("cloud category with stale local tick: status %d, expected bad request", recorder.Code)
 	}
 }
 
@@ -619,7 +628,7 @@ func TestProviderTestResponsesFallback(t *testing.T) {
 // before the setting existed still infers Responses for Spark on Zen.
 func TestProviderAPIStyleDefaultAndInference(t *testing.T) {
 	handler, _ := providerTestHandler(t)
-	save := `{"providers":[{"id":"gemini","name":"Gemini free","kind":"direct-api","baseUrl":"https://example.com/v1","model":"some-model"}]}`
+	save := `{"providers":[{"id":"gemini","name":"Google AI Studio","kind":"direct-api","baseUrl":"https://example.com/v1","model":"some-model"}]}`
 	recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save)
 	if !strings.Contains(recorder.Body.String(), `"apiStyle":"chat"`) {
 		t.Fatalf("default apiStyle should be chat: %s", recorder.Body.String())
@@ -639,5 +648,25 @@ func TestProviderModelEntriesAndCache(t *testing.T) {
 	entries, total := parseProviderModelEntries([]byte(`{"data":[{"id":"b","context_length":1000,"pricing":{"prompt":"0","completion":"0"}},{"id":"a"}]}`))
 	if total != 2 || entries[0].ID != "a" || entries[1].ContextTokens != 1000 || !entries[1].PricingFree {
 		t.Fatalf("entries not parsed: %+v total %d", entries, total)
+	}
+}
+
+// Rows saved before categories existed migrate on load: preset names
+// become company names and the old local tick becomes the category.
+func TestSavedProvidersMigrateNamesAndCategory(t *testing.T) {
+	handler, configDir := providerTestHandler(t)
+	saved := `{"providers":[` +
+		`{"id":"gemini","name":"Gemini free","kind":"direct-api","baseUrl":"https://example.com/v1","model":"m"},` +
+		`{"id":"ollama","name":"Local Ollama","kind":"direct-api","baseUrl":"http://127.0.0.1:11434/v1","model":"m","local":true},` +
+		`{"id":"mine","name":"My box","kind":"direct-api","baseUrl":"https://example.com/v1","model":"m"}]}`
+	if err := os.WriteFile(filepath.Join(configDir, "providers.json"), []byte(saved), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recorder := doProviderRequest(handler, http.MethodGet, "/api/providers", "")
+	body := recorder.Body.String()
+	for _, want := range []string{`"name":"Google AI Studio"`, `"name":"Ollama"`, `"name":"My box"`, `"category":"cloud"`, `"category":"local"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("migrated providers missing %s: %s", want, body)
+		}
 	}
 }

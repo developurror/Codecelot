@@ -226,4 +226,13 @@ test("provider cards and model overlay are wired", () => {
   assert.match(app, /dataUseLabels\[form\.dataUse/);
   assert.match(app, /duplicateProvider\(form\)/);
   assert.match(app, /Search models/);
+  // Presets named by company, cloud and local in their own sections,
+  // and no local tick on a cloud card: category decides.
+  for (const name of ["Google AI Studio", "OpenRouter", "Groq", "Meta", "Custom cloud", "Ollama", "llama.cpp", "LM Studio"]) {
+    assert.match(app, new RegExp(`name: "${name.replace(".", "\\.")}"`));
+  }
+  assert.match(app, /<h4>Cloud providers<\/h4>/);
+  assert.match(app, /<h4>Local providers<\/h4>/);
+  assert.doesNotMatch(app, /Local provider \(this computer/);
+  assert.match(app, /migrateSavedProvider\(provider\)/);
 });

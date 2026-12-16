@@ -5,9 +5,10 @@ import { applyProposalToText, proposalActionLabel, type ProposalMode } from "./p
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
 import { applyChainClick, chainCandidates } from "./chain.ts";
 import {
-  dataUseLabels, fetchedAgeLabel, filterModelRows, knownModelFor, overlayModels,
-  providerHost, tierDefaultsFor, tierLabels, yesNoUnknown,
-  type DataUse, type FetchedModel, type ModelLimits, type TaskTier,
+  dataUseLabels, fetchedAgeLabel, filterModelRows, isLocalProvider, knownModelFor,
+  migrateSavedProvider, overlayModels, providerCategoryOf, providerHost,
+  tierDefaultsFor, tierLabels, yesNoUnknown,
+  type DataUse, type FetchedModel, type ModelLimits, type ProviderCategory, type TaskTier,
 } from "./modelCatalog.ts";
 import {
   closeTab as closeFileTab,
@@ -175,7 +176,7 @@ const emptyMeta = (): ProjectMeta => ({
 });
 interface Provider {
   id: string; name: string; kind: string; baseUrl: string; model: string;
-  apiKeyRef?: string; hasKey: boolean; keySource: string; local?: boolean; note?: string;
+  apiKeyRef?: string; hasKey: boolean; keySource: string; category?: ProviderCategory; local?: boolean; note?: string;
   structuredOutput?: "auto" | "on" | "off";
   apiStyle?: "chat" | "responses";
   dataUse?: DataUse;
@@ -208,13 +209,18 @@ interface ChatEntry {
   skillFiles?: string[];
 }
 
+// Presets are named by company. Cloud and local are separate sections:
+// local means the model runs on this computer or the home network, so
+// there is no local tick to set on a cloud card.
 const providerPresets: Omit<ProviderForm, "apiKey" | "hasKey" | "keySource">[] = [
-  { id: "gemini", name: "Gemini free", kind: "direct-api", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.8-flash", dataUse: "free-training", tierModels: { light: "gemini-3.5-flash-lite", standard: "gemini-3.8-flash", heavy: "gemini-4-hydrogen" }, note: "Free tier may train on prompts. Throwaway code only." },
-  { id: "openrouter", name: "OpenRouter free", kind: "direct-api", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", dataUse: "unknown", note: "Free models: daily limit; roster changes." },
-  { id: "groq", name: "Groq", kind: "direct-api", baseUrl: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b", dataUse: "unknown", note: "Check limits on your account page." },
-  { id: "meta-muse", name: "Meta Muse", kind: "direct-api", baseUrl: "https://api.meta.ai/v1", model: "", apiStyle: "responses", dataUse: "unknown", note: "Edit the address and model to match your Meta account. Responses style is a guess, not verified yet." },
-  { id: "ollama", name: "Local Ollama", kind: "direct-api", baseUrl: "http://host.docker.internal:11434/v1", model: "qwen3-coder", local: true, dataUse: "local-private", note: "Runs on your computer. No key needed." },
-  { id: "custom", name: "Custom", kind: "direct-api", baseUrl: "https://", model: "", dataUse: "unknown", note: "" },
+  { id: "gemini", name: "Google AI Studio", category: "cloud", kind: "direct-api", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.8-flash", dataUse: "free-training", tierModels: { light: "gemini-3.5-flash-lite", standard: "gemini-3.8-flash", heavy: "gemini-4-hydrogen" }, note: "Throwaway code only." },
+  { id: "openrouter", name: "OpenRouter", category: "cloud", kind: "direct-api", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", dataUse: "unknown", note: "Free models: daily limit; roster changes." },
+  { id: "groq", name: "Groq", category: "cloud", kind: "direct-api", baseUrl: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b", dataUse: "unknown", note: "Check limits on your account page." },
+  { id: "meta-muse", name: "Meta", category: "cloud", kind: "direct-api", baseUrl: "https://api.meta.ai/v1", model: "", apiStyle: "responses", dataUse: "unknown", note: "Edit the address and model to match your Meta account. Responses style is a guess, not verified yet." },
+  { id: "custom", name: "Custom cloud", category: "cloud", kind: "direct-api", baseUrl: "https://", model: "", dataUse: "unknown", note: "" },
+  { id: "ollama", name: "Ollama", category: "local", local: true, kind: "direct-api", baseUrl: "http://host.docker.internal:11434/v1", model: "qwen3-coder", dataUse: "local-private", note: "Runs on your computer. No key needed." },
+  { id: "llama-cpp", name: "llama.cpp", category: "local", local: true, kind: "direct-api", baseUrl: "http://host.docker.internal:8080/v1", model: "local-model", dataUse: "local-private", note: "llama-server on your computer. No key needed; pick a model from Models." },
+  { id: "lm-studio", name: "LM Studio", category: "local", local: true, kind: "direct-api", baseUrl: "http://host.docker.internal:1234/v1", model: "local-model", dataUse: "local-private", note: "Runs on your computer. No key needed; pick a model from Models." },
 ];
 
 interface Settings {
@@ -1028,15 +1034,16 @@ export function App() {
         setWorkspaceName(health.workspace);
         setServerState("connected");
         const providerResult = await apiJson<{ providers: Provider[] }>("/api/providers").catch(() => ({ providers: [] as Provider[] }));
-        setProviders(providerResult.providers);
+        const savedProviders = providerResult.providers.map((provider) => migrateSavedProvider(provider));
+        setProviders(savedProviders);
         const savedModels = loadJson<Record<string, { models?: string[]; modelCount?: number; testNote?: string }>>(
           "codecelot.providerModels",
           {},
         );
         setProviderForms(
-          providerResult.providers.map((provider) => ({ ...provider, apiKey: "", ...(savedModels[provider.id] ?? {}) })),
+          savedProviders.map((provider) => ({ ...provider, apiKey: "", ...(savedModels[provider.id] ?? {}) })),
         );
-        setProviderId(providerResult.providers[0]?.id ?? "");
+        setProviderId(savedProviders[0]?.id ?? "");
         const result = await apiJson<{ projects: ProjectInfo[] }>("/api/projects");
         if (cancelled) return;
         setProjects(result.projects);
@@ -3946,7 +3953,7 @@ export function App() {
     }
     if (!activeProvider) {
       setActiveTab("Chat with your agent");
-      log("No agent provider yet. Add one in Settings ▸ Agent providers. Local Ollama needs no key.");
+      log("No agent provider yet. Add one in Settings ▸ Agent providers. Local providers need no key.");
       return [];
     }
     const history: ChatEntry[] = [...chatEntriesRef.current, { role: "user", text: trimmed }];
@@ -4398,7 +4405,7 @@ export function App() {
           providers: providerForms.map((form) => ({
             id: form.id, name: form.name, kind: "direct-api", baseUrl: form.baseUrl,
             model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
-            clearKey: Boolean(form.clearKey), local: Boolean(form.local), note: form.note ?? "",
+            clearKey: Boolean(form.clearKey), category: providerCategoryOf(form), local: isLocalProvider(form), note: form.note ?? "",
             structuredOutput: form.structuredOutput ?? "auto", apiStyle: form.apiStyle ?? "chat",
             dataUse: form.dataUse ?? "unknown", tierModels: form.tierModels ?? {},
           })),
@@ -4431,7 +4438,7 @@ export function App() {
           provider: {
             id: form.id, name: form.name, kind: "direct-api", baseUrl: form.baseUrl,
             model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
-            clearKey: Boolean(form.clearKey), local: Boolean(form.local), note: form.note ?? "",
+            clearKey: Boolean(form.clearKey), category: providerCategoryOf(form), local: isLocalProvider(form), note: form.note ?? "",
             structuredOutput: form.structuredOutput ?? "auto", apiStyle: form.apiStyle ?? "chat",
             dataUse: form.dataUse ?? "unknown", tierModels: form.tierModels ?? {},
           },
@@ -5708,7 +5715,7 @@ export function App() {
                 </div>
                 {providers.length === 0 && settings.chatMode === "direct" ? (
                   <div className="chatEmpty">
-                    <p className="panelText">No agent provider yet. Add one in Settings. Local Ollama needs no key; free cloud tiers work too. Or switch Provider to Harness (OpenCode).</p>
+                    <p className="panelText">No agent provider yet. Add one in Settings. Local providers need no key; free cloud tiers work too. Or switch Provider to Harness (OpenCode).</p>
                     <button type="button" onClick={() => { setSettingsSaved(false); setSettingsModalOpen(true); }}>Open Settings</button>
                   </div>
                 ) : (
@@ -5719,7 +5726,7 @@ export function App() {
                       <select value={activeProvider?.id ?? ""} onChange={(event) => setProviderId(event.target.value)}>
                         {providers.map((provider) => (
                           <option key={provider.id} value={provider.id}>
-                            {provider.name} · {provider.model}{provider.hasKey ? "" : provider.local ? " · no key needed" : " · no key set"}
+                            {provider.name} · {provider.model}{provider.hasKey ? "" : isLocalProvider(provider) ? " · no key needed" : " · no key set"}
                           </option>
                         ))}
                       </select>
@@ -6715,26 +6722,41 @@ export function App() {
             ) : null}
             {settingsTab === "Providers" ? (
               <>
-            <h3>Agent providers <span className="lightbulb" title="Ways to reach a model. Keys are stored outside the workspace and never shown again. Local Ollama needs no key."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            <h3>Agent providers <span className="lightbulb" title="Ways to reach a model. Keys are stored outside the workspace and never shown again. Local providers need no key."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            <h4>Cloud providers</h4>
             <div className="presetRow">
-              {providerPresets.map((preset) => (
+              {providerPresets.filter((preset) => preset.category === "cloud").map((preset) => (
                 <button key={preset.id} type="button" onClick={() => addProviderPreset(preset)}>+ {preset.name}</button>
               ))}
             </div>
             <p className="panelText">Use your own official key, one project. Routing between models on that key is fine; multiplying accounts or keys to dodge limits is not. Other people using Codecelot enter their own keys.</p>
+            <h4>Local providers</h4>
+            <div className="presetRow">
+              {providerPresets.filter((preset) => preset.category === "local").map((preset) => (
+                <button key={preset.id} type="button" onClick={() => addProviderPreset(preset)}>+ {preset.name}</button>
+              ))}
+            </div>
+            <p className="panelText">Models running on this computer or your home network. No key needed for most; prompts stay local.</p>
             {providerForms.length === 0 ? <p className="panelText">No providers yet. Add one above.</p> : null}
-            {providerForms.map((form) => {
+            {[...providerForms]
+              .sort((a, b) => Number(isLocalProvider(a)) - Number(isLocalProvider(b)))
+              .map((form, formIndex, sortedForms) => {
               const fetched: FetchedModel[] = form.modelEntries ?? (form.models ?? []).map((id) => ({ id }));
               const rows = filterModelRows(overlayModels(form, fetched, modelLimits[form.id] ?? {}), form.modelSearch ?? "");
               const tiers = { ...tierDefaultsFor(form), ...(form.tierModels ?? {}) };
               const servedTiers = (Object.keys(tierLabels) as TaskTier[]).filter((tier) => tiers[tier]);
               const status = form.lastTestOk === true ? "connected ✓" : form.lastTestOk === false ? "test failed" : "not tested";
               const selectedKnown = form.model ? knownModelFor(form, form.model) : null;
+              const category = providerCategoryOf(form);
+              const local = category === "local";
+              const showCategoryHeading = formIndex === 0 || providerCategoryOf(sortedForms[formIndex - 1]) !== category;
               return (
-              <fieldset key={form.id} className="providerForm providerCard">
+              <Fragment key={form.id}>
+              {showCategoryHeading ? <h4>{local ? "Local providers" : "Cloud providers"}</h4> : null}
+              <fieldset className="providerForm providerCard">
                 <legend>{form.name || "Provider"} — {status}</legend>
                 <p className="panelText">
-                  {providerHost(form.baseUrl)} · key: {form.hasKey ? `set (${form.keySource})` : form.local ? "none needed" : "not set"}
+                  {providerHost(form.baseUrl)} · key: {form.hasKey ? `set (${form.keySource})` : local ? "none needed" : "not set"}
                   {" · "}{form.modelCount ?? fetched.length} models · {fetchedAgeLabel(form.modelsFetchedAt)}
                 </p>
                 <p className="panelText">
@@ -6742,8 +6764,8 @@ export function App() {
                   {form.lastTestAt ? ` · last test ${new Date(form.lastTestAt).toLocaleString()}` : ""}
                 </p>
                 <p className="providerWarning">⚠ {dataUseLabels[form.dataUse ?? "unknown"]}{form.note ? ` ${form.note}` : ""}</p>
-                {!form.hasKey && !form.local ? <p className="providerWarning">⚠ No key set yet.</p> : null}
-                {form.model && !selectedKnown && !form.local ? <p className="providerWarning">⚠ Selected model {form.model}: free/paid and limits unknown.</p> : null}
+                {!form.hasKey && !local ? <p className="providerWarning">⚠ No key set yet.</p> : null}
+                {form.model && !selectedKnown && !local ? <p className="providerWarning">⚠ Selected model {form.model}: free/paid and limits unknown.</p> : null}
                 {form.testNote ?? form.lastTestMessage ? <p className="panelText">{form.testNote ?? form.lastTestMessage}</p> : null}
                 <div className="panelActions">
                   <button type="button" onClick={() => void testProvider(form)}>Test</button>
@@ -6788,6 +6810,18 @@ export function App() {
                 ) : null}
                 <details className="providerEdit">
                   <summary>Edit</summary>
+                <label>Category
+                  <select value={category} onChange={(event) => {
+                    const next = event.target.value as ProviderCategory;
+                    updateProviderForm(form.id, {
+                      category: next, local: next === "local",
+                      dataUse: next === "local" ? "local-private" : form.dataUse === "local-private" ? "unknown" : form.dataUse,
+                    });
+                  }}>
+                    <option value="cloud">Cloud</option>
+                    <option value="local">Local (this computer / home network)</option>
+                  </select>
+                </label>
                 <label>Name<input value={form.name} onChange={(event) => updateProviderForm(form.id, { name: event.target.value })} /></label>
                 <label>Address<input value={form.baseUrl} onChange={(event) => updateProviderForm(form.id, { baseUrl: event.target.value })} /></label>
                 <label>
@@ -6834,10 +6868,6 @@ export function App() {
                     <option value="off">Off — prompt only</option>
                   </select>
                 </label>
-                <label className="checkRow">
-                  <input type="checkbox" checked={Boolean(form.local)} onChange={(event) => updateProviderForm(form.id, { local: event.target.checked })} />
-                  Local provider (this computer / home network)
-                </label>
                 {form.hasKey ? (
                   <label className="checkRow">
                     <input type="checkbox" checked={Boolean(form.clearKey)} onChange={(event) => updateProviderForm(form.id, { clearKey: event.target.checked, apiKey: "" })} />
@@ -6847,8 +6877,9 @@ export function App() {
                 </details>
                 </details>
               </fieldset>
+              </Fragment>
               );
-            })}
+              })}
             <div className="panelActions">
               <button type="button" onClick={() => void saveProviders()}>Save providers</button>
             </div>

@@ -27,7 +27,7 @@ services:
     volumes:
       - ${CODECELOT_WORKSPACE:-./workspace}:/workspace
       - codecelot-config:/config
-    # Lets a Local Ollama provider reach a model server on the host.
+    # Lets a local provider (Ollama, llama.cpp, LM Studio) reach a model server on the host.
     # Only used when you configure a local provider.
     extra_hosts:
       - "host.docker.internal:host-gateway"
