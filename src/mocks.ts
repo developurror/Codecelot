@@ -6,6 +6,7 @@
 // and are labelled "real" instead of "mock".
 
 import type { CodeBlock } from "./blocks.ts";
+import { htmlBodySummary, isHtmlBody } from "./displayValue.ts";
 
 export type MockSource = "mock" | "real" | "override";
 
@@ -258,7 +259,12 @@ function apiMock(
       shape = override;
     }
     shapes.set(method, shape);
-    preview[method] = shape;
+    // An HTML page where JSON was expected (Vite error overlay captured
+    // as a "real" response) is flagged, never previewed raw or returned
+    // as if it were data: calling the method throws the summary.
+    preview[method] = isHtmlBody(shape)
+      ? { __codecelotHtmlError: htmlBodySummary(shape) }
+      : shape;
   }
   const value = new Proxy({}, {
     get(_target, property) {
@@ -266,6 +272,11 @@ function apiMock(
       if (property === "then") return undefined; // never look thenable
       return async (...args: unknown[]) => {
         const shape = shapes.get(property) ?? shapeForFields([], property);
+        if (isHtmlBody(shape)) {
+          throw new Error(
+            `${name}.${property}() returned an HTML error page instead of JSON: ${htmlBodySummary(shape)}`,
+          );
+        }
         // Echo create/update arguments back into the shape, like an API.
         if (shape && typeof shape === "object" && !Array.isArray(shape)
           && args[0] && typeof args[0] === "object" && !Array.isArray(args[0])) {
@@ -275,10 +286,14 @@ function apiMock(
       };
     },
   });
+  const htmlMethods = [...methods].filter((method) => isHtmlBody(shapes.get(method)));
   return {
     value,
     preview,
-    description: `async API stub; ${[...methods].map((method) => `${name}.${method}()`).join(", ")} return${methods.size === 1 ? "s" : ""} the shape below`,
+    description: `async API stub; ${[...methods].map((method) => `${name}.${method}()`).join(", ")} return${methods.size === 1 ? "s" : ""} the shape below`
+      + (htmlMethods.length
+        ? `. Warning: ${htmlMethods.map((method) => `${name}.${method}()`).join(", ")} captured an HTML error page instead of JSON; calling it throws that summary. Fix the app error and recapture, or override the mock.`
+        : ""),
   };
 }
 

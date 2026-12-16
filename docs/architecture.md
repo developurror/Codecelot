@@ -178,7 +178,7 @@ is split by tab focus instead of duplicated: **Monitor** (Run project)
 keeps the full **Network** inspector — filterable request list
 (all/errors/API/modules) and capture summary; **Debugger**, the visual
 debugger (one graph chain panel; a selected block is a chain of one,
-Shift-click connected blocks to extend it), shows **Network errors**
+Shift-click connected blocks to extend it), shows **Network + runtime errors**
 only, scoped to the active file or selected node/chain; **Performance**
 shows **Network performance** under call stack performance — per-route
 average/p95/max response time, call count, and error rate, plus the
@@ -212,6 +212,18 @@ pushed back to an already-open page, and Debugger/Monitor/Input source
 show armed/waiting/page-connected instead of guessing. Events carry a
 revision so a body merged in after the first poll is re-delivered, and
 buffer pruning keeps bodies/errors/API calls over module-load floods.
+The interceptor also reports browser runtime errors (window `error`,
+unhandled promise rejections, Vue unhandled-error warnings) with
+message, stack, and source file/line, whether or not body capture is
+on: the exact block pulses red, Debugger lists the error scoped to the
+active file/chain, and the editor annotation lands on the reported
+line (a precise error supersedes the vague Vue warn for the same
+throw). Display values are capped everywhere they are shown (block
+status, console, step output): an HTML error page captured where JSON
+was expected becomes a one-line `HTML error page (size): diagnosis`
+summary instead of a dump, such bodies never feed real inputs or api
+mocks, and an api mock that captured one is flagged and throws the
+summary when called.
 
 Above Project run, **Project install** lists one card per `package.json`
 folder (nested client/server included). The lockfile picks the manager

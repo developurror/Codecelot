@@ -116,3 +116,18 @@ test("per-method real responses only replace the matching api method", async () 
   assert.notDeepEqual(login, { posts: [{ id: 9, title: "Real" }], total: 1 });
   assert.ok(login.user || login.token || login.ok);
 });
+
+test("api mock flags an HTML error body instead of returning it as data", async () => {
+  const html = "<!DOCTYPE html><html><head><style>" + "x".repeat(3000)
+    + "</style></head><body>[vue/compiler-sfc] Unterminated string constant.</body></html>";
+  const environment = buildMockEnvironment(
+    ["api"], "await api.search('x');", { realResponses: { search: html } },
+  );
+  assert.match(environment.specs[0].description, /HTML error page instead of JSON/);
+  assert.match(JSON.stringify(environment.specs[0].preview), /HTML error page/);
+  assert.ok(!JSON.stringify(environment.specs[0].preview).includes("<style"));
+  await assert.rejects(
+    () => environment.values.api.search("x"),
+    /api\.search\(\) returned an HTML error page instead of JSON/,
+  );
+});

@@ -8,6 +8,7 @@
 
 import { parseBlocks, type CodeBlock } from "./blocks.ts";
 import { findTypeMismatches } from "./editor.ts";
+import { htmlBodySummary, isHtmlBody } from "./displayValue.ts";
 
 export interface LiveRequestEvent {
   id: number;
@@ -36,6 +37,22 @@ export interface LiveRequestEvent {
   responseSize?: number;
   requestBodyMalformed?: boolean;
   responseBodyMalformed?: boolean;
+  // Runtime errors reported by the preview interceptor (window error,
+  // unhandled rejection, Vue unhandled-error warn). kind absent means a
+  // plain request event; runtime events carry message/stack/source line
+  // instead of a meaningful method/status.
+  kind?: "request" | "runtime";
+  runtimeKind?: string; // "error" | "unhandledrejection" | "vue-warn"
+  message?: string;
+  stack?: string;
+  sourceFile?: string; // raw filename/URL the browser reported
+  line?: number; // 1-based source line, 0/absent when unknown
+  column?: number;
+}
+
+// isRuntimeEvent separates browser runtime errors from requests.
+export function isRuntimeEvent(event: LiveRequestEvent): boolean {
+  return event.kind === "runtime";
 }
 
 export interface LiveFile {
@@ -390,6 +407,24 @@ function apiMatches(event: LiveRequestEvent, path: string, files: LiveFile[]): L
 // included /api, so it calls /posts) or any mutation also tries route
 // matching. Page loads and assets match nothing.
 export function matchLiveEvent(event: LiveRequestEvent, files: LiveFile[]): LiveMatch[] {
+  if (isRuntimeEvent(event)) {
+    // Exact source line first (Feed.vue:90 -> the auth block), then the
+    // first stack frame that resolves into the project.
+    const entry = resolveLiveFile(event.sourceFile || event.path, files);
+    if (entry && event.line) {
+      const block = blockAtLine(entry, event.line);
+      return [{
+        file: entry.file,
+        blockId: block?.id ?? "",
+        blockName: block?.name ?? (entry.file.split("/").pop() ?? entry.file),
+        reason: `runtime error at ${entry.file}:${event.line}`,
+      }];
+    }
+    return stackTraceTargets(event.stack ?? "", files).slice(0, 1).map((target) => ({
+      file: target.file, blockId: target.blockId, blockName: target.blockName,
+      reason: target.reason,
+    }));
+  }
   const path = cleanPath(event.path);
   if (isIgnorablePath(path)) return [];
   if (modulePattern.test(path)) return moduleMatches(path, files);
@@ -412,7 +447,9 @@ export function matchLiveEvent(event: LiveRequestEvent, files: LiveFile[]): Live
 export function dedupeLiveEvents(events: LiveRequestEvent[]): LiveRequestEvent[] {
   const byKey = new Map<string, LiveRequestEvent>();
   for (const event of events) {
-    const key = `${event.method.toUpperCase()} ${cleanPath(event.path)} ${event.status}`;
+    const key = isRuntimeEvent(event)
+      ? `runtime ${event.sourceFile || event.path}:${event.line ?? 0} ${event.message ?? ""}`
+      : `${event.method.toUpperCase()} ${cleanPath(event.path)} ${event.status}`;
     const previous = byKey.get(key);
     if (!previous) { byKey.set(key, event); continue; }
     // Merge, never drop: whichever copy carries a body/headers wins
@@ -426,6 +463,11 @@ export function dedupeLiveEvents(events: LiveRequestEvent[]): LiveRequestEvent[]
       responseHeaders: event.responseHeaders ?? previous.responseHeaders,
       query: event.query ?? previous.query,
       bodyTruncated: event.bodyTruncated || previous.bodyTruncated || undefined,
+      message: event.message ?? previous.message,
+      stack: event.stack ?? previous.stack,
+      sourceFile: event.sourceFile ?? previous.sourceFile,
+      line: event.line ?? previous.line,
+      column: event.column ?? previous.column,
     });
   }
   return [...byKey.values()];
@@ -481,6 +523,7 @@ export function captureStatusLabel(
 // /api/feed body (and the module 500) under hundreds of module events.
 function eventKeepScore(event: LiveRequestEvent): number {
   let score = 0;
+  if (isRuntimeEvent(event)) score += 5;
   if (event.requestBody !== undefined || event.responseBody !== undefined) score += 4;
   if (isLiveEventError(event)) score += 3;
   if (networkEventKind(event) === "api") score += 2;
@@ -587,11 +630,20 @@ export function parseLogRequestEvents(logs: string, processId: number): LiveRequ
 // i.e. a network failure. A bare log line also carries status 0, but
 // there it means "status not logged", so it stays neutral/success.
 export function isLiveEventError(event: LiveRequestEvent): boolean {
+  if (isRuntimeEvent(event)) return true;
   return event.status >= 400 || (event.status === 0 && event.source !== "log");
 }
 
 // liveEventLabel is the one-line status text for a request.
 export function liveEventLabel(event: LiveRequestEvent): string {
+  if (isRuntimeEvent(event)) {
+    const message = String(event.message || "runtime error").replace(/\s+/g, " ").trim();
+    const clipped = message.length > 140 ? `${message.slice(0, 139)}…` : message;
+    const where = event.line
+      ? ` · ${(event.sourceFile || event.path).split("/").pop()}:${event.line}${event.column ? `:${event.column}` : ""}`
+      : "";
+    return `Runtime error · ${clipped}${where}`;
+  }
   const status = event.status
     ? ` ${event.status}`
     : isLiveEventError(event) ? " 0 network" : "";
@@ -616,7 +668,8 @@ export interface MatchedLiveEvent {
 function liveEventPriority(event: LiveRequestEvent): number {
   // Error beats success in a mixed batch; among equals an API call is
   // more informative than a module load.
-  return (isLiveEventError(event) ? 2 : 0)
+  return (isRuntimeEvent(event) ? 4 : 0)
+    + (isLiveEventError(event) ? 2 : 0)
     + (cleanPath(event.path).startsWith("/api/") ? 1 : 0);
 }
 
@@ -670,7 +723,8 @@ export function pickLiveChip(matched: MatchedLiveEvent[]): MatchedLiveEvent | nu
 
 export type NetworkFilter = "all" | "errors" | "api" | "modules";
 
-export function networkEventKind(event: LiveRequestEvent): "api" | "module" | "other" {
+export function networkEventKind(event: LiveRequestEvent): "api" | "module" | "runtime" | "other" {
+  if (isRuntimeEvent(event)) return "runtime";
   const path = cleanPath(event.path);
   if (modulePattern.test(path)) return "module";
   if (path.startsWith("/api/") || path === "/api" || event.source === "browser") return "api";
@@ -780,6 +834,7 @@ export function networkPerformance(
 ): NetworkRoutePerformance[] {
   const groups = new Map<string, LiveRequestEvent[]>();
   for (const event of events) {
+    if (isRuntimeEvent(event)) continue;
     const key = `${event.method.toUpperCase()} ${networkRoutePattern(event.path)}`;
     const group = groups.get(key) ?? [];
     group.push(event);
@@ -818,7 +873,8 @@ export function slowestNetworkEvents(
   limit = 10,
 ): LiveRequestEvent[] {
   return events
-    .filter((event) => Number.isFinite(event.durationMs) && event.durationMs > 0)
+    .filter((event) => !isRuntimeEvent(event)
+      && Number.isFinite(event.durationMs) && event.durationMs > 0)
     .sort((left, right) => right.durationMs - left.durationMs || right.id - left.id)
     .slice(0, limit);
 }
@@ -847,6 +903,10 @@ const statusText: Record<number, string> = {
 };
 
 export function statusExplanation(event: LiveRequestEvent): string {
+  if (isRuntimeEvent(event)) {
+    return `Runtime error in the running app (${event.runtimeKind || "error"}). `
+      + "The faulty block and exact source line are below; the stack shows how it was reached.";
+  }
   if (event.status === 0 && event.source === "log") {
     return "Status not logged — this request line came from process logs without a status code.";
   }
@@ -879,6 +939,14 @@ export function formatCapturedBody(
   if (value === undefined) return { text: "", malformed: false, note: "" };
   const contentType = Object.entries(headers ?? {})
     .find(([name]) => name.toLowerCase() === "content-type")?.[1] ?? "";
+  if (isHtmlBody(value)) {
+    return {
+      text: htmlBodySummary(value),
+      malformed: /json/i.test(contentType) || malformedFlag,
+      note: "HTML page where data was expected; summarized here, not dumped. "
+        + "The code error section above names the faulty line when known.",
+    };
+  }
   if (typeof value === "string") {
     const trimmed = value.trim();
     const looksJson = trimmed.startsWith("{") || trimmed.startsWith("[");
@@ -917,6 +985,7 @@ export function formatCapturedBody(
 // error/message field when present, else the first text line.
 export function bodyExcerpt(value: unknown, limit = 220): string {
   if (value === undefined) return "";
+  if (isHtmlBody(value)) return htmlBodySummary(value);
   const codeError = parseViteErrorBody(value);
   if (codeError?.message && isMeaningfulErrorMessage(codeError.message)) {
     const oneLine = codeError.message.replace(/\s+/g, " ").trim();
@@ -1594,6 +1663,21 @@ export function codeErrorForEvent(
   event: LiveRequestEvent,
   extraText = "",
 ): CodeErrorInfo | null {
+  if (isRuntimeEvent(event)) {
+    return {
+      message: event.message ?? "",
+      file: event.sourceFile || event.path,
+      line: event.line ?? 0,
+      column: event.column ?? 0,
+      frame: "",
+      frames: [],
+      locations: event.line
+        ? [{ file: event.sourceFile || event.path, line: event.line, column: event.column ?? 0 }]
+        : [],
+      stack: event.stack ?? "",
+      plugin: "",
+    };
+  }
   const fallback = networkEventKind(event) === "module" ? cleanPath(event.path) : "";
   const fromBody = parseViteErrorBody(event.responseBody, fallback)
     ?? parseViteErrorBody(event.requestBody, fallback);
@@ -1806,6 +1890,27 @@ export function networkTargets(
   files: LiveFile[],
   extraStackText = "",
 ): NetworkTarget[] {
+  if (isRuntimeEvent(event)) {
+    const targets: NetworkTarget[] = [];
+    const entry = resolveLiveFile(event.sourceFile || event.path, files);
+    if (entry && event.line) {
+      const block = blockAtLine(entry, event.line);
+      targets.push({
+        file: entry.file,
+        blockId: block?.id ?? "",
+        blockName: block?.name ?? (entry.file.split("/").pop() ?? entry.file),
+        line: event.line,
+        reason: `runtime error ${entry.file}:${event.line}${event.column ? `:${event.column}` : ""}`,
+        message: event.message,
+      });
+    }
+    for (const target of stackTraceTargets(event.stack ?? "", files)) {
+      if (!targets.some((entry2) => entry2.file === target.file && entry2.line === target.line)) {
+        targets.push(target);
+      }
+    }
+    return targets;
+  }
   const exact = viteErrorTargets(event, files, extraStackText);
   const stack = [
     ...stackTraceTargets(stackTextOf(event.responseBody), files),
@@ -1895,6 +2000,21 @@ function plainRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : null;
+}
+
+// isUsableRealBody rejects bodies that must never feed a run as data:
+// HTML error pages (Vite overlay captured where JSON was expected) and
+// runtime-error payloads. Failed-status bodies are filtered by callers.
+export function isUsableRealBody(value: unknown): boolean {
+  return value !== undefined && !isHtmlBody(value);
+}
+
+function usableEventBodies(event: LiveRequestEvent): LiveRequestEvent {
+  return {
+    ...event,
+    requestBody: isUsableRealBody(event.requestBody) ? event.requestBody : undefined,
+    responseBody: isUsableRealBody(event.responseBody) ? event.responseBody : undefined,
+  };
 }
 
 // realInputValues maps a captured body onto parameter names. Request
@@ -2022,7 +2142,8 @@ export function realResponsesForApiMethods(
 ): Record<string, unknown> {
   const responses: Record<string, unknown> = {};
   const candidates = events
-    .filter((event) => event.responseBody !== undefined)
+    .filter((event) => !isRuntimeEvent(event) && event.status < 400
+      && isUsableRealBody(event.responseBody))
     .sort((left, right) => String(right.at).localeCompare(String(left.at)) || right.id - left.id);
   for (const method of methods) {
     const event = candidates.find((entry) => eventMatchesApiMethod(entry, method));
@@ -2080,7 +2201,8 @@ export function diagnoseRealInputForBlocks(
     ...apiMethods.flatMap((method) => meaningfulTokens(method)),
   ].map((token) => singular(token)))];
   const withBodies = events
-    .filter((event) => event.requestBody !== undefined || event.responseBody !== undefined)
+    .filter((event) => !isRuntimeEvent(event) && event.status < 400
+      && (isUsableRealBody(event.requestBody) || isUsableRealBody(event.responseBody)))
     .sort((left, right) => String(right.at).localeCompare(String(left.at)) || right.id - left.id);
 
   for (const event of withBodies) {
@@ -2106,8 +2228,8 @@ export function diagnoseRealInputForBlocks(
     return {
       choice: {
         event,
-        values: realInputValues(first.inputs, event),
-        body: event.responseBody ?? event.requestBody,
+        values: realInputValues(first.inputs, usableEventBodies(event)),
+        body: isUsableRealBody(event.responseBody) ? event.responseBody : event.requestBody,
         label: `real · ${liveEventLabel(event)}${realInputAgeLabel(event, now)}`,
         matchReason,
       },

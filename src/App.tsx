@@ -54,7 +54,6 @@ import {
   runExample,
   runGraph,
   runTests,
-  safeJson,
   type ProjectFile,
   type Rule,
   type RuleKind,
@@ -86,7 +85,8 @@ import {
   type SlotId,
   type ViewId,
 } from "./layoutSlots.ts";
-import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, captureStatusLabel, capturedBodyBytes, codeErrorForEvent, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, liveEventLabel, matchLiveEvent, mergeCapturedEvents, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type CaptureStatus, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
+import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, captureStatusLabel, capturedBodyBytes, codeErrorForEvent, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, isRuntimeEvent, liveEventLabel, matchLiveEvent, mergeCapturedEvents, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type CaptureStatus, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
+import { displayValue, truncateDisplayText } from "./displayValue.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 
 interface AgentProcess {
@@ -624,11 +624,12 @@ export function App() {
   }, [entries, treeSearch, projectFiles]);
 
   const log = useCallback((line: string) => {
-    setConsoleLines((previous) => [...previous.slice(-199), line]);
-    setNotice(line);
+    const kept = truncateDisplayText(line);
+    setConsoleLines((previous) => [...previous.slice(-199), kept]);
+    setNotice(kept);
   }, []);
   const consoleSink = useCallback((line: string) => {
-    setConsoleLines((previous) => [...previous.slice(-199), line]);
+    setConsoleLines((previous) => [...previous.slice(-199), truncateDisplayText(line)]);
   }, []);
 
   // Persist settings and (when allowed) the session.
@@ -823,7 +824,7 @@ export function App() {
         setPreviewError((state.previewError as { block: string; message: string; stack: string } | null) ?? null);
         setPreviewOutput((state.previewOutput as string) ?? "");
         setErrorAnnotation((state.errorAnnotation as { file: string; blockName: string; message: string; line?: number; source?: "live" | "type" | "run" } | null) ?? null);
-        if (Array.isArray(state.consoleLines)) setConsoleLines(state.consoleLines as string[]);
+        if (Array.isArray(state.consoleLines)) setConsoleLines((state.consoleLines as string[]).map((line) => truncateDisplayText(String(line))));
         requestAnimationFrame(() => { applyingRunSyncRef.current = false; });
       } catch {
         applyingRunSyncRef.current = false;
@@ -2302,7 +2303,7 @@ export function App() {
       const result = await runExample(registry, block, { methodName, values: mergedValues, methodValues }, currentFile);
       setRunExampleResult(result);
       setBlockResults((previous) => ({ ...previous, [block.id]: result }));
-      setPreviewOutput(result.ok ? safeJson(result.output) : "");
+      setPreviewOutput(result.ok ? displayValue(result.output, 2000) : "");
       if (!result.ok) {
         const located = locateInStack(result.stack, projectFiles);
         setFailedBlockId(block.id);
@@ -2313,7 +2314,7 @@ export function App() {
         setErrorAnnotation(null);
         setPreviewError(null);
       }
-      log(result.ok ? `${result.label} -> ${safeJson(result.output)}` : `${result.label} failed: ${result.error}`);
+      log(result.ok ? `${result.label} -> ${displayValue(result.output, 2000)}` : `${result.label} failed: ${result.error}`);
     } catch (error) {
       log(error instanceof Error ? error.message : "run failed");
     } finally {
@@ -2408,9 +2409,9 @@ export function App() {
           setChainResults((previous) => [...previous, step]);
           setBlockResults((previous) => ({ ...previous, [step.block.id]: step.result }));
           setStepState({ index, total: chainBlocks.length, currentId: step.block.id });
-          setPreviewOutput(step.result.ok ? safeJson(step.result.output) : "");
+          setPreviewOutput(step.result.ok ? displayValue(step.result.output, 2000) : "");
           log(step.result.ok
-            ? `Chain ${index + 1}/${chainBlocks.length} ${step.result.label} -> ${safeJson(step.result.output)}`
+            ? `Chain ${index + 1}/${chainBlocks.length} ${step.result.label} -> ${displayValue(step.result.output, 2000)}`
             : `Chain ${index + 1}/${chainBlocks.length} ${step.result.label} failed: ${step.result.error}`);
           if (!step.result.ok) {
             const located = locateInStack(step.result.stack, projectFiles);
@@ -2524,7 +2525,7 @@ export function App() {
                 </span>
                 <span className="usedByFile">{entry.consumer.file}</span>
                 {entry.result.ok
-                  ? <pre className="previewOutput">{safeJson(entry.result.output)}</pre>
+                  ? <pre className="previewOutput">{displayValue(entry.result.output, 2000)}</pre>
                   : <p className="runFieldError">{entry.result.error}</p>}
               </li>
             ))}
@@ -3305,7 +3306,9 @@ export function App() {
     return (
       <div className={`networkDetail${failed ? " networkDetailError" : ""}`}>
         <p className="networkDetailTitle">
-          <code>{event.method} {event.path}{event.query ? `?${event.query}` : ""}</code>
+          <code>{isRuntimeEvent(event)
+            ? liveEventLabel(event)
+            : `${event.method} ${event.path}${event.query ? `?${event.query}` : ""}`}</code>
         </p>
         <p className="panelText">
           {statusExplanation(event)} Source: {event.source}
@@ -3316,7 +3319,7 @@ export function App() {
         </p>
         {showCodeError ? (
           <div className="networkDetailSection">
-            <strong>Code error</strong>
+            <strong>{isRuntimeEvent(event) ? "Runtime error" : "Code error"}</strong>
             {(targets[0]?.message || codeError?.message) ? <p className="runFieldError">{targets[0]?.message || codeError?.message}</p> : null}
             <p className="panelText">
               {codeError?.plugin ? `Plugin: ${codeError.plugin}` : ""}
@@ -3356,10 +3359,21 @@ export function App() {
             <p className="panelText">No block matched this request yet. Open the file that calls or serves it, or check the path against its route registration.</p>
           )}
         </div>
-        {renderHeaders("Request headers", event.requestHeaders)}
-        {renderBody("Request body", event.requestBody, event.requestHeaders, event.requestBodyMalformed, event.requestSize)}
-        {renderHeaders("Response headers", event.responseHeaders)}
-        {renderBody("Response body", event.responseBody, event.responseHeaders, event.responseBodyMalformed, event.responseSize)}
+        {isRuntimeEvent(event) ? (
+          <div className="networkDetailSection">
+            <strong>Stack</strong>
+            {event.stack
+              ? <pre className="previewOutput networkBody">{event.stack}</pre>
+              : <p className="panelText">No stack reported by the browser for this error.</p>}
+          </div>
+        ) : (
+          <>
+            {renderHeaders("Request headers", event.requestHeaders)}
+            {renderBody("Request body", event.requestBody, event.requestHeaders, event.requestBodyMalformed, event.requestSize)}
+            {renderHeaders("Response headers", event.responseHeaders)}
+            {renderBody("Response body", event.responseBody, event.responseHeaders, event.responseBodyMalformed, event.responseSize)}
+          </>
+        )}
       </div>
     );
   }
@@ -3381,9 +3395,11 @@ export function App() {
             : "Inspect this request: status, headers, bodies, matched blocks."}
           onClick={() => inspectNetworkEvent(event)}
         >
-          <span className="networkStatus">{event.status || (failed ? "0" : "—")}</span>
-          <span className="networkMethod">{event.method}</span>
-          <span className="networkPath">{event.path}{event.query ? `?${event.query}` : ""}</span>
+          <span className="networkStatus">{isRuntimeEvent(event) ? "ERR" : event.status || (failed ? "0" : "—")}</span>
+          <span className="networkMethod">{isRuntimeEvent(event) ? "runtime" : event.method}</span>
+          <span className="networkPath">{isRuntimeEvent(event)
+            ? liveEventLabel(event)
+            : `${event.path}${event.query ? `?${event.query}` : ""}`}</span>
           <span className="networkMeta">
             {event.durationMs ? `${Math.round(event.durationMs)} ms · ` : ""}
             {formatNetworkSize(networkEventSize(event))}
@@ -3427,11 +3443,11 @@ export function App() {
     return (
       <div className="captureStatus networkInspector">
         <div className="panelHeading">
-          <span>{mode === "debugger" ? "Network errors" : "Network"}</span>
+          <span>{mode === "debugger" ? "Network + runtime errors" : "Network"}</span>
           <span
             className="lightbulb"
             title={mode === "debugger"
-              ? "Failed requests related to the active file or selected node/chain only. Click a row to inspect headers and bodies and jump to the faulty block/line; click it again to collapse. The full request list lives in Run project ▸ Monitor, response times in Performance."
+              ? "Failed requests and browser runtime errors related to the active file or selected node/chain only. Click a row to inspect headers and bodies and jump to the faulty block/line; click it again to collapse. The full request list lives in Run project ▸ Monitor, response times in Performance."
               : "Requests from the running app, like a browser network tab. Click a row to inspect headers and bodies and jump to the faulty block/line; click it again to collapse. Body and header capture is opt-in in Settings ▸ General; cookie/auth values are redacted, bodies stay in memory."}
           >
             <i className="fa-solid fa-lightbulb" aria-hidden="true" />
@@ -3474,7 +3490,7 @@ export function App() {
         {visibleEvents.length === 0 ? (
           <p className="panelText">
             {mode === "debugger"
-              ? `No network errors for ${debuggerScopeLabel} yet. Run the project, open the agent preview, and poke the app. The full request list is in Run project ▸ Monitor.`
+              ? `No network or runtime errors for ${debuggerScopeLabel} yet. Run the project, open the agent preview, and poke the app. The full request list is in Run project ▸ Monitor.`
               : `No ${networkFilter === "all" ? "" : `${networkFilter} `}requests yet. Run the project, open the agent preview, and poke the app.`}
           </p>
         ) : (
@@ -3618,7 +3634,7 @@ export function App() {
               <span className="usedByFile">{spec.kind} · {spec.source}</span>
             </p>
             <p className="panelText">{spec.description}</p>
-            <pre className="previewOutput">{safeJson(spec.preview)}</pre>
+            <pre className="previewOutput">{displayValue(spec.preview, 2000)}</pre>
             <label className="runField">
               Override {spec.name} (JSON)
               <input
@@ -3685,17 +3701,17 @@ export function App() {
                         {step.result.ok ? "✓" : "✕"} {step.result.label} · {step.result.durationMs.toFixed(1)} ms
                       </span>
                       <span className="runPanelLabel">Input</span>
-                      <pre className="previewOutput">{safeJson(step.inputValues)}</pre>
+                      <pre className="previewOutput">{displayValue(step.inputValues, 2000)}</pre>
                       {step.result.instance !== undefined ? (
                         <>
                           <span className="runPanelLabel">Instance</span>
-                          <pre className="previewOutput">{safeJson(step.result.instance)}</pre>
+                          <pre className="previewOutput">{displayValue(step.result.instance, 2000)}</pre>
                         </>
                       ) : null}
                       {step.result.ok ? (
                         <>
                           <span className="runPanelLabel">{block.kind === "data" ? "Value" : "Output"}</span>
-                          <pre className="previewOutput">{safeJson(step.result.output)}</pre>
+                          <pre className="previewOutput">{displayValue(step.result.output, 2000)}</pre>
                         </>
                       ) : (
                         <p className="runFieldError">{step.result.error}</p>
@@ -3720,7 +3736,7 @@ export function App() {
             <>
               <p className="runPanelLabel">Value</p>
               {firstDataValue.ok
-                ? <pre className="previewOutput">{safeJson(firstDataValue.output)}</pre>
+                ? <pre className="previewOutput">{displayValue(firstDataValue.output, 2000)}</pre>
                 : <p className="runFieldError">{firstDataValue.error}</p>}
             </>
           ) : null
@@ -6139,10 +6155,10 @@ export function App() {
                         </>
                       ) : blockResults[block.id] ? (
                         <>
-                          <span>{safeJson(blockResults[block.id].input)}</span>
+                          <span>{displayValue(blockResults[block.id].input, 500)}</span>
                           <span>
                             {blockResults[block.id].ok
-                              ? `-> ${safeJson(blockResults[block.id].output)}`
+                              ? `-> ${displayValue(blockResults[block.id].output, 500)}`
                               : `✕ failed: ${blockResults[block.id].error}`}
                           </span>
                           <span>{blockResults[block.id].durationMs.toFixed(2)} ms</span>

@@ -470,7 +470,7 @@ const maxPreviewEvents = 400;
 // page's heartbeat, so the UI can say armed/waiting/connected instead
 // of guessing. Memory only, like the events themselves.
 const captureState = new Map();
-const interceptorVersion = 2;
+const interceptorVersion = 3;
 function captureEntry(port) {
   let entry = captureState.get(port);
   if (!entry) {
@@ -505,8 +505,8 @@ function recordPreviewEvent(method, appPath, status, port, startedAt, source = "
   // The browser interceptor and the proxy can both see one API call
   // (relative /api through Vite's own proxy); keep one copy, merging
   // captured bodies into it when the browser report carries them.
-  const duplicate = previewEvents.slice(-30).find((entry) =>
-    entry.source !== source && entry.method === method && entry.path === appPath &&
+  const duplicate = bodies?.kind === "runtime" ? null : previewEvents.slice(-30).find((entry) =>
+    entry.kind !== "runtime" && entry.source !== source && entry.method === method && entry.path === appPath &&
     entry.status === status && Date.now() - Date.parse(entry.at) < 5000);
   if (duplicate) {
     if (bodies?.requestBody !== undefined) duplicate.requestBody = bodies.requestBody;
@@ -540,12 +540,20 @@ function recordPreviewEvent(method, appPath, status, port, startedAt, source = "
     ...(bodies?.responseSize !== undefined ? { responseSize: bodies.responseSize } : {}),
     ...(bodies?.requestBodyMalformed ? { requestBodyMalformed: true } : {}),
     ...(bodies?.responseBodyMalformed ? { responseBodyMalformed: true } : {}),
+    ...(bodies?.kind ? { kind: bodies.kind } : {}),
+    ...(bodies?.runtimeKind ? { runtimeKind: bodies.runtimeKind } : {}),
+    ...(bodies?.message ? { message: bodies.message } : {}),
+    ...(bodies?.stack ? { stack: bodies.stack } : {}),
+    ...(bodies?.sourceFile ? { sourceFile: bodies.sourceFile } : {}),
+    ...(bodies?.line ? { line: bodies.line } : {}),
+    ...(bodies?.column ? { column: bodies.column } : {}),
   });
   if (previewEvents.length > maxPreviewEvents) {
     // Prune expendable module-load successes first; bodies, errors,
     // and API calls are the evidence and survive a reload flood.
     const score = (entry) =>
-      (entry.requestBody !== undefined || entry.responseBody !== undefined ? 4 : 0)
+      (entry.kind === "runtime" ? 5 : 0)
+      + (entry.requestBody !== undefined || entry.responseBody !== undefined ? 4 : 0)
       + (entry.status >= 400 || entry.status === 0 ? 3 : 0)
       + (String(entry.path).startsWith("/api/") ? 2 : 0)
       + (entry.source === "browser" ? 1 : 0);
@@ -682,6 +690,37 @@ fetch("${liveReportPath}",{method:"POST",headers:{"Content-Type":"application/js
 function bodyText(body){if(typeof body==="string")return Promise.resolve(body);
 if(body&&typeof URLSearchParams!=="undefined"&&body instanceof URLSearchParams)return Promise.resolve(body.toString());
 return Promise.resolve(undefined);}
+
+function reportRuntime(kind,message,stack,filename,line,column){try{
+message=String(message||"runtime error").slice(0,1000);stack=String(stack||"").slice(0,8000);
+filename=String(filename||"").slice(0,1024);line=Number(line)||0;column=Number(column)||0;
+var key=kind+"|"+message+"|"+filename+":"+line;var now=Date.now();
+if(window.__codecelotRuntimeSeen&&window.__codecelotRuntimeSeen[key]&&now-window.__codecelotRuntimeSeen[key]<3000)return;
+(window.__codecelotRuntimeSeen=window.__codecelotRuntimeSeen||{})[key]=now;
+var payload={kind:"runtime",runtimeKind:kind,message:message,stack:stack,sourceFile:filename,line:line,column:column,path:location.pathname};
+var body=JSON.stringify(payload);
+if(navigator.sendBeacon&&navigator.sendBeacon("${liveReportPath}",new Blob([body],{type:"application/json"})))return;
+fetch("${liveReportPath}",{method:"POST",headers:{"Content-Type":"application/json"},body:body,keepalive:true}).catch(function(){});}catch(e){}}
+function runtimeLocation(stack){var m=String(stack||"").match(/((?:https?:\\/\\/[^\\s()]+|\\/[^\\s()]+)\\.(?:vue|svelte|[tj]sx?|mjs|cjs)(?:\\?[^\\s():]*)?):(\\d+)(?::(\\d+))?/);
+return m?{file:m[1],line:Number(m[2]),column:Number(m[3]||0)}:{file:"",line:0,column:0};}
+window.addEventListener("error",function(event){try{
+if(!event||(!event.message&&!event.error))return;
+var err=event.error;var message=(err&&err.message)||event.message||"runtime error";
+var stack=(err&&err.stack)||"";var loc=runtimeLocation(stack);
+reportRuntime("error",message,stack,event.filename||loc.file,event.lineno||loc.line,event.colno||loc.column);}catch(e){}});
+window.addEventListener("unhandledrejection",function(event){try{
+var reason=event&&event.reason;var message=(reason&&reason.message)||String(reason||"unhandled rejection");
+var stack=(reason&&reason.stack)||"";var loc=runtimeLocation(stack);
+reportRuntime("unhandledrejection",message,stack,loc.file,loc.line,loc.column);}catch(e){}});
+var originalWarn=console.warn;
+if(originalWarn){console.warn=function(){try{
+var text=Array.prototype.map.call(arguments,function(arg){
+return arg&&arg.message?String(arg.message):String(arg);}).join(" ");
+if(/\\[Vue warn\\]/.test(text)&&/(Unhandled error|error during)/i.test(text)){
+var stack="";try{stack=new Error(text).stack||"";}catch(e){}
+var loc=runtimeLocation(stack);
+reportRuntime("vue-warn",text.slice(0,1000),stack,loc.file,loc.line,loc.column);}}catch(e){}
+return originalWarn.apply(this,arguments);};}
 var originalFetch=window.fetch;
 if(originalFetch){window.fetch=function(input,init){var started=performance.now();var method=(init&&init.method)||(input&&input.method)||"GET";var url=typeof input==="string"?input:(input&&input.url)||"";
 var requestPromise=capture?bodyText(init&&init.body).then(function(text){if(text!==undefined)return text;
@@ -766,6 +805,59 @@ async function handleHeartbeat(request, response, target) {
 async function handleLiveReport(request, response, target) {
   try {
     const body = await readBody(request);
+    if (body.kind === "runtime") {
+      const runtimeKind = ["error", "unhandledrejection", "vue-warn"].includes(body.runtimeKind)
+        ? body.runtimeKind : "error";
+      const message = String(body.message || "runtime error").slice(0, 1000);
+      const stack = String(body.stack || "").slice(0, 8000);
+      const sourceFile = String(body.sourceFile || "").slice(0, 1024);
+      const line = Math.min(1000000, Math.max(0, Number(body.line) || 0));
+      const column = Math.min(1000000, Math.max(0, Number(body.column) || 0));
+      let appPath = "/";
+      try { appPath = new URL(sourceFile).pathname; } catch {
+        appPath = sourceFile.split(/[?#]/)[0] || String(body.path || "/");
+      }
+      if (!appPath.startsWith("/")) appPath = `/${appPath}`;
+      appPath = appPath.slice(0, 2048);
+      // Vue warn + unhandled rejection for one throw arrive together:
+      // same source line, overlapping message -> one event, richer stack.
+      const duplicate = previewEvents.slice(-30).find((entry) =>
+        entry.kind === "runtime" && entry.line === line && line > 0
+        && (entry.sourceFile === sourceFile || entry.path === appPath)
+        && Date.now() - Date.parse(entry.at) < 5000
+        && (entry.message.includes(message) || message.includes(entry.message)
+          || /Unhandled error|error during/i.test(entry.message)
+          || /Unhandled error|error during/i.test(message)));
+      const seenRuntime = captureEntry(target.port);
+      seenRuntime.lastSeenAt = new Date().toISOString();
+      if (!seenRuntime.interceptorVersion) seenRuntime.interceptorVersion = interceptorVersion;
+      if (duplicate) {
+        if (message.length > duplicate.message.length
+          && !/Unhandled error|error during/i.test(message)) duplicate.message = message;
+        if (stack.length > (duplicate.stack || "").length) duplicate.stack = stack;
+        duplicate.rev = nextPreviewEventRev++;
+        duplicate.at = new Date().toISOString();
+      } else {
+        // A precise error supersedes the vague Vue unhandled warn that
+        // preceded it for the same throw (warn carries no source line).
+        if (runtimeKind !== "vue-warn" && line > 0) {
+          for (let index = previewEvents.length - 1; index >= 0; index -= 1) {
+            const entry = previewEvents[index];
+            if (entry.kind === "runtime" && entry.runtimeKind === "vue-warn"
+              && !entry.line && Date.now() - Date.parse(entry.at) < 5000) {
+              previewEvents.splice(index, 1);
+            }
+          }
+        }
+        recordPreviewEvent("ERROR", appPath, 0, target.port, performance.now(),
+          "browser", 0, {
+            kind: "runtime", runtimeKind, message, stack, sourceFile, line, column,
+          });
+      }
+      response.writeHead(204);
+      response.end();
+      return;
+    }
     const method = String(body.method || "").toUpperCase();
     const appPath = String(body.path || "");
     if (!/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(method) ||
