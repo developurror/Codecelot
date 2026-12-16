@@ -408,22 +408,14 @@ function apiMatches(event: LiveRequestEvent, path: string, files: LiveFile[]): L
 // matching. Page loads and assets match nothing.
 export function matchLiveEvent(event: LiveRequestEvent, files: LiveFile[]): LiveMatch[] {
   if (isRuntimeEvent(event)) {
-    // Exact source line first (Feed.vue:90 -> the auth block), then the
-    // first stack frame that resolves into the project.
-    const entry = resolveLiveFile(event.sourceFile || event.path, files);
-    if (entry && event.line) {
-      const block = blockAtLine(entry, event.line);
-      return [{
-        file: entry.file,
-        blockId: block?.id ?? "",
-        blockName: block?.name ?? (entry.file.split("/").pop() ?? entry.file),
-        reason: `runtime error at ${entry.file}:${event.line}`,
-      }];
-    }
-    return stackTraceTargets(event.stack ?? "", files).slice(0, 1).map((target) => ({
-      file: target.file, blockId: target.blockId, blockName: target.blockName,
-      reason: target.reason,
-    }));
+    // Stack frame first: the browser-reported line can be
+    // script-relative in a .vue file (Feed.vue:6 for the auth block
+    // at file line 90), while the setup stack frame is exact.
+    const target = runtimeTarget(event, files);
+    return target ? [{
+      file: target.file, blockId: target.blockId,
+      blockName: target.blockName, reason: target.reason,
+    }] : [];
   }
   const path = cleanPath(event.path);
   if (isIgnorablePath(path)) return [];
@@ -639,8 +631,13 @@ export function liveEventLabel(event: LiveRequestEvent): string {
   if (isRuntimeEvent(event)) {
     const message = String(event.message || "runtime error").replace(/\s+/g, " ").trim();
     const clipped = message.length > 140 ? `${message.slice(0, 139)}…` : message;
-    const where = event.line
-      ? ` · ${(event.sourceFile || event.path).split("/").pop()}:${event.line}${event.column ? `:${event.column}` : ""}`
+    // Prefer the exact stack-frame line over a script-relative
+    // reported line (Feed.vue:90:14, not Feed.vue:6:18).
+    const stackLocation = runtimeStackLocation(event);
+    const line = stackLocation?.line || event.line;
+    const column = stackLocation?.column || event.column;
+    const where = line
+      ? ` · ${(event.sourceFile || event.path).split("/").pop()}:${line}${column ? `:${column}` : ""}`
       : "";
     return `Runtime error · ${clipped}${where}`;
   }
@@ -1664,15 +1661,18 @@ export function codeErrorForEvent(
   extraText = "",
 ): CodeErrorInfo | null {
   if (isRuntimeEvent(event)) {
+    const stackLocation = runtimeStackLocation(event);
+    const line = stackLocation?.line || event.line || 0;
+    const column = stackLocation?.column || event.column || 0;
     return {
       message: event.message ?? "",
       file: event.sourceFile || event.path,
-      line: event.line ?? 0,
-      column: event.column ?? 0,
+      line,
+      column,
       frame: "",
       frames: [],
-      locations: event.line
-        ? [{ file: event.sourceFile || event.path, line: event.line, column: event.column ?? 0 }]
+      locations: line
+        ? [{ file: event.sourceFile || event.path, line, column }]
         : [],
       stack: event.stack ?? "",
       plugin: "",
@@ -1746,6 +1746,105 @@ function lineKind(entry: LiveFile, line: number): "script" | "template" | "code"
   if (!/\.(?:vue|svelte)$/i.test(entry.file)) return "code";
   return scriptLineRanges(entry).some(([from, to]) => line >= from && line <= to)
     ? "script" : "template";
+}
+
+// runtimeStackLocation reads the exact line/column for the reported
+// source file out of the stack text. Browsers report a runtime error
+// in a .vue file at a script-relative line (Feed.vue:6:18) while the
+// setup stack frame carries the whole-file line (Feed.vue:90:14).
+function runtimeStackLocation(
+  event: LiveRequestEvent,
+): { line: number; column: number } | null {
+  const base = (event.sourceFile || event.path).split(/[?#]/)[0].split("/").pop() ?? "";
+  if (!base || !event.stack) return null;
+  const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = event.stack.match(new RegExp(`${escaped}:(\\d+)(?::(\\d+))?`));
+  if (!match) return null;
+  return { line: Number(match[1]), column: Number(match[2] ?? 0) };
+}
+
+// runtimeScriptRange is the <script setup> section when present, else
+// the first <script> section: setup code is where runtime errors in a
+// component originate.
+function runtimeScriptRange(entry: LiveFile): [number, number] | undefined {
+  const lines = entry.text.split("\n");
+  let open = 0;
+  let openIsSetup = false;
+  let first: [number, number] | undefined;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!open) {
+      const tag = line.match(/<script\b[^>]*>/);
+      if (tag) {
+        open = index + 1;
+        openIsSetup = /\bsetup\b/.test(tag[0]);
+      }
+    } else if (/<\/script>/.test(line)) {
+      const range: [number, number] = [open, index + 1];
+      if (openIsSetup) return range;
+      first ??= range;
+      open = 0;
+      openIsSetup = false;
+    }
+  }
+  if (open) {
+    const range: [number, number] = [open, lines.length];
+    if (openIsSetup) return range;
+    first ??= range;
+  }
+  return first;
+}
+
+// runtimeTarget maps a browser runtime error to its exact block/line.
+// The stack frame wins when it resolves into the project. Without a
+// usable stack frame, a reported .vue line before the <script> tag is
+// script-relative: <script> at line 84 + reported line 6 = file line
+// 90, the auth block — not template line 6.
+function runtimeTarget(
+  event: LiveRequestEvent,
+  files: LiveFile[],
+): NetworkTarget | null {
+  const entry = resolveLiveFile(event.sourceFile || event.path, files);
+  const stackTargets = stackTraceTargets(event.stack ?? "", files);
+  if (stackTargets.length) {
+    const preferred = stackTargets.find((target) => !entry || target.file === entry.file)
+      ?? stackTargets[0];
+    const stackLocation = runtimeStackLocation(event);
+    const column = stackLocation?.line === preferred.line
+      ? stackLocation.column : event.column;
+    const relative = entry && event.line && preferred.file === entry.file
+      && event.line !== preferred.line
+      ? ` (reported line ${event.line} is script-relative)` : "";
+    return {
+      ...preferred,
+      reason: `runtime error ${preferred.file}:${preferred.line}`
+        + `${column ? `:${column}` : ""}${relative}`,
+      message: event.message,
+    };
+  }
+  if (!entry || !event.line) return null;
+  let line = event.line;
+  let mapped = "";
+  if (/\.(?:vue|svelte)$/i.test(entry.file)) {
+    const range = runtimeScriptRange(entry);
+    if (range && line < range[0]) {
+      const candidate = range[0] + line;
+      if (candidate <= range[1]) {
+        mapped = ` (reported line ${event.line} is script-relative, <script> at line ${range[0]})`;
+        line = candidate;
+      }
+    }
+  }
+  const block = blockAtLine(entry, line);
+  return {
+    file: entry.file,
+    blockId: block?.id ?? "",
+    blockName: block?.name ?? (entry.file.split("/").pop() ?? entry.file),
+    line,
+    reason: `runtime error ${entry.file}:${line}`
+      + `${event.column ? `:${event.column}` : ""}${mapped}`,
+    message: event.message,
+  };
 }
 
 // viteErrorTargets is every jump target from a Vite/code error: all
@@ -1892,18 +1991,8 @@ export function networkTargets(
 ): NetworkTarget[] {
   if (isRuntimeEvent(event)) {
     const targets: NetworkTarget[] = [];
-    const entry = resolveLiveFile(event.sourceFile || event.path, files);
-    if (entry && event.line) {
-      const block = blockAtLine(entry, event.line);
-      targets.push({
-        file: entry.file,
-        blockId: block?.id ?? "",
-        blockName: block?.name ?? (entry.file.split("/").pop() ?? entry.file),
-        line: event.line,
-        reason: `runtime error ${entry.file}:${event.line}${event.column ? `:${event.column}` : ""}`,
-        message: event.message,
-      });
-    }
+    const primary = runtimeTarget(event, files);
+    if (primary) targets.push(primary);
     for (const target of stackTraceTargets(event.stack ?? "", files)) {
       if (!targets.some((entry2) => entry2.file === target.file && entry2.line === target.line)) {
         targets.push(target);
