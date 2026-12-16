@@ -97,7 +97,30 @@ test("debugger tab has one graph chain panel and compact capture status", () => 
   assert.doesNotMatch(app, /Click a block, hold Shift, then shift-click highlighted connected blocks to build a chain\./);
   assert.doesNotMatch(app, /Select a block in the graph to run an example\./);
   assert.doesNotMatch(app, /Events are arriving without bodies:/);
-  assert.match(app, /<span>Capture status<\/span>/);
+  assert.match(app, /<span>Network<\/span>/);
   assert.match(app, /<details className="captureDetails">/);
   assert.match(styles, /\.debuggerTabPlay \{[^}]*position: absolute;/s);
+});
+
+// Network inspector: filterable request list, detail with headers /
+// bodies / malformed flag, failed rows red, click jumps to the faulty
+// editor line with the sandwiched annotation.
+test("network inspector lists, filters, inspects, and jumps to faulty line", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(app, /<span>Network<\/span>/);
+  assert.match(app, /networkFilter/);
+  assert.match(app, /filterNetworkEvents\(allEvents, networkFilter\)/);
+  assert.match(app, /inspectNetworkEvent/);
+  assert.match(app, /jumpToNetworkTarget/);
+  assert.match(app, /networkTargets\(event, liveFiles, relevantLogs\)/);
+  assert.match(app, /statusExplanation\(event\)/);
+  assert.match(app, /formatCapturedBody\(value, headers, malformedFlag\)/);
+  assert.match(app, /malformed JSON/);
+  assert.match(app, /Body capture is off\. Enable it in Settings/);
+  assert.match(app, /setErrorAnnotation\(\{/);
+  assert.match(app, /ok: false/);
+  assert.match(styles, /\.networkEventError \.networkStatus \{ color: var\(--errorRed\); \}/);
+  assert.match(styles, /\.networkDetailError \{ border-color: var\(--errorRed\); \}/);
+  assert.match(styles, /\.networkMalformed \{/);
 });

@@ -22,6 +22,15 @@ export interface LiveRequestEvent {
   requestBody?: unknown;
   responseBody?: unknown;
   bodyTruncated?: boolean;
+  // Network-inspector detail, captured with the same opt-in as bodies.
+  // Header values for cookie/auth/api-key style names arrive redacted.
+  query?: string;
+  requestHeaders?: Record<string, string>;
+  responseHeaders?: Record<string, string>;
+  requestSize?: number;
+  responseSize?: number;
+  requestBodyMalformed?: boolean;
+  responseBodyMalformed?: boolean;
 }
 
 export interface LiveFile {
@@ -545,6 +554,276 @@ export function pickLiveChip(matched: MatchedLiveEvent[]): MatchedLiveEvent | nu
   return best;
 }
 
+
+
+// --- Network inspector ----------------------------------------------------
+// Pure detail helpers for the Debugger Network section: filtering,
+// status wording, body formatting, and mapping a failed request back to
+// the exact editor line (client call site, server handler, or a stack
+// frame quoted in the body/logs).
+
+export type NetworkFilter = "all" | "errors" | "api" | "modules";
+
+export function networkEventKind(event: LiveRequestEvent): "api" | "module" | "other" {
+  const path = cleanPath(event.path);
+  if (modulePattern.test(path)) return "module";
+  if (path.startsWith("/api/") || path === "/api" || event.source === "browser") return "api";
+  return "other";
+}
+
+export function filterNetworkEvents(
+  events: LiveRequestEvent[],
+  filter: NetworkFilter,
+): LiveRequestEvent[] {
+  const sorted = [...events].sort((left, right) =>
+    String(right.at).localeCompare(String(left.at)) || right.id - left.id);
+  if (filter === "all") return sorted;
+  if (filter === "errors") return sorted.filter((event) => isLiveEventError(event));
+  return sorted.filter((event) => networkEventKind(event) === (filter === "api" ? "api" : "module"));
+}
+
+const statusText: Record<number, string> = {
+  0: "Network failure — no response arrived (server stopped, refused, or unreachable).",
+  101: "101 Switching Protocols — websocket/HMR upgrade.",
+  200: "200 OK — the request succeeded.",
+  201: "201 Created — the server created the resource.",
+  204: "204 No Content — success with an empty response body.",
+  301: "301 Moved Permanently — follow the Location header.",
+  302: "302 Found — temporary redirect; follow the Location header.",
+  304: "304 Not Modified — cached copy is still current.",
+  400: "400 Bad Request — the server rejected the request shape or values. Check the request body.",
+  401: "401 Unauthorized — missing or expired sign-in/session.",
+  403: "403 Forbidden — signed in, but not allowed to do this.",
+  404: "404 Not Found — no route/resource at this path. Check the path and route registration.",
+  405: "405 Method Not Allowed — path exists, this HTTP method does not.",
+  409: "409 Conflict — the request clashes with current server state.",
+  422: "422 Unprocessable Content — well-formed request, invalid values. Check the request body.",
+  429: "429 Too Many Requests — rate limited; retry later.",
+  500: "500 Internal Server Error — server code threw. Check the response body and server logs/stack trace.",
+  502: "502 Bad Gateway — a proxy could not reach the app server (often: server stopped).",
+  503: "503 Service Unavailable — server up but not ready/overloaded.",
+  504: "504 Gateway Timeout — the app server took too long to answer.",
+};
+
+export function statusExplanation(event: LiveRequestEvent): string {
+  if (event.status === 0 && event.source === "log") {
+    return "Status not logged — this request line came from process logs without a status code.";
+  }
+  return statusText[event.status]
+    ?? (event.status >= 500 ? `${event.status} — server-side error. Check the response body and server logs.`
+      : event.status >= 400 ? `${event.status} — client/request error. Check path, method, and request body.`
+      : event.status >= 300 ? `${event.status} — redirect/cache response.`
+      : `${event.status} — successful response.`);
+}
+
+export interface FormattedBody {
+  text: string;
+  malformed: boolean;
+  note: string;
+}
+
+// formatCapturedBody pretty-prints JSON and flags malformed JSON: a body
+// declared (or shaped) as JSON that does not parse. Plain text that was
+// never meant as JSON is shown as-is, unflagged.
+export function formatCapturedBody(
+  value: unknown,
+  headers?: Record<string, string>,
+  malformedFlag = false,
+): FormattedBody {
+  if (value === undefined) return { text: "", malformed: false, note: "" };
+  const contentType = Object.entries(headers ?? {})
+    .find(([name]) => name.toLowerCase() === "content-type")?.[1] ?? "";
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const looksJson = trimmed.startsWith("{") || trimmed.startsWith("[");
+    if (looksJson) {
+      try {
+        return { text: JSON.stringify(JSON.parse(trimmed), null, 2), malformed: false, note: "" };
+      } catch (error) {
+        return {
+          text: value,
+          malformed: true,
+          note: `Malformed JSON: ${error instanceof Error ? error.message : "does not parse"}`,
+        };
+      }
+    }
+    if (malformedFlag || /json/i.test(contentType)) {
+      return { text: value, malformed: true, note: `Declared ${contentType || "JSON"} but the body is not valid JSON.` };
+    }
+    return { text: value, malformed: false, note: "" };
+  }
+  const record = plainRecord(value);
+  if (record && typeof record.__codecelotTruncated === "string") {
+    return {
+      text: record.__codecelotTruncated,
+      malformed: false,
+      note: "Body was truncated at the capture limit; shown raw.",
+    };
+  }
+  try {
+    return { text: JSON.stringify(value, null, 2) ?? String(value), malformed: malformedFlag, note: malformedFlag ? "Captured as malformed JSON." : "" };
+  } catch {
+    return { text: String(value), malformed: malformedFlag, note: "" };
+  }
+}
+
+// bodyExcerpt is the short human part of a body for annotations: an
+// error/message field when present, else the first text line.
+export function bodyExcerpt(value: unknown, limit = 220): string {
+  if (value === undefined) return "";
+  const record = plainRecord(value);
+  const picked = record
+    ? [record.error, record.message, record.detail].find((entry) => typeof entry === "string" && entry.trim())
+    : undefined;
+  const text = typeof picked === "string" ? picked
+    : typeof value === "string" ? value
+    : (() => { try { return JSON.stringify(value) ?? ""; } catch { return String(value); } })();
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  return oneLine.length > limit ? `${oneLine.slice(0, limit - 1)}…` : oneLine;
+}
+
+export interface NetworkTarget {
+  file: string;
+  blockId: string;
+  blockName: string;
+  line: number; // 1-based file line to highlight; 0 when unknown
+  reason: string;
+}
+
+function blockAtLine(entry: LiveFile, line: number): CodeBlock | undefined {
+  // Smallest containing block wins: a Vue component block wraps the
+  // whole script, the function inside it is the exact frame owner.
+  const containing = entry.blocks
+    .filter((block) => block.kind !== "import" && line >= block.startLine && line <= block.endLine)
+    .sort((left, right) => (left.endLine - left.startLine) - (right.endLine - right.startLine));
+  return containing[0] ?? entry.blocks.find((block) => block.kind !== "import");
+}
+
+// stackTraceTargets parses stack frames from text (response body, log
+// output) and resolves each frame path to a project file + block + line.
+// Frames outside the project (node_modules, node internals) are dropped.
+export function stackTraceTargets(text: string, files: LiveFile[]): NetworkTarget[] {
+  const targets: NetworkTarget[] = [];
+  const seen = new Set<string>();
+  const framePattern = /(?:\(|\s|^)((?:[A-Za-z]:)?[^\s():'"]+\.(?:[tj]sx?|mjs|cjs|vue)):(\d+)(?::(\d+))?\)?/g;
+  for (const match of String(text || "").matchAll(framePattern)) {
+    const rawPath = match[1].replace(/\\/g, "/").replace(/^file:\/\//, "");
+    if (rawPath.includes("/node_modules/") || rawPath.startsWith("node:")) continue;
+    const line = Number(match[2]);
+    if (!line) continue;
+    // Longest project-file suffix the frame path ends with wins, so
+    // /app/server/src/routes/feed.ts resolves to server/src/routes/feed.ts.
+    let best: LiveFile | undefined;
+    for (const entry of files) {
+      if (rawPath === entry.file || rawPath.endsWith(`/${entry.file}`)) {
+        if (!best || entry.file.length > best.file.length) best = entry;
+      }
+    }
+    if (!best) {
+      // Fall back to a unique basename match (feed.ts) only when unique.
+      const base = rawPath.split("/").pop() ?? "";
+      const candidates = files.filter((entry) => entry.file.split("/").pop() === base);
+      if (candidates.length === 1) best = candidates[0];
+    }
+    if (!best) continue;
+    const block = blockAtLine(best, line);
+    const key = `${best.file}:${line}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push({
+      file: best.file,
+      blockId: block?.id ?? "",
+      blockName: block?.name ?? (best.file.split("/").pop() ?? best.file),
+      line,
+      reason: `stack frame ${best.file}:${line}`,
+    });
+    if (targets.length >= 8) break;
+  }
+  return targets;
+}
+
+// stackTextOf collects stack-looking text from a captured body: stack /
+// error / message string fields, or a plain-text body with frames.
+export function stackTextOf(value: unknown): string {
+  if (typeof value === "string") return value;
+  const record = plainRecord(value);
+  if (!record) return "";
+  return [record.stack, record.error, record.message, record.detail]
+    .filter((entry): entry is string => typeof entry === "string")
+    .join("\n");
+}
+
+// faultyLineForMatch finds the exact line inside a matched block: the
+// api.method()/fetch call for a client caller, the route registration or
+// handler start for a server handler, else the block start.
+export function faultyLineForMatch(
+  event: LiveRequestEvent,
+  match: LiveMatch,
+  files: LiveFile[],
+): number {
+  const entry = files.find((file) => file.file === match.file);
+  const block = entry?.blocks.find((candidate) => candidate.id === match.blockId);
+  if (!entry || !block) return 0;
+  // The component block wraps the whole script; its caller block owns
+  // the exact call line, so the component points at its own start.
+  const base = (entry.file.split("/").pop() ?? "").replace(/\.[^.]+$/, "");
+  if (/^component of /.test(match.reason)
+    || (/\.vue$/i.test(entry.file) && block.name.toLowerCase() === base.toLowerCase())) {
+    return block.startLine;
+  }
+  const lines = block.code.split("\n");
+  const path = cleanPath(event.path);
+  const callIndex = lines.findIndex((line) => {
+    const calls = apiMethodCalls(line);
+    if (calls.some((call) => eventMatchesApiMethod(event, call.method))) return true;
+    const literal = line.match(/(?:fetch|axios(?:\.\w+)?)\s*\(\s*["'`]([^"'`]+)["'`]/);
+    return Boolean(literal && cleanPath(literal[1]) === path);
+  });
+  if (callIndex >= 0) return block.startLine + callIndex;
+  // Server handler: registration line naming this handler, when the
+  // block itself has no client call. Handler definition is the fallback.
+  if (/route|handler|name match/i.test(match.reason) || /(?:^|\/)routes?\//.test(entry.file)) {
+    const fileLines = entry.text.split("\n");
+    const registration = fileLines.findIndex((line) =>
+      new RegExp(`\\.(?:get|post|put|patch|delete|all|use|route)\\s*\\(`).test(line)
+      && new RegExp(`\\b${block.name}\\b`).test(line));
+    // Highlight the handler body start over the registration when both
+    // exist: the throw lives in the handler, not the wiring.
+    void registration;
+    return block.startLine;
+  }
+  return block.startLine;
+}
+
+// networkTargets is every jump target for one event, stack frames first
+// (most exact), then matched blocks with their faulty line.
+export function networkTargets(
+  event: LiveRequestEvent,
+  files: LiveFile[],
+  extraStackText = "",
+): NetworkTarget[] {
+  const stack = [
+    ...stackTraceTargets(stackTextOf(event.responseBody), files),
+    ...stackTraceTargets(stackTextOf(event.requestBody), files),
+    ...stackTraceTargets(extraStackText, files),
+  ];
+  const seen = new Set(stack.map((target) => `${target.file}:${target.line}:${target.blockId}`));
+  const targets = [...stack];
+  for (const match of matchLiveEvent(event, files)) {
+    const line = faultyLineForMatch(event, match, files);
+    const key = `${match.file}:${line}:${match.blockId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push({
+      file: match.file,
+      blockId: match.blockId,
+      blockName: match.blockName,
+      line,
+      reason: match.reason,
+    });
+  }
+  return targets;
+}
 
 // RealInputChoice is the latest captured live event that can feed a block,
 // with the values mapped onto its parameters.

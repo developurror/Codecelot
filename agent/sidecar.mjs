@@ -471,6 +471,10 @@ function recordPreviewEvent(method, appPath, status, port, startedAt, source = "
     if (bodies?.requestBody !== undefined) duplicate.requestBody = bodies.requestBody;
     if (bodies?.responseBody !== undefined) duplicate.responseBody = bodies.responseBody;
     if (bodies?.bodyTruncated) duplicate.bodyTruncated = true;
+    for (const field of ["query", "requestHeaders", "responseHeaders",
+      "requestSize", "responseSize", "requestBodyMalformed", "responseBodyMalformed"]) {
+      if (bodies?.[field] !== undefined) duplicate[field] = bodies[field];
+    }
     return;
   }
   previewEvents.push({
@@ -485,6 +489,13 @@ function recordPreviewEvent(method, appPath, status, port, startedAt, source = "
     ...(bodies?.requestBody !== undefined ? { requestBody: bodies.requestBody } : {}),
     ...(bodies?.responseBody !== undefined ? { responseBody: bodies.responseBody } : {}),
     ...(bodies?.bodyTruncated ? { bodyTruncated: true } : {}),
+    ...(bodies?.query ? { query: bodies.query } : {}),
+    ...(bodies?.requestHeaders ? { requestHeaders: bodies.requestHeaders } : {}),
+    ...(bodies?.responseHeaders ? { responseHeaders: bodies.responseHeaders } : {}),
+    ...(bodies?.requestSize !== undefined ? { requestSize: bodies.requestSize } : {}),
+    ...(bodies?.responseSize !== undefined ? { responseSize: bodies.responseSize } : {}),
+    ...(bodies?.requestBodyMalformed ? { requestBodyMalformed: true } : {}),
+    ...(bodies?.responseBodyMalformed ? { responseBodyMalformed: true } : {}),
   });
   if (previewEvents.length > maxPreviewEvents) {
     previewEvents.splice(0, previewEvents.length - maxPreviewEvents);
@@ -537,11 +548,44 @@ function previewFailure(response, target, error) {
 }
 
 
+
+// Safe header capture for the Network inspector, only with the same
+// opt-in as bodies. Cookie/auth/api-key style values are redacted (the
+// name stays, so "session cookie was sent" is visible without the value);
+// other values are truncated. Query strings get the same treatment for
+// token/password/key style parameters.
+const sensitiveHeader = /cookie|authorization|api[-_]?key|token|secret|password|session/i;
+function safeHeaders(headers) {
+  if (!headers || typeof headers !== "object") return undefined;
+  const safe = {};
+  for (const [name, value] of Object.entries(headers).slice(0, 40)) {
+    const key = String(name).toLowerCase().slice(0, 80);
+    if (!/^[a-z0-9-]+$/.test(key)) continue;
+    safe[key] = sensitiveHeader.test(key)
+      ? "[redacted]"
+      : String(Array.isArray(value) ? value.join(", ") : value).slice(0, 512);
+  }
+  return Object.keys(safe).length ? safe : undefined;
+}
+function safeQuery(search) {
+  const raw = String(search || "").replace(/^\?/, "");
+  if (!raw) return undefined;
+  const params = new URLSearchParams(raw);
+  for (const key of [...params.keys()]) {
+    if (sensitiveHeader.test(key)) params.set(key, "[redacted]");
+  }
+  return params.toString().slice(0, 1024) || undefined;
+}
+function headerSize(headers) {
+  const length = Number(headers?.["content-length"]);
+  return Number.isFinite(length) && length >= 0 ? length : undefined;
+}
+
 // Live-event interceptor injected into preview HTML. The app often calls
 // its API at http://localhost:3000/api/... directly from the browser,
 // bypassing this proxy entirely, so no request ever reaches the ring
 // buffer. The script wraps fetch/XHR and reports method/path/status
-// (never headers; bodies only when opted in) to a same-origin endpoint
+// (bodies and safe headers only when opted in; cookie/auth values redacted) to a same-origin endpoint
 // host, which the sidecar records instead of forwarding. No app code
 // changes; removing the preview removes the script.
 const liveReportPath = "/__codecelot/live-event";
@@ -558,12 +602,20 @@ const maxCapturedBodyChars = 16 * 1024;
 function liveInterceptor(captureBodies) {
   return `<script data-codecelot="live-events">(function(){if(window.__codecelotLive)return;window.__codecelotLive=1;
 var capture=${captureBodies ? "true" : "false"};
-function parseBody(text){if(typeof text!=="string"||!text)return undefined;var truncated=text.length>${maxCapturedBodyChars};var kept=truncated?text.slice(0,${maxCapturedBodyChars}):text;
-try{return{value:JSON.parse(kept),truncated:truncated};}catch(e){return{value:kept,truncated:truncated};}}
-function report(method,url,status,started,requestBody,responseBody,truncated){try{var u=new URL(url,location.href);var local=["localhost","127.0.0.1","::1","[::1]"].indexOf(u.hostname)>=0||/\.localhost$/.test(u.hostname);
+function parseBody(text,expectJson){if(typeof text!=="string"||!text)return undefined;var truncated=text.length>${maxCapturedBodyChars};var kept=truncated?text.slice(0,${maxCapturedBodyChars}):text;
+var trimmed=kept.trim();var looksJson=trimmed.charAt(0)==="{"||trimmed.charAt(0)==="[";
+try{return{value:JSON.parse(kept),truncated:truncated};}catch(e){return{value:kept,truncated:truncated,malformed:Boolean(expectJson||looksJson)};}}
+function safeHeaderValue(name,value){return /cookie|authorization|api[-_]?key|token|secret|password|session/i.test(name)?"[redacted]":String(value).slice(0,512);}
+function headersOf(source){try{var out={};if(!source)return out;
+if(typeof source.forEach==="function"){source.forEach(function(value,name){out[String(name).toLowerCase()]=safeHeaderValue(name,value);});return out;}
+for(var name in source){if(Object.prototype.hasOwnProperty.call(source,name))out[String(name).toLowerCase()]=safeHeaderValue(name,source[name]);}
+return out;}catch(e){return {};}}
+function headerText(text){var out={};String(text||"").split(/\\r?\\n/).forEach(function(line){var at=line.indexOf(":");if(at>0){var name=line.slice(0,at).trim().toLowerCase();out[name]=safeHeaderValue(name,line.slice(at+1).trim());}});return out;}
+function report(method,url,status,started,detail){try{var u=new URL(url,location.href);var local=["localhost","127.0.0.1","::1","[::1]"].indexOf(u.hostname)>=0||/\\.localhost$/.test(u.hostname);
 if(u.pathname.indexOf("/__codecelot/")===0)return;if(u.pathname.indexOf("/api/")!==0&&!local)return;
 var payload={method:String(method||"GET").toUpperCase(),path:u.pathname,status:status||0,durationMs:Math.round(performance.now()-started),port:Number(u.port)||0};
-if(capture){if(requestBody!==undefined)payload.requestBody=requestBody;if(responseBody!==undefined)payload.responseBody=responseBody;if(truncated)payload.bodyTruncated=true;}
+if(capture&&detail){for(var key in detail){if(detail[key]!==undefined)payload[key]=detail[key];}
+if(u.search)payload.query=u.search.slice(1,1025);}
 var body=JSON.stringify(payload);
 if(navigator.sendBeacon&&navigator.sendBeacon("${liveReportPath}",new Blob([body],{type:"application/json"})))return;
 fetch("${liveReportPath}",{method:"POST",headers:{"Content-Type":"application/json"},body:body,keepalive:true}).catch(function(){});}catch(e){}}
@@ -574,21 +626,38 @@ var originalFetch=window.fetch;
 if(originalFetch){window.fetch=function(input,init){var started=performance.now();var method=(init&&init.method)||(input&&input.method)||"GET";var url=typeof input==="string"?input:(input&&input.url)||"";
 var requestPromise=capture?bodyText(init&&init.body).then(function(text){if(text!==undefined)return text;
 if(input&&typeof input!=="string"&&input.clone){return input.clone().text().catch(function(){return undefined;});}return undefined;}):Promise.resolve(undefined);
+var requestHeaders=capture?headersOf((init&&init.headers)||(input&&input.headers)):undefined;
 return originalFetch.apply(this,arguments).then(function(r){
 if(!capture){report(method,url,r.status,started);return r;}
 var type=(r.headers&&r.headers.get&&r.headers.get("content-type"))||"";
 var responsePromise=/json|text/.test(type)&&r.clone?r.clone().text().catch(function(){return undefined;}):Promise.resolve(undefined);
-Promise.all([requestPromise,responsePromise]).then(function(texts){var req=parseBody(texts[0]);var res=parseBody(texts[1]);
-report(method,url,r.status,started,req&&req.value,res&&res.value,Boolean((req&&req.truncated)||(res&&res.truncated)));});
-return r;},function(e){report(method,url,0,started);throw e;});};}
+Promise.all([requestPromise,responsePromise]).then(function(texts){
+var req=parseBody(texts[0],/json/i.test(requestHeaders&&requestHeaders["content-type"]||""));
+var res=parseBody(texts[1],/json/i.test(type));
+report(method,url,r.status,started,{requestBody:req&&req.value,responseBody:res&&res.value,
+bodyTruncated:Boolean((req&&req.truncated)||(res&&res.truncated))||undefined,
+requestHeaders:requestHeaders,responseHeaders:headersOf(r.headers),
+requestSize:typeof texts[0]==="string"?texts[0].length:undefined,
+responseSize:typeof texts[1]==="string"?texts[1].length:undefined,
+requestBodyMalformed:req&&req.malformed||undefined,responseBodyMalformed:res&&res.malformed||undefined});});
+return r;},function(e){report(method,url,0,started,capture?{requestHeaders:requestHeaders}:undefined);throw e;});};}
 var X=window.XMLHttpRequest;
 if(X){var open=X.prototype.open,send=X.prototype.send;
-X.prototype.open=function(m,u){this.__codecelot={method:m,url:u};return open.apply(this,arguments);};
+X.prototype.open=function(m,u){this.__codecelot={method:m,url:u,headers:{}};return open.apply(this,arguments);};
+var setHeader=X.prototype.setRequestHeader;
+if(setHeader){X.prototype.setRequestHeader=function(name,value){if(this.__codecelot)this.__codecelot.headers[String(name).toLowerCase()]=safeHeaderValue(name,value);return setHeader.apply(this,arguments);};}
 X.prototype.send=function(body){var self=this,started=performance.now();var requestText=capture&&typeof body==="string"?body:undefined;
 self.addEventListener("loadend",function(){if(!self.__codecelot)return;
 var responseText=capture&&(!self.responseType||self.responseType==="text")?self.responseText:undefined;
-var req=parseBody(requestText);var res=parseBody(responseText);
-report(self.__codecelot.method,self.__codecelot.url,self.status,started,req&&req.value,res&&res.value,Boolean((req&&req.truncated)||(res&&res.truncated)));});
+var responseHeaders=capture&&self.getAllResponseHeaders?headerText(self.getAllResponseHeaders()):undefined;
+var req=parseBody(requestText,/json/i.test(self.__codecelot.headers["content-type"]||""));
+var res=parseBody(responseText,/json/i.test(responseHeaders&&responseHeaders["content-type"]||""));
+report(self.__codecelot.method,self.__codecelot.url,self.status,started,{requestBody:req&&req.value,responseBody:res&&res.value,
+bodyTruncated:Boolean((req&&req.truncated)||(res&&res.truncated))||undefined,
+requestHeaders:self.__codecelot.headers,responseHeaders:responseHeaders,
+requestSize:typeof requestText==="string"?requestText.length:undefined,
+responseSize:typeof responseText==="string"?responseText.length:undefined,
+requestBodyMalformed:req&&req.malformed||undefined,responseBodyMalformed:res&&res.malformed||undefined});});
 return send.apply(this,arguments);};}
 })();</script>`;
 }
@@ -632,6 +701,15 @@ async function handleLiveReport(request, response, target) {
     const bodies = {
       requestBody: boundedBody(body.requestBody),
       responseBody: boundedBody(body.responseBody),
+      query: safeQuery(body.query ? `?${String(body.query)}` : ""),
+      requestHeaders: safeHeaders(body.requestHeaders),
+      responseHeaders: safeHeaders(body.responseHeaders),
+      requestSize: Number.isFinite(Number(body.requestSize)) && body.requestSize !== undefined
+        ? Math.max(0, Number(body.requestSize)) : undefined,
+      responseSize: Number.isFinite(Number(body.responseSize)) && body.responseSize !== undefined
+        ? Math.max(0, Number(body.responseSize)) : undefined,
+      requestBodyMalformed: Boolean(body.requestBodyMalformed) || undefined,
+      responseBodyMalformed: Boolean(body.responseBodyMalformed) || undefined,
       bodyTruncated: Boolean(body.bodyTruncated)
         || JSON.stringify(body.requestBody ?? "").length > maxCapturedBodyChars
         || JSON.stringify(body.responseBody ?? "").length > maxCapturedBodyChars,
@@ -671,7 +749,11 @@ async function proxyPreviewHttp(request, response, target, search) {
   try {
     socket = await connectPreview(target.port);
   } catch (error) {
-    recordPreviewEvent(request.method, target.appPath, 502, target.port, startedAt);
+    recordPreviewEvent(request.method, target.appPath, 502, target.port, startedAt,
+      "preview", null, captureBodies ? {
+        query: safeQuery(search), requestHeaders: safeHeaders(request.headers),
+        requestSize: headerSize(request.headers),
+      } : null);
     previewFailure(response, target, error);
     return;
   }
@@ -686,7 +768,14 @@ async function proxyPreviewHttp(request, response, target, search) {
     headers,
     createConnection: () => socket,
   }, (reply) => {
-    recordPreviewEvent(request.method, target.appPath, reply.statusCode || 502, target.port, startedAt);
+    recordPreviewEvent(request.method, target.appPath, reply.statusCode || 502, target.port, startedAt,
+      "preview", null, captureBodies ? {
+        query: safeQuery(search),
+        requestHeaders: safeHeaders(request.headers),
+        responseHeaders: safeHeaders(reply.headers),
+        requestSize: headerSize(request.headers),
+        responseSize: headerSize(reply.headers),
+      } : null);
     const isHtml = String(reply.headers["content-type"] || "").includes("text/html") &&
       !reply.headers["content-encoding"];
     if (!isHtml) {
