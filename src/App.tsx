@@ -86,7 +86,7 @@ import {
   type SlotId,
   type ViewId,
 } from "./layoutSlots.ts";
-import { apiMethodCalls, buildLiveFiles, captureDiagnostics, cleanPath, capturedBodyBytes, dedupeLiveEvents, diagnoseRealInputForBlocks, isLiveSourcePath, liveEventLabel, matchLiveEvent, parseLogRequestEvents, realResponsesForApiMethods, type LiveMatch, type LiveRequestEvent } from "./liveEvents.ts";
+import { apiMethodCalls, buildLiveFiles, buildLiveHits, captureDiagnostics, capturedBodyBytes, dedupeLiveEvents, diagnoseRealInputForBlocks, isLiveEventError, isLiveSourcePath, liveEventLabel, matchLiveEvent, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, type LiveHit, type LiveMatch, type LiveRequestEvent } from "./liveEvents.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 
 interface AgentProcess {
@@ -436,7 +436,7 @@ export function App() {
   const [runSearch, setRunSearch] = useState("");
   // Live graph lighting: preview-proxy requests and log request lines
   // flash the blocks that served them. Hits keyed file::blockId.
-  const [liveHits, setLiveHits] = useState<Record<string, { at: number; label: string }>>({});
+  const [liveHits, setLiveHits] = useState<Record<string, LiveHit>>({});
   const [lastLive, setLastLive] = useState<{ event: LiveRequestEvent; matches: LiveMatch[] } | null>(null);
   const [liveMatched, setLiveMatched] = useState({ events: 0, blocks: 0 });
   const liveSinceRef = useRef<number | null>(null);
@@ -4139,16 +4139,13 @@ export function App() {
     }
     if (matched.length === 0) return;
     const at = Date.now();
-    const hits: Record<string, { at: number; label: string }> = {};
-    for (const { event, matches } of matched) {
-      const label = liveEventLabel(event);
-      for (const match of matches) {
-        if (match.blockId) hits[`${match.file}::${match.blockId}`] = { at, label };
-      }
-    }
-    // Chip shows the most informative hit: an API call over a module load.
-    const chip = [...matched].reverse().find(({ event }) => cleanPath(event.path).startsWith("/api/"))
-      ?? matched[matched.length - 1];
+    // Error wins a mixed batch: a reload with the server stopped lands
+    // successful module loads and a failed API call for the same blocks,
+    // and the failure must pulse red, not green.
+    const hits = buildLiveHits(matched, at);
+    // Chip shows the most informative hit: a failure first, then an API
+    // call over a module load.
+    const chip = pickLiveChip(matched) ?? matched[matched.length - 1];
     setLastLive(chip);
     setLiveMatched((previous) => ({
       events: previous.events + matched.length,
@@ -5429,8 +5426,11 @@ export function App() {
               </span>
             ))}
             {lastLive ? (
-              <span className="liveChip" title={`Live request matched: ${lastLive.matches.map((match) => `${match.blockName} (${match.file})`).join(", ")}`}>
-                <i className="fa-solid fa-bolt" aria-hidden="true" /> {liveEventLabel(lastLive.event)} → {lastLive.matches.map((match) => match.blockName).join(", ")}
+              <span
+                className={isLiveEventError(lastLive.event) ? "liveChip liveChipError" : "liveChip"}
+                title={`Live request ${isLiveEventError(lastLive.event) ? "failed" : "matched"}: ${lastLive.matches.map((match) => `${match.blockName} (${match.file})`).join(", ")}`}
+              >
+                <i className={isLiveEventError(lastLive.event) ? "fa-solid fa-triangle-exclamation" : "fa-solid fa-bolt"} aria-hidden="true" /> {liveEventLabel(lastLive.event)} → {lastLive.matches.map((match) => match.blockName).join(", ")}
               </span>
             ) : null}
             {classInside ? <button type="button" title="Back to the whole file graph" onClick={() => setClassInside("")}><i className="fa-solid fa-arrow-left" aria-hidden="true" /> {classInside} inside</button> : null}
@@ -5471,6 +5471,8 @@ export function App() {
                   const endX = to.x;
                   const endY = to.y + 90;
                   const bend = Math.max(40, Math.abs(endX - startX) / 2);
+                  const fromHit = liveHits[`${currentFile}::${wire.from.id}`];
+                  const toHit = liveHits[`${currentFile}::${wire.to.id}`];
                   return (
                     <path
                       key={wire.key}
@@ -5480,7 +5482,7 @@ export function App() {
                         wire.from.id === failedBlockId || wire.to.id === failedBlockId ? "failedWire" : "",
                         chainWireKeys.has(`${wire.from.id}->${wire.to.id}`) ? "chainWire" : "",
                         shiftHeld && chainIds[chainIds.length - 1] === wire.from.id && chainCandidateIds.includes(wire.to.id) ? "chainCandidateWire" : "",
-                        liveHits[`${currentFile}::${wire.from.id}`] || liveHits[`${currentFile}::${wire.to.id}`] ? "liveWire" : "",
+                        fromHit && !fromHit.ok || toHit && !toHit.ok ? "liveWireError" : fromHit || toHit ? "liveWire" : "",
                       ].filter(Boolean).join(" ")}
                     />
                   );
@@ -5550,6 +5552,7 @@ export function App() {
               {blocks.map((block) => {
                 const position = positions[block.id] ?? { x: 40, y: 40 };
                 const saved = metadata.blocks[metaKey(currentFile, block.name)];
+                const liveHit = liveHits[`${currentFile}::${block.id}`];
                 return (
                   <article
                     key={block.id}
@@ -5560,7 +5563,8 @@ export function App() {
                       chainCandidateIds.includes(block.id) ? "chainCandidate" : "",
                       block.id === highlightBlockId ? "highlighted" : "",
                       block.id === failedBlockId ? "failed" : "",
-                      liveHits[`${currentFile}::${block.id}`] ? "liveHit" : "",
+                      liveHit ? "liveHit" : "",
+                      liveHit && !liveHit.ok ? "liveHitError" : "",
                       stepState?.currentId === block.id ? "stepping" : "",
                     ].filter(Boolean).join(" ")}
                     style={{ left: position.x, top: position.y }}
@@ -5631,12 +5635,14 @@ export function App() {
                     </div>
                     <div
                       className="blockStatus"
-                      key={liveHits[`${currentFile}::${block.id}`]?.at ?? (blockResults[block.id] ? `${blockResults[block.id].durationMs}-${blockResults[block.id].ok}` : "idle")}
+                      key={liveHit ? `${liveHit.at}-${liveHit.ok}` : (blockResults[block.id] ? `${blockResults[block.id].durationMs}-${blockResults[block.id].ok}` : "idle")}
                     >
-                      {liveHits[`${currentFile}::${block.id}`] ? (
+                      {liveHit ? (
                         <>
-                          <span className="liveStatusLine">● live: {liveHits[`${currentFile}::${block.id}`].label}</span>
-                          <span>{block.calls.length ? `calls ${block.calls.join(", ")}` : "served this request"}</span>
+                          <span className={liveHit.ok ? "liveStatusLine" : "liveStatusLine liveStatusLineError"}>
+                            {liveHit.ok ? "● live:" : "✕ live error:"} {liveHit.label}
+                          </span>
+                          <span>{block.calls.length ? `calls ${block.calls.join(", ")}` : liveHit.ok ? "served this request" : "failed this request"}</span>
                           <span>lines {block.startLine}–{block.endLine}</span>
                         </>
                       ) : blockResults[block.id] ? (

@@ -58,3 +58,23 @@ test("live matching considers vue/ts sources, not just runnable js", () => {
   assert.match(app, /liveBlocksConsidered\} block/);
   assert.match(app, /considered/);
 });
+
+// Regression: a failed live request (server stopped, /api/feed rejected
+// with browser status 0) pulsed green like a success. LiveHit carries
+// ok, and block/wire/chip/status line all render the error variant.
+test("failed live hits render red in block, wire, chip, and status line", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(app, /useState<Record<string, LiveHit>>/);
+  assert.match(app, /const hits = buildLiveHits\(matched, at\);/);
+  assert.match(app, /const chip = pickLiveChip\(matched\)/);
+  assert.match(app, /liveHit && !liveHit\.ok \? "liveHitError" : ""/);
+  assert.match(app, /fromHit && !fromHit\.ok \|\| toHit && !toHit\.ok \? "liveWireError"/);
+  assert.match(app, /isLiveEventError\(lastLive\.event\) \? "liveChip liveChipError" : "liveChip"/);
+  assert.match(app, /liveHit\.ok \? "● live:" : "✕ live error:"/);
+  assert.match(styles, /\.block\.liveHitError \{[^}]*border-color: var\(--errorRed\);[^}]*animation-name: liveErrorPulse;/s);
+  assert.match(styles, /@keyframes liveErrorPulse/);
+  assert.match(styles, /\.wire\.liveWireError \{ stroke: var\(--errorRed\);/);
+  assert.match(styles, /\.liveChipError \{ color: var\(--errorRed\); border-color: var\(--errorRed\); \}/);
+  assert.match(styles, /\.liveStatusLineError \{ color: var\(--errorRed\); \}/);
+});

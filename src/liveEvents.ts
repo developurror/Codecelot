@@ -466,11 +466,83 @@ export function parseLogRequestEvents(logs: string, processId: number): LiveRequ
   return events;
 }
 
+// isLiveEventError separates a failed request from a successful one.
+// HTTP 4xx/5xx (including the preview proxy's 502 when the app server is
+// down) is an error. Browser/preview status 0 is a rejected fetch/XHR,
+// i.e. a network failure. A bare log line also carries status 0, but
+// there it means "status not logged", so it stays neutral/success.
+export function isLiveEventError(event: LiveRequestEvent): boolean {
+  return event.status >= 400 || (event.status === 0 && event.source !== "log");
+}
+
 // liveEventLabel is the one-line status text for a request.
 export function liveEventLabel(event: LiveRequestEvent): string {
-  const status = event.status ? ` ${event.status}` : "";
+  const status = event.status
+    ? ` ${event.status}`
+    : isLiveEventError(event) ? " 0 network" : "";
   const ms = event.durationMs > 0 ? ` · ${Math.round(event.durationMs)} ms` : "";
   return `${event.method} ${cleanPath(event.path)}${status}${ms}`;
+}
+
+// LiveHit is what the graph keeps for one lit block: when it lit, the
+// request label for its status line, and whether that request failed.
+// Failed hits render red; successful hits render green.
+export interface LiveHit {
+  at: number;
+  label: string;
+  ok: boolean;
+}
+
+export interface MatchedLiveEvent {
+  event: LiveRequestEvent;
+  matches: LiveMatch[];
+}
+
+function liveEventPriority(event: LiveRequestEvent): number {
+  // Error beats success in a mixed batch; among equals an API call is
+  // more informative than a module load.
+  return (isLiveEventError(event) ? 2 : 0)
+    + (cleanPath(event.path).startsWith("/api/") ? 1 : 0);
+}
+
+// buildLiveHits folds one poll batch into per-block hits. A reload can
+// land a successful module load and a failed API call for the same
+// blocks in one batch (server stopped, client still serving): the error
+// must win, in either order, or the failure pulses green.
+export function buildLiveHits(
+  matched: MatchedLiveEvent[],
+  at: number,
+): Record<string, LiveHit> {
+  const hits: Record<string, LiveHit> = {};
+  const priorities = new Map<string, number>();
+  for (const { event, matches } of matched) {
+    const priority = liveEventPriority(event);
+    const hit: LiveHit = { at, label: liveEventLabel(event), ok: !isLiveEventError(event) };
+    for (const match of matches) {
+      if (!match.blockId) continue;
+      const key = `${match.file}::${match.blockId}`;
+      if ((priorities.get(key) ?? -1) > priority) continue;
+      priorities.set(key, priority);
+      hits[key] = hit;
+    }
+  }
+  return hits;
+}
+
+// pickLiveChip chooses the batch entry the graph chip reports: a failed
+// API call first, then any failure, then a successful API call over a
+// module load, then the latest entry.
+export function pickLiveChip(matched: MatchedLiveEvent[]): MatchedLiveEvent | null {
+  let best: MatchedLiveEvent | null = null;
+  let bestPriority = -1;
+  for (const entry of matched) {
+    const priority = liveEventPriority(entry.event);
+    if (priority >= bestPriority) {
+      best = entry;
+      bestPriority = priority;
+    }
+  }
+  return best;
 }
 
 
