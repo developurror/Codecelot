@@ -168,3 +168,19 @@ capped file copy otherwise. Terminal (commands) runs one argv command
 without a shell; a real PTY comes later. The agent can reach the internet
 for model APIs and the host only through `host.docker.internal` for a
 local model; it has no Docker socket, home folder, or SSH keys.
+
+## Project run and monitor
+
+Preview also lists how the project says it can run, detected in
+`src/projectRun.ts` from `package.json` scripts (dev/start/preview/serve,
+including nested client/server folders), compose files (services and
+published ports), and Dockerfiles (EXPOSE/CMD). Package scripts can
+start/stop in the agent container through the sidecar process registry
+(checkpoint first, capped logs, process-group kill); their ports stay on
+the agent network and are not published to the host. Compose and
+Dockerfile entries are never executed by Codecelot — there is no Docker
+socket in either container — they produce the exact host command to copy.
+The monitor polls a user-entered localhost address through
+`GET /api/project-health`, which refuses every non-localhost host, and
+shows up/down, status, and latency, with open-in-new-tab and an embedded
+frame (apps sending X-Frame-Options will stay blank there).

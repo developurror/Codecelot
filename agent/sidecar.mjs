@@ -328,6 +328,98 @@ async function runAcpPrompt(project, prompt, model, emit, isGone) {
   }
 }
 
+
+// --- Long-running project processes ---------------------------------------
+// Package scripts (npm run dev) started inside the agent container only:
+// workspace folder as cwd, scrubbed env, checkpoint first, logs capped.
+// Ports they open live on the agent network, not the host; the UI states
+// that plainly and the monitor watches host-run apps instead.
+
+const processes = new Map();
+let nextProcessId = 1;
+const maxProcesses = 4;
+
+// processView is the JSON shape the UI sees for one process.
+function processView(entry) {
+  return {
+    id: entry.id,
+    project: entry.project,
+    script: entry.script,
+    dir: entry.dir,
+    status: entry.status,
+    startedAt: entry.startedAt,
+    exitCode: entry.exitCode,
+    logs: entry.logs,
+  };
+}
+
+// startProcess validates the script against the project's package.json,
+// checkpoints, then spawns npm run <script> in its own process group so
+// stop can kill the whole tree (npm plus the dev server it launches).
+async function startProcess(project, dir, script) {
+  if (!/^[\w:.-]{1,64}$/.test(script || "")) throw new Error("bad script name");
+  if (dir && (dir.includes("..") || dir.startsWith("/") || !/^[\w./-]+$/.test(dir))) {
+    throw new Error("bad script folder");
+  }
+  const root = projectDir(project);
+  const cwd = dir ? path.join(root, dir) : root;
+  if (cwd !== root && !cwd.startsWith(root + path.sep)) throw new Error("script folder escapes the project");
+  let manifest;
+  try {
+    manifest = JSON.parse(await readFile(path.join(cwd, "package.json"), "utf8"));
+  } catch {
+    throw new Error(`no readable package.json in ${dir || "project root"}`);
+  }
+  if (!manifest.scripts?.[script]) throw new Error(`package.json has no "${script}" script`);
+  const running = [...processes.values()].filter((entry) => entry.status === "running");
+  if (running.some((entry) => entry.project === project && entry.dir === dir && entry.script === script)) {
+    throw new Error(`"${script}" is already running for this project`);
+  }
+  if (running.length >= maxProcesses) throw new Error(`at most ${maxProcesses} project processes at once; stop one first`);
+  const checkpoint = await makeCheckpoint(project, `before npm run ${script}`);
+  const child = spawn("npm", ["run", script], { cwd, env: childEnv(), detached: true });
+  const entry = {
+    id: nextProcessId++,
+    project,
+    dir,
+    script,
+    status: "running",
+    startedAt: new Date().toISOString(),
+    exitCode: null,
+    logs: "",
+    child,
+    checkpoint,
+  };
+  const appendLog = (chunk) => {
+    entry.logs = (entry.logs + chunk).slice(-maxOutputBytes);
+  };
+  child.stdout.on("data", appendLog);
+  child.stderr.on("data", appendLog);
+  child.on("error", (error) => {
+    entry.status = "failed";
+    appendLog(`\n${error.message}\n`);
+  });
+  child.on("close", (code) => {
+    if (entry.status === "running") entry.status = code === 0 ? "exited" : "failed";
+    entry.exitCode = code;
+  });
+  processes.set(entry.id, entry);
+  return entry;
+}
+
+// stopProcess kills the process group: SIGTERM, SIGKILL after 5 seconds.
+function stopProcess(id) {
+  const entry = processes.get(Number(id));
+  if (!entry) throw new Error("process not found");
+  if (entry.status !== "running") return entry;
+  entry.status = "stopped";
+  try { process.kill(-entry.child.pid, "SIGTERM"); } catch { entry.child.kill("SIGTERM"); }
+  setTimeout(() => {
+    try { process.kill(-entry.child.pid, "SIGKILL"); } catch { /* already gone */ }
+  }, 5000).unref();
+  return entry;
+}
+
 // --- HTTP surface (internal network only, no published port) ---------------
 
 function readBody(request) {
@@ -387,6 +479,19 @@ const server = createServer(async (request, response) => {
       const timeoutMs = Math.min(300000, Math.max(1000, Number(body.timeoutMs || 60000)));
       const result = await runCommand(argv, dir, timeoutMs);
       sendJson(response, 200, { ...result, checkpoint });
+    } else if (request.method === "POST" && url.pathname === "/process/start") {
+      const body = await readBody(request);
+      const entry = await startProcess(body.project, String(body.dir || ""), String(body.script || ""));
+      sendJson(response, 200, { process: processView(entry), checkpoint: entry.checkpoint });
+    } else if (request.method === "POST" && url.pathname === "/process/stop") {
+      const body = await readBody(request);
+      sendJson(response, 200, { process: processView(stopProcess(body.id)) });
+    } else if (request.method === "GET" && url.pathname === "/process") {
+      const project = url.searchParams.get("project") || "";
+      const list = [...processes.values()]
+        .filter((entry) => !project || entry.project === project)
+        .map(processView);
+      sendJson(response, 200, { processes: list });
     } else if (request.method === "GET" && url.pathname === "/checkpoints") {
       const project = url.searchParams.get("project") || "";
       projectDir(project);

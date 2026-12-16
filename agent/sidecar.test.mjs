@@ -114,3 +114,50 @@ test("set_config_option failure names the model and the auth check", async () =>
   assert.match(error.message, /could not select harness model/);
   assert.match(error.message, /opencode auth list/);
 });
+
+test("package script process starts, logs, and stops", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "codecelot-sidecar-"));
+  const workspace = path.join(root, "workspace");
+  const project = path.join(workspace, "demo");
+  await mkdir(project, { recursive: true });
+  await writeFile(path.join(project, "package.json"), JSON.stringify({
+    scripts: { dev: "node -e \"console.log('dev up'); setInterval(() => {}, 1000)\"" },
+  }));
+  const sidecar = spawn(process.execPath, [sidecarPath], {
+    env: { ...process.env, CODECELOT_WORKSPACE_ROOT: workspace, AGENT_HOME: path.join(root, "agent-home"), AGENT_PORT: "18104" },
+    stdio: "ignore",
+  });
+  const call = async (method, target, body) => {
+    const response = await fetch(`http://127.0.0.1:18104${target}`, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  try {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try { if ((await fetch("http://127.0.0.1:18104/health")).ok) break; } catch { /* not up yet */ }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const bad = await call("POST", "/process/start", { project: "demo", script: "nope" });
+    assert.equal(bad.status, 400);
+    assert.match(bad.body.error, /no "nope" script/);
+    const started = await call("POST", "/process/start", { project: "demo", script: "dev" });
+    assert.equal(started.body.process.status, "running");
+    assert.ok(started.body.checkpoint.id);
+    const duplicate = await call("POST", "/process/start", { project: "demo", script: "dev" });
+    assert.equal(duplicate.status, 400);
+    let logs = "";
+    for (let attempt = 0; attempt < 50 && !logs.includes("dev up"); attempt++) {
+      const listed = await call("GET", "/process?project=demo");
+      logs = listed.body.processes[0]?.logs ?? "";
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.match(logs, /dev up/);
+    const stopped = await call("POST", "/process/stop", { id: started.body.process.id });
+    assert.equal(stopped.body.process.status, "stopped");
+  } finally {
+    sidecar.kill("SIGKILL");
+  }
+});
