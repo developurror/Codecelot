@@ -78,3 +78,26 @@ test("failed live hits render red in block, wire, chip, and status line", () => 
   assert.match(styles, /\.liveChipError \{ color: var\(--errorRed\); border-color: var\(--errorRed\); \}/);
   assert.match(styles, /\.liveStatusLineError \{ color: var\(--errorRed\); \}/);
 });
+
+// Debugger cleanup: Preview internal id stays for saved sessions, but
+// the visible tab is Debugger (bug + play), one graph chain panel
+// replaces the duplicate selected-block panel, hints are tooltips, and
+// capture status is compact with detail behind <details>.
+test("debugger tab has one graph chain panel and compact capture status", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(app, /Preview: "Debugger"/);
+  assert.match(app, /Preview: "fa-bug"/);
+  assert.match(app, /className="debuggerTabIcon"/);
+  assert.match(app, /fa-solid fa-play debuggerTabPlay/);
+  assert.match(app, /Run and Debug: visual debugger\. Run a graph chain/);
+  assert.match(app, /<span>Graph chain<\/span>/);
+  assert.match(app, /selectedBlock\s*\n\s*\? \[selectedBlock\]/);
+  assert.doesNotMatch(app, /Block chain|Run selected block|renderRunPanel|previewRunSelected/);
+  assert.doesNotMatch(app, /Click a block, hold Shift, then shift-click highlighted connected blocks to build a chain\./);
+  assert.doesNotMatch(app, /Select a block in the graph to run an example\./);
+  assert.doesNotMatch(app, /Events are arriving without bodies:/);
+  assert.match(app, /<span>Capture status<\/span>/);
+  assert.match(app, /<details className="captureDetails">/);
+  assert.match(styles, /\.debuggerTabPlay \{[^}]*position: absolute;/s);
+});

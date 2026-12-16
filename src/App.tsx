@@ -225,12 +225,26 @@ interface Checkpoint { id: string; at: string; reason: string; kind: string }
 const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Run project", "Chat with your agent", "Console", "About"] as const;
 type InspectorTab = (typeof inspectorTabs)[number];
 
+// Internal tab id stays "Preview" so saved sessions keep working; the
+// visible name is Debugger, which is what the tab has become.
+const tabLabels: Record<InspectorTab, string> = {
+  Project: "Project",
+  "Unit tests": "Unit tests",
+  Rules: "Rules",
+  Performance: "Performance",
+  Preview: "Debugger",
+  "Run project": "Run project",
+  "Chat with your agent": "Chat with your agent",
+  Console: "Console",
+  About: "About",
+};
+
 const tabIcons: Record<InspectorTab, string> = {
   Project: "fa-diagram-project",
   "Unit tests": "fa-flask",
   Rules: "fa-shield-halved",
   Performance: "fa-gauge-high",
-  Preview: "fa-eye",
+  Preview: "fa-bug",
   "Run project": "fa-rocket",
   "Chat with your agent": "fa-comments",
   Console: "fa-terminal",
@@ -242,10 +256,10 @@ const tabHelp: Record<InspectorTab, string> = {
   "Unit tests": "Unit tests for the open file or selected block. Write test(\"block\", \"what it should do\", { input, expected }) or test(\"name\", () => { assertEqual(a, b); assertTrue(x); assertThrows(fn); }) in a .test.js file.",
   Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Results say how they were checked; none is a proof.",
   Performance: "Speed numbers from graph and test runs. Slowest block is marked; save a baseline to see changes.",
-  Preview: "Run selected blocks by hand. Click a block, hold Shift, and shift-click highlighted connected blocks to build a chain; each output feeds the next block.",
+  Preview: "Run and Debug: visual debugger. Run a graph chain (one selected block, or Shift-click connected blocks to add steps) and watch inputs, outputs, errors, mocks, and live capture from the running app.",
   "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API only proposes changes you accept or reject. Harness (OpenCode) edits inside its container after a checkpoint.",
-  Console: "Output from runs, tests, rules, and Preview. Terminal runs one command in the agent container, no shell.",
+  Console: "Output from runs, tests, rules, and Debugger. Terminal runs one command in the agent container, no shell.",
   About: "What this version does, and where its settings and metadata live.",
 };
 
@@ -445,12 +459,11 @@ export function App() {
   const [manualDraft, setManualDraft] = useState({ command: "", dir: "", url: "" });
   // Run panel: one example for the selected block, fields per parameter.
   const [runMethod, setRunMethod] = useState("");
-  const [runFieldTexts, setRunFieldTexts] = useState<Record<string, string>>({});
   const [runMethodFieldTexts, setRunMethodFieldTexts] = useState<Record<string, string>>({});
   const [runFieldError, setRunFieldError] = useState("");
   const [runExampleResult, setRunExampleResult] = useState<ExampleRunResult | null>(null);
   const [consumerResults, setConsumerResults] = useState<ConsumerRunResult[]>([]);
-  // Preview chain: ordered block ids picked along graph wires.
+  // Graph chain: ordered block ids picked along graph wires.
   const [chainIds, setChainIds] = useState<string[]>([]);
   const [shiftHeld, setShiftHeld] = useState(false);
   const [chainNote, setChainNote] = useState("");
@@ -464,7 +477,7 @@ export function App() {
   const [capturedEvents, setCapturedEvents] = useState<LiveRequestEvent[]>([]);
   // Capture diagnostics: total preview events the sidecar has recorded
   // (its latest id) and the last poll error, so "none captured" is
-  // verifiable in Preview / Run project instead of a guess.
+  // verifiable in Debugger / Run project instead of a guess.
   const [liveEventsSeen, setLiveEventsSeen] = useState(0);
   const [livePollError, setLivePollError] = useState("");
   const chainFieldKeyRef = useRef("");
@@ -761,7 +774,7 @@ export function App() {
   });
 
 
-  // Pop-out run-state sync: results, step, Preview, console follow the
+  // Pop-out run-state sync: results, step, Debugger, console follow the
   // window that ran them, through localStorage. Stamp + applying guard
   // stop echo loops; outputs are JSON-safe copies.
   useEffect(() => {
@@ -1901,7 +1914,7 @@ export function App() {
     }
   }
 
-  // Preview: Todo CRUD when the project has those blocks, else generic run.
+  // Debugger Todo app: Todo CRUD when the project has those blocks.
   const hasTodoPreview = ["validateTitle", "createTodo", "listTodos", "toggleTodo", "renameTodo", "deleteTodo"].every(
     (name) => projectFiles.some((file) => parseBlocks(file.text, file.path).some((block) => block.name === name)),
   );
@@ -1947,7 +1960,7 @@ export function App() {
   }
 
   async function previewAddTodo() {
-    setBusy("Preview");
+    setBusy("Debugger");
     try {
       const validated = await previewCall("validateTitle", { title: previewTitle });
       if (!validated.ok) return;
@@ -1968,7 +1981,7 @@ export function App() {
     input: Record<string, unknown>,
     operation: string,
   ) {
-    setBusy("Preview");
+    setBusy("Debugger");
     try {
       const result = await previewCall(blockName, { todos: previewTodos, ...input });
       if (!result.ok) return;
@@ -1980,20 +1993,29 @@ export function App() {
     }
   }
 
-  // Run panel fields follow the selection: function parameters, or class
-  // constructor fields plus the picked method's fields. A selected member
-  // preselects that method. Fields prefill from Sample input by name.
-  const runMethods = selectedBlock?.kind === "class"
-    ? selectedBlock.memberBlocks.length
-      ? selectedBlock.memberBlocks.filter((member) => member.name !== "constructor")
-      : selectedBlock.members
+  // One graph chain panel: a single selected block is a chain of one.
+  // Shift-clicking connected blocks extends it; clearing returns to the
+  // selected block instead of showing a second, duplicate run panel.
+  const storedChainBlocks = chainIds
+    .map((id) => blocks.find((block) => block.id === id))
+    .filter((block): block is CodeBlock => Boolean(block));
+  const chainBlocks = storedChainBlocks.length
+    ? storedChainBlocks
+    : selectedBlock
+      ? [selectedBlock]
+      : [];
+  const effectiveChainIds = chainBlocks.map((block) => block.id);
+  const firstChainBlock = chainBlocks[0] ?? null;
+  // Class handling belongs to the first chain block: constructor fields
+  // plus a method picker. A selected member preselects that method.
+  const runMethods = firstChainBlock?.kind === "class"
+    ? firstChainBlock.memberBlocks.length
+      ? firstChainBlock.memberBlocks.filter((member) => member.name !== "constructor")
+      : firstChainBlock.members
           .filter((name) => name !== "constructor")
           .map((name) => ({ name, inputs: [] as string[] }))
     : [];
   const runMember = runMethods.find((member) => member.name === runMethod) ?? null;
-  const chainBlocks = chainIds
-    .map((id) => blocks.find((block) => block.id === id))
-    .filter((block): block is CodeBlock => Boolean(block));
   const selectedGroup = metadata.groups.find(
     (group) => group.id === selectedGroupId && group.file === currentFile,
   ) ?? null;
@@ -2030,7 +2052,7 @@ export function App() {
       if (event.key === "Escape") {
         const target = event.target as HTMLElement | null;
         if (target?.closest("input, textarea, select, [contenteditable]")) return;
-        setChainIds([]);
+        setChainIds(selectedBlockId ? [selectedBlockId] : []);
         setChainResults([]);
         setChainNote("");
       }
@@ -2047,7 +2069,7 @@ export function App() {
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, []);
+  }, [selectedBlockId]);
 
   // Chain first-block fields prefill from Sample input, like the Run panel.
   useEffect(() => {
@@ -2068,17 +2090,24 @@ export function App() {
     }
     setChainFieldTexts(exampleFieldTexts(first.inputs, sample));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chainIds, currentFile]);
+  }, [chainIds, selectedBlockId, currentFile]);
 
   useEffect(() => {
-    const key = selectedBlock ? `${currentFile}::${selectedBlock.id}::${selectedMember?.memberName ?? ""}::${selectedBlock.inputs.join(",")}::${selectedBlock.memberBlocks.map((member) => `${member.name}(${member.inputs.join(",")})`).join(";")}` : "";
+    const first = firstChainBlock;
+    const memberName = first && selectedBlock?.id === first.id && selectedMember?.memberName !== "constructor"
+      ? selectedMember?.memberName ?? ""
+      : "";
+    const key = first ? `${currentFile}::${first.id}::${memberName}::${first.memberBlocks.map((member) => `${member.name}(${member.inputs.join(",")})`).join(";")}` : "";
     if (key === runPanelKeyRef.current) return;
+    // Appending a step changes the selection, not the first block:
+    // keep its picked class method and fields.
+    const sameFirst = first && runPanelKeyRef.current.startsWith(`${currentFile}::${first.id}::`);
     runPanelKeyRef.current = key;
+    if (sameFirst && selectedBlock?.id !== first.id) return;
     setRunExampleResult(null);
     setRunFieldError("");
-    if (!selectedBlock) {
+    if (!first) {
       setRunMethod("");
-      setRunFieldTexts({});
       setRunMethodFieldTexts({});
       return;
     }
@@ -2088,15 +2117,13 @@ export function App() {
     } catch {
       sample = undefined;
     }
-    const methodName = selectedMember && selectedMember.memberName !== "constructor" ? selectedMember.memberName : "";
-    setRunMethod(methodName);
-    setRunFieldTexts(exampleFieldTexts(selectedBlock.inputs, sample));
-    const member = selectedBlock.memberBlocks.find((entry) => entry.name === methodName);
+    setRunMethod(memberName);
+    const member = first.memberBlocks.find((entry) => entry.name === memberName);
     setRunMethodFieldTexts(member ? exampleFieldTexts(member.inputs, sample) : {});
     // Data blocks need no run: show the value as soon as one is selected.
-    if (selectedBlock.kind === "data") void runSelectedExample(selectedBlock, "", {}, {});
+    if (selectedBlock?.kind === "data") void runSelectedExample(selectedBlock, "", {}, {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedBlockId, selectedMember, currentFile]);
+  }, [chainIds, selectedBlockId, selectedMember, currentFile]);
 
   // pickRunMethod switches the class method and prefills its fields.
   function pickRunMethod(methodName: string) {
@@ -2175,14 +2202,14 @@ export function App() {
   }
 
   // runSelectedExample runs the panel example and mirrors the result onto
-  // the graph box, error annotation, and Preview banner, like other runs.
+  // the graph box, error annotation, and Debugger banner, like other runs.
   async function runSelectedExample(
     block: CodeBlock,
     methodName: string,
     values: Record<string, unknown>,
     methodValues: Record<string, unknown>,
   ) {
-    setBusy("Preview");
+    setBusy("Debugger");
     try {
       const { registry, real } = previewRegistryFor([block], block);
       const mergedValues = real
@@ -2213,17 +2240,6 @@ export function App() {
     }
   }
 
-  // previewRunSelected parses the panel fields, then runs the example.
-  async function previewRunSelected() {
-    if (!selectedBlock) return;
-    const fields = parseExampleFields(runFieldTexts);
-    const methodFields = parseExampleFields(runMethodFieldTexts);
-    const error = fields.error || methodFields.error;
-    setRunFieldError(error);
-    if (error) return;
-    await runSelectedExample(selectedBlock, runMethod, fields.values, methodFields.values);
-  }
-
   // runConsumersAction traces the selected data value through every
   // runnable consumer in dependency order, Sample input filling the rest.
   async function runConsumersAction() {
@@ -2236,7 +2252,7 @@ export function App() {
       return;
     }
     setRunFieldError("");
-    setBusy("Preview");
+    setBusy("Debugger");
     try {
       const results = await runDataConsumers(projectFiles, selectedBlock, currentFile, sample, consoleSink);
       setConsumerResults(results);
@@ -2285,14 +2301,16 @@ export function App() {
       return;
     }
     const fields = parseExampleFields(chainFieldTexts);
-    setChainFieldError(fields.error);
-    if (fields.error) return;
+    const methodFields = parseExampleFields(runMethodFieldTexts);
+    const fieldError = fields.error || methodFields.error;
+    setChainFieldError(fieldError);
+    if (fieldError) return;
     setChainResults([]);
     setChainNote("");
     setFailedBlockId("");
     setErrorAnnotation(null);
     setPreviewError(null);
-    setBusy("Preview");
+    setBusy("Debugger");
     try {
       const { registry, real } = previewRegistryFor(chainBlocks, chainBlocks[0]);
       const firstValues = real
@@ -2330,6 +2348,10 @@ export function App() {
           if (index + 1 < chainBlocks.length && step.result.ok) {
             await new Promise((resolve) => window.setTimeout(resolve, 160));
           }
+        },
+        {
+          firstMethodName: firstChainBlock?.kind === "class" ? runMethod : "",
+          firstMethodValues: methodFields.values,
         },
       );
       const failed = steps.find((step) => !step.result.ok);
@@ -2370,7 +2392,7 @@ export function App() {
           placeholder='JSON value, e.g. "lady" or 3'
           title={`Value for ${name}, as JSON. Empty means undefined.`}
           onChange={(event) => setTexts({ ...texts, [name]: event.target.value })}
-          onKeyDown={(event) => { if (event.key === "Enter") void previewRunSelected(); }}
+          onKeyDown={(event) => { if (event.key === "Enter") void runChainAction(); }}
         />
       </label>
     ));
@@ -2408,7 +2430,7 @@ export function App() {
         )}
         <div className="panelActions">
           <button type="button" disabled={Boolean(busy) || runnable.length === 0} onClick={() => void runConsumersAction()}>
-            {busy === "Preview" ? <span className="spinner" /> : null} Run consumers
+            {busy === "Debugger" ? <span className="spinner" /> : null} Run consumers
           </button>
         </div>
         {consumerResults.length ? (
@@ -2487,7 +2509,7 @@ export function App() {
     );
   }
 
-  // renderTestFilePanel runs the open test file's tests from Preview.
+  // renderTestFilePanel runs the open test file's tests from Debugger.
   function renderTestFilePanel() {
     if (!isTestFile(currentFile)) return null;
     return (
@@ -3034,124 +3056,8 @@ export function App() {
     );
   }
 
-  // renderRunPanel is the kind-aware example runner in the Preview tab.
-  function renderRunPanel() {
-    if (!selectedBlock) {
-      if (selectedGroup || isTestFile(currentFile)) {
-        return (
-          <>
-            {renderGroupPanel()}
-            {renderTestFilePanel()}
-          </>
-        );
-      }
-      return (
-        <div className="runPanel">
-          <div className="panelHeading">
-            <span>Run selected block</span>
-            <span className="lightbulb" title="Select a block in the graph, then run one example with fields for its parameters. Classes construct first, then call the method you pick.">
-              <i className="fa-solid fa-lightbulb" aria-hidden="true" />
-            </span>
-          </div>
-          <p className="panelText">Select a block in the graph to run an example.</p>
-        </div>
-      );
-    }
-    const block = selectedBlock;
-    return (
-      <>
-      <div className="runPanel">
-        <div className="panelHeading">
-          <span>Run {block.name}</span>
-          <span className="lightbulb" title="One example with fields for each parameter, prefilled from Sample input. A class constructs an instance first, then calls the method you pick. Run graph still uses Sample input for the whole file.">
-            <i className="fa-solid fa-lightbulb" aria-hidden="true" />
-          </span>
-        </div>
-        {block.kind === "data" ? (
-          <p className="panelText">Data block. Its value:</p>
-        ) : block.kind === "import" ? (
-          <p className="panelText">Import from {block.source || "another file"}: {block.members.join(", ") || "nothing named"}.</p>
-        ) : block.kind === "class" ? (
-          <>
-            <p className="runPanelLabel">Constructor</p>
-            {runFieldInputs(block.inputs, runFieldTexts, setRunFieldTexts)}
-            <label className="runField">
-              Method
-              <select value={runMethod} onChange={(event) => pickRunMethod(event.target.value)}>
-                <option value="">Constructor only</option>
-                {runMethods.map((member) => (
-                  <option key={member.name} value={member.name}>{member.name}()</option>
-                ))}
-              </select>
-            </label>
-            {runMember ? (
-              <>
-                <p className="runPanelLabel">{runMember.name} parameters</p>
-                {runFieldInputs(runMember.inputs, runMethodFieldTexts, setRunMethodFieldTexts)}
-              </>
-            ) : null}
-          </>
-        ) : (
-          <>
-            <p className="runPanelLabel">Parameters</p>
-            {runFieldInputs(block.inputs, runFieldTexts, setRunFieldTexts)}
-          </>
-        )}
-        {runFieldError ? <p className="runFieldError">{runFieldError}</p> : null}
-        {block.kind !== "data" && block.kind !== "import" ? (
-          <div className="panelActions">
-            <button type="button" disabled={Boolean(busy)} onClick={() => void previewRunSelected()}>
-              {busy === "Preview" ? <span className="spinner" /> : null}
-              {block.kind === "class"
-                ? runMethod ? `Construct and run ${block.name}.${runMethod}()` : `Construct ${block.name}`
-                : `Run ${block.name}`}
-            </button>
-          </div>
-        ) : null}
-        {runExampleResult ? (
-          <div className="runResult">
-            <p className={runExampleResult.ok ? "runResultOk" : "runResultFailed"}>
-              {runExampleResult.ok ? "✓" : "✕"} {runExampleResult.label} · {runExampleResult.durationMs.toFixed(1)} ms
-            </p>
-            {runExampleResult.instance !== undefined ? (
-              <>
-                <p className="runPanelLabel">Instance</p>
-                <pre className="previewOutput">{safeJson(runExampleResult.instance)}</pre>
-              </>
-            ) : null}
-            {runExampleResult.ok && !(block.kind === "class" && !runMethod) ? (
-              <>
-                <p className="runPanelLabel">{block.kind === "data" ? "Value" : "Return"}</p>
-                <pre className="previewOutput">{safeJson(runExampleResult.output)}</pre>
-              </>
-            ) : null}
-            {!runExampleResult.ok ? <p className="runFieldError">{runExampleResult.error}</p> : null}
-            {runExampleResult.mocksUsed?.length ? (
-              <p className="panelText">
-                Mocks: {runExampleResult.mocksUsed.map((spec) => `${spec.name} (${spec.source})`).join(", ")}
-              </p>
-            ) : null}
-          </div>
-        ) : null}
-        {chainBlocks.length === 0 ? (
-          <>
-            {renderInputSource(block)}
-            {renderMocksPanel([block])}
-          </>
-        ) : null}
-        {renderUsedBy()}
-        {renderImporters()}
-      </div>
-      {renderGroupPanel()}
-      {renderTestFilePanel()}
-      </>
-    );
-  }
-
-
-  // renderCaptureStatus shows whether live capture is actually seeing
-  // anything: on/off, events seen, bodies captured, latest events with
-  // body sizes and times. Shown in Preview and Run project Monitor.
+  // renderCaptureStatus is the compact live-capture summary. Detail and
+  // recovery hints live in the tooltip / details, not designer-note text.
   function renderCaptureStatus() {
     const diagnostics = captureDiagnostics(capturedEvents, liveEventsSeen);
     const formatTime = (at: string) => {
@@ -3159,47 +3065,52 @@ export function App() {
       const date = new Date(at);
       return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString();
     };
+    const noBodies = settings.captureLiveBodies && diagnostics.eventsSeen > 0 && diagnostics.bodiesCaptured === 0;
     return (
       <div className="captureStatus">
+        <div className="panelHeading">
+          <span>Capture status</span>
+          <span
+            className="lightbulb"
+            title="Live traffic from the running app. Capture is opt-in in Settings ▸ General. If events arrive without bodies, reopen the agent preview after enabling capture, then use the app so a fetch/XHR call happens."
+          >
+            <i className="fa-solid fa-lightbulb" aria-hidden="true" />
+          </span>
+        </div>
         <p className="panelText">
-          <strong>Capture status:</strong>{" "}
-          {settings.captureLiveBodies ? "on" : "off"} · {diagnostics.eventsSeen} event{diagnostics.eventsSeen === 1 ? "" : "s"} seen
-          {" "}· {diagnostics.bodiesCaptured} with bodies ({diagnostics.requestBodies} request, {diagnostics.responseBodies} response)
-          {" "}· {liveMatched.events} matched event{liveMatched.events === 1 ? "" : "s"} / {liveMatched.blocks} block hit{liveMatched.blocks === 1 ? "" : "s"}
-          {" "}· {liveFiles.length} file{liveFiles.length === 1 ? "" : "s"} / {liveBlocksConsidered} block{liveBlocksConsidered === 1 ? "" : "s"} considered
-          {lastLive ? <> · last match {liveEventLabel(lastLive.event)} → {lastLive.matches.map((match) => match.blockName).join(", ")}</> : " · no graph match yet"}
+          {settings.captureLiveBodies ? "On" : "Off"} · {diagnostics.eventsSeen} events · {diagnostics.bodiesCaptured} with bodies
+          {" "}· {liveMatched.events} matched / {liveMatched.blocks} block hits
+          {noBodies ? " · no bodies yet" : ""}
+          {lastLive ? <> · last {liveEventLabel(lastLive.event)} → {lastLive.matches.map((match) => match.blockName).join(", ")}</> : " · no graph match yet"}
         </p>
         {livePollError ? (
-          <p className="runFieldError">Preview events poll failing: {livePollError}. Is the agent profile running?</p>
+          <p className="runFieldError">Capture poll failing: {livePollError}</p>
         ) : null}
-        {diagnostics.latest.length === 0 ? (
+        <details className="captureDetails">
+          <summary>Latest events</summary>
           <p className="panelText">
-            No preview events yet. Start the client, open the agent preview
-            {settings.captureLiveBodies ? "" : " after enabling capture in Settings ▸ General"}, then poke the app.
+            {diagnostics.requestBodies} request bodies · {diagnostics.responseBodies} response bodies · {liveFiles.length} files / {liveBlocksConsidered} blocks considered
           </p>
-        ) : (
-          <ul className="captureEventList">
-            {diagnostics.latest.map((event) => (
-              <li key={`${event.source}-${event.id}`}>
-                <code>{liveEventLabel(event)}</code>
-                <span className="usedByFile">
-                  {event.source}
-                  {event.requestBody !== undefined ? ` · req ${capturedBodyBytes(event.requestBody)} B` : ""}
-                  {event.responseBody !== undefined ? ` · res ${capturedBodyBytes(event.responseBody)} B` : ""}
-                  {event.requestBody === undefined && event.responseBody === undefined ? " · no body" : ""}
-                  {event.bodyTruncated ? " · truncated" : ""}
-                  {formatTime(event.at) ? ` · ${formatTime(event.at)}` : ""}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-        {settings.captureLiveBodies && diagnostics.eventsSeen > 0 && diagnostics.bodiesCaptured === 0 ? (
-          <p className="panelText">
-            Events are arriving without bodies: the open preview page loaded before capture
-            was enabled, or no fetch/XHR API call happened yet. Reopen the agent preview, then poke the app.
-          </p>
-        ) : null}
+          {diagnostics.latest.length === 0 ? (
+            <p className="panelText">No events yet.</p>
+          ) : (
+            <ul className="captureEventList">
+              {diagnostics.latest.map((event) => (
+                <li key={`${event.source}-${event.id}`}>
+                  <code>{liveEventLabel(event)}</code>
+                  <span className="usedByFile">
+                    {event.source}
+                    {event.requestBody !== undefined ? ` · req ${capturedBodyBytes(event.requestBody)} B` : ""}
+                    {event.responseBody !== undefined ? ` · res ${capturedBodyBytes(event.responseBody)} B` : ""}
+                    {event.requestBody === undefined && event.responseBody === undefined ? " · no body" : ""}
+                    {event.bodyTruncated ? " · truncated" : ""}
+                    {formatTime(event.at) ? ` · ${formatTime(event.at)}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </details>
       </div>
     );
   }
@@ -3281,32 +3192,42 @@ export function App() {
     );
   }
 
-  // renderChainPanel lists the picked chain in order, with first-block
-  // fields and per-step input, output or error, and duration.
+  // renderChainPanel is the one Debugger runner: the selected block is
+  // a graph chain of one, Shift-click adds connected steps. First-block
+  // fields, class method picker, data/import detail, input source, and
+  // mocks all live here instead of a separate selected-block panel.
   function renderChainPanel() {
+    const heading = (
+      <div className="panelHeading">
+        <span>Graph chain</span>
+        <span
+          className="lightbulb"
+          title="Click a block to start a chain of one. Hold Shift to highlight connected next blocks, then Shift-click one to add it; repeat to extend. Each output feeds the next block. Shift-click a chained block to remove its tail; Escape or Clear chain returns to the selected block."
+        >
+          <i className="fa-solid fa-lightbulb" aria-hidden="true" />
+        </span>
+      </div>
+    );
     if (chainBlocks.length === 0) {
       return (
-        <div className="runPanel chainPanel">
-          <div className="panelHeading">
-            <span>Block chain</span>
-            <span className="lightbulb" title="Click a block, hold Shift to highlight the next connected blocks, then shift-click one to add it. Repeat to build a chain. Each output feeds the next block.">
-              <i className="fa-solid fa-lightbulb" aria-hidden="true" />
-            </span>
+        <>
+          <div className="runPanel chainPanel">
+            {heading}
+            {chainNote ? <p className="runFieldError">{chainNote}</p> : null}
           </div>
-          <p className="panelText">Click a block, hold Shift, then shift-click highlighted connected blocks to build a chain.</p>
-          {chainNote ? <p className="runFieldError">{chainNote}</p> : null}
-        </div>
+          {renderGroupPanel()}
+          {renderTestFilePanel()}
+        </>
       );
     }
     const first = chainBlocks[0];
+    const firstDataValue = first.kind === "data" && runExampleResult?.blockName === first.name
+      ? runExampleResult
+      : null;
     return (
+      <>
       <div className="runPanel chainPanel">
-        <div className="panelHeading">
-          <span>Block chain</span>
-          <span className="lightbulb" title="Blocks run in this order. The first block uses the fields below; each output feeds the next block by parameter name, with Sample input filling gaps. Shift-click a chained block to remove it and everything after it. Escape clears.">
-            <i className="fa-solid fa-lightbulb" aria-hidden="true" />
-          </span>
-        </div>
+        {heading}
         <ol className="chainList">
           {chainBlocks.map((block, index) => {
             const step = chainResults[index];
@@ -3319,13 +3240,19 @@ export function App() {
                   {step ? (
                     <>
                       <span className={step.result.ok ? "runResultOk" : "runResultFailed"}>
-                        {step.result.ok ? "✓" : "✕"} {step.result.durationMs.toFixed(1)} ms
+                        {step.result.ok ? "✓" : "✕"} {step.result.label} · {step.result.durationMs.toFixed(1)} ms
                       </span>
                       <span className="runPanelLabel">Input</span>
                       <pre className="previewOutput">{safeJson(step.inputValues)}</pre>
+                      {step.result.instance !== undefined ? (
+                        <>
+                          <span className="runPanelLabel">Instance</span>
+                          <pre className="previewOutput">{safeJson(step.result.instance)}</pre>
+                        </>
+                      ) : null}
                       {step.result.ok ? (
                         <>
-                          <span className="runPanelLabel">Output</span>
+                          <span className="runPanelLabel">{block.kind === "data" ? "Value" : "Output"}</span>
                           <pre className="previewOutput">{safeJson(step.result.output)}</pre>
                         </>
                       ) : (
@@ -3346,44 +3273,74 @@ export function App() {
             );
           })}
         </ol>
-        {first.kind !== "data" && first.kind !== "import" ? (
+        {first.kind === "data" ? (
+          firstDataValue && chainResults.length === 0 ? (
+            <>
+              <p className="runPanelLabel">Value</p>
+              {firstDataValue.ok
+                ? <pre className="previewOutput">{safeJson(firstDataValue.output)}</pre>
+                : <p className="runFieldError">{firstDataValue.error}</p>}
+            </>
+          ) : null
+        ) : first.kind === "import" ? (
+          <p className="panelText">Import from {first.source || "another file"}: {first.members.join(", ") || "nothing named"}.</p>
+        ) : first.kind === "class" ? (
+          <>
+            <p className="runPanelLabel">Constructor</p>
+            {runFieldInputs(first.inputs, chainFieldTexts, setChainFieldTexts)}
+            <label className="runField">
+              Method
+              <select value={runMethod} onChange={(event) => pickRunMethod(event.target.value)}>
+                <option value="">Constructor only</option>
+                {runMethods.map((member) => (
+                  <option key={member.name} value={member.name}>{member.name}()</option>
+                ))}
+              </select>
+            </label>
+            {runMember ? (
+              <>
+                <p className="runPanelLabel">{runMember.name} parameters</p>
+                {runFieldInputs(runMember.inputs, runMethodFieldTexts, setRunMethodFieldTexts)}
+              </>
+            ) : null}
+          </>
+        ) : (
           <>
             <p className="runPanelLabel">{first.name} parameters</p>
-            {first.inputs.length === 0 ? (
-              <p className="panelText">No parameters.</p>
-            ) : first.inputs.map((name) => (
-              <label key={name} className="runField">
-                {name}
-                <input
-                  value={chainFieldTexts[name] ?? ""}
-                  placeholder='JSON value, e.g. "lady" or 3'
-                  title={`Value for ${name}, as JSON. Empty means undefined.`}
-                  onChange={(event) => setChainFieldTexts({ ...chainFieldTexts, [name]: event.target.value })}
-                  onKeyDown={(event) => { if (event.key === "Enter") void runChainAction(); }}
-                />
-              </label>
-            ))}
+            {runFieldInputs(first.inputs, chainFieldTexts, setChainFieldTexts)}
           </>
-        ) : null}
+        )}
         {renderInputSource(first, chainBlocks)}
         {renderMocksPanel(chainBlocks)}
         {chainFieldError ? <p className="runFieldError">{chainFieldError}</p> : null}
+        {runFieldError ? <p className="runFieldError">{runFieldError}</p> : null}
         {chainNote ? <p className="runFieldError">{chainNote}</p> : null}
         <div className="panelActions">
           <button type="button" disabled={Boolean(busy)} onClick={() => void runChainAction()}>
-            {busy === "Preview" ? <span className="spinner" /> : <i className="fa-solid fa-play runPlayIcon" aria-hidden="true" />}
-            {" "}Run chain
+            {busy === "Debugger" ? <span className="spinner" /> : <i className="fa-solid fa-play runPlayIcon" aria-hidden="true" />}
+            {" "}{first.kind === "class" && chainBlocks.length === 1
+              ? runMethod ? `Construct and run ${first.name}.${runMethod}()` : `Construct ${first.name}`
+              : "Run chain"}
           </button>
           <button
             type="button"
-            disabled={Boolean(busy)}
-            onClick={() => { setChainIds([]); setChainResults([]); setChainNote(""); }}
+            disabled={Boolean(busy) || chainBlocks.length <= 1}
+            title="Remove added steps and keep the selected block as a chain of one."
+            onClick={() => {
+              setChainIds(selectedBlockId ? [selectedBlockId] : [first.id]);
+              setChainResults([]);
+              setChainNote("");
+            }}
           >
             Clear chain
           </button>
         </div>
-        <p className="panelText">Hold Shift to see the next connected blocks. Shift-click a chained block to remove its tail.</p>
+        {renderUsedBy()}
+        {renderImporters()}
       </div>
+      {renderGroupPanel()}
+      {renderTestFilePanel()}
+      </>
     );
   }
 
@@ -3412,7 +3369,7 @@ export function App() {
       selectedBlock
         ? `Block rules: ${(metadata.blockRules[metaKey(currentFile, selectedBlock.name)] ?? []).map((rule) => rule.text).join("; ") || "none"}`
         : "",
-      previewError ? `Last Preview error: ${previewError.block}: ${previewError.message}` : "",
+      previewError ? `Last Debugger error: ${previewError.block}: ${previewError.message}` : "",
       `Last checks: ${testSummary}; ${ruleSummary}.`,
     ];
     return { summary, detail: lines.filter(Boolean).join("\n\n") };
@@ -3972,10 +3929,10 @@ export function App() {
     return result;
   }, [blocks]);
   const chainCandidateIds = shiftHeld
-    ? chainCandidates(chainIds, wires.map((wire) => ({ fromId: wire.from.id, toId: wire.to.id })))
+    ? chainCandidates(effectiveChainIds, wires.map((wire) => ({ fromId: wire.from.id, toId: wire.to.id })))
     : [];
   const chainWireKeys = new Set(
-    chainIds.slice(1).map((id, index) => `${chainIds[index]}->${id}`),
+    effectiveChainIds.slice(1).map((id, index) => `${effectiveChainIds[index]}->${id}`),
   );
 
   if (serverState === "missing") {
@@ -4453,8 +4410,8 @@ export function App() {
           <button
             key={tab}
             type="button"
-            title={`${tab} — ${tabHelp[tab]}`}
-            aria-label={tab}
+            title={`${tabLabels[tab]} — ${tabHelp[tab]}`}
+            aria-label={tabLabels[tab]}
             aria-pressed={tab === activeTab && !toolsCollapsed}
             className={tab === activeTab && !toolsCollapsed ? "inspectorTabButton active" : "inspectorTabButton"}
             onClick={() => {
@@ -4462,7 +4419,14 @@ export function App() {
               setViewCollapsed("tools", false);
             }}
           >
-            <i className={`fa-solid ${tabIcons[tab]}`} aria-hidden="true" />
+            {tab === "Preview" ? (
+              <span className="debuggerTabIcon" aria-hidden="true">
+                <i className="fa-solid fa-bug" />
+                <i className="fa-solid fa-play debuggerTabPlay" />
+              </span>
+            ) : (
+              <i className={`fa-solid ${tabIcons[tab]}`} aria-hidden="true" />
+            )}
           </button>
         ))}
         <span className="inspectorTabsSpacer" />
@@ -4925,7 +4889,7 @@ export function App() {
             ) : activeTab === "Preview" ? (
               <div>
                 <div className="panelHeading stickyPanelHeader">
-                  <span>Preview</span>
+                  <span>Debugger</span>
                   <span className="lightbulb" title={tabHelp.Preview}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 {previewError ? (
@@ -4940,7 +4904,7 @@ export function App() {
                         Ask your agent for help
                       </button>
                       {settings.autoFixEnabled ? (
-                        <button type="button" disabled={chatBusy} onClick={() => void autoFixLoop(`Preview failed in ${previewError.block}: ${previewError.message}`)}>
+                        <button type="button" disabled={chatBusy} onClick={() => void autoFixLoop(`Debugger failed in ${previewError.block}: ${previewError.message}`)}>
                           Auto-fix this error
                         </button>
                       ) : null}
@@ -4957,7 +4921,7 @@ export function App() {
                         onKeyDown={(event) => { if (event.key === "Enter") void previewAddTodo(); }}
                       />
                       <button type="button" disabled={Boolean(busy)} onClick={() => void previewAddTodo()}>
-                        {busy === "Preview" ? <span className="spinner" /> : null} Add
+                        {busy === "Debugger" ? <span className="spinner" /> : null} Add
                       </button>
                     </div>
                     <ul className="todoList">
@@ -5025,9 +4989,8 @@ export function App() {
                     ) : null}
                   </div>
                 ) : null}
-                {renderCaptureStatus()}
                 {renderChainPanel()}
-                {renderRunPanel()}
+                {renderCaptureStatus()}
               </div>
             ) : activeTab === "Run project" ? (
               <div>
@@ -5245,12 +5208,12 @@ export function App() {
                   project (hidden from the tree). Settings and last session live in this browser for now.
                 </p>
                 <p className="panelText">Icons: Font Awesome Free solid, by Fonticons, Inc. (CC BY 4.0 icons, SIL OFL 1.1 font).</p>
-                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Preview, Run project, and Console work. Agent chat uses direct model APIs (proposals) or the OpenCode harness in its own container (checkpoint first, then direct edits). Keys and harness logins live outside the workspace. Rules are labelled by check strength; none is a proof.</p>
+                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Debugger, Run project, and Console work. Agent chat uses direct model APIs (proposals) or the OpenCode harness in its own container (checkpoint first, then direct edits). Keys and harness logins live outside the workspace. Rules are labelled by check strength; none is a proof.</p>
               </>
             ) : (
               <>
                 <div className="panelHeading">
-                  <span>{activeTab}</span>
+                  <span>{tabLabels[activeTab]}</span>
                   <span className="lightbulb" title={tabHelp[activeTab]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 <p className="panelText">Not wired yet in the standalone version.</p>
@@ -5402,7 +5365,7 @@ export function App() {
               <details className="sampleInput">
                 <summary
                   className="graphAction sampleInputSummary"
-                  title="Sample JSON given to every block on Run graph, Step, runtime rules, and Preview. Values wired from blocks it calls override these fields."
+                  title="Sample JSON given to every block on Run graph, Step, runtime rules, and Debugger. Values wired from blocks it calls override these fields."
                 >
                   <i className="fa-solid fa-flask" aria-hidden="true" /> Sample input
                   <i className="fa-solid fa-chevron-right sampleInputChevron" aria-hidden="true" />
@@ -5481,7 +5444,7 @@ export function App() {
                         "wire",
                         wire.from.id === failedBlockId || wire.to.id === failedBlockId ? "failedWire" : "",
                         chainWireKeys.has(`${wire.from.id}->${wire.to.id}`) ? "chainWire" : "",
-                        shiftHeld && chainIds[chainIds.length - 1] === wire.from.id && chainCandidateIds.includes(wire.to.id) ? "chainCandidateWire" : "",
+                        shiftHeld && effectiveChainIds[effectiveChainIds.length - 1] === wire.from.id && chainCandidateIds.includes(wire.to.id) ? "chainCandidateWire" : "",
                         fromHit && !fromHit.ok || toHit && !toHit.ok ? "liveWireError" : fromHit || toHit ? "liveWire" : "",
                       ].filter(Boolean).join(" ")}
                     />
@@ -5559,7 +5522,7 @@ export function App() {
                     className={[
                       "block",
                       block.id === selectedBlockId ? "selected" : "",
-                      chainIds.includes(block.id) ? "inChain" : "",
+                      effectiveChainIds.includes(block.id) ? "inChain" : "",
                       chainCandidateIds.includes(block.id) ? "chainCandidate" : "",
                       block.id === highlightBlockId ? "highlighted" : "",
                       block.id === failedBlockId ? "failed" : "",
@@ -5576,19 +5539,19 @@ export function App() {
                       event.stopPropagation();
                       if (event.shiftKey) {
                         const result = applyChainClick(
-                          chainIds,
+                          effectiveChainIds,
                           block.id,
                           wires.map((wire) => ({ fromId: wire.from.id, toId: wire.to.id })),
                           true,
                         );
                         if (result.action === "rejected") {
-                          const last = blocks.find((entry) => entry.id === chainIds[chainIds.length - 1]);
+                          const last = blocks.find((entry) => entry.id === effectiveChainIds[effectiveChainIds.length - 1]);
                           setChainNote(last
                             ? `${block.name} is not connected after ${last.name}. Shift-click a highlighted block.`
                             : "Click a block first, then hold Shift to build a chain.");
                           return;
                         }
-                        setChainIds(result.chain);
+                        setChainIds(result.chain.length ? result.chain : [block.id]);
                         setChainResults([]);
                         setChainNote("");
                         const nextSelected = result.action === "truncate"
@@ -5613,9 +5576,9 @@ export function App() {
                   >
                     <header className="blockHeader">
                       <span>
-                        {chainIds.includes(block.id) ? (
-                          <span className="chainBadge" aria-label={`Chain step ${chainIds.indexOf(block.id) + 1}`}>
-                            {chainIds.indexOf(block.id) + 1}
+                        {effectiveChainIds.includes(block.id) ? (
+                          <span className="chainBadge" aria-label={`Graph chain step ${effectiveChainIds.indexOf(block.id) + 1}`}>
+                            {effectiveChainIds.indexOf(block.id) + 1}
                           </span>
                         ) : null}
                         {block.name}
@@ -6089,7 +6052,7 @@ export function App() {
                   setSettings((previous) => ({ ...previous, captureLiveBodies: event.target.checked }))
                 }
               />
-              Capture live request/response bodies <span className="lightbulb" title="Opt-in. The agent preview interceptor also reports JSON request/response bodies (16 KiB each, memory only, never written to disk) so Preview can feed real captured inputs instead of mocks. Bodies can contain tokens or passwords; only enable for your own local app, then reopen the agent preview."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+              Capture live request/response bodies <span className="lightbulb" title="Opt-in. The agent preview interceptor also reports JSON request/response bodies (16 KiB each, memory only, never written to disk) so Debugger can feed real captured inputs instead of mocks. Bodies can contain tokens or passwords; only enable for your own local app, then reopen the agent preview."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
             </label>
 
               </>

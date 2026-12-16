@@ -87,3 +87,31 @@ test("runChain feeds each output into the next block and stops on error", async 
   assert.equal(steps[2].result.ok, false);
   assert.equal(steps[2].result.error, "bad 1");
 });
+
+test("runChain constructs a first-block class and calls its picked method", async () => {
+  const files = [{
+    path: "main.js",
+    text: [
+      "class Cat {",
+      "  constructor(name) { this.name = name; }",
+      "  speak(sound) { return `${this.name} says ${sound}`; }",
+      "}",
+      "function shout(text) { return text.toUpperCase(); }",
+    ].join("\n"),
+  }];
+  const blocks = parseBlocks(files[0].text);
+  const byName = (name) => blocks.find((block) => block.name === name);
+  const steps = await runChain(
+    loadRegistry(files, () => {}),
+    [byName("Cat"), byName("shout")],
+    { name: "Miso" },
+    {},
+    "main.js",
+    undefined,
+    { firstMethodName: "speak", firstMethodValues: { sound: "mrrp" } },
+  );
+  assert.equal(steps[0].result.label, "Cat.speak");
+  assert.deepEqual(steps[0].result.instance, { name: "Miso" });
+  assert.equal(steps[0].result.output, "Miso says mrrp");
+  assert.equal(steps[1].result.output, "MISO SAYS MRRP");
+});
