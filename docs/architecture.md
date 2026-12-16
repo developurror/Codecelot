@@ -173,14 +173,20 @@ local model; it has no Docker socket, home folder, or SSH keys.
 ## Project install, run, and monitor
 
 Project install, Project run, manual commands, Monitor, and agent
-preview live in their own **Run project** Tool tab. **Debugger** is
-the visual debugger: one graph chain panel (a selected block is a chain
-of one; Shift-click connected blocks to extend it) plus a **Network**
-inspector: filterable request list (all/errors/API/modules), per-request
-detail with status meaning, safe headers (cookie/auth values redacted),
-pretty request/response bodies with malformed-JSON flagging, and matched
+preview live in their own **Run project** Tool tab. Network information
+is split by tab focus instead of duplicated: **Monitor** (Run project)
+keeps the full **Network** inspector — filterable request list
+(all/errors/API/modules) and capture summary; **Debugger**, the visual
+debugger (one graph chain panel; a selected block is a chain of one,
+Shift-click connected blocks to extend it), shows **Network errors**
+only, scoped to the active file or selected node/chain; **Performance**
+shows **Network performance** under call stack performance — per-route
+average/p95/max response time, call count, and error rate, plus the
+slowest individual requests. All three share one per-request detail
+(status meaning, safe headers with cookie/auth values redacted, pretty
+request/response bodies with malformed-JSON flagging, matched
 blocks/stack frames that jump to the faulty editor line with the error
-annotation. Isolated runs build
+annotation); clicking a selected row again collapses it. Isolated runs build
 input mocks from how the code uses each name (`api.feed()` returns the
 fields read off its result, refs keep shared `{ value }` state, router
 and store stubs, primitives by name); Debugger lists every mock with a

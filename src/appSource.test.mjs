@@ -97,7 +97,7 @@ test("debugger tab has one graph chain panel and compact capture status", () => 
   assert.doesNotMatch(app, /Click a block, hold Shift, then shift-click highlighted connected blocks to build a chain\./);
   assert.doesNotMatch(app, /Select a block in the graph to run an example\./);
   assert.doesNotMatch(app, /Events are arriving without bodies:/);
-  assert.match(app, /<span>Network<\/span>/);
+  assert.match(app, /mode === "debugger" \? "Network errors" : "Network"/);
   assert.match(app, /<details className="captureDetails">/);
   assert.match(styles, /\.debuggerTabPlay \{[^}]*position: absolute;/s);
 });
@@ -108,9 +108,22 @@ test("debugger tab has one graph chain panel and compact capture status", () => 
 test("network inspector lists, filters, inspects, and jumps to faulty line", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
-  assert.match(app, /<span>Network<\/span>/);
+  assert.match(app, /mode === "debugger" \? "Network errors" : "Network"/);
   assert.match(app, /networkFilter/);
   assert.match(app, /filterNetworkEvents\(allEvents, networkFilter\)/);
+  // Tab-specific network: Monitor full, Debugger scoped errors,
+  // Performance route timings; re-click collapses everywhere.
+  assert.match(app, /renderCaptureStatus\("debugger"\)/);
+  assert.match(app, /debuggerNetworkErrors\(allEvents, liveFiles/);
+  assert.match(app, /Network errors/);
+  assert.match(app, /Scope: \{debuggerScopeLabel\}/);
+  assert.match(app, /No network errors for/);
+  assert.match(app, /Call stack performance/);
+  assert.match(app, /Network performance/);
+  assert.match(app, /networkPerformance\(allEvents\)/);
+  assert.match(app, /slowestNetworkEvents\(allEvents, 10\)/);
+  assert.match(app, /toggleNetworkSelection\(selectedNetworkKey, event\)/);
+  assert.match(app, /aria-expanded=\{selected\}/);
   assert.match(app, /inspectNetworkEvent/);
   assert.match(app, /jumpToNetworkTarget/);
   assert.match(app, /networkTargets\(event, liveFiles, relevantLogs\)/);
