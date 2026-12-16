@@ -4,6 +4,38 @@
 
 export type DataUse = "free-training" | "paid-no-training" | "local-private" | "unknown";
 export type TaskTier = "light" | "standard" | "heavy";
+export type ProviderCategory = "cloud" | "local";
+
+// providerCategoryOf derives the section from the saved category. Older
+// rows only have the local tick, so that still decides for them.
+export function providerCategoryOf(provider: { category?: string; local?: boolean }): ProviderCategory {
+  if (provider.category === "local" || provider.category === "cloud") return provider.category;
+  return provider.local ? "local" : "cloud";
+}
+
+export function isLocalProvider(provider: { category?: string; local?: boolean }): boolean {
+  return providerCategoryOf(provider) === "local";
+}
+
+const migratedProviderNames: Record<string, string> = {
+  "Gemini free": "Google AI Studio",
+  "OpenRouter free": "OpenRouter",
+  "Meta Muse": "Meta",
+  "Local Ollama": "Ollama",
+  Custom: "Custom cloud",
+};
+
+// migrateSavedProvider renames old preset rows by company and fills the
+// category from the old local tick. A name the user typed stays untouched.
+export function migrateSavedProvider<T extends { name: string; category?: string; local?: boolean }>(provider: T): T & { category: ProviderCategory; local: boolean } {
+  const category = providerCategoryOf(provider);
+  return {
+    ...provider,
+    name: migratedProviderNames[provider.name] ?? provider.name,
+    category,
+    local: category === "local",
+  };
+}
 export interface ModelLimits { rpm?: number; tpm?: number; rpd?: number }
 export interface KnownModel {
   id: string; provider: string; freeTier: boolean | null;
@@ -53,6 +85,8 @@ export function providerKeyOf(provider: { id: string; baseUrl: string }): string
   if (id.startsWith("groq") || url.includes("api.groq.com")) return "groq";
   if (id.startsWith("meta") || url.includes("api.meta.ai")) return "meta";
   if (id.startsWith("ollama")) return "ollama";
+  if (id.startsWith("llama-cpp")) return "llama.cpp";
+  if (id.startsWith("lm-studio")) return "lm-studio";
   return id;
 }
 
@@ -65,7 +99,7 @@ export function knownModelFor(provider: { id: string; baseUrl: string }, modelId
 // the key did not list stay as unavailable rows; fetched models with no
 // table entry are unknown, never guessed. Edited limits win over typical.
 export function overlayModels(
-  provider: { id: string; baseUrl: string; local?: boolean },
+  provider: { id: string; baseUrl: string; category?: string; local?: boolean },
   fetched: FetchedModel[],
   editedLimits: Record<string, ModelLimits> = {},
 ): ModelRow[] {
@@ -76,7 +110,7 @@ export function overlayModels(
     const edited = editedLimits[id];
     rows.set(id, {
       id, available, known: Boolean(known),
-      billing: provider.local ? "local"
+      billing: isLocalProvider(provider) ? "local"
         : known ? (known.freeTier ? "free" : "paid")
         : entry?.pricingFree ? "free" : "unknown",
       contextTokens: entry?.contextTokens ?? known?.contextTokens ?? null,

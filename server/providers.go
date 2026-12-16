@@ -40,7 +40,8 @@ type storedProvider struct {
 	Model            string `json:"model"`
 	APIKeyRef        string `json:"apiKeyRef,omitempty"`
 	APIKey           string `json:"apiKey,omitempty"`
-	Local            bool   `json:"local,omitempty"`
+	Category         string `json:"category,omitempty"` // cloud or local
+	Local            bool   `json:"local,omitempty"` // derived from Category, kept for older rows
 	Note             string `json:"note,omitempty"`
 	StructuredOutput string `json:"structuredOutput,omitempty"` // auto, on, or off
 	APIStyle         string `json:"apiStyle,omitempty"`         // chat or responses
@@ -65,7 +66,8 @@ type providerInput struct {
 	APIKeyRef        string `json:"apiKeyRef,omitempty"`
 	APIKey           string `json:"apiKey,omitempty"`
 	ClearKey         bool   `json:"clearKey,omitempty"`
-	Local            bool   `json:"local,omitempty"`
+	Category         string `json:"category,omitempty"` // cloud or local
+	Local            bool   `json:"local,omitempty"` // older clients; category wins
 	Note             string `json:"note,omitempty"`
 	StructuredOutput string `json:"structuredOutput,omitempty"`
 	APIStyle         string `json:"apiStyle,omitempty"`
@@ -83,7 +85,8 @@ type publicProvider struct {
 	APIKeyRef        string `json:"apiKeyRef,omitempty"`
 	HasKey           bool   `json:"hasKey"`
 	KeySource        string `json:"keySource"` // stored, env, or none
-	Local            bool   `json:"local,omitempty"`
+	Category         string `json:"category"` // cloud or local
+	Local            bool   `json:"local,omitempty"` // derived from Category
 	Note             string `json:"note,omitempty"`
 	StructuredOutput string `json:"structuredOutput"`
 	APIStyle         string `json:"apiStyle"`
@@ -156,6 +159,9 @@ func (config serverConfig) loadProviders() ([]storedProvider, error) {
 	}
 	if file.Providers == nil {
 		file.Providers = []storedProvider{}
+	}
+	for index := range file.Providers {
+		file.Providers[index] = normalizeStoredProvider(file.Providers[index])
 	}
 	return file.Providers, nil
 }
@@ -251,13 +257,60 @@ func providerKey(provider storedProvider) (string, string) {
 	return "", "none"
 }
 
+// normalizeProviderCategory derives the section: an explicit category
+// wins, older rows fall back to their local tick.
+func normalizeProviderCategory(category string, local bool) string {
+	switch strings.ToLower(strings.TrimSpace(category)) {
+	case "local":
+		return "local"
+	case "cloud":
+		return "cloud"
+	}
+	if local {
+		return "local"
+	}
+	return "cloud"
+}
+
+func providerIsLocal(category string, local bool) bool {
+	return normalizeProviderCategory(category, local) == "local"
+}
+
+// migratedProviderName renames old preset rows by company. A name the
+// user typed themselves is left alone.
+func migratedProviderName(name string) string {
+	switch name {
+	case "Gemini free":
+		return "Google AI Studio"
+	case "OpenRouter free":
+		return "OpenRouter"
+	case "Meta Muse":
+		return "Meta"
+	case "Local Ollama":
+		return "Ollama"
+	case "Custom":
+		return "Custom cloud"
+	}
+	return name
+}
+
+// normalizeStoredProvider migrates one saved row: company name, category
+// from the old local tick, Local kept as the derived mirror.
+func normalizeStoredProvider(provider storedProvider) storedProvider {
+	provider.Name = migratedProviderName(provider.Name)
+	provider.Category = normalizeProviderCategory(provider.Category, provider.Local)
+	provider.Local = provider.Category == "local"
+	return provider
+}
+
 func toPublicProvider(provider storedProvider) publicProvider {
+	provider = normalizeStoredProvider(provider)
 	key, source := providerKey(provider)
 	return publicProvider{
 		ID: provider.ID, Name: provider.Name, Kind: provider.Kind,
 		BaseURL: provider.BaseURL, Model: provider.Model,
 		APIKeyRef: provider.APIKeyRef, HasKey: key != "", KeySource: source,
-		Local: provider.Local, Note: provider.Note,
+		Category: provider.Category, Local: provider.Local, Note: provider.Note,
 		StructuredOutput: normalizeStructuredOutput(provider.StructuredOutput),
 		APIStyle:         effectiveAPIStyle(provider),
 		DataUse:          normalizeDataUse(provider.DataUse, provider.Local),
@@ -286,7 +339,10 @@ func validateProviderInput(input providerInput) error {
 	default:
 		return fmt.Errorf("apiStyle must be chat or responses")
 	}
-	switch normalizeDataUse(input.DataUse, input.Local) {
+	if category := strings.ToLower(strings.TrimSpace(input.Category)); category != "" && category != "cloud" && category != "local" {
+		return fmt.Errorf("category must be cloud or local")
+	}
+	switch normalizeDataUse(input.DataUse, providerIsLocal(input.Category, input.Local)) {
 	case "free-training", "paid-no-training", "local-private", "unknown":
 	default:
 		return fmt.Errorf("dataUse is not a known label")
@@ -294,7 +350,7 @@ func validateProviderInput(input providerInput) error {
 	if input.APIKeyRef != "" && !envNamePattern.MatchString(input.APIKeyRef) {
 		return fmt.Errorf("apiKeyRef must be an environment variable name")
 	}
-	_, err := parseProviderBaseURL(input.BaseURL, input.Local)
+	_, err := parseProviderBaseURL(input.BaseURL, providerIsLocal(input.Category, input.Local))
 	return err
 }
 
@@ -342,7 +398,7 @@ func effectiveAPIStyle(provider storedProvider) string {
 }
 
 // parseProviderBaseURL accepts http/https addresses. Private or loopback
-// addresses need the explicit local flag (the Ollama-on-host exception);
+// addresses need the local category (the Ollama-on-host exception);
 // without it they are refused so a provider row cannot quietly point the
 // server at the home network.
 func parseProviderBaseURL(raw string, local bool) (*url.URL, error) {
@@ -357,7 +413,7 @@ func parseProviderBaseURL(raw string, local bool) (*url.URL, error) {
 		return nil, fmt.Errorf("provider address must not contain a password")
 	}
 	if !local && hostLooksPrivate(parsed.Hostname()) {
-		return nil, fmt.Errorf("that address is on this computer or home network; tick Local provider if that is intended")
+		return nil, fmt.Errorf("that address is on this computer or home network; set the provider category to Local if that is intended")
 	}
 	return parsed, nil
 }
@@ -437,10 +493,12 @@ func (config serverConfig) handleSaveProviders(response http.ResponseWriter, req
 			ID: id, Name: strings.TrimSpace(input.Name), Kind: "direct-api",
 			BaseURL: strings.TrimRight(strings.TrimSpace(input.BaseURL), "/"),
 			Model:   strings.TrimSpace(input.Model), APIKeyRef: strings.TrimSpace(input.APIKeyRef),
-			Local: input.Local, Note: strings.TrimSpace(input.Note),
+			Category: normalizeProviderCategory(input.Category, input.Local),
+			Local:    providerIsLocal(input.Category, input.Local),
+			Note:     strings.TrimSpace(input.Note),
 			StructuredOutput: normalizeStructuredOutput(input.StructuredOutput),
 			APIStyle:         strings.ToLower(strings.TrimSpace(input.APIStyle)),
-			DataUse:          normalizeDataUse(input.DataUse, input.Local),
+			DataUse:          normalizeDataUse(input.DataUse, providerIsLocal(input.Category, input.Local)),
 			TierModels:       input.TierModels,
 		}
 		switch {
@@ -474,10 +532,13 @@ func (config serverConfig) resolveProviderInput(input providerInput) (storedProv
 		ID: input.ID, Name: strings.TrimSpace(input.Name), Kind: "direct-api",
 		BaseURL: strings.TrimRight(strings.TrimSpace(input.BaseURL), "/"),
 		Model:   strings.TrimSpace(input.Model), APIKeyRef: strings.TrimSpace(input.APIKeyRef),
-		APIKey: input.APIKey, Local: input.Local, Note: strings.TrimSpace(input.Note),
+		APIKey:   input.APIKey,
+		Category: normalizeProviderCategory(input.Category, input.Local),
+		Local:    providerIsLocal(input.Category, input.Local),
+		Note:     strings.TrimSpace(input.Note),
 		StructuredOutput: normalizeStructuredOutput(input.StructuredOutput),
 		APIStyle:         strings.ToLower(strings.TrimSpace(input.APIStyle)),
-		DataUse:          normalizeDataUse(input.DataUse, input.Local),
+		DataUse:          normalizeDataUse(input.DataUse, providerIsLocal(input.Category, input.Local)),
 		TierModels:       input.TierModels,
 	}
 	if stored.APIKey == "" && !input.ClearKey && input.ID != "" {
@@ -506,7 +567,7 @@ func (config serverConfig) findProvider(id string) (storedProvider, error) {
 }
 
 // providerHTTPClient is shared; redirects stay on http/https and re-check
-// the private-address rule for the provider's local flag.
+// the private-address rule for the provider's category.
 func providerHTTPClient(local bool) *http.Client {
 	return &http.Client{
 		Timeout: providerRequestTimeout,

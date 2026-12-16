@@ -52,7 +52,7 @@ the same permissions and checkpoints that guard everything else.
 
 | Piece | Today |
 | --- | --- |
-| Providers | Presets (Gemini free, OpenRouter free, Groq, Meta Muse, Local Ollama, Custom) in `src/App.tsx`; registry in `server/providers.go`, keys write-only, stored outside the workspace |
+| Providers | Presets named by company, cloud and local in separate sections (Google AI Studio, OpenRouter, Groq, Meta, Custom cloud; Ollama, llama.cpp, LM Studio) in `src/App.tsx`; registry in `server/providers.go`, keys write-only, stored outside the workspace |
 | Model list | `GET /api/providers/models` asks the provider's `/models` address and fills a datalist; ids only, no free/paid or limit information |
 | Model choice | One model per provider, picked by hand; harness model picked by hand in Settings |
 | Fallback | None. A 429 or a dead model fails the turn |
@@ -113,11 +113,14 @@ count with a Refresh button, the tiers this provider serves, usage
 today (requests and tokens, from Feature 6), and its data-use label
 (Feature 10). Buttons: Test, Models, Edit, Duplicate, Remove.
 Advanced fields (API style chat/responses, structured output
-auto/on/off, Local provider tick) live under an "Advanced" fold,
-because most users never touch them and they currently crowd the form.
+auto/on/off) live under an "Advanced" fold, because most users never
+touch them and they currently crowd the form. Cloud and local are
+separate preset sections and card groups; the category (cloud/local)
+is picked in Edit and decides the private-address rule — there is no
+local tick on a cloud card.
 
 ```text
-┌ Gemini free ──────────────────────── connected ✓ ─┐
+┌ Google AI Studio ──────────────────────── connected ✓ ─┐
 │ generativelanguage.googleapis.com · key set       │
 │ 71 models · refreshed 2:41 p.m.        [Models]   │
 │ Serves: Heavy, Standard        Used today: 14 req │
@@ -126,11 +129,14 @@ because most users never touch them and they currently crowd the form.
 └───────────────────────────────────────────────────┘
 ```
 
-Presets stay one-click, with current defaults: Gemini free (heavy
-`gemini-4-hydrogen`, standard `gemini-3.8-flash`, light
-`gemini-3.5-flash-lite`), OpenRouter free, Groq, Meta Muse, Local
-Ollama, Custom. A preset only fills the form; saving is still the
-user's click, and the key field is always empty in a preset.
+Presets stay one-click, named by company, with current defaults:
+cloud — Google AI Studio (heavy `gemini-4-hydrogen`, standard
+`gemini-3.8-flash`, light `gemini-3.5-flash-lite`), OpenRouter, Groq,
+Meta, Custom cloud; local — Ollama, llama.cpp, LM Studio. Saved rows
+from before the rename migrate on load (old preset name → company
+name, old local tick → local category). A preset only fills the form;
+saving is still the user's click, and the key field is always empty in
+a preset.
 
 ### Why this way and not another?
 
@@ -222,7 +228,7 @@ fail soft (labelled, editable, overridable).
 
 ### When would another way make more sense?
 
-Local providers (Ollama): the fetched list is the truth and there is
+Local providers (Ollama, llama.cpp, LM Studio): the fetched list is the truth and there is
 no free/paid or rate limit. The same screen works; those columns
 simply say "local".
 
@@ -237,7 +243,7 @@ own chosen provider and model (plus fallbacks, Feature 5). Small jobs
 spend small models; the strong, tightly limited model is saved for
 work that needs it.
 
-| Tier | Tasks | Default (Gemini free preset) |
+| Tier | Tasks | Default (Google AI Studio preset) |
 | --- | --- | --- |
 | Light | Draft a description, docstring, commit message, rename suggestions, explain one block briefly, draft a unit test or rule from a short description | `gemini-3.5-flash-lite` (or Gemma 4) |
 | Standard | Chat about one file, explain an error, draft a node, fix one block, Ask-agent from an annotation | `gemini-3.8-flash` |
@@ -270,7 +276,7 @@ plain chat is standard unless the router (Feature 4) raises it.
 The tier in force is shown where the task starts, so there is no
 mystery about which model is about to be spent.
 
-Why these defaults: on the Gemini free tier the strong model is the
+Why these defaults: on the Google AI Studio free tier the strong model is the
 scarcest (reported around 5 requests a minute, 20 a day for Hydrogen
 and Flash), Flash-Lite allows far more (around 15 a minute, 500 a
 day), and Gemma 4 more still (30 a minute, 14,400 a day). Exact
@@ -539,7 +545,7 @@ Behaviour at the edges, all visible:
 - **Fallback respects quotas.** A fallback model that would break a
   quota is skipped like a cooling-down model, and the badge says so.
 - **Resets are labelled.** Daily quotas reset at a stated time —
-  for Gemini free models, midnight Pacific, matching the provider;
+  for Google AI Studio free models, midnight Pacific, matching the provider;
   the setting shows the timezone instead of hiding it.
 - **Estimates stay estimates.** A cost quota on estimated prices is
   a guardrail, not a bill; the UI says so, and token/request quotas
@@ -762,7 +768,7 @@ Build Features 1 and 2: provider cards with status, data-use label,
 and warnings; fetched model list kept with its age; known-models
 table for presets; searchable model picker with free/paid marks;
 editable limit fields with a link to the provider's own numbers.
-Live test: add Gemini free, refresh models, see Hydrogen marked free
+Live test: add Google AI Studio, refresh models, see Hydrogen marked free
 with its typical limits, pick it, Test connection passes, card shows
 connected. Done when: no model choice in Settings is a blind text box
 anymore (free-typing still allowed).
