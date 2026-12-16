@@ -44,6 +44,7 @@ import {
   findDataConsumers,
   findImporters,
   locateInStack,
+  loadPreviewRegistry,
   loadRegistry,
   parseExampleFields,
   parseTestList,
@@ -85,7 +86,8 @@ import {
   type SlotId,
   type ViewId,
 } from "./layoutSlots.ts";
-import { liveEventLabel, matchLiveEvent, parseLogRequestEvents, type LiveMatch, type LiveRequestEvent } from "./liveEvents.ts";
+import { latestRealInputForBlock, liveEventLabel, matchLiveEvent, parseLogRequestEvents, type LiveMatch, type LiveRequestEvent } from "./liveEvents.ts";
+import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 
 interface AgentProcess {
   id: number;
@@ -210,6 +212,7 @@ interface Settings {
   editorHeight: number;
   inspectorCollapsed: boolean;
   editorCollapsed: boolean;
+  captureLiveBodies: boolean;
   chatMode: "direct" | "harness";
   harnessModel: string;
   loadProjectSkills: boolean;
@@ -255,6 +258,7 @@ const defaultSettings: Settings = {
   editorHeight: 280,
   inspectorCollapsed: false,
   editorCollapsed: false,
+  captureLiveBodies: false,
   chatMode: "direct",
   harnessModel: "opencode/muse-ember-1.1-free",
   loadProjectSkills: true,
@@ -448,6 +452,11 @@ export function App() {
   const [chainFieldTexts, setChainFieldTexts] = useState<Record<string, string>>({});
   const [chainFieldError, setChainFieldError] = useState("");
   const [chainResults, setChainResults] = useState<ChainStepResult[]>([]);
+  // Isolated-run mocks: JSON overrides per mock name, and whether chain /
+  // selected runs feed from mocks or the latest captured real input.
+  const [mockOverrideTexts, setMockOverrideTexts] = useState<Record<string, string>>({});
+  const [inputSource, setInputSource] = useState<"mock" | "real">("mock");
+  const [capturedEvents, setCapturedEvents] = useState<LiveRequestEvent[]>([]);
   const chainFieldKeyRef = useRef("");
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerForms, setProviderForms] = useState<ProviderForm[]>([]);
@@ -2080,6 +2089,53 @@ export function App() {
     setRunMethodFieldTexts(member ? exampleFieldTexts(member.inputs, sample) : {});
   }
 
+  // parseMockOverrides reads the per-mock JSON override fields.
+  function parseMockOverrides(): { overrides: Record<string, unknown>; error: string } {
+    const overrides: Record<string, unknown> = {};
+    for (const [name, text] of Object.entries(mockOverrideTexts)) {
+      if (!text.trim()) continue;
+      try {
+        overrides[name] = JSON.parse(text) as unknown;
+      } catch {
+        return { overrides: {}, error: `Mock override for ${name} is not valid JSON.` };
+      }
+    }
+    return { overrides, error: "" };
+  }
+
+  // realChoiceFor finds the latest captured real input for a block.
+  function realChoiceFor(block: CodeBlock) {
+    const files = projectFiles.map((file) => ({
+      file: file.path,
+      text: file.text,
+      blocks: parseBlocks(file.text, file.path),
+    }));
+    return latestRealInputForBlock(block, currentFile, capturedEvents, files);
+  }
+
+  // previewRegistryFor builds the isolated registry with mocks (or the
+  // real captured response) for the given focus blocks.
+  function previewRegistryFor(focus: CodeBlock[], firstBlock: CodeBlock | null) {
+    const { overrides, error } = parseMockOverrides();
+    if (error) throw new Error(error);
+    const real = inputSource === "real" && firstBlock ? realChoiceFor(firstBlock) : null;
+    const { registry } = loadPreviewRegistry(
+      projectFiles,
+      currentFile,
+      blocks,
+      focus,
+      {
+        overrides,
+        realResponse: real?.body,
+        realBlockValues: real && firstBlock && firstBlock.kind === "data"
+          ? { [firstBlock.name]: real.body }
+          : undefined,
+      },
+      consoleSink,
+    );
+    return { registry, real };
+  }
+
   // runSelectedExample runs the panel example and mirrors the result onto
   // the graph box, error annotation, and Preview banner, like other runs.
   async function runSelectedExample(
@@ -2090,8 +2146,14 @@ export function App() {
   ) {
     setBusy("Preview");
     try {
-      const registry = loadRegistry(projectFiles, consoleSink);
-      const result = await runExample(registry, block, { methodName, values, methodValues }, currentFile);
+      const { registry, real } = previewRegistryFor([block], block);
+      const mergedValues = real
+        ? Object.fromEntries(Object.entries(values).map(([name, value]) => [
+            name, real.values[name] !== undefined ? real.values[name] : value,
+          ]))
+        : values;
+      if (real) log(`Input source: ${real.label}`);
+      const result = await runExample(registry, block, { methodName, values: mergedValues, methodValues }, currentFile);
       setRunExampleResult(result);
       setBlockResults((previous) => ({ ...previous, [block.id]: result }));
       setPreviewOutput(result.ok ? safeJson(result.output) : "");
@@ -2194,11 +2256,17 @@ export function App() {
     setPreviewError(null);
     setBusy("Preview");
     try {
-      const registry = loadRegistry(projectFiles, consoleSink);
+      const { registry, real } = previewRegistryFor(chainBlocks, chainBlocks[0]);
+      const firstValues = real
+        ? Object.fromEntries(Object.entries(fields.values).map(([name, value]) => [
+            name, real.values[name] !== undefined ? real.values[name] : value,
+          ]))
+        : fields.values;
+      log(real ? `Chain input source: ${real.label}` : "Chain input source: mock");
       const steps = await runChain(
         registry,
         chainBlocks,
-        fields.values,
+        firstValues,
         sample,
         currentFile,
         async (step, index) => {
@@ -2691,7 +2759,7 @@ export function App() {
     const agentPreviewButtons = (url: string, label: string, running: AgentProcess | undefined) => {
       const port = portFromUrl(url);
       if (!running || !port) return null;
-      const previewUrl = agentPreviewUrl(port, window.location);
+      const previewUrl = agentPreviewUrl(port, window.location, settings.captureLiveBodies);
       return (
         <>
           <button type="button" title="Show the agent-run app embedded in the Monitor section below." onClick={() => showAgentPreview(port, label)}>
@@ -2891,9 +2959,9 @@ export function App() {
         {agentPreview ? (
           <>
             <p className="panelText">Agent preview: {agentPreview.label} (port {agentPreview.port} in the agent container)</p>
-            <iframe className="monitorFrame" title="Agent-run app" src={agentPreviewUrl(agentPreview.port, window.location)} />
+            <iframe className="monitorFrame" title="Agent-run app" src={agentPreviewUrl(agentPreview.port, window.location, settings.captureLiveBodies)} />
             <div className="panelActions">
-              <button type="button" onClick={() => window.open(agentPreviewUrl(agentPreview.port, window.location), "_blank", "noopener")}>Open in new window</button>
+              <button type="button" onClick={() => window.open(agentPreviewUrl(agentPreview.port, window.location, settings.captureLiveBodies), "_blank", "noopener")}>Open in new window</button>
               <button type="button" onClick={() => setAgentPreview(null)}>Hide agent preview</button>
             </div>
             <p className="panelText">Blank or broken assets usually mean the app expects a different base path or HMR host; check its logs, or run it on the host and monitor that address.</p>
@@ -3019,7 +3087,18 @@ export function App() {
               </>
             ) : null}
             {!runExampleResult.ok ? <p className="runFieldError">{runExampleResult.error}</p> : null}
+            {runExampleResult.mocksUsed?.length ? (
+              <p className="panelText">
+                Mocks: {runExampleResult.mocksUsed.map((spec) => `${spec.name} (${spec.source})`).join(", ")}
+              </p>
+            ) : null}
           </div>
+        ) : null}
+        {chainBlocks.length === 0 ? (
+          <>
+            {renderInputSource(block)}
+            {renderMocksPanel([block])}
+          </>
         ) : null}
         {renderUsedBy()}
         {renderImporters()}
@@ -3030,6 +3109,74 @@ export function App() {
     );
   }
 
+
+  // renderInputSource picks mock inputs or the latest captured real
+  // input for the first/selected block, labelled either way.
+  function renderInputSource(block: CodeBlock | null) {
+    const real = block ? realChoiceFor(block) : null;
+    return (
+      <div className="inputSource">
+        <label className="runField">
+          Input source
+          <select
+            value={inputSource}
+            title="Mock inputs are guessed from how the code uses each name. Real input is the latest captured request/response body from the running app (opt-in capture in Settings)."
+            onChange={(event) => setInputSource(event.target.value as "mock" | "real")}
+          >
+            <option value="mock">Mock (guessed)</option>
+            <option value="real" disabled={!real}>
+              {real ? real.label : "Real (none captured yet)"}
+            </option>
+          </select>
+        </label>
+        {inputSource === "real" && !real ? (
+          <p className="panelText">No captured real input matches this block yet; mocks will be used. Enable body capture in Settings, reopen the agent preview, and poke the app.</p>
+        ) : null}
+        {!settings.captureLiveBodies ? (
+          <p className="panelText">Live body capture is off. Turn it on in Settings ▸ General to feed real inputs from the running app.</p>
+        ) : null}
+      </div>
+    );
+  }
+
+  // renderMocksPanel lists the mocks an isolated run will use, with a
+  // JSON override field per mock. Empty override keeps the guess.
+  function renderMocksPanel(focus: CodeBlock[]) {
+    if (focus.length === 0) return null;
+    const { overrides } = parseMockOverrides();
+    const real = inputSource === "real" ? realChoiceFor(focus[0]) : null;
+    const { specs } = buildMockEnvironment(
+      collectMockNames(focus, blocks),
+      fileText,
+      { overrides, realResponse: real?.body, props: focus[0]?.inputs ?? [] },
+    );
+    if (specs.length === 0) return null;
+    return (
+      <details className="mocksPanel">
+        <summary>Mocks used ({specs.length})</summary>
+        <p className="panelText">Guessed from how the code uses each name. Override any mock with JSON; empty keeps the guess.</p>
+        {specs.map((spec: MockSpec) => (
+          <div key={spec.name} className="mockRow">
+            <p className="mockHead">
+              <strong>{spec.name}</strong>
+              <span className="usedByFile">{spec.kind} · {spec.source}</span>
+            </p>
+            <p className="panelText">{spec.description}</p>
+            <pre className="previewOutput">{safeJson(spec.preview)}</pre>
+            <label className="runField">
+              Override {spec.name} (JSON)
+              <input
+                value={mockOverrideTexts[spec.name] ?? ""}
+                placeholder="empty = guessed mock"
+                title={`JSON value replacing the ${spec.name} mock for isolated runs.`}
+                onChange={(event) => setMockOverrideTexts({ ...mockOverrideTexts, [spec.name]: event.target.value })}
+              />
+            </label>
+          </div>
+        ))}
+      </details>
+    );
+  }
 
   // renderChainPanel lists the picked chain in order, with first-block
   // fields and per-step input, output or error, and duration.
@@ -3081,6 +3228,14 @@ export function App() {
                       ) : (
                         <p className="runFieldError">{step.result.error}</p>
                       )}
+                      {step.mocksUsed.length ? (
+                        <>
+                          <span className="runPanelLabel">Mocks</span>
+                          <span className="panelText">
+                            {step.mocksUsed.map((spec) => `${spec.name} (${spec.source})`).join(", ")}
+                          </span>
+                        </>
+                      ) : null}
                     </>
                   ) : null}
                 </span>
@@ -3107,6 +3262,8 @@ export function App() {
             ))}
           </>
         ) : null}
+        {renderInputSource(first)}
+        {renderMocksPanel(chainBlocks)}
         {chainFieldError ? <p className="runFieldError">{chainFieldError}</p> : null}
         {chainNote ? <p className="runFieldError">{chainNote}</p> : null}
         <div className="panelActions">
@@ -3914,6 +4071,13 @@ export function App() {
         failures = 0;
         const baseline = liveSinceRef.current === null;
         liveSinceRef.current = listed.latest;
+        if (listed.events.length) {
+          setCapturedEvents((previous) => {
+            const byId = new Map(previous.map((event) => [event.id, event]));
+            for (const event of listed.events) byId.set(event.id, event);
+            return [...byId.values()].sort((a, b) => a.id - b.id).slice(-100);
+          });
+        }
         if (!baseline) applyLiveEvents(listed.events);
       } catch { failures += 1; /* agent profile off; nothing to light */ }
     };
@@ -5781,6 +5945,16 @@ export function App() {
                 }
               />
               Load project skills <span className="lightbulb" title="Sends SKILLS.md and skills/*.md from the project to your agent as instructions. Direct chat adds them to the system prompt; harness chat is told to read them first. Capped at 32 KiB."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+            </label>
+            <label className="checkRow">
+              <input
+                type="checkbox"
+                checked={settings.captureLiveBodies}
+                onChange={(event) =>
+                  setSettings((previous) => ({ ...previous, captureLiveBodies: event.target.checked }))
+                }
+              />
+              Capture live request/response bodies <span className="lightbulb" title="Opt-in. The agent preview interceptor also reports JSON request/response bodies (16 KiB each, memory only, never written to disk) so Preview can feed real captured inputs instead of mocks. Bodies can contain tokens or passwords; only enable for your own local app, then reopen the agent preview."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
             </label>
 
               </>

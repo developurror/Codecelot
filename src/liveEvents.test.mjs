@@ -153,3 +153,24 @@ test("pino json, arrow, and status-first log lines parse", () => {
   assert.ok(events[0].durationMs > 7);
   assert.ok(events[3].durationMs > 11);
 });
+
+test("latest real input matches by route/block and maps body fields", async () => {
+  const { latestRealInputForBlock, realInputValues } = await import("./liveEvents.ts");
+  const files = [{
+    file: "server/src/routes/posts.ts",
+    text: "router.post('/', createPost); function createPost(title) { return title; }",
+    blocks: parseBlocks("function createPost(title) { return title; }"),
+  }];
+  const block = files[0].blocks[0];
+  const events = [
+    { id: 1, method: "POST", path: "/api/posts", status: 201, durationMs: 5, at: "", port: 3000, source: "browser", requestBody: { title: "Old" } },
+    { id: 2, method: "POST", path: "/api/posts", status: 201, durationMs: 5, at: "", port: 3000, source: "browser", requestBody: { title: "Real title" }, responseBody: { id: 9, title: "Real title" } },
+    { id: 3, method: "GET", path: "/api/users", status: 200, durationMs: 5, at: "", port: 3000, source: "browser", responseBody: { users: [] } },
+  ];
+  const choice = latestRealInputForBlock(block, files[0].file, events, files);
+  assert.equal(choice.event.id, 2);
+  assert.deepEqual(choice.values, { title: "Real title" });
+  assert.match(choice.label, /^real · POST \/api\/posts 201/);
+  assert.deepEqual(realInputValues(["input"], events[1]), { input: { title: "Real title" } });
+  assert.equal(latestRealInputForBlock(block, files[0].file, [events[2]], files), null);
+});

@@ -460,13 +460,19 @@ const previewEvents = [];
 let nextPreviewEventId = 1;
 const maxPreviewEvents = 200;
 
-function recordPreviewEvent(method, appPath, status, port, startedAt, source = "preview", durationMs = null) {
+function recordPreviewEvent(method, appPath, status, port, startedAt, source = "preview", durationMs = null, bodies = null) {
   // The browser interceptor and the proxy can both see one API call
-  // (relative /api through Vite's own proxy); keep one copy.
-  const duplicate = previewEvents.slice(-8).some((entry) =>
+  // (relative /api through Vite's own proxy); keep one copy, merging
+  // captured bodies into it when the browser report carries them.
+  const duplicate = previewEvents.slice(-8).find((entry) =>
     entry.source !== source && entry.method === method && entry.path === appPath &&
     entry.status === status && Date.now() - Date.parse(entry.at) < 1000);
-  if (duplicate) return;
+  if (duplicate) {
+    if (bodies?.requestBody !== undefined) duplicate.requestBody = bodies.requestBody;
+    if (bodies?.responseBody !== undefined) duplicate.responseBody = bodies.responseBody;
+    if (bodies?.bodyTruncated) duplicate.bodyTruncated = true;
+    return;
+  }
   previewEvents.push({
     id: nextPreviewEventId++,
     method,
@@ -476,6 +482,9 @@ function recordPreviewEvent(method, appPath, status, port, startedAt, source = "
     at: new Date().toISOString(),
     port,
     source,
+    ...(bodies?.requestBody !== undefined ? { requestBody: bodies.requestBody } : {}),
+    ...(bodies?.responseBody !== undefined ? { responseBody: bodies.responseBody } : {}),
+    ...(bodies?.bodyTruncated ? { bodyTruncated: true } : {}),
   });
   if (previewEvents.length > maxPreviewEvents) {
     previewEvents.splice(0, previewEvents.length - maxPreviewEvents);
@@ -532,37 +541,66 @@ function previewFailure(response, target, error) {
 // its API at http://localhost:3000/api/... directly from the browser,
 // bypassing this proxy entirely, so no request ever reaches the ring
 // buffer. The script wraps fetch/XHR and reports method/path/status
-// (never headers or bodies) to a same-origin endpoint on the preview
+// (never headers; bodies only when opted in) to a same-origin endpoint
 // host, which the sidecar records instead of forwarding. No app code
 // changes; removing the preview removes the script.
 const liveReportPath = "/__codecelot/live-event";
-const liveInterceptor = `<script data-codecelot="live-events">(function(){if(window.__codecelotLive)return;window.__codecelotLive=1;
-function report(method,url,status,started){try{var u=new URL(url,location.href);var local=["localhost","127.0.0.1","::1","[::1]"].indexOf(u.hostname)>=0;
+// Body capture is opt-in: the preview URL carries __codecelot_capture=1
+// only when the user enabled it in Settings. Bodies can contain tokens
+// or passwords, so capture is bounded (16 KiB each), JSON/text only,
+// kept in this ring buffer's memory, and never written to disk.
+const maxCapturedBodyChars = 16 * 1024;
+function liveInterceptor(captureBodies) {
+  return `<script data-codecelot="live-events">(function(){if(window.__codecelotLive)return;window.__codecelotLive=1;
+var capture=${captureBodies ? "true" : "false"};
+function parseBody(text){if(typeof text!=="string"||!text)return undefined;var truncated=text.length>${maxCapturedBodyChars};var kept=truncated?text.slice(0,${maxCapturedBodyChars}):text;
+try{return{value:JSON.parse(kept),truncated:truncated};}catch(e){return{value:kept,truncated:truncated};}}
+function report(method,url,status,started,requestBody,responseBody,truncated){try{var u=new URL(url,location.href);var local=["localhost","127.0.0.1","::1","[::1]"].indexOf(u.hostname)>=0;
 if(u.pathname.indexOf("/__codecelot/")===0)return;if(u.pathname.indexOf("/api/")!==0&&!local)return;
-var body=JSON.stringify({method:String(method||"GET").toUpperCase(),path:u.pathname,status:status||0,durationMs:Math.round(performance.now()-started),port:Number(u.port)||0});
+var payload={method:String(method||"GET").toUpperCase(),path:u.pathname,status:status||0,durationMs:Math.round(performance.now()-started),port:Number(u.port)||0};
+if(capture){if(requestBody!==undefined)payload.requestBody=requestBody;if(responseBody!==undefined)payload.responseBody=responseBody;if(truncated)payload.bodyTruncated=true;}
+var body=JSON.stringify(payload);
 if(navigator.sendBeacon&&navigator.sendBeacon("${liveReportPath}",new Blob([body],{type:"application/json"})))return;
 fetch("${liveReportPath}",{method:"POST",headers:{"Content-Type":"application/json"},body:body,keepalive:true}).catch(function(){});}catch(e){}}
+function bodyText(body){if(typeof body==="string")return Promise.resolve(body);
+if(body&&typeof URLSearchParams!=="undefined"&&body instanceof URLSearchParams)return Promise.resolve(body.toString());
+return Promise.resolve(undefined);}
 var originalFetch=window.fetch;
 if(originalFetch){window.fetch=function(input,init){var started=performance.now();var method=(init&&init.method)||(input&&input.method)||"GET";var url=typeof input==="string"?input:(input&&input.url)||"";
-return originalFetch.apply(this,arguments).then(function(r){report(method,url,r.status,started);return r;},function(e){report(method,url,0,started);throw e;});};}
+var requestPromise=capture?bodyText(init&&init.body).then(function(text){if(text!==undefined)return text;
+if(input&&typeof input!=="string"&&input.clone){return input.clone().text().catch(function(){return undefined;});}return undefined;}):Promise.resolve(undefined);
+return originalFetch.apply(this,arguments).then(function(r){
+if(!capture){report(method,url,r.status,started);return r;}
+var type=(r.headers&&r.headers.get&&r.headers.get("content-type"))||"";
+var responsePromise=/json|text/.test(type)&&r.clone?r.clone().text().catch(function(){return undefined;}):Promise.resolve(undefined);
+Promise.all([requestPromise,responsePromise]).then(function(texts){var req=parseBody(texts[0]);var res=parseBody(texts[1]);
+report(method,url,r.status,started,req&&req.value,res&&res.value,Boolean((req&&req.truncated)||(res&&res.truncated)));});
+return r;},function(e){report(method,url,0,started);throw e;});};}
 var X=window.XMLHttpRequest;
 if(X){var open=X.prototype.open,send=X.prototype.send;
 X.prototype.open=function(m,u){this.__codecelot={method:m,url:u};return open.apply(this,arguments);};
-X.prototype.send=function(){var self=this,started=performance.now();self.addEventListener("loadend",function(){if(self.__codecelot)report(self.__codecelot.method,self.__codecelot.url,self.status,started);});return send.apply(this,arguments);};}
+X.prototype.send=function(body){var self=this,started=performance.now();var requestText=capture&&typeof body==="string"?body:undefined;
+self.addEventListener("loadend",function(){if(!self.__codecelot)return;
+var responseText=capture&&(!self.responseType||self.responseType==="text")?self.responseText:undefined;
+var req=parseBody(requestText);var res=parseBody(responseText);
+report(self.__codecelot.method,self.__codecelot.url,self.status,started,req&&req.value,res&&res.value,Boolean((req&&req.truncated)||(res&&res.truncated)));});
+return send.apply(this,arguments);};}
 })();</script>`;
+}
 
 // injectLiveInterceptor puts the script early in <head> so it wraps
 // fetch before app code runs.
-function injectLiveInterceptor(html) {
+function injectLiveInterceptor(html, captureBodies = false) {
   if (html.includes('data-codecelot="live-events"')) return html;
+  const script = liveInterceptor(captureBodies);
   const head = html.search(/<head\b[^>]*>/i);
   if (head >= 0) {
     const at = html.indexOf(">", head) + 1;
-    return html.slice(0, at) + liveInterceptor + html.slice(at);
+    return html.slice(0, at) + script + html.slice(at);
   }
   const body = html.search(/<body\b[^>]*>/i);
-  if (body >= 0) return html.slice(0, body) + liveInterceptor + html.slice(body);
-  return liveInterceptor + html;
+  if (body >= 0) return html.slice(0, body) + script + html.slice(body);
+  return script + html;
 }
 
 // handleLiveReport records one browser-reported API call. Guard: known
@@ -579,9 +617,23 @@ async function handleLiveReport(request, response, target) {
     const status = Math.min(599, Math.max(0, Number(body.status) || 0));
     const durationMs = Math.min(600000, Math.max(0, Number(body.durationMs) || 0));
     const port = Number(body.port) || target.port;
+    // Captured bodies: bounded again here, whatever the page sent.
+    const boundedBody = (value) => {
+      if (value === undefined) return undefined;
+      const text = JSON.stringify(value) ?? "";
+      if (text.length <= maxCapturedBodyChars) return value;
+      return { __codecelotTruncated: text.slice(0, maxCapturedBodyChars) };
+    };
+    const bodies = {
+      requestBody: boundedBody(body.requestBody),
+      responseBody: boundedBody(body.responseBody),
+      bodyTruncated: Boolean(body.bodyTruncated)
+        || JSON.stringify(body.requestBody ?? "").length > maxCapturedBodyChars
+        || JSON.stringify(body.responseBody ?? "").length > maxCapturedBodyChars,
+    };
     recordPreviewEvent(method, appPath, status,
       port >= 1024 && port <= 65535 ? port : target.port,
-      performance.now(), "browser", Math.round(durationMs));
+      performance.now(), "browser", Math.round(durationMs), bodies);
     response.writeHead(204);
     response.end();
   } catch {
@@ -598,6 +650,15 @@ async function proxyPreviewHttp(request, response, target, search) {
     return;
   }
   const startedAt = performance.now();
+  // Opt-in body capture rides on the preview URL; strip it before the
+  // app sees the request, and inject the capturing interceptor variant.
+  const searchParams = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const captureBodies = searchParams.get("__codecelot_capture") === "1";
+  if (captureBodies) {
+    searchParams.delete("__codecelot_capture");
+    const rest = searchParams.toString();
+    search = rest ? `?${rest}` : "";
+  }
   let socket;
   try {
     socket = await connectPreview(target.port);
@@ -643,7 +704,7 @@ async function proxyPreviewHttp(request, response, target, search) {
     });
     reply.on("end", () => {
       if (streaming) { response.end(); return; }
-      const html = injectLiveInterceptor(Buffer.concat(chunks).toString("utf8"));
+      const html = injectLiveInterceptor(Buffer.concat(chunks).toString("utf8"), captureBodies);
       const replyHeaders = { ...reply.headers };
       delete replyHeaders["content-length"];
       delete replyHeaders.etag;

@@ -17,6 +17,11 @@ export interface LiveRequestEvent {
   at: string;
   port: number;
   source: "preview" | "log" | "browser";
+  // Captured JSON bodies, only when the user opted in (Settings) and the
+  // preview interceptor saw them. Bounded by the sidecar; memory only.
+  requestBody?: unknown;
+  responseBody?: unknown;
+  bodyTruncated?: boolean;
 }
 
 export interface LiveFile {
@@ -393,4 +398,78 @@ export function liveEventLabel(event: LiveRequestEvent): string {
   const status = event.status ? ` ${event.status}` : "";
   const ms = event.durationMs > 0 ? ` · ${Math.round(event.durationMs)} ms` : "";
   return `${event.method} ${cleanPath(event.path)}${status}${ms}`;
+}
+
+
+// RealInputChoice is the latest captured live event that can feed a block,
+// with the values mapped onto its parameters.
+export interface RealInputChoice {
+  event: LiveRequestEvent;
+  values: Record<string, unknown>;
+  body: unknown; // response body when present, else request body
+  label: string;
+}
+
+function plainRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+// realInputValues maps a captured body onto parameter names. Request
+// fields win for inputs; response fields fill the rest.
+export function realInputValues(
+  parameters: string[],
+  event: LiveRequestEvent,
+): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
+  const request = plainRecord(event.requestBody);
+  const response = plainRecord(event.responseBody);
+  for (const name of parameters) {
+    if (parameters.length === 1 && ["input", "data", "options", "props"].includes(name)) {
+      values[name] = event.requestBody ?? event.responseBody;
+    } else if (request && name in request) values[name] = request[name];
+    else if (response && name in response) values[name] = response[name];
+    else values[name] = undefined;
+  }
+  if (parameters.length === 1 && values[parameters[0]] === undefined) {
+    values[parameters[0]] = event.requestBody ?? event.responseBody;
+  }
+  return values;
+}
+
+// latestRealInputForBlock finds the newest captured event with a body
+// that matches the block (live match by file/block, or the block name /
+// file base appearing in the route). Null when nothing real was captured,
+// so the UI honestly falls back to mocks.
+export function latestRealInputForBlock(
+  block: CodeBlock,
+  file: string,
+  events: LiveRequestEvent[],
+  files: LiveFile[],
+): RealInputChoice | null {
+  const base = singular((file.split("/").pop() ?? "").replace(/\.[^.]+$/, "").toLowerCase());
+  const candidates = events
+    .filter((event) => event.requestBody !== undefined || event.responseBody !== undefined)
+    .sort((left, right) => right.id - left.id);
+  for (const event of candidates) {
+    const matches = matchLiveEvent(event, files);
+    const matched = matches.some((match) =>
+      (match.file === file && (match.blockId === block.id || match.blockName === block.name))
+      || match.blockName === block.name);
+    const pathParts = segments(event.path).map((part) => singular(part.toLowerCase()));
+    const routeNamed = pathParts.includes(singular(block.name.toLowerCase()))
+      || (base !== "" && pathParts.includes(base));
+    // A component block matches any captured API call its file's
+    // functions would make; route-named or file-matched is enough there.
+    const fileMatched = matches.some((match) => match.file === file);
+    if (!matched && !routeNamed && !(block.kind === "data" && fileMatched)) continue;
+    return {
+      event,
+      values: realInputValues(block.inputs, event),
+      body: event.responseBody ?? event.requestBody,
+      label: `real · ${liveEventLabel(event)}`,
+    };
+  }
+  return null;
 }
