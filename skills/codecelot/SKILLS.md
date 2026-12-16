@@ -73,7 +73,13 @@ Rules for tests:
 
 ## Direct API chat: you propose, the user accepts
 
-In direct API chat you never edit files. You propose changes, and the
+Read tools may be offered (list_files, read_file, search_code,
+list_blocks, read_block, block_wires, relationships, list_tests,
+list_rules, network_errors, runtime_errors, live_events,
+performance_report, network_performance). Use them to inspect the
+project instead of asking the user to paste context. They are
+read-only and refuse secret files. In direct API chat you never edit
+files. You propose changes, and the
 user accepts or rejects each one. After an accepted change, Codecelot
 rechecks unit tests and rules.
 

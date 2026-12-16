@@ -8,6 +8,7 @@ RUN apk add --no-cache git \
 
 WORKDIR /agent
 COPY agent/sidecar.mjs ./sidecar.mjs
+COPY agent/mcp-server.mjs ./mcp-server.mjs
 
 # Harness home on the private volume, owned by the runtime user so a fresh
 # named volume is writable. HOME/XDG point there too, so a plain

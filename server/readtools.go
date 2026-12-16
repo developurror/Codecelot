@@ -1,0 +1,1107 @@
+package main
+
+// Read-only agent tools: one implementation behind the MCP server the
+// harness spawns and the direct API function-calling loop. Every tool is
+// class "read" in the permission table (allow by default), confined to
+// one project folder, and refuses secret-shaped files. Nothing here
+// writes, runs, or deletes; run/write tools are a later slice.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+// readToolDef is one tool definition shared by MCP tools/list and the
+// direct-route function definitions.
+type readToolDef struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+	Annotations map[string]any `json:"annotations"`
+	Permission  string         `json:"permission"` // permission class; read tools are allow
+}
+
+type blockRef struct {
+	File string `json:"file"`
+	Name string `json:"name"`
+}
+
+// readToolResult is what both routes hand back. Blocks/Files name what
+// the tool touched so the UI can light the graph like a user click.
+type readToolResult struct {
+	Tool      string     `json:"tool"`
+	Summary   string     `json:"summary"`
+	Data      any        `json:"data"`
+	Blocks    []blockRef `json:"blocks,omitempty"`
+	Files     []string   `json:"files,omitempty"`
+	Truncated bool       `json:"truncated,omitempty"`
+}
+
+func toolSchema(properties map[string]any, required ...string) map[string]any {
+	schema := map[string]any{
+		"type":                 "object",
+		"properties":           properties,
+		"additionalProperties": false,
+	}
+	if len(required) > 0 {
+		schema["required"] = required
+	}
+	return schema
+}
+
+func stringArg(description string) map[string]any {
+	return map[string]any{"type": "string", "description": description}
+}
+
+func intArg(description string) map[string]any {
+	return map[string]any{"type": "integer", "description": description}
+}
+
+// readToolDefinitions is the whole read surface. Descriptions say what
+// the user sees in the UI, so the agent reasons over the same evidence.
+func readToolDefinitions() []readToolDef {
+	annotations := map[string]any{
+		"readOnlyHint": true, "destructiveHint": false,
+		"idempotentHint": true, "openWorldHint": false,
+	}
+	defs := []readToolDef{
+		{Name: "list_files", Description: "List project files and folders (Project tree). Optional folder path and limit.",
+			InputSchema: toolSchema(map[string]any{"path": stringArg("Project-relative folder, empty for root"), "limit": intArg("Max entries, default 200")})},
+		{Name: "read_file", Description: "Read one project file, optionally a line range. Secret files (.env, keys) are refused.",
+			InputSchema: toolSchema(map[string]any{"path": stringArg("Project-relative file path"), "startLine": intArg("First line, 1-based"), "endLine": intArg("Last line, inclusive")}, "path")},
+		{Name: "search_code", Description: "Search project code for literal text; returns file, line, and the matching line.",
+			InputSchema: toolSchema(map[string]any{"query": stringArg("Literal text to find"), "path": stringArg("Optional folder to search under"), "limit": intArg("Max matches, default 50")}, "query")},
+		{Name: "list_blocks", Description: "List graph blocks (functions, data, classes, imports, components) in one file, or the whole project.",
+			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional project-relative file"), "limit": intArg("Max blocks, default 200")})},
+		{Name: "read_block", Description: "Read one graph block: its code, inputs, outputs, calls, description, tests, and rules.",
+			InputSchema: toolSchema(map[string]any{"name": stringArg("Block name"), "file": stringArg("Optional file to disambiguate")}, "name")},
+		{Name: "block_wires", Description: "Wires between blocks: who a block calls and who calls it. Without a name, all wires in scope.",
+			InputSchema: toolSchema(map[string]any{"name": stringArg("Optional block name"), "file": stringArg("Optional file scope")})},
+		{Name: "relationships", Description: "File relationships: imports between project files and the blocks each file exports.",
+			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional file scope")})},
+		{Name: "list_tests", Description: "Unit tests in the project (spec cards and test() calls), optionally for one file or block.",
+			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional source or test file"), "block": stringArg("Optional block name")})},
+		{Name: "list_rules", Description: "Rules blocks must obey, with honest check labels (none is a proof). Project rules plus per-block rules.",
+			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional file scope"), "block": stringArg("Optional block name")})},
+		{Name: "network_errors", Description: "Failed requests from the running app preview (Debugger Network errors): method, path, status, timing. No bodies or headers.",
+			InputSchema: toolSchema(map[string]any{"limit": intArg("Max errors, default 20")})},
+		{Name: "runtime_errors", Description: "Browser runtime errors from the running app preview: message, source file and line, stack excerpt.",
+			InputSchema: toolSchema(map[string]any{"limit": intArg("Max errors, default 20")})},
+		{Name: "live_events", Description: "Recent live events from the running app: requests and runtime errors, newest last.",
+			InputSchema: toolSchema(map[string]any{"limit": intArg("Max events, default 30")})},
+		{Name: "performance_report", Description: "Performance evidence: per-block run timings (average, last, slowest, baseline) from saved graph/test runs.",
+			InputSchema: toolSchema(map[string]any{})},
+		{Name: "network_performance", Description: "Network response times per route from live capture: average, p95, max, calls, errors.",
+			InputSchema: toolSchema(map[string]any{})},
+	}
+	for index := range defs {
+		defs[index].Annotations = annotations
+		defs[index].Permission = "allow"
+	}
+	return defs
+}
+
+func isReadTool(name string) bool {
+	for _, def := range readToolDefinitions() {
+		if def.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// handleReadTools lists the read tools and the permission table for them.
+func (config serverConfig) handleReadTools(response http.ResponseWriter, request *http.Request) {
+	writeJSON(response, http.StatusOK, map[string]any{
+		"tools": readToolDefinitions(),
+		"permissions": []map[string]any{
+			{"class": "read", "default": "allow", "examples": "list/read files and blocks, tests, rules, network and runtime errors, performance"},
+			{"class": "run-checks", "default": "allow", "examples": "unit tests, rules, graph chain (later slice)"},
+			{"class": "write", "default": "proposal-or-checkpoint", "examples": "code changes (later slice)"},
+			{"class": "destructive", "default": "ask", "examples": "delete files, restore checkpoint (later slice)"},
+			{"class": "outside-project", "default": "never", "examples": "anything beyond the workspace folder"},
+		},
+	})
+}
+
+// handleReadToolCall runs one read tool. The MCP wrapper and tests use
+// this; the direct loop calls executeReadTool in-process.
+func (config serverConfig) handleReadToolCall(response http.ResponseWriter, request *http.Request) {
+	var body struct {
+		Project   string         `json:"project"`
+		Name      string         `json:"name"`
+		Arguments map[string]any `json:"arguments"`
+	}
+	if err := decodeJSONBody(request, &body); err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	result, err := config.executeReadTool(request.Context(), body.Project, body.Name, body.Arguments)
+	if err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(response, http.StatusOK, result)
+}
+
+// --- argument helpers -------------------------------------------------------
+
+func argString(args map[string]any, key string) string {
+	if value, ok := args[key].(string); ok {
+		return strings.TrimSpace(value)
+	}
+	return ""
+}
+
+func argInt(args map[string]any, key string, fallback, min, max int) int {
+	value := fallback
+	switch raw := args[key].(type) {
+	case float64:
+		value = int(raw)
+	case json.Number:
+		if parsed, err := raw.Int64(); err == nil {
+			value = int(parsed)
+		}
+	}
+	if value < min {
+		return min
+	}
+	if value > max {
+		return max
+	}
+	return value
+}
+
+// secretFileName reports files no read tool may open: env files, keys,
+// credential stores. The refusal is shown to the agent, never silent.
+func secretFileName(path string) bool {
+	base := strings.ToLower(filepath.Base(path))
+	if base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env") {
+		return true
+	}
+	for _, suffix := range []string{".pem", ".key", ".p12", ".pfx", ".keystore"} {
+		if strings.HasSuffix(base, suffix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(base, "id_rsa") || strings.HasPrefix(base, "id_ed25519") ||
+		strings.HasPrefix(base, "credentials") || base == ".npmrc" || base == ".netrc" {
+		return true
+	}
+	return false
+}
+
+var skippedToolDirs = map[string]bool{
+	"node_modules": true, ".git": true, "dist": true, "build": true,
+	"coverage": true, "vendor": true, ".codecelot": true,
+}
+
+var sourceExtensions = map[string]bool{
+	".js": true, ".jsx": true, ".ts": true, ".tsx": true, ".mjs": true,
+	".cjs": true, ".vue": true, ".svelte": true,
+}
+
+func isSourcePath(path string) bool {
+	return sourceExtensions[strings.ToLower(filepath.Ext(path))] &&
+		!strings.HasSuffix(strings.ToLower(path), ".min.js")
+}
+
+// toolProjectFiles walks the project once, skipping dependency/build
+// folders. Returns project-relative slash paths, sorted.
+func toolProjectFiles(projectRoot string) []string {
+	files := []string{}
+	_ = filepath.WalkDir(projectRoot, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if entry.IsDir() {
+			if path != projectRoot && skippedToolDirs[entry.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if relative, err := filepath.Rel(projectRoot, path); err == nil {
+			files = append(files, filepath.ToSlash(relative))
+		}
+		if len(files) >= maxListedEntries {
+			return fs.SkipAll
+		}
+		return nil
+	})
+	sort.Strings(files)
+	return files
+}
+
+func readToolFile(projectRoot, relative string) (string, error) {
+	if secretFileName(relative) {
+		return "", fmt.Errorf("refused: %s looks like a secret file; read tools never open those", relative)
+	}
+	absolute, err := resolveProjectPath(projectRoot, relative)
+	if err != nil {
+		return "", err
+	}
+	content, err := readLimitedFile(absolute)
+	if err != nil {
+		return "", err
+	}
+	return string(content), nil
+}
+
+// --- block parsing (Go mirror of the graph parser's shape) ------------------
+// Heuristic like src/blocks.ts: top-level declarations become blocks.
+// The UI parser stays the richer one; tools only need names, ranges,
+// inputs, and call edges, and say so.
+
+type toolBlock struct {
+	Name      string   `json:"name"`
+	Kind      string   `json:"kind"`
+	File      string   `json:"file"`
+	StartLine int      `json:"startLine"`
+	EndLine   int      `json:"endLine"`
+	Inputs    []string `json:"inputs,omitempty"`
+	Outputs   []string `json:"outputs,omitempty"`
+	Exported  bool     `json:"exported,omitempty"`
+	Members   []string `json:"members,omitempty"`
+	Source    string   `json:"source,omitempty"`
+	Calls     []string `json:"calls,omitempty"`
+	Code      string   `json:"code,omitempty"`
+}
+
+var (
+	toolImportPattern   = regexp.MustCompile(`^import\s+(?:type\s+)?(?:(.+?)\s+from\s+)?["']([^"']+)["']`)
+	toolFunctionPattern = regexp.MustCompile(`^(export\s+)?(?:default\s+)?(async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(([^)]*)\)`)
+	toolClassPattern    = regexp.MustCompile(`^(export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)`)
+	toolVariablePattern = regexp.MustCompile(`^(export\s+)?(const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(.*)$`)
+	toolTypePattern     = regexp.MustCompile(`^(export\s+)?(interface|type|enum)\s+([A-Za-z_$][\w$]*)`)
+	toolCallPattern     = regexp.MustCompile(`\b([A-Za-z_$][\w$]*)\s*\(`)
+	toolScriptPattern   = regexp.MustCompile(`(?s)<script[^>]*>(.*?)</script>`)
+)
+
+var callKeywords = map[string]bool{
+	"if": true, "for": true, "while": true, "switch": true, "catch": true,
+	"return": true, "function": true, "typeof": true, "new": true,
+}
+
+// stripLineNoise blanks strings and line comments for brace counting.
+func stripLineNoise(line string) string {
+	var out strings.Builder
+	for index := 0; index < len(line); index++ {
+		character := line[index]
+		if character == '/' && index+1 < len(line) && line[index+1] == '/' {
+			break
+		}
+		if character == '"' || character == '\'' || character == '`' {
+			index++
+			for index < len(line) && line[index] != character {
+				if line[index] == '\\' {
+					index++
+				}
+				index++
+			}
+			out.WriteString(`""`)
+			continue
+		}
+		out.WriteByte(character)
+	}
+	return out.String()
+}
+
+func parameterNamesTool(text string) []string {
+	names := []string{}
+	depth := 0
+	current := ""
+	flush := func() {
+		name := strings.TrimSpace(current)
+		name = strings.TrimPrefix(name, "...")
+		if cut := strings.IndexAny(name, "=:"); cut >= 0 {
+			name = strings.TrimSpace(name[:cut])
+		}
+		if name != "" {
+			names = append(names, name)
+		}
+		current = ""
+	}
+	for _, character := range text {
+		if strings.ContainsRune("([{<", character) {
+			depth++
+		}
+		if strings.ContainsRune(")]}>", character) {
+			depth--
+		}
+		if character == ',' && depth == 0 {
+			flush()
+			continue
+		}
+		current += string(character)
+	}
+	flush()
+	return names
+}
+
+// parseToolBlocks extracts top-level blocks from one source file. Vue and
+// Svelte files parse their <script> sections with whole-file line numbers
+// and gain a component block named after the file.
+func parseToolBlocks(file, text string) []toolBlock {
+	blocks := []toolBlock{}
+	sections := []struct {
+		text       string
+		lineOffset int
+	}{{text, 0}}
+	if strings.HasSuffix(file, ".vue") || strings.HasSuffix(file, ".svelte") {
+		base := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+		blocks = append(blocks, toolBlock{
+			Name: base, Kind: "component", File: file,
+			StartLine: 1, EndLine: strings.Count(text, "\n") + 1, Exported: true,
+		})
+		sections = sections[:0]
+		for _, match := range toolScriptPattern.FindAllStringSubmatchIndex(text, -1) {
+			sections = append(sections, struct {
+				text       string
+				lineOffset int
+			}{text[match[2]:match[3]], strings.Count(text[:match[2]], "\n")})
+		}
+	}
+	for _, section := range sections {
+		blocks = append(blocks, parseToolSection(file, section.text, section.lineOffset)...)
+	}
+	// Call edges: names this block calls that are blocks somewhere in file.
+	names := map[string]bool{}
+	for _, block := range blocks {
+		names[block.Name] = true
+	}
+	for index := range blocks {
+		calls := []string{}
+		seen := map[string]bool{}
+		for _, match := range toolCallPattern.FindAllStringSubmatch(blocks[index].Code, -1) {
+			name := match[1]
+			if callKeywords[name] || name == blocks[index].Name || seen[name] {
+				continue
+			}
+			seen[name] = true
+			calls = append(calls, name)
+		}
+		sort.Strings(calls)
+		blocks[index].Calls = calls
+	}
+	return blocks
+}
+
+func parseToolSection(file, text string, lineOffset int) []toolBlock {
+	lines := strings.Split(text, "\n")
+	depths := make([]int, len(lines))
+	depth := 0
+	for index, line := range lines {
+		depths[index] = depth
+		for _, character := range stripLineNoise(line) {
+			if character == '{' {
+				depth++
+			}
+			if character == '}' && depth > 0 {
+				depth--
+			}
+		}
+	}
+	endOf := func(start int) int {
+		sawBrace := false
+		for index := start; index < len(lines); index++ {
+			stripped := stripLineNoise(lines[index])
+			if strings.Contains(stripped, "{") {
+				sawBrace = true
+			}
+			depthAfter := 0
+			if index+1 < len(lines) {
+				depthAfter = depths[index+1]
+			}
+			if sawBrace && depthAfter == 0 {
+				return index
+			}
+			if !sawBrace && strings.Contains(stripped, ";") {
+				return index
+			}
+			if !sawBrace && index > start && strings.TrimSpace(lines[index]) == "" {
+				return index - 1
+			}
+		}
+		return len(lines) - 1
+	}
+	blocks := []toolBlock{}
+	for index := 0; index < len(lines); index++ {
+		if depths[index] != 0 {
+			continue
+		}
+		trimmed := strings.TrimSpace(lines[index])
+		var block *toolBlock
+		if match := toolImportPattern.FindStringSubmatch(trimmed); match != nil {
+			members := []string{}
+			if named := regexp.MustCompile(`\{([^}]*)\}`).FindStringSubmatch(match[1]); named != nil {
+				for _, part := range strings.Split(named[1], ",") {
+					local := strings.TrimSpace(part)
+					if asParts := strings.Split(local, " as "); len(asParts) > 1 {
+						local = strings.TrimSpace(asParts[len(asParts)-1])
+					}
+					if local != "" {
+						members = append(members, local)
+					}
+				}
+			}
+			if def := regexp.MustCompile(`^([A-Za-z_$][\w$]*)\s*(?:,|$)`).FindStringSubmatch(strings.TrimSpace(match[1])); def != nil {
+				members = append([]string{def[1]}, members...)
+			}
+			name := match[2]
+			if len(members) > 0 {
+				name = members[0]
+			}
+			block = &toolBlock{Name: name, Kind: "import", Members: members, Source: match[2]}
+		} else if match := toolFunctionPattern.FindStringSubmatch(trimmed); match != nil {
+			block = &toolBlock{Name: match[3], Kind: "function", Exported: match[1] != "", Inputs: parameterNamesTool(match[4])}
+		} else if match := toolClassPattern.FindStringSubmatch(trimmed); match != nil {
+			block = &toolBlock{Name: match[2], Kind: "class", Exported: match[1] != ""}
+		} else if match := toolTypePattern.FindStringSubmatch(trimmed); match != nil {
+			block = &toolBlock{Name: match[3], Kind: "data", Exported: match[1] != ""}
+		} else if match := toolVariablePattern.FindStringSubmatch(trimmed); match != nil {
+			kind := "data"
+			inputs := []string{}
+			rest := strings.TrimSpace(match[4])
+			if arrow := regexp.MustCompile(`^(?:async\s*)?\(([^)]*)\)\s*(?::[^=]+)?=>`).FindStringSubmatch(rest); arrow != nil {
+				kind = "function"
+				inputs = parameterNamesTool(arrow[1])
+			} else if single := regexp.MustCompile(`^(?:async\s*)?([A-Za-z_$][\w$]*)\s*=>`).FindStringSubmatch(rest); single != nil {
+				kind = "function"
+				inputs = []string{single[1]}
+			}
+			block = &toolBlock{Name: match[3], Kind: kind, Exported: match[1] != "", Inputs: inputs}
+		}
+		if block == nil {
+			continue
+		}
+		end := endOf(index)
+		block.File = file
+		block.StartLine = lineOffset + index + 1
+		block.EndLine = lineOffset + end + 1
+		block.Code = strings.Join(lines[index:end+1], "\n")
+		if strings.Contains(block.Code, "return") && block.Kind == "function" {
+			block.Outputs = []string{"result"}
+		}
+		if block.Kind == "class" {
+			for _, member := range regexp.MustCompile(`(?m)^\s*(?:async\s+|static\s+|get\s+|set\s+)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{`).FindAllStringSubmatch(block.Code, -1) {
+				if !callKeywords[member[1]] {
+					block.Members = append(block.Members, member[1])
+				}
+			}
+		}
+		blocks = append(blocks, *block)
+		index = end
+	}
+	return blocks
+}
+
+// projectToolBlocks parses every source file (or one file) in scope.
+func projectToolBlocks(projectRoot, onlyFile string) ([]toolBlock, []string) {
+	files := toolProjectFiles(projectRoot)
+	blocks := []toolBlock{}
+	used := []string{}
+	for _, file := range files {
+		if onlyFile != "" && file != onlyFile {
+			continue
+		}
+		if !isSourcePath(file) || strings.Contains(file, ".test.") {
+			continue
+		}
+		text, err := readToolFile(projectRoot, file)
+		if err != nil {
+			continue
+		}
+		used = append(used, file)
+		blocks = append(blocks, parseToolBlocks(file, text)...)
+	}
+	return blocks, used
+}
+
+func blockRefs(blocks []toolBlock, limit int) []blockRef {
+	refs := []blockRef{}
+	seen := map[string]bool{}
+	for _, block := range blocks {
+		key := block.File + "::" + block.Name
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		refs = append(refs, blockRef{File: block.File, Name: block.Name})
+		if len(refs) >= limit {
+			break
+		}
+	}
+	return refs
+}
+
+// projectMetadata reads .codecelot/project.json (descriptions, rules,
+// performance). Missing or corrupt metadata reads as empty, like the UI.
+func projectMetadata(projectRoot string) map[string]any {
+	raw, err := os.ReadFile(filepath.Join(projectRoot, ".codecelot", "project.json"))
+	if err != nil {
+		return map[string]any{}
+	}
+	var parsed map[string]any
+	if json.Unmarshal(raw, &parsed) != nil {
+		return map[string]any{}
+	}
+	return parsed
+}
+
+// fetchLiveEvents asks the sidecar for its preview event ring buffer.
+// Agent container down is a plain note in the result, not a tool failure.
+func (config serverConfig) fetchLiveEvents(ctx context.Context) ([]map[string]any, string) {
+	ctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, agentURL()+"/preview-events?since=0", nil)
+	if err != nil {
+		return nil, "live capture unavailable"
+	}
+	reply, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return nil, "agent container not running, so no live capture yet: start it with docker compose --profile agent up, run the project, and open the agent preview"
+	}
+	defer reply.Body.Close()
+	var parsed struct {
+		Events []map[string]any `json:"events"`
+	}
+	if json.NewDecoder(io.LimitReader(reply.Body, 4<<20)).Decode(&parsed) != nil {
+		return nil, "live capture answered in an unexpected shape"
+	}
+	return parsed.Events, ""
+}
+
+// slimLiveEvent keeps the evidence, drops bodies and headers: tokens and
+// privacy both argue against shipping captured payloads to the model.
+func slimLiveEvent(event map[string]any) map[string]any {
+	slim := map[string]any{}
+	for _, key := range []string{"method", "path", "query", "status", "durationMs", "at", "port", "source", "kind", "runtimeKind", "message", "sourceFile", "line", "column"} {
+		if value, ok := event[key]; ok {
+			slim[key] = value
+		}
+	}
+	if stack, ok := event["stack"].(string); ok && stack != "" {
+		if len(stack) > 1200 {
+			stack = stack[:1200] + "\n[stack trimmed]"
+		}
+		slim["stack"] = stack
+	}
+	return slim
+}
+
+func eventStatus(event map[string]any) int {
+	if status, ok := event["status"].(float64); ok {
+		return int(status)
+	}
+	return 0
+}
+
+// executeReadTool runs one read tool against one project. Unknown or
+// write-shaped names are refused here, at the tool boundary.
+func (config serverConfig) executeReadTool(ctx context.Context, project, name string, args map[string]any) (readToolResult, error) {
+	if !isReadTool(name) {
+		return readToolResult{}, fmt.Errorf("tool %q is not a Codecelot read tool; write and run tools are not offered yet", name)
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	projectRoot, err := resolveProjectRoot(config.workspaceRoot, project)
+	if err != nil {
+		return readToolResult{}, err
+	}
+	if info, err := os.Stat(projectRoot); err != nil || !info.IsDir() {
+		return readToolResult{}, fmt.Errorf("project %q not found", project)
+	}
+	result := readToolResult{Tool: name}
+
+	switch name {
+	case "list_files":
+		prefix := strings.Trim(argString(args, "path"), "/")
+		limit := argInt(args, "limit", 200, 1, 1000)
+		entries := []map[string]any{}
+		for _, file := range toolProjectFiles(projectRoot) {
+			if prefix != "" && file != prefix && !strings.HasPrefix(file, prefix+"/") {
+				continue
+			}
+			entries = append(entries, map[string]any{"path": file, "kind": "file", "secret": secretFileName(file)})
+			if len(entries) >= limit {
+				result.Truncated = true
+				break
+			}
+		}
+		result.Summary = fmt.Sprintf("%d files in %s", len(entries), project)
+		result.Data = map[string]any{"project": project, "entries": entries}
+
+	case "read_file":
+		path := argString(args, "path")
+		text, err := readToolFile(projectRoot, path)
+		if err != nil {
+			return readToolResult{}, err
+		}
+		lines := strings.Split(text, "\n")
+		start := argInt(args, "startLine", 1, 1, len(lines)+1)
+		end := argInt(args, "endLine", len(lines), start, len(lines))
+		if end-start+1 > 400 {
+			end = start + 399
+			result.Truncated = true
+		}
+		kept := strings.Join(lines[start-1:end], "\n")
+		if len(kept) > 16000 {
+			kept = kept[:16000]
+			result.Truncated = true
+		}
+		result.Summary = fmt.Sprintf("%s lines %d-%d of %d", path, start, end, len(lines))
+		result.Files = []string{path}
+		result.Data = map[string]any{"path": path, "startLine": start, "endLine": end, "totalLines": len(lines), "text": kept}
+
+	case "search_code":
+		query := argString(args, "query")
+		if query == "" {
+			return readToolResult{}, errors.New("search_code needs a query")
+		}
+		prefix := strings.Trim(argString(args, "path"), "/")
+		limit := argInt(args, "limit", 50, 1, 200)
+		matches := []map[string]any{}
+		lowerQuery := strings.ToLower(query)
+		for _, file := range toolProjectFiles(projectRoot) {
+			if prefix != "" && !strings.HasPrefix(file, prefix+"/") && file != prefix {
+				continue
+			}
+			if secretFileName(file) {
+				continue
+			}
+			text, err := readToolFile(projectRoot, file)
+			if err != nil || strings.ContainsRune(text, '\x00') {
+				continue
+			}
+			for index, line := range strings.Split(text, "\n") {
+				if !strings.Contains(strings.ToLower(line), lowerQuery) {
+					continue
+				}
+				trimmed := strings.TrimSpace(line)
+				if len(trimmed) > 240 {
+					trimmed = trimmed[:240]
+				}
+				matches = append(matches, map[string]any{"file": file, "line": index + 1, "text": trimmed})
+				if !containsString(result.Files, file) {
+					result.Files = append(result.Files, file)
+				}
+				if len(matches) >= limit {
+					result.Truncated = true
+					break
+				}
+			}
+			if len(matches) >= limit {
+				break
+			}
+		}
+		result.Summary = fmt.Sprintf("%d matches for %q", len(matches), query)
+		result.Data = map[string]any{"query": query, "matches": matches}
+
+	case "list_blocks":
+		blocks, used := projectToolBlocks(projectRoot, argString(args, "file"))
+		limit := argInt(args, "limit", 200, 1, 500)
+		listed := []toolBlock{}
+		for _, block := range blocks {
+			block.Code = ""
+			listed = append(listed, block)
+			if len(listed) >= limit {
+				result.Truncated = true
+				break
+			}
+		}
+		result.Summary = fmt.Sprintf("%d blocks in %d files", len(listed), len(used))
+		result.Blocks = blockRefs(listed, 40)
+		result.Files = used
+		result.Data = map[string]any{"blocks": listed}
+
+	case "read_block":
+		blockName := argString(args, "name")
+		blocks, _ := projectToolBlocks(projectRoot, argString(args, "file"))
+		var found *toolBlock
+		matches := []toolBlock{}
+		for index := range blocks {
+			if blocks[index].Name == blockName {
+				matches = append(matches, blocks[index])
+			}
+		}
+		if len(matches) == 0 {
+			return readToolResult{}, fmt.Errorf("block %q not found; list_blocks shows what exists", blockName)
+		}
+		found = &matches[0]
+		if len(found.Code) > 12000 {
+			found.Code = found.Code[:12000]
+			result.Truncated = true
+		}
+		metadata := projectMetadata(projectRoot)
+		meta := map[string]any{}
+		if all, ok := metadata["blocks"].(map[string]any); ok {
+			if entry, ok := all[found.File+"::"+found.Name].(map[string]any); ok {
+				meta = entry
+			}
+		}
+		tests := collectToolTests(projectRoot, found.File, found.Name)
+		rules := collectToolRules(metadata, found.File, found.Name)
+		callers := []blockRef{}
+		for _, block := range blocks {
+			if containsString(block.Calls, found.Name) && block.Name != found.Name {
+				callers = append(callers, blockRef{File: block.File, Name: block.Name})
+			}
+		}
+		result.Summary = fmt.Sprintf("%s (%s) in %s lines %d-%d", found.Name, found.Kind, found.File, found.StartLine, found.EndLine)
+		result.Blocks = append([]blockRef{{File: found.File, Name: found.Name}}, callers...)
+		result.Files = []string{found.File}
+		result.Data = map[string]any{
+			"block": found, "description": meta["description"], "metadata": meta,
+			"tests": tests, "rules": rules, "callers": callers,
+			"sameNameElsewhere": len(matches) - 1,
+		}
+
+	case "block_wires", "relationships":
+		blocks, used := projectToolBlocks(projectRoot, argString(args, "file"))
+		byName := map[string][]toolBlock{}
+		for _, block := range blocks {
+			byName[block.Name] = append(byName[block.Name], block)
+		}
+		wires := []map[string]any{}
+		focus := argString(args, "name")
+		for _, block := range blocks {
+			for _, call := range block.Calls {
+				targets := byName[call]
+				if len(targets) == 0 {
+					continue
+				}
+				target := targets[0]
+				for _, candidate := range targets {
+					if candidate.File == block.File {
+						target = candidate
+						break
+					}
+				}
+				if focus != "" && block.Name != focus && target.Name != focus {
+					continue
+				}
+				wires = append(wires, map[string]any{
+					"from": blockRef{File: block.File, Name: block.Name},
+					"to":   blockRef{File: target.File, Name: target.Name},
+				})
+				if len(wires) >= 300 {
+					result.Truncated = true
+					break
+				}
+			}
+		}
+		imports := []map[string]any{}
+		exports := map[string][]string{}
+		for _, block := range blocks {
+			if block.Kind == "import" {
+				imports = append(imports, map[string]any{"file": block.File, "source": block.Source, "names": block.Members})
+			}
+			if block.Exported {
+				exports[block.File] = append(exports[block.File], block.Name)
+			}
+		}
+		result.Summary = fmt.Sprintf("%d wires, %d imports across %d files", len(wires), len(imports), len(used))
+		result.Blocks = blockRefs(blocks, 40)
+		result.Files = used
+		result.Data = map[string]any{"wires": wires, "imports": imports, "exports": exports}
+
+	case "list_tests":
+		tests := collectToolTests(projectRoot, argString(args, "file"), argString(args, "block"))
+		result.Summary = fmt.Sprintf("%d unit tests", len(tests))
+		for _, test := range tests {
+			if file, ok := test["file"].(string); ok && !containsString(result.Files, file) {
+				result.Files = append(result.Files, file)
+			}
+			if block, ok := test["block"].(string); ok && block != "" {
+				result.Blocks = append(result.Blocks, blockRef{File: test["file"].(string), Name: block})
+			}
+		}
+		result.Data = map[string]any{"tests": tests}
+
+	case "list_rules":
+		rules := collectToolRules(projectMetadata(projectRoot), argString(args, "file"), argString(args, "block"))
+		result.Summary = fmt.Sprintf("%d rules (labelled by check strength; none is a proof)", len(rules))
+		result.Data = map[string]any{"rules": rules}
+
+	case "network_errors", "runtime_errors", "live_events":
+		events, note := config.fetchLiveEvents(ctx)
+		limit := argInt(args, "limit", 20, 1, 100)
+		if name == "live_events" && args["limit"] == nil {
+			limit = 30
+		}
+		kept := []map[string]any{}
+		for _, event := range events {
+			isRuntime := event["kind"] == "runtime"
+			status := eventStatus(event)
+			switch name {
+			case "network_errors":
+				if isRuntime || !(status >= 400 || status == 0) {
+					continue
+				}
+			case "runtime_errors":
+				if !isRuntime {
+					continue
+				}
+			}
+			kept = append(kept, slimLiveEvent(event))
+		}
+		if len(kept) > limit {
+			kept = kept[len(kept)-limit:]
+			result.Truncated = true
+		}
+		result.Summary = fmt.Sprintf("%d %s", len(kept), strings.ReplaceAll(name, "_", " "))
+		if note != "" {
+			result.Summary = note
+		}
+		result.Data = map[string]any{"events": kept, "note": note}
+
+	case "performance_report":
+		metadata := projectMetadata(projectRoot)
+		performance, _ := metadata["performance"].(map[string]any)
+		runs, _ := performance["runs"].([]any)
+		baseline, _ := performance["baseline"].(map[string]any)
+		type totals struct {
+			sum, last, max float64
+			count          int
+		}
+		byBlock := map[string]*totals{}
+		for _, rawRun := range runs {
+			run, _ := rawRun.(map[string]any)
+			timings, _ := run["timings"].(map[string]any)
+			for key, rawValue := range timings {
+				value, _ := rawValue.(float64)
+				entry := byBlock[key]
+				if entry == nil {
+					entry = &totals{}
+					byBlock[key] = entry
+				}
+				entry.sum += value
+				entry.last = value
+				entry.max = math.Max(entry.max, value)
+				entry.count++
+			}
+		}
+		rows := []map[string]any{}
+		for key, entry := range byBlock {
+			file, blockName, _ := strings.Cut(key, "::")
+			row := map[string]any{
+				"file": file, "block": blockName, "runs": entry.count,
+				"averageMs": round2(entry.sum / float64(entry.count)),
+				"lastMs":    round2(entry.last), "slowestMs": round2(entry.max),
+			}
+			if base, ok := baseline[key].(float64); ok {
+				row["baselineMs"] = round2(base)
+			}
+			rows = append(rows, row)
+			result.Blocks = append(result.Blocks, blockRef{File: file, Name: blockName})
+		}
+		sort.Slice(rows, func(left, right int) bool {
+			return rows[left]["lastMs"].(float64) > rows[right]["lastMs"].(float64)
+		})
+		result.Summary = fmt.Sprintf("%d saved runs, %d timed blocks", len(runs), len(rows))
+		result.Data = map[string]any{"runs": len(runs), "blocks": rows}
+
+	case "network_performance":
+		events, note := config.fetchLiveEvents(ctx)
+		type routeTotals struct {
+			durations []float64
+			errors    int
+		}
+		byRoute := map[string]*routeTotals{}
+		for _, event := range events {
+			if event["kind"] == "runtime" {
+				continue
+			}
+			method, _ := event["method"].(string)
+			path, _ := event["path"].(string)
+			if method == "" || path == "" {
+				continue
+			}
+			route := method + " " + routePattern(path)
+			entry := byRoute[route]
+			if entry == nil {
+				entry = &routeTotals{}
+				byRoute[route] = entry
+			}
+			if duration, ok := event["durationMs"].(float64); ok {
+				entry.durations = append(entry.durations, duration)
+			}
+			if status := eventStatus(event); status >= 400 || status == 0 {
+				entry.errors++
+			}
+		}
+		rows := []map[string]any{}
+		for route, entry := range byRoute {
+			sort.Float64s(entry.durations)
+			row := map[string]any{"route": route, "calls": len(entry.durations), "errors": entry.errors}
+			if len(entry.durations) > 0 {
+				sum := 0.0
+				for _, duration := range entry.durations {
+					sum += duration
+				}
+				p95Index := int(math.Ceil(0.95*float64(len(entry.durations)))) - 1
+				if p95Index < 0 {
+					p95Index = 0
+				}
+				row["averageMs"] = round2(sum / float64(len(entry.durations)))
+				row["p95Ms"] = round2(entry.durations[p95Index])
+				row["maxMs"] = round2(entry.durations[len(entry.durations)-1])
+			}
+			rows = append(rows, row)
+		}
+		sort.Slice(rows, func(left, right int) bool {
+			leftAvg, _ := rows[left]["averageMs"].(float64)
+			rightAvg, _ := rows[right]["averageMs"].(float64)
+			return leftAvg > rightAvg
+		})
+		result.Summary = fmt.Sprintf("%d routes from live capture", len(rows))
+		if note != "" {
+			result.Summary = note
+		}
+		result.Data = map[string]any{"routes": rows, "note": note}
+	}
+	return result, nil
+}
+
+func containsString(values []string, wanted string) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
+}
+
+func round2(value float64) float64 {
+	return math.Round(value*100) / 100
+}
+
+// routePattern folds id-like path segments: /api/posts/42 -> /api/posts/:id.
+func routePattern(path string) string {
+	parts := strings.Split(path, "/")
+	for index, part := range parts {
+		if part == "" {
+			continue
+		}
+		if matched, _ := regexp.MatchString(`^(\d+|[0-9a-fA-F-]{16,})$`, part); matched {
+			parts[index] = ":id"
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+var (
+	specTestPattern  = regexp.MustCompile(`test\(\s*["']([^"']+)["']\s*,\s*["']([^"']+)["']`)
+	plainTestPattern = regexp.MustCompile(`test\(\s*["']([^"']+)["']\s*,`)
+)
+
+// collectToolTests reads spec cards test("block","title",{...}) and plain
+// test("name", ...) calls from test files.
+func collectToolTests(projectRoot, onlyFile, onlyBlock string) []map[string]any {
+	tests := []map[string]any{}
+	for _, file := range toolProjectFiles(projectRoot) {
+		if !strings.Contains(file, ".test.") {
+			continue
+		}
+		if onlyFile != "" && file != onlyFile &&
+			strings.TrimSuffix(file, ".test.js") != strings.TrimSuffix(onlyFile, ".js") &&
+			!strings.HasPrefix(file, strings.TrimSuffix(onlyFile, filepath.Ext(onlyFile))) {
+			continue
+		}
+		text, err := readToolFile(projectRoot, file)
+		if err != nil {
+			continue
+		}
+		seen := map[int]bool{}
+		for _, match := range specTestPattern.FindAllStringSubmatchIndex(text, -1) {
+			block := text[match[2]:match[3]]
+			title := text[match[4]:match[5]]
+			if onlyBlock != "" && block != onlyBlock {
+				continue
+			}
+			seen[match[0]] = true
+			tests = append(tests, map[string]any{
+				"file": file, "block": block, "title": title,
+				"line": strings.Count(text[:match[0]], "\n") + 1, "kind": "spec",
+			})
+		}
+		for _, match := range plainTestPattern.FindAllStringSubmatchIndex(text, -1) {
+			if seen[match[0]] {
+				continue
+			}
+			title := text[match[2]:match[3]]
+			block := title
+			if dot := strings.Index(title, "."); dot > 0 {
+				block = title[:dot]
+			}
+			if onlyBlock != "" && block != onlyBlock && title != onlyBlock {
+				continue
+			}
+			tests = append(tests, map[string]any{
+				"file": file, "block": block, "title": title,
+				"line": strings.Count(text[:match[0]], "\n") + 1, "kind": "test",
+			})
+		}
+	}
+	return tests
+}
+
+var ruleLabelsTool = map[string]string{
+	"static-contains": "static check", "static-forbids": "static check",
+	"runtime-no-throw": "runtime check", "generated-no-throw": "generated cases",
+}
+
+// collectToolRules flattens project and per-block rules from metadata.
+func collectToolRules(metadata map[string]any, onlyFile, onlyBlock string) []map[string]any {
+	rules := []map[string]any{}
+	appendRules := func(scope, file, block string, raw any) {
+		list, _ := raw.([]any)
+		for _, item := range list {
+			rule, _ := item.(map[string]any)
+			kind, _ := rule["kind"].(string)
+			label := ruleLabelsTool[kind]
+			if label == "" {
+				label = "not checked yet"
+			}
+			rules = append(rules, map[string]any{
+				"scope": scope, "file": file, "block": block,
+				"text": rule["text"], "kind": kind, "pattern": rule["pattern"],
+				"label": label,
+			})
+		}
+	}
+	if onlyBlock == "" {
+		appendRules("project", "", "", metadata["projectRules"])
+	}
+	if blockRules, ok := metadata["blockRules"].(map[string]any); ok {
+		keys := []string{}
+		for key := range blockRules {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			file, block, _ := strings.Cut(key, "::")
+			if onlyFile != "" && file != onlyFile {
+				continue
+			}
+			if onlyBlock != "" && block != onlyBlock {
+				continue
+			}
+			appendRules("block", file, block, blockRules[key])
+		}
+	}
+	return rules
+}

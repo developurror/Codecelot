@@ -240,7 +240,7 @@ test("provider cards and model overlay are wired", () => {
 test("agent settings picker is wired and persisted", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   assert.match(app, /Agent route/);
-  assert.match(app, /Direct API \(proposals\)/);
+  assert.match(app, /Direct API \(read tools \+ proposals\)/);
   assert.match(app, /Harness \(OpenCode\)/);
   assert.match(app, /renderProviderOptions\(\)/);
   assert.match(app, /modelPickerOptions\(savedProviderWithModels\(provider\)\)/);
@@ -278,4 +278,13 @@ test("quotas, prices, and stop-and-ask are wired", () => {
   assert.match(app, /starterAutomaticQuota\(\)/);
   assert.match(app, /quotaStatusLabel\(status\)/);
   assert.match(app, /entry\.quotaWarnings/);
+});
+
+test("direct read tools collapse in chat and light the graph; drafts keep structured", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /tools: !expectedProposal,/);
+  assert.match(app, /appendToolToParts\(parts, call\)/);
+  assert.match(app, /lightToolBlocks\(result\.toolEvents\)/);
+  assert.match(app, /Codecelot read tools are available over MCP/);
+  assert.match(app, /Direct API \(read tools \+ proposals\)/);
 });

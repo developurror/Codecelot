@@ -44,6 +44,7 @@ import {
   summarizeToolCalls,
   toolCallDetail,
   type ChatPart,
+  type ToolCall,
 } from "./chatTools.ts";
 import {
   callBlock,
@@ -211,6 +212,7 @@ interface ChatEntry {
   retryDraft?: { prompt: string; expectedProposal: ExpectedProposal };
   structured?: boolean;
   structuredFallback?: boolean;
+  toolsFallback?: boolean;
   skillFiles?: string[];
   answeredBy?: AnsweredBy;
   fallbackNote?: string;
@@ -293,7 +295,7 @@ const tabHelp: Record<InspectorTab, string> = {
   Performance: "Speed numbers from graph and test runs, plus network response times per route. Slowest block is marked; save a baseline to see changes.",
   Preview: "Run and Debug: visual debugger. Run a graph chain (one selected block, or Shift-click connected blocks to add steps) and watch inputs, outputs, errors, mocks, and live capture from the running app.",
   "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
-  "Chat with your agent": "Talk to your agent about the selected block. Direct API only proposes changes you accept or reject. Harness (OpenCode) edits inside its container after a checkpoint.",
+  "Chat with your agent": "Talk to your agent about the selected block. Direct API reads the project with read-only tools and proposes changes you accept or reject. Harness (OpenCode) gets the same read tools over MCP and edits inside its container after a checkpoint.",
   Console: "Output from runs, tests, rules, and Debugger. Terminal runs one command in the agent container, no shell.",
   About: "What this version does, and where its settings and metadata live.",
 };
@@ -630,6 +632,38 @@ export function App() {
     [liveSourceFiles, projectFiles, currentFile, fileText, blocks],
   );
   const liveBlocksConsidered = liveFiles.reduce((sum, entry) => sum + entry.blocks.length, 0);
+  // lightToolBlocks flashes the blocks a read tool touched, same pulse as
+  // live traffic, so the user sees where the agent looked.
+  function lightToolBlocks(calls: ToolCall[]) {
+    const at = Date.now();
+    const hits: Record<string, LiveHit> = {};
+    for (const call of calls) {
+      const label = `tool: ${call.name || call.title}`;
+      const ok = call.status !== "failed" && call.status !== "error";
+      const refs = call.blocks?.length
+        ? call.blocks
+        : (call.files ?? call.locations ?? []).flatMap((file) =>
+            (liveFiles.find((entry) => entry.file === file)?.blocks ?? [])
+              .slice(0, 12)
+              .map((block) => ({ file, name: block.name })));
+      for (const ref of refs.slice(0, 40)) {
+        const block = liveFiles.find((entry) => entry.file === ref.file)
+          ?.blocks.find((entry) => entry.name === ref.name);
+        if (block) hits[`${ref.file}::${block.id}`] = { at, label, ok };
+      }
+    }
+    if (Object.keys(hits).length === 0) return;
+    setLiveHits((previous) => ({ ...previous, ...hits }));
+    window.setTimeout(() => {
+      setLiveHits((previous) => {
+        const next = { ...previous };
+        for (const key of Object.keys(hits)) {
+          if (next[key]?.at === at) delete next[key];
+        }
+        return next;
+      });
+    }, 3000);
+  }
   currentFileRef.current = currentFile;
   const selectedBlock = blocks.find((block) => block.id === selectedBlockId) ?? null;
   const scopeName = selectedMember ? `${selectedMember.className}.${selectedMember.memberName}` : selectedBlock?.name ?? "";
@@ -4154,7 +4188,7 @@ export function App() {
         log(message);
         return [];
       }
-      const result = await apiJson<{ reply: string; proposals: Omit<Proposal, "state">[]; structured?: boolean; structuredFallback?: boolean; skillFiles?: string[]; skillsTruncated?: boolean; answeredBy?: AnsweredBy; fallbackNote?: string; usage?: ChatUsage; quotaWarnings?: string[] }>("/api/chat", {
+      const result = await apiJson<{ reply: string; proposals: Omit<Proposal, "state">[]; structured?: boolean; structuredFallback?: boolean; toolsFallback?: boolean; toolEvents?: ToolCall[]; skillFiles?: string[]; skillsTruncated?: boolean; answeredBy?: AnsweredBy; fallbackNote?: string; usage?: ChatUsage; quotaWarnings?: string[] }>("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -4174,17 +4208,31 @@ export function App() {
           context: chatContext().detail,
           expectedProposal,
           structured,
+          // Read tools on normal turns; draft turns keep structured
+          // output (Gemini refuses tools + structured in one request).
+          tools: !expectedProposal,
         }),
       });
       const proposals = result.proposals.map((proposal) => ({ ...proposal, state: "pending" as const }));
+      // Tool events collapse into one group above the reply, and the
+      // blocks they touched light on the graph.
+      let parts: ChatPart[] | undefined;
+      if (result.toolEvents?.length) {
+        parts = [];
+        for (const call of result.toolEvents) parts = appendToolToParts(parts, call);
+        parts = appendTextToParts(parts, result.reply);
+        lightToolBlocks(result.toolEvents);
+      }
       chatEntriesRef.current = [
         ...history,
         {
           role: "assistant",
           text: result.reply,
+          parts,
           proposals,
           structured: result.structured,
           structuredFallback: result.structuredFallback,
+          toolsFallback: result.toolsFallback,
           skillFiles: result.skillFiles,
           answeredBy: result.answeredBy,
           fallbackNote: result.fallbackNote,
@@ -4203,6 +4251,9 @@ export function App() {
       void refreshQuotas();
       if (result.structuredFallback) {
         log(`${choice.provider.name} rejected structured output; retried without it and will skip it this session.`);
+      }
+      if (result.toolsFallback) {
+        log(`${choice.provider.name} model ${choice.model} rejected read tools; answered without them and will skip tools this session.`);
       }
       if (result.skillFiles && result.skillFiles.length > 0) {
         log(`Loaded project skills: ${result.skillFiles.join(", ")}${result.skillsTruncated ? " (trimmed at 32 KiB)" : ""}.`);
@@ -4295,7 +4346,7 @@ export function App() {
     };
     const appendLine = (line: string) => updateParts((parts) => appendLineToParts(parts, line));
     const startedAt = Date.now();
-    const promptText = `${settings.loadProjectSkills ? "Before starting, read SKILLS.md in the project root and any skills/*.md files if present, and follow them.\n\n" : ""}${trimmed}\n\nContext:\n${chatContext().detail}`;
+    const promptText = `${settings.loadProjectSkills ? "Before starting, read SKILLS.md in the project root and any skills/*.md files if present, and follow them.\n\n" : ""}Codecelot read tools are available over MCP (list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, network_errors, runtime_errors, live_events, performance_report, network_performance; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context. They are read-only.\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
     let harnessOk = false;
     let quotaBlockedHarness = false;
     try {
@@ -4337,7 +4388,7 @@ export function App() {
           if (!line) continue;
           const event = JSON.parse(line) as {
             type: string; text?: string; title?: string; status?: string; model?: string;
-            id?: string; locations?: string[]; allowed?: boolean; message?: string;
+            id?: string; name?: string; locations?: string[]; allowed?: boolean; message?: string;
             checkpoint?: Checkpoint; stopReason?: string;
           };
           if (event.type === "message" && event.text) {
@@ -4347,13 +4398,17 @@ export function App() {
           } else if (event.type === "checkpoint") {
             appendLine(`Checkpoint saved (${event.checkpoint?.kind ?? "copy"}). Restore it below if needed.`);
           } else if (event.type === "tool" || event.type === "file-changed") {
-            updateParts((parts) => appendToolToParts(parts, {
+            const call: ToolCall = {
               id: event.id,
               title: event.title ?? "tool",
               status: event.status,
               locations: event.locations,
               edited: event.type === "file-changed",
-            }));
+              name: event.name,
+              files: event.locations,
+            };
+            updateParts((parts) => appendToolToParts(parts, call));
+            if (event.name) lightToolBlocks([call]);
           } else if (event.type === "permission") {
             appendLine(`Permission ${event.allowed ? "allowed" : "denied"}: ${event.title}`);
           } else if (event.type === "error") {
@@ -6078,7 +6133,7 @@ export function App() {
                       if (mode === "harness") { void checkAgentHealth(); void refreshCheckpoints(); }
                     }}
                   >
-                    <option value="direct">Direct API (proposals)</option>
+                    <option value="direct">Direct API (read tools + proposals)</option>
                     <option value="harness">Harness (OpenCode)</option>
                   </select>
                 </label>
@@ -6148,6 +6203,7 @@ export function App() {
                           {entry.quotaWarnings?.map((warning) => <span key={warning} className="structuredChip quotaWarningChip" title="A quota budget is at least 80% used. Nothing stops yet; automatic tasks pause at the limit and manual turns ask.">⚠ {warning}</span>)}
                           {entry.structured ? <span className="structuredChip" title="The provider answered in the enforced reply + proposals format.">structured output</span> : null}
                           {entry.structuredFallback ? <span className="structuredChip" title="This provider rejected structured output, so Codecelot retried without it.">structured output rejected — plain reply</span> : null}
+                          {entry.toolsFallback ? <span className="structuredChip" title="This model rejected read tools, so Codecelot answered without them.">read tools rejected — plain reply</span> : null}
                           {entry.skillFiles && entry.skillFiles.length > 0 ? <span className="structuredChip" title="Project skill files sent to the agent with this turn.">skills: {entry.skillFiles.join(", ")}</span> : null}
                           {entry.retryDraft ? (
                             <div className="draftWarning">
@@ -7098,7 +7154,7 @@ export function App() {
                   if (mode === "harness") { void checkAgentHealth(); void refreshCheckpoints(); }
                 }}
               >
-                <option value="direct">Direct API (proposals)</option>
+                <option value="direct">Direct API (read tools + proposals)</option>
                 <option value="harness">Harness (OpenCode)</option>
               </select>
             </label>

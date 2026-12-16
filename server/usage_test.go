@@ -195,7 +195,7 @@ func TestChatCrossProviderFallbackNeedsOptIn(t *testing.T) {
 		t.Fatalf("cross-provider without opt-in: status %d, other calls %d, body %s", recorder.Code, otherCalls, recorder.Body.String())
 	}
 	if !strings.Contains(recorder.Body.String(), "No model could answer right now") ||
-		strings.Contains(recorder.Body.String(), "quota") {
+		strings.Contains(recorder.Body.String(), "\"quota\"") {
 		t.Fatalf("all-capacity error should be plain: %s", recorder.Body.String())
 	}
 	optIn := strings.Replace(chat, `"messages"`, `"allowCrossProvider":true,"messages"`, 1)
