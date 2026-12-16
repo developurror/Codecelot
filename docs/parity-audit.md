@@ -53,26 +53,40 @@ scope this round.
 - Collapse side panel / editor, sizes and panel side remembered
   (Settings, persisted).
 - Node status: 3 lines, latest input / output-or-error / time.
-- Pop-out windows sync project/file/tab; now also chat and drafts
-  (above). Run state still does not sync (see below).
+- Pop-out windows sync project/file/tab, chat, drafts, and run state
+  (below).
 - Enter sends chat, Shift+Enter newline; spinners on waits; lean tabs
   with lightbulb tooltips; global rules with no selection; Draft new
   node/test/rule as proposals.
 
-## Left, with reasons
+## Fixed in the top-bar round (2026-12-15, later)
 
-- **Class members as separate editable blocks with own tests/rules.**
-  Members show inside the class view and clicking edits the whole class.
-  Separate member blocks need parser member ranges plus metadata keys per
-  member — a bigger round, not a parity patch. Method ports still carry a
-  method reference, not a callable.
-- **Pop-out run-state sync.** Chat and drafts sync; block results, step
-  state, and Preview state do not. Needs a shared run-state channel
-  design, not localStorage dumps of live results.
-- **Exact line for load-time syntax errors.** V8 gives no frame for
-  `new Function` syntax errors, so a syntax error or duplicate `const`
-  across files reports the message without a line. The duplicate-name
-  warning covers the common duplicate case before you run.
+- **Top bar.** Project, then Settings (opens the modal directly), then
+  project/file, then Run graph / Step / Run unit tests / Check rules.
+  The JSON input box moved to the Unit tests tab as **Run input JSON**;
+  Run graph, Step, runtime rules, and Preview still read it.
+- **Class members are separate editable blocks.** The parser records
+  member ranges; clicking a method inside a class edits just that
+  method (Save method splices its range). Members carry their own
+  description/properties and rules under `Class.member` metadata keys,
+  and spec tests can target `test("Cat.meow", ...)` — the runner
+  constructs the class and calls the method. Method ports still carry a
+  method reference, not a callable, and constructors needing arguments
+  are constructed with none for member tests.
+- **Pop-out run-state sync.** Block results, failed block, test/rule
+  results, step state, Preview todos/error/output, error annotation,
+  and recent console lines sync through localStorage with a stamp and
+  echo guard. Outputs are JSON copies; live objects do not cross.
+- **Exact line for load-time syntax errors.** Each file is compiled
+  alone to find the bad one, then one line at a time is blanked until
+  the file parses — that line is reported. Duplicate declarations
+  across files point at the second declaration. Unclosed-brace errors
+  no single line fixes report the file start.
+- **Duplicate-name choice is explicit.** A graph-bar chip names the
+  duplicate and which file runs (`⚠ same: runs b.js`), beside the
+  console warning.
+
+## Left, with reasons
 - **Parser remains heuristic.** No AST: destructured declarations
   (`const {a} = obj`) produce no block, nested template literals inside
   `${}` can end a template early, TypeScript parses but does not run.
@@ -82,11 +96,9 @@ scope this round.
 
 ## Verification
 
-- `node --test src/proposals.test.mjs src/graph.test.mjs src/runner.test.mjs`
-  — 19/19 pass (new `src/runner.test.mjs`: template/regex parser cases,
-  class members, async/arrow/imports, line-preserving strip, stack
-  mapping to file+line, duplicates, step order, class construction,
-  function-style tests). Wired into `npm test`.
+- Node suite (proposals, graph, runner, chatTools, sidecar) — 33/33
+  pass, including member ranges, dotted member calls, syntax-error
+  location, and duplicate winner. Wired into `npm test`.
 - `npm run build` passes.
 - No Go code touched; no Go toolchain in this environment, so
   `go test ./...` was not run.

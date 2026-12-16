@@ -489,3 +489,5 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .blockStatus { animation: statusFlash 0.6s ease-out; }
 @keyframes statusFlash { from { background: rgba(232, 185, 62, 0.25); } to { background: transparent; } }
 .previewToast.error { color: #ff8a8a; border-color: #ff8a8a; }
+.testPanel .runInput { width: 100%; box-sizing: border-box; margin-top: 4px; }
+.duplicateChip { color: #f0b35e; border: 1px solid #f0b35e55; border-radius: 999px; padding: 2px 8px; font-size: 12px; white-space: nowrap; }

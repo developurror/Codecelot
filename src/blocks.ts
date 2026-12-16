@@ -16,8 +16,21 @@ export interface CodeBlock {
   outputs: string[];
   exported: boolean;
   members: string[]; // class methods, or names an import brings in
+  memberBlocks: MemberBlock[]; // editable class members with ranges
   source: string; // import source path, else ""
   calls: string[]; // names of other blocks this block calls
+}
+
+// MemberBlock is one class method/constructor with its own range, so it
+// can be edited, tested, and ruled on separately from the whole class.
+export interface MemberBlock {
+  name: string;
+  startLine: number;
+  endLine: number;
+  startOffset: number;
+  endOffset: number;
+  code: string;
+  inputs: string[];
 }
 
 interface LineInfo {
@@ -188,6 +201,36 @@ function classMembers(code: string): string[] {
   return members;
 }
 
+// classMemberBlocks finds method ranges at class-body depth (depth 1).
+function classMemberBlocks(lines: LineInfo[], startIndex: number, endIndex: number, source: string): MemberBlock[] {
+  const members: MemberBlock[] = [];
+  const methodPattern = /^(?:async\s+|static\s+|get\s+|set\s+)*([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*\{/;
+  for (let index = startIndex + 1; index < endIndex; index += 1) {
+    if (lines[index].depthBefore !== 1) continue;
+    const match = lines[index].text.trim().match(methodPattern);
+    if (!match || match[1] === "if" || match[1] === "for" || match[1] === "while") continue;
+    let memberEnd = index;
+    while (memberEnd < endIndex) {
+      const depthAfter = memberEnd + 1 < lines.length ? lines[memberEnd + 1].depthBefore : 0;
+      if (depthAfter <= 1) break;
+      memberEnd += 1;
+    }
+    const startOffset = lines[index].offset;
+    const endOffset = lines[memberEnd].offset + lines[memberEnd].text.length;
+    members.push({
+      name: match[1],
+      startLine: index + 1,
+      endLine: memberEnd + 1,
+      startOffset,
+      endOffset,
+      code: source.slice(startOffset, endOffset),
+      inputs: parameterNames(match[2]),
+    });
+    index = memberEnd;
+  }
+  return members;
+}
+
 const functionPattern = /^(export\s+)?(?:default\s+)?(async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(([^)]*)\)/;
 const classPattern = /^(export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/;
 const variablePattern = /^(export\s+)?(const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=/;
@@ -236,7 +279,7 @@ export function parseBlocks(source: string): CodeBlock[] {
       importSource = statement.match(/from\s*["']([^"']+)["']/)?.[1]
         ?? statement.match(/^import\s*["']([^"']+)["']/)?.[1] ?? "";
       name = members.join(", ") || importSource || "import";
-      index = finishBlock(blocks, lines, index, endIndex, { kind, name, inputs, exported, members, source: importSource });
+      index = finishBlock(blocks, lines, index, endIndex, { kind, name, inputs, exported, members, memberBlocks: [], source: importSource });
       continue;
     }
     if (functionMatch) {
@@ -271,13 +314,15 @@ export function parseBlocks(source: string): CodeBlock[] {
     }
     const endIndex = declarationEnd(lines, index);
     const code = source.slice(line.offset, lineEndOffset(lines, endIndex, source));
-    if (kind === "class") members = classMembers(code);
+    const memberBlocks = kind === "class" ? classMemberBlocks(lines, index, endIndex, source) : [];
+    if (kind === "class") members = memberBlocks.length ? memberBlocks.map((member) => member.name) : classMembers(code);
     index = finishBlock(blocks, lines, index, endIndex, {
       kind,
       name,
       inputs,
       exported: exported || exportedNames.has(name),
       members,
+      memberBlocks,
       source: importSource,
     });
   }
@@ -305,7 +350,7 @@ function finishBlock(
   lines: LineInfo[],
   startIndex: number,
   endIndex: number,
-  fields: { kind: BlockKind; name: string; inputs: string[]; exported: boolean; members: string[]; source: string },
+  fields: { kind: BlockKind; name: string; inputs: string[]; exported: boolean; members: string[]; memberBlocks: MemberBlock[]; source: string },
 ): number {
   const startOffset = lines[startIndex].offset;
   const endOffset = lines[endIndex].offset + lines[endIndex].text.length;
@@ -328,6 +373,7 @@ function finishBlock(
     outputs,
     exported: fields.exported,
     members: fields.members,
+    memberBlocks: fields.memberBlocks,
     source: fields.source,
     calls: [],
   });

@@ -9,6 +9,7 @@ import {
   duplicateBlocks,
   loadRegistry,
   locateInStack,
+  locateSyntaxError,
   runGraph,
   stripModuleSyntax,
 } from "./runner.ts";
@@ -66,7 +67,7 @@ test("duplicateBlocks names both files; later definition wins", () => {
     { path: "a.js", text: "function pick() { return 1; }\n" },
     { path: "b.js", text: "function pick() { return 2; }\n" },
   ];
-  assert.deepEqual(duplicateBlocks(files), [{ name: "pick", files: ["a.js", "b.js"] }]);
+  assert.deepEqual(duplicateBlocks(files), [{ name: "pick", files: ["a.js", "b.js"], winner: "b.js" }]);
   assert.equal(loadRegistry(files, sink).pick(), 2);
 });
 
@@ -105,4 +106,38 @@ test("collectTests registers function tests with block names in scope", async ()
   const tests = collectTests(files, sink);
   assert.equal(tests.length, 1);
   await tests[0].run();
+});
+
+test("class member blocks carry editable ranges and inputs", () => {
+  const source = "class Cat {\n\tconstructor(name, color) {\n\t\tthis.name = name;\n\t}\n\tmeow(volume) {\n\t\treturn 'meow';\n\t}\n}\n";
+  const [cat] = parseBlocks(source);
+  assert.deepEqual(cat.memberBlocks.map((member) => member.name), ["constructor", "meow"]);
+  const meow = cat.memberBlocks[1];
+  assert.equal(meow.startLine, 5);
+  assert.equal(meow.endLine, 7);
+  assert.deepEqual(meow.inputs, ["volume"]);
+  assert.equal(source.slice(meow.startOffset, meow.endOffset), meow.code);
+});
+
+test("dotted member call constructs the class and calls the method", async () => {
+  const files = [{ path: "main.js", text: "class Cat { meow() { return 'meow'; } }\n" }];
+  const registry = loadRegistry(files, sink);
+  assert.equal((await callBlock(registry, "Cat.meow", {})).output, "meow");
+});
+
+test("syntax error locates file and line", () => {
+  const files = [
+    { path: "ok.js", text: "function fine() { return 1; }\n" },
+    { path: "bad.js", text: "function broken() {\n\tconst value = ;\n\treturn value;\n}\n" },
+  ];
+  assert.deepEqual(locateSyntaxError(files), { file: "bad.js", line: 2 });
+  assert.throws(() => loadRegistry(files, sink), /bad\.js line 2/);
+});
+
+test("duplicate blocks name the winner explicitly", () => {
+  const files = [
+    { path: "a.js", text: "function same() { return 1; }\n" },
+    { path: "b.js", text: "function same() { return 2; }\n" },
+  ];
+  assert.deepEqual(duplicateBlocks(files), [{ name: "same", files: ["a.js", "b.js"], winner: "b.js" }]);
 });

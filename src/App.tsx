@@ -240,7 +240,8 @@ export function App() {
   const [fileText, setFileText] = useState("");
   const [editorText, setEditorText] = useState("");
   const [savedEditorText, setSavedEditorText] = useState("");
-  const [editorMode, setEditorMode] = useState<"whole" | "block">("whole");
+  const [editorMode, setEditorMode] = useState<"whole" | "block" | "member">("whole");
+  const [selectedMember, setSelectedMember] = useState<{ className: string; memberName: string } | null>(null);
   const [selectedBlockId, setSelectedBlockId] = useState("");
   const [highlightBlockId, setHighlightBlockId] = useState("");
   const [activeTab, setActiveTab] = useState<InspectorTab>("Project");
@@ -305,6 +306,8 @@ export function App() {
   const [titleSlide, setTitleSlide] = useState(0);
   const highlightRef = useRef<HTMLPreElement>(null);
   const syncStampRef = useRef(0);
+  const runSyncStampRef = useRef(0);
+  const applyingRunSyncRef = useRef(false);
   const autoFixStopRef = useRef(false);
   const autoFixRunningRef = useRef(false);
   const chatBodyRef = useRef<HTMLDivElement>(null);
@@ -344,6 +347,7 @@ export function App() {
     [currentFile, fileText],
   );
   const selectedBlock = blocks.find((block) => block.id === selectedBlockId) ?? null;
+  const scopeName = selectedMember ? `${selectedMember.className}.${selectedMember.memberName}` : selectedBlock?.name ?? "";
   const isDirty = editorText !== savedEditorText;
   const showingTests = activeTab === "Unit tests" && testEditor !== null;
   const displayText = showingTests ? testEditor.text : editorText;
@@ -450,6 +454,58 @@ export function App() {
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   });
+
+
+  // Pop-out run-state sync: results, step, Preview, console follow the
+  // window that ran them, through localStorage. Stamp + applying guard
+  // stop echo loops; outputs are JSON-safe copies.
+  useEffect(() => {
+    if (!project || applyingRunSyncRef.current) return;
+    const stamp = Date.now();
+    runSyncStampRef.current = stamp;
+    const safe = (value: unknown) => {
+      try { return JSON.parse(JSON.stringify(value ?? null)) as unknown; } catch { return null; }
+    };
+    localStorage.setItem(`codecelot.runState.${project}`, JSON.stringify({
+      stamp,
+      blockResults: safe(blockResults),
+      failedBlockId,
+      testResults: safe(testResults.map((result) => ({ ...result, test: { ...result.test, run: undefined } }))),
+      ruleResults: safe(ruleResults),
+      stepState,
+      previewTodos,
+      previewError,
+      previewOutput,
+      errorAnnotation,
+      consoleLines: consoleLines.slice(-50),
+    }));
+  }, [project, blockResults, failedBlockId, testResults, ruleResults, stepState, previewTodos, previewError, previewOutput, errorAnnotation, consoleLines]);
+  useEffect(() => {
+    function onRunStorage(event: StorageEvent) {
+      if (!project || event.key !== `codecelot.runState.${project}` || !event.newValue) return;
+      try {
+        const state = JSON.parse(event.newValue) as Record<string, unknown> & { stamp: number };
+        if (!state.stamp || state.stamp <= runSyncStampRef.current) return;
+        runSyncStampRef.current = state.stamp;
+        applyingRunSyncRef.current = true;
+        setBlockResults((state.blockResults as Record<string, RunResult>) ?? {});
+        setFailedBlockId((state.failedBlockId as string) ?? "");
+        setTestResults((state.testResults as TestResult[]) ?? []);
+        setRuleResults((state.ruleResults as RuleResult[]) ?? []);
+        setStepState((state.stepState as { index: number; total: number; currentId: string } | null) ?? null);
+        setPreviewTodos((state.previewTodos as { id: number; title: string; done: boolean }[]) ?? []);
+        setPreviewError((state.previewError as { block: string; message: string; stack: string } | null) ?? null);
+        setPreviewOutput((state.previewOutput as string) ?? "");
+        setErrorAnnotation((state.errorAnnotation as { file: string; blockName: string; message: string; line?: number } | null) ?? null);
+        if (Array.isArray(state.consoleLines)) setConsoleLines(state.consoleLines as string[]);
+        requestAnimationFrame(() => { applyingRunSyncRef.current = false; });
+      } catch {
+        applyingRunSyncRef.current = false;
+      }
+    }
+    window.addEventListener("storage", onRunStorage);
+    return () => window.removeEventListener("storage", onRunStorage);
+  }, [project]);
 
   const loadEntries = useCallback(async (projectName: string) => {
     const result = await apiJson<{ entries: FileEntry[] }>(
@@ -638,28 +694,30 @@ export function App() {
   // Property draft follows the selected block.
   useEffect(() => {
     if (!selectedBlock) return;
-    const saved = metadata.blocks[metaKey(currentFile, selectedBlock.name)];
+    const saved = metadata.blocks[metaKey(currentFile, scopeName)];
+    const member = selectedMember ? selectedBlock.memberBlocks.find((entry) => entry.name === selectedMember.memberName) : null;
     setPropertyDraft({
       description: saved?.description ?? "",
-      inputs: saved?.inputs ?? selectedBlock.inputs.join(", "),
+      inputs: saved?.inputs ?? (member ? member.inputs.join(", ") : selectedBlock.inputs.join(", ")),
       outputs: saved?.outputs ?? selectedBlock.outputs.join(", "),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedBlockId, currentFile]);
+  }, [selectedBlockId, selectedMember, currentFile]);
 
   // stashDraft keeps the current unsaved editor text before switching view.
   const stashDraft = useCallback(() => {
     if (!project || !currentFile) return;
-    const key = `${project}::${currentFile}::${editorMode === "block" && selectedBlockId ? selectedBlockId : "whole"}`;
+    const key = `${project}::${currentFile}::${editorMode === "member" && selectedMember ? `${selectedMember.className}.${selectedMember.memberName}` : editorMode === "block" && selectedBlockId ? selectedBlockId : "whole"}`;
     if (editorText !== savedEditorText) draftsRef.current.set(key, editorText);
     else draftsRef.current.delete(key);
     localStorage.setItem("codecelot.drafts", JSON.stringify(Object.fromEntries(draftsRef.current)));
-  }, [project, currentFile, editorMode, selectedBlockId, editorText, savedEditorText]);
+  }, [project, currentFile, editorMode, selectedBlockId, selectedMember, editorText, savedEditorText]);
 
   stashDraftRef.current = stashDraft;
 
   const selectBlock = useCallback((block: CodeBlock) => {
     stashDraft();
+    setSelectedMember(null);
     setSelectedBlockId(block.id);
     setEditorMode("block");
     setSavedEditorText(block.code);
@@ -668,11 +726,24 @@ export function App() {
 
   const showWholeFile = useCallback(() => {
     stashDraft();
+    setSelectedMember(null);
     setSelectedBlockId("");
     setEditorMode("whole");
     setSavedEditorText(fileText);
     setEditorText(draftsRef.current.get(`${project}::${currentFile}::whole`) ?? fileText);
   }, [stashDraft, project, currentFile, fileText]);
+
+  // selectMember edits one class method on its own range.
+  const selectMember = useCallback((classBlock: CodeBlock, memberName: string) => {
+    const member = classBlock.memberBlocks.find((entry) => entry.name === memberName);
+    if (!member) { selectBlock(classBlock); return; }
+    stashDraft();
+    setSelectedBlockId(classBlock.id);
+    setSelectedMember({ className: classBlock.name, memberName });
+    setEditorMode("member");
+    setSavedEditorText(member.code);
+    setEditorText(draftsRef.current.get(`${project}::${currentFile}::${classBlock.name}.${memberName}`) ?? member.code);
+  }, [stashDraft, project, currentFile, selectBlock]);
 
   const saveEditor = useCallback(async () => {
     if (!project || !currentFile || !isDirty) return;
@@ -683,7 +754,10 @@ export function App() {
       const caretLineText = editorText.slice(0, caret).split("\n").pop() ?? "";
       const lintedEditor = lintCode(editorText, settings.lint);
       let nextFileText = lintedEditor;
-      if (editorMode === "block" && selectedBlock) {
+      if (editorMode === "member" && selectedBlock && selectedMember) {
+        const member = selectedBlock.memberBlocks.find((entry) => entry.name === selectedMember.memberName);
+        if (member) nextFileText = fileText.slice(0, member.startOffset) + lintedEditor + fileText.slice(member.endOffset);
+      } else if (editorMode === "block" && selectedBlock) {
         nextFileText =
           fileText.slice(0, selectedBlock.startOffset) + lintedEditor + fileText.slice(selectedBlock.endOffset);
       }
@@ -693,12 +767,12 @@ export function App() {
       );
       setFileText(nextFileText);
       draftsRef.current.delete(
-        `${project}::${currentFile}::${editorMode === "block" && selectedBlock ? selectedBlock.id : "whole"}`,
+        `${project}::${currentFile}::${editorMode === "member" && selectedMember ? `${selectedMember.className}.${selectedMember.memberName}` : editorMode === "block" && selectedBlock ? selectedBlock.id : "whole"}`,
       );
       setEditorText(lintedEditor);
       setSavedEditorText(lintedEditor);
       setErrorAnnotation(null);
-      log(editorMode === "block" && selectedBlock ? `Saved block ${selectedBlock.name} (linting applied).` : `Saved ${currentFile} (linting applied).`);
+      log(editorMode === "member" && selectedMember ? `Saved ${selectedMember.className}.${selectedMember.memberName} (linting applied).` : editorMode === "block" && selectedBlock ? `Saved block ${selectedBlock.name} (linting applied).` : `Saved ${currentFile} (linting applied).`);
       await loadProjectFiles(project);
       // Caret and view follow the worked-on line if linting moved it.
       requestAnimationFrame(() => {
@@ -719,7 +793,7 @@ export function App() {
     } finally {
       setBusy("");
     }
-  }, [project, currentFile, isDirty, editorMode, selectedBlock, editorText, fileText, loadProjectFiles, log, settings.lint, caretLine]);
+  }, [project, currentFile, isDirty, editorMode, selectedBlock, selectedMember, editorText, fileText, loadProjectFiles, log, settings.lint, caretLine]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -913,7 +987,7 @@ export function App() {
 
   async function saveProperties() {
     if (!selectedBlock) return;
-    const key = metaKey(currentFile, selectedBlock.name);
+    const key = metaKey(currentFile, scopeName);
     await saveMetadata({
       ...metadata,
       blocks: { ...metadata.blocks, [key]: { ...metadata.blocks[key], ...propertyDraft } },
@@ -1048,7 +1122,7 @@ export function App() {
   // visibleTests filters collected tests to the selected block or open file.
   const collectedTests = useMemo(() => parseTestList(projectFiles), [projectFiles]);
   const visibleTests = collectedTests.filter((test) => {
-    if (selectedBlock) return test.blockName === selectedBlock.name || test.description.includes(selectedBlock.name);
+    if (scopeName) return test.blockName === scopeName || test.description.includes(scopeName);
     const base = currentFile.replace(/\.test\.(js|mjs|cjs)$/, "").replace(/\.(js|mjs|cjs)$/, "");
     return test.file.replace(/\.test\.(js|mjs|cjs)$/, "") === base || blocks.some((block) => block.name === test.blockName);
   });
@@ -1099,7 +1173,7 @@ export function App() {
 
   async function addTestAction() {
     if (!project || !currentFile) return;
-    const blockName = selectedBlock?.name ?? blocks.find((block) => block.kind === "function")?.name ?? "blockName";
+    const blockName = scopeName || (blocks.find((block) => block.kind === "function")?.name ?? "blockName");
     const stub = `\ntest("${blockName}", "Describe what ${blockName} should do", {\n\tinput: {},\n\texpected: {},\n});\n`;
     setBusy("Adding test");
     try {
@@ -1122,23 +1196,23 @@ export function App() {
   // Rule draft follows selection: block rules, or project rules when none.
   useEffect(() => {
     setRuleDraft(
-      selectedBlock
-        ? (metadata.blockRules[metaKey(currentFile, selectedBlock.name)] ?? [])
+      scopeName
+        ? (metadata.blockRules[metaKey(currentFile, scopeName)] ?? [])
         : metadata.projectRules,
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedBlockId, currentFile]);
+  }, [selectedBlockId, selectedMember, currentFile]);
 
   async function saveRulesAction() {
     setBusy("Saving rules");
     try {
-      if (selectedBlock) {
-        const key = metaKey(currentFile, selectedBlock.name);
+      if (scopeName) {
+        const key = metaKey(currentFile, scopeName);
         await saveMetadata({ ...metadata, blockRules: { ...metadata.blockRules, [key]: ruleDraft } });
       } else {
         await saveMetadata({ ...metadata, projectRules: ruleDraft });
       }
-      log(selectedBlock ? `Saved rules for ${selectedBlock.name}.` : "Saved project rules.");
+      log(scopeName ? `Saved rules for ${scopeName}.` : "Saved project rules.");
     } finally {
       setBusy("");
     }
@@ -1151,7 +1225,28 @@ export function App() {
     try {
       const blocksByFile = projectFiles
         .filter((file) => !file.path.includes(".test."))
-        .map((file) => ({ file: file.path, blocks: parseBlocks(file.text) }));
+        .map((file) => {
+          const parsed = parseBlocks(file.text);
+          const memberBlocks = parsed.flatMap((block) =>
+            block.memberBlocks.map((member) => ({
+              ...block,
+              id: `${block.name}.${member.name}@${member.startLine}`,
+              name: `${block.name}.${member.name}`,
+              kind: "function" as const,
+              startLine: member.startLine,
+              endLine: member.endLine,
+              startOffset: member.startOffset,
+              endOffset: member.endOffset,
+              code: member.code,
+              inputs: member.inputs,
+              outputs: ["result"],
+              members: [],
+              memberBlocks: [],
+              calls: [],
+            })),
+          );
+          return { file: file.path, blocks: [...parsed, ...memberBlocks] };
+        });
       const results = await checkRules(
         projectFiles,
         blocksByFile,
@@ -1338,7 +1433,7 @@ export function App() {
     }
     if (!activeProvider) {
       setActiveTab("Chat with your agent");
-      log("No agent provider yet. Add one in Project ▸ Settings ▸ Agent providers. Local Ollama needs no key.");
+      log("No agent provider yet. Add one in Settings ▸ Agent providers. Local Ollama needs no key.");
       return [];
     }
     const history: ChatEntry[] = [...chatEntriesRef.current, { role: "user", text: trimmed }];
@@ -2441,22 +2536,18 @@ export function App() {
                   <span className="lightbulb" title={tabHelp["Unit tests"]}>💡</span>
                 </div>
                 <p className="panelText">
-                  {selectedBlock ? `Tests for ${selectedBlock.name}` : `Tests for ${currentFile || "this file"}`} · {matchingTestFile}
+                  {scopeName ? `Tests for ${scopeName}` : `Tests for ${currentFile || "this file"}`} · {matchingTestFile}
                 </p>
+                <label>
+                  Run input JSON
+                  <span className="lightbulb" title="Input handed to Run graph, Step, runtime rules, and Preview. Blocks pick the field matching their parameter name.">💡</span>
+                  <input
+                    className="runInput"
+                    value={runInputText}
+                    onChange={(event) => setRunInputText(event.target.value)}
+                  />
+                </label>
                 <div className="panelActions">
-                  <button
-          type="button"
-          disabled={Boolean(busy) || blocks.length === 0}
-          title="Run one block at a time, in dependency order, watching values land on each box."
-          onClick={() => void stepGraphAction()}
-        >
-          {stepState ? `Step ${stepState.index}/${stepState.total} ▸` : "Step ▸"}
-        </button>
-        {stepState ? (
-          <button type="button" title="Stop stepping and start over next time." onClick={resetStepRun}>
-            Reset steps
-          </button>
-        ) : null}
         <button type="button" className="magentaButton" disabled={Boolean(busy) || visibleTests.length === 0} onClick={() => void runTestsAction()}>
                     {busy === "Running unit tests" ? <span className="spinner" /> : null} Run unit tests
                   </button>
@@ -2491,7 +2582,7 @@ export function App() {
             ) : activeTab === "Rules" ? (
               <div>
                 <div className="panelHeading">
-                  <span>{selectedBlock ? `Rules · ${selectedBlock.name}` : "Project rules"}</span>
+                  <span>{scopeName ? `Rules · ${scopeName}` : "Project rules"}</span>
                   <span className="lightbulb" title={tabHelp.Rules}>💡</span>
                 </div>
                 <p className="panelText">Labelled by how each was checked. None is a proof.</p>
@@ -2541,7 +2632,7 @@ export function App() {
                     </li>
                   ))}
                 </ul>
-                {draftBox("rule", selectedBlock ? "Draft a new rule" : "Draft a new project-wide rule", "Describe what must never happen")}
+                {draftBox("rule", scopeName ? "Draft a new rule" : "Draft a new project-wide rule", "Describe what must never happen")}
               </div>
             ) : activeTab === "Performance" ? (
               <div>
@@ -2690,7 +2781,7 @@ export function App() {
                   </div>
                 ) : (
                   <div>
-                    <p className="panelText">Run the selected block with the JSON run input from the top bar.</p>
+                    <p className="panelText">Run the selected block with the Run input JSON from the Unit tests tab.</p>
                     <div className="panelActions">
                       <button type="button" disabled={Boolean(busy) || !selectedBlock} onClick={() => void previewRunSelected()}>
                         {busy === "Preview" ? <span className="spinner" /> : null} Run {selectedBlock?.name ?? "selected block"}
@@ -2932,18 +3023,32 @@ export function App() {
         <button type="button" onClick={() => setProjectModalOpen(true)}>
           Project ▾
         </button>
+        <button
+          type="button"
+          title="Providers, panel side, shortcuts, linting, auto-fix"
+          onClick={() => { setSettingsSaved(false); setSettingsModalOpen(true); }}
+        >
+          Settings
+        </button>
         <span className="topStatus">
           {project ? `${project}${currentFile ? ` · ${currentFile}` : ""}` : "no project open"}
         </span>
-        <input
-          className="runInput"
-          value={runInputText}
-          title="JSON input for Run graph, runtime rules, and Preview"
-          onChange={(event) => setRunInputText(event.target.value)}
-        />
         <button type="button" disabled={Boolean(busy) || blocks.length === 0} onClick={() => void runGraphAction()}>
           {busy === "Running graph" ? <span className="spinner" /> : null} Run graph
         </button>
+        <button
+          type="button"
+          disabled={Boolean(busy) || blocks.length === 0}
+          title="Run one block at a time, in dependency order. Input comes from Unit tests ▸ Run input JSON."
+          onClick={() => void stepGraphAction()}
+        >
+          {stepState ? `Step ${stepState.index}/${stepState.total} ▸` : "Step ▸"}
+        </button>
+        {stepState ? (
+          <button type="button" title="Stop stepping and start over next time." onClick={resetStepRun}>
+            Reset steps
+          </button>
+        ) : null}
         <button type="button" className="magentaButton" disabled={Boolean(busy) || visibleTests.length === 0} onClick={() => void runTestsAction()}>
           {busy === "Running unit tests" ? <span className="spinner" /> : null} Run unit tests
         </button>
@@ -2991,7 +3096,12 @@ export function App() {
               <button type="button" title="Add a new code block to the open file" disabled={!currentFile} onClick={() => { setActiveTab("Project"); setNewBlockForm({ name: "", kind: "function", description: "", inputs: "input", outputs: "result" }); }}>+ Node</button>
               <button type="button" title="Add a class with constructor and method to the open file" disabled={!currentFile} onClick={() => { setActiveTab("Project"); setNewBlockForm({ name: "NewClass", kind: "class", description: "", inputs: "name", outputs: "instance" }); }}>+ Class</button>
               <button type="button" title="Draw a visual group around the selected block, or every block when none is selected" disabled={blocks.length === 0} onClick={() => void createGroup()}>+ Group</button>
-              {classInside ? <button type="button" title="Back to the whole file graph" onClick={() => setClassInside("")}>← {classInside} inside</button> : null}
+              {duplicateBlocks(projectFiles).map((entry) => (
+              <span key={entry.name} className="duplicateChip" title={`Declared in ${entry.files.join(" and ")}. Runs use ${entry.winner} (later file wins). Rename one to be sure.`}>
+                ⚠ {entry.name}: runs {entry.winner}
+              </span>
+            ))}
+            {classInside ? <button type="button" title="Back to the whole file graph" onClick={() => setClassInside("")}>← {classInside} inside</button> : null}
             </div>
             <span className="lightbulb" title="Graph of the open file's code blocks. Click a box to edit it, drag to move it, right-drag to pan, Shift+scroll to zoom.">
               💡
@@ -3081,17 +3191,17 @@ export function App() {
                       <button type="button" className="iconButton" onClick={() => setClassInside("")}>← File</button>
                     </div>
                     <div className="classMembers">
-                      {classBlock.members.map((member, index) => (
+                      {classBlock.memberBlocks.map((member, index) => (
                         <article
-                          key={member}
+                          key={member.name}
                           className="block classMember"
                           style={{ left: 40 + index * 340, top: 90 }}
-                          onPointerDown={(event) => { event.stopPropagation(); selectBlock(classBlock); }}
+                          onPointerDown={(event) => { event.stopPropagation(); selectMember(classBlock, member.name); }}
                         >
-                          <header className="blockHeader"><span>{member}</span><span className="blockKind">{member === "constructor" ? "constructor" : "method"}</span></header>
-                          <p className="blockDescription">{member === "constructor" ? `Receives what ${classBlock.name} receives; its outputs feed the methods.` : `Part of the ${classBlock.name} API.`}</p>
-                          <div className="blockPorts"><span>in: {member === "constructor" ? (classBlock.inputs.join(", ") || "—") : "—"}</span><span>out: {member}</span></div>
-                          <div className="blockStatus"><span>inside {classBlock.name}</span><span>lines {classBlock.startLine}–{classBlock.endLine}</span><span>click to edit the class</span></div>
+                          <header className="blockHeader"><span>{member.name}</span><span className="blockKind">{member.name === "constructor" ? "constructor" : "method"}</span></header>
+                          <p className="blockDescription">{metadata.blocks[metaKey(currentFile, `${classBlock.name}.${member.name}`)]?.description || (member.name === "constructor" ? `Receives what ${classBlock.name} receives; its outputs feed the methods.` : `Part of the ${classBlock.name} API.`)}</p>
+                          <div className="blockPorts"><span>in: {member.inputs.join(", ") || "—"}</span><span>out: {member.name}</span></div>
+                          <div className="blockStatus"><span>inside {classBlock.name}</span><span>lines {member.startLine}–{member.endLine}</span><span>click to edit this method</span></div>
                         </article>
                       ))}
                       {classBlock.members.length === 0 ? <p className="graphEmpty">No constructor or methods found in {classBlock.name} yet.</p> : null}
@@ -3229,7 +3339,9 @@ export function App() {
               {showingTests
                 ? testEditor.path
                 : currentFile
-                  ? editorMode === "block" && selectedBlock
+                  ? editorMode === "member" && selectedMember
+                    ? `${currentFile} · ${selectedMember.className}.${selectedMember.memberName}`
+                    : editorMode === "block" && selectedBlock
                     ? `${currentFile} · ${selectedBlock.name}`
                     : currentFile
                   : "no file open"}
@@ -3246,7 +3358,7 @@ export function App() {
             onClick={() => void (showingTests ? saveTestEditor() : saveEditor())}
           >
             {busy === "Saving" || busy === "Saving tests" ? <span className="spinner" /> : null}
-            {showingTests ? `Save tests (${formatBinding(settings.shortcuts.save)})` : editorMode === "block" ? `Save block (${formatBinding(settings.shortcuts.save)})` : `Save file (${formatBinding(settings.shortcuts.save)})`}
+            {showingTests ? `Save tests (${formatBinding(settings.shortcuts.save)})` : editorMode === "member" ? `Save method (${formatBinding(settings.shortcuts.save)})` : editorMode === "block" ? `Save block (${formatBinding(settings.shortcuts.save)})` : `Save file (${formatBinding(settings.shortcuts.save)})`}
           </button>
           <button
             type="button"
@@ -3281,7 +3393,7 @@ export function App() {
                   <span key={action}>{shortcutLabels[action]}: <strong>{formatBinding(settings.shortcuts[action])}</strong></span>
                 ))}
                 <span>Enter keeps indentation · brackets close themselves · Home goes to first text</span>
-                <span>Remap shortcuts in Project ▸ Settings ▸ Shortcuts.</span>
+                <span>Remap shortcuts in Settings ▸ Shortcuts.</span>
               </div>
             ) : null}
             {findOpen ? (

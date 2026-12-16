@@ -94,7 +94,7 @@ function scriptFiles(files: ProjectFile[]): ProjectFile[] {
 
 // duplicateBlocks lists block names declared more than once across files.
 // The registry keeps the later one; callers warn instead of staying silent.
-export function duplicateBlocks(files: ProjectFile[]): { name: string; files: string[] }[] {
+export function duplicateBlocks(files: ProjectFile[]): { name: string; files: string[]; winner: string }[] {
   const seen = new Map<string, string[]>();
   for (const file of scriptFiles(files)) {
     for (const name of blockNames(file.text)) {
@@ -103,7 +103,7 @@ export function duplicateBlocks(files: ProjectFile[]): { name: string; files: st
   }
   return [...seen.entries()]
     .filter(([, paths]) => paths.length > 1)
-    .map(([name, paths]) => ({ name, files: paths }));
+    .map(([name, paths]) => ({ name, files: paths, winner: paths[paths.length - 1] }));
 }
 
 // registryBody is the exact text loadRegistry evaluates: a header comment
@@ -159,6 +159,58 @@ export function safeJson(value: unknown): string {
   }
 }
 
+// compiles reports whether stripped source parses on its own.
+function compiles(source: string): boolean {
+  try {
+    new Function("console", `"use strict";\n${source}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// locateSyntaxError finds file + line for a load-time syntax error.
+// V8 gives no frame, so: compile each file alone to find the bad one,
+// then blank one line at a time — the line whose removal lets the file
+// parse (or changes the error) is the culprit. Capped for big files.
+export function locateSyntaxError(files: ProjectFile[]): { file: string; line: number } | null {
+  for (const file of scriptFiles(files)) {
+    const stripped = stripModuleSyntax(file.text);
+    if (compiles(stripped)) continue;
+    const lines = stripped.split("\n");
+    if (lines.length > 2000) return { file: file.path, line: 1 };
+    for (let index = 0; index < lines.length; index += 1) {
+      if (!lines[index].trim()) continue;
+      const trial = [...lines];
+      trial[index] = "";
+      if (compiles(trial.join("\n"))) return { file: file.path, line: index + 1 };
+    }
+    // No single line fixes it (unclosed brace, duplicate name): point at
+    // the first line that does not compile as a growing prefix is too
+    // noisy, so report the file start honestly.
+    return { file: file.path, line: 1 };
+  }
+  return null;
+}
+
+// locateDuplicateDeclaration finds the second declaration of a name the
+// engine refused to redeclare across files.
+export function locateDuplicateDeclaration(files: ProjectFile[], message: string): { file: string; line: number } | null {
+  const name = message.match(/Identifier '([A-Za-z_$][\w$]*)'/)?.[1];
+  if (!name) return null;
+  let seen = false;
+  for (const file of scriptFiles(files)) {
+    const lines = file.text.split("\n");
+    for (let index = 0; index < lines.length; index += 1) {
+      if (new RegExp(`^(?:export\\s+)?(?:const|let|var|function|class)\\s+${name}\\b`).test(lines[index].trim())) {
+        if (seen) return { file: file.path, line: index + 1 };
+        seen = true;
+      }
+    }
+  }
+  return null;
+}
+
 // loadRegistry evaluates every non-test script file into one block registry.
 // Later files win on duplicate names. Throws with the failing file named.
 export function loadRegistry(files: ProjectFile[], sink: ConsoleSink): Registry {
@@ -172,7 +224,7 @@ export function loadRegistry(files: ProjectFile[], sink: ConsoleSink): Registry 
     // Name the file and line for load-time failures (syntax, duplicate
     // const across files) instead of leaking generated-code positions.
     const parts = errorParts(error);
-    const located = locateInStack(parts.stack, files);
+    const located = locateInStack(parts.stack, files) ?? locateSyntaxError(files) ?? locateDuplicateDeclaration(files, parts.message);
     if (located) throw new Error(`${located.file} line ${located.line}: ${parts.message}`);
     throw error;
   }
@@ -194,7 +246,17 @@ export async function callBlock(
   const started = performance.now();
   const base = { blockName, file, input, output: undefined as unknown, error: "", stack: "" };
   try {
-    const entry = registry[blockName];
+    let entry = registry[blockName];
+    if (entry === undefined && blockName.includes(".")) {
+      // Class member test: "Cat.meow" constructs Cat, then calls meow.
+      const [className, memberName] = blockName.split(".", 2);
+      const classEntry = registry[className];
+      if (typeof classEntry === "function") {
+        const instance = new (classEntry as new () => Record<string, unknown>)();
+        const method = instance[memberName];
+        if (typeof method === "function") entry = (value: unknown) => (method as (v: unknown) => unknown).call(instance, value);
+      }
+    }
     if (entry === undefined) throw new Error(`Block ${blockName} was not found in the project.`);
     let output: unknown;
     if (typeof entry === "function") {
