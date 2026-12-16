@@ -92,15 +92,16 @@ then pick it in the project picker.
 ## Add an agent (optional)
 
 1. Open Project ▸ Settings ▸ Agent providers.
-2. Add a provider: Gemini, OpenRouter, Groq, Meta, OpenCode Zen,
-   Local Ollama, or Custom. Add more than one to compare models.
+2. Add a provider: Gemini, OpenRouter, Groq, Meta, Local Ollama, or
+   Custom. Add more than one to compare models.
 3. Paste the API key once, or name an environment variable that holds it.
    Local Ollama needs no key.
 4. Test connection, then Save providers.
 5. Open Chat with your agent and ask. Draft and fix replies use structured
    output when the provider supports it (Settings per provider: Auto/On/Off).
-   Muse Spark on OpenCode Zen needs API style "Responses" (the Zen presets
-   set it); most other providers use "Chat completions".
+   Most providers use API style "Chat completions"; pick "Responses"
+   only when a provider asks for the newer OpenAI style. Muse Spark is
+   reached through the agent container below, not as a direct provider.
 
 Keys are stored outside the workspace, in a Docker volume named
 `codecelot-config`. They are never put in a project and never shown again.
@@ -113,9 +114,11 @@ docker compose exec agent opencode auth login
 ```
 
 Then in Chat with your agent, set Agent kind to Harness (OpenCode).
-Settings ▸ Harness model picks the model (default the free Muse Spark
-Contributor tier); the harness default may be a paid model your login
-cannot use. Check your login and models with
+Settings ▸ Harness model picks the model (default
+`opencode/muse-ember-1.1-free`, a free model). Muse Spark 1.3
+(`opencode/muse-spark-1.3`) is billed from your OpenCode balance or
+needs a Go subscription; with an empty balance it refuses. Free models
+end in `-free`. Check your login and models with
 `docker compose exec agent opencode auth list` and
 `docker compose exec agent opencode models opencode`.
 The agent container sees only the workspace folder. It cannot see your
