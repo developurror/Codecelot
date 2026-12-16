@@ -104,3 +104,9 @@ func (config serverConfig) handleAgentProcessList(response http.ResponseWriter, 
 func (config serverConfig) handleAgentPreviewEvents(response http.ResponseWriter, request *http.Request) {
 	config.proxyAgent(response, request, "/preview-events")
 }
+
+// handleAgentCaptureArm forwards the UI arming live capture for a
+// running project's preview port.
+func (config serverConfig) handleAgentCaptureArm(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/capture/arm")
+}

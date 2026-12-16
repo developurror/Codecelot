@@ -204,7 +204,14 @@ running. With opt-in live body capture (Settings, off by default;
 16 KiB bodies, memory only), the preview interceptor also reports
 request/response bodies and safe headers, the preview proxy captures
 failed response bodies (the Vite code error), and Debugger can feed the latest captured real
-input matching the block instead, labelled real versus mock.
+input matching the block instead, labelled real versus mock (stale
+captures say when they were taken). Capture arms automatically for a
+running project command's port when the opt-in is on; the injected
+interceptor heartbeats its version/capture state, the armed choice is
+pushed back to an already-open page, and Debugger/Monitor/Input source
+show armed/waiting/page-connected instead of guessing. Events carry a
+revision so a body merged in after the first poll is re-delivered, and
+buffer pruning keeps bodies/errors/API calls over module-load floods.
 
 Above Project run, **Project install** lists one card per `package.json`
 folder (nested client/server included). The lockfile picks the manager

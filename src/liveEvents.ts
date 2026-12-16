@@ -10,6 +10,10 @@ import { parseBlocks, type CodeBlock } from "./blocks.ts";
 
 export interface LiveRequestEvent {
   id: number;
+  // Revision within one sidecar boot. A proxy event first seen without a
+  // body gets a new revision when the browser report merges the body in,
+  // so the next poll (since=<last revision>) actually receives it.
+  rev?: number;
   method: string;
   path: string;
   status: number;
@@ -410,11 +414,112 @@ export function dedupeLiveEvents(events: LiveRequestEvent[]): LiveRequestEvent[]
     const key = `${event.method.toUpperCase()} ${cleanPath(event.path)} ${event.status}`;
     const previous = byKey.get(key);
     if (!previous) { byKey.set(key, event); continue; }
-    const previousHasBody = previous.requestBody !== undefined || previous.responseBody !== undefined;
-    const eventHasBody = event.requestBody !== undefined || event.responseBody !== undefined;
-    if (eventHasBody && !previousHasBody) byKey.set(key, event);
+    // Merge, never drop: whichever copy carries a body/headers wins
+    // those fields, the other copy fills the rest.
+    byKey.set(key, {
+      ...previous,
+      ...event,
+      requestBody: event.requestBody ?? previous.requestBody,
+      responseBody: event.responseBody ?? previous.responseBody,
+      requestHeaders: event.requestHeaders ?? previous.requestHeaders,
+      responseHeaders: event.responseHeaders ?? previous.responseHeaders,
+      query: event.query ?? previous.query,
+      bodyTruncated: event.bodyTruncated || previous.bodyTruncated || undefined,
+    });
   }
   return [...byKey.values()];
+}
+
+export interface CapturePortStatus {
+  port: number;
+  armed: boolean; // capture choice remembered/armed for this port
+  capture: boolean; // bodies/headers capture on for this port
+  pageConnected: boolean; // interceptor heartbeat seen recently
+  pageCapture: boolean; // what the open page itself is capturing
+  interceptorVersion: number; // 0 = no heartbeat yet (old page)
+  lastSeenAt: string;
+  path: string;
+}
+
+export interface CaptureStatus {
+  bootId: string;
+  interceptorVersion: number; // version this sidecar injects
+  ports: CapturePortStatus[];
+}
+
+// captureStatusLabel is the one-line armed/waiting/connected summary
+// shown in Debugger, Monitor, and Input source, so "is capture even
+// on?" is answered where the user is looking.
+export function captureStatusLabel(
+  status: CaptureStatus | null,
+  captureEnabled: boolean,
+  runningPorts: number[] = [],
+): string {
+  if (!captureEnabled) return "capture off (Settings ▸ General)";
+  const ports = status?.ports ?? [];
+  const relevant = runningPorts.length
+    ? ports.filter((entry) => runningPorts.includes(entry.port))
+    : ports;
+  const connected = relevant.find((entry) => entry.pageConnected);
+  if (connected) {
+    return connected.pageCapture
+      ? `capture armed · page connected (port ${connected.port}, interceptor v${connected.interceptorVersion})`
+      : `capture armed · page connected but not capturing yet (port ${connected.port}) — it switches on within a few seconds, or reopen the agent preview`;
+  }
+  const armed = relevant.find((entry) => entry.armed && entry.capture)
+    ?? (runningPorts.length ? { port: runningPorts[0] } : null);
+  if (armed) {
+    return `capture armed for port ${armed.port} · waiting for the app page — open the agent preview`;
+  }
+  return "capture on · waiting for a running project port to arm";
+}
+
+// eventKeepScore ranks events when the buffer must prune: bodies,
+// errors, and API calls are the evidence; successful module loads from
+// a reload flood are expendable. Pruning by age alone evicted the
+// /api/feed body (and the module 500) under hundreds of module events.
+function eventKeepScore(event: LiveRequestEvent): number {
+  let score = 0;
+  if (event.requestBody !== undefined || event.responseBody !== undefined) score += 4;
+  if (isLiveEventError(event)) score += 3;
+  if (networkEventKind(event) === "api") score += 2;
+  if (event.source === "browser") score += 1;
+  return score;
+}
+
+// mergeCapturedEvents folds one poll batch into the events already
+// held: same source+id replaces (a merged body arrives as a new
+// revision of the same id), fields never regress to missing, and
+// pruning keeps bodies/errors/API over module-load floods.
+export function mergeCapturedEvents(
+  previous: LiveRequestEvent[],
+  incoming: LiveRequestEvent[],
+  limit = 300,
+): LiveRequestEvent[] {
+  const byKey = new Map<string, LiveRequestEvent>();
+  for (const event of previous) byKey.set(`${event.source}:${event.id}`, event);
+  for (const event of incoming) {
+    const key = `${event.source}:${event.id}`;
+    const old = byKey.get(key);
+    byKey.set(key, old ? {
+      ...old,
+      ...event,
+      requestBody: event.requestBody ?? old.requestBody,
+      responseBody: event.responseBody ?? old.responseBody,
+      requestHeaders: event.requestHeaders ?? old.requestHeaders,
+      responseHeaders: event.responseHeaders ?? old.responseHeaders,
+      query: event.query ?? old.query,
+    } : event);
+  }
+  const all = [...byKey.values()].sort((left, right) =>
+    String(left.at).localeCompare(String(right.at)) || left.id - right.id);
+  if (all.length <= limit) return all;
+  const ranked = [...all].sort((left, right) =>
+    eventKeepScore(right) - eventKeepScore(left)
+    || String(right.at).localeCompare(String(left.at))
+    || right.id - left.id);
+  const keep = new Set(ranked.slice(0, limit).map((event) => `${event.source}:${event.id}`));
+  return all.filter((event) => keep.has(`${event.source}:${event.id}`));
 }
 
 // parseLogRequestEvents extracts request lines from server process logs:
@@ -1496,12 +1601,26 @@ export function realResponsesForApiMethods(
   const responses: Record<string, unknown> = {};
   const candidates = events
     .filter((event) => event.responseBody !== undefined)
-    .sort((left, right) => right.id - left.id);
+    .sort((left, right) => String(right.at).localeCompare(String(left.at)) || right.id - left.id);
   for (const method of methods) {
     const event = candidates.find((entry) => eventMatchesApiMethod(entry, method));
     if (event) responses[method] = event.responseBody;
   }
   return responses;
+}
+
+// realInputAgeLabel marks stale real input honestly: a body captured
+// minutes ago is still usable, but it is not the app's current state.
+export function realInputAgeLabel(event: LiveRequestEvent, now = Date.now()): string {
+  const at = Date.parse(event.at);
+  if (Number.isNaN(at)) return "";
+  const ageMs = now - at;
+  if (ageMs < 60_000) return "";
+  const minutes = Math.round(ageMs / 60_000);
+  const time = new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return minutes < 60
+    ? ` · captured ${time} (${minutes}m ago, may be stale)`
+    : ` · captured ${time} (${Math.round(minutes / 60)}h ago, may be stale)`;
 }
 
 export interface RealInputDiagnosis {
@@ -1521,11 +1640,17 @@ export function diagnoseRealInputForBlocks(
   file: string,
   events: LiveRequestEvent[],
   files: LiveFile[],
+  now = Date.now(),
 ): RealInputDiagnosis {
   const focus = blocks.length ? blocks : [];
   const first = focus[0];
   const base = singular((file.split("/").pop() ?? "").replace(/\.[^.]+$/, "").toLowerCase());
-  const calls = focus.flatMap((block) => apiMethodCalls(block.code));
+  // Any matching captured body counts: the selected block may be a
+  // data ref (posts) whose sibling loadFeed makes the api.feed() call.
+  const siblingBlocks = files.find((entry) => entry.file === file)?.blocks ?? [];
+  const calls = [...focus, ...siblingBlocks.filter((block) =>
+    !focus.some((entry) => entry.id === block.id))]
+    .flatMap((block) => apiMethodCalls(block.code));
   const apiMethods = [...new Set(calls.map((call) => call.method))];
   const wantedTokens = [...new Set([
     ...focus.flatMap((block) => meaningfulTokens(block.name)),
@@ -1534,7 +1659,7 @@ export function diagnoseRealInputForBlocks(
   ].map((token) => singular(token)))];
   const withBodies = events
     .filter((event) => event.requestBody !== undefined || event.responseBody !== undefined)
-    .sort((left, right) => right.id - left.id);
+    .sort((left, right) => String(right.at).localeCompare(String(left.at)) || right.id - left.id);
 
   for (const event of withBodies) {
     const matches = matchLiveEvent(event, files);
@@ -1561,7 +1686,7 @@ export function diagnoseRealInputForBlocks(
         event,
         values: realInputValues(first.inputs, event),
         body: event.responseBody ?? event.requestBody,
-        label: `real · ${liveEventLabel(event)}`,
+        label: `real · ${liveEventLabel(event)}${realInputAgeLabel(event, now)}`,
         matchReason,
       },
       reason: matchReason,
@@ -1580,8 +1705,8 @@ export function diagnoseRealInputForBlocks(
     reason = "No preview events seen yet. Open the agent preview and poke the app; requests should appear in Capture status.";
   } else if (withBodies.length === 0) {
     reason = `${events.length} preview event${events.length === 1 ? "" : "s"} seen, but none carried a body. `
-      + "The open preview page likely loaded before capture was enabled (non-capturing interceptor), "
-      + "or the app made no fetch/XHR API call. Reopen the agent preview, then poke the app.";
+      + "Check the capture status above: if the page is not connected, open the agent preview; "
+      + "if it is connected, poke the part of the app that makes a fetch/XHR API call.";
   } else {
     const seen = [...new Set(withBodies.slice(0, 4).map((event) => liveEventLabel(event)))].join(", ");
     reason = `Captured bodies exist (${seen}), but none match ${names}`

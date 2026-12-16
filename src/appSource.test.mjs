@@ -154,3 +154,21 @@ test("save type check and vite code error detail are wired", () => {
   assert.match(app, /<strong>Code error<\/strong>/);
   assert.match(app, /jumpToNetworkTarget\(event, target, relevantLogs\)/);
 });
+
+// Auto capture: runner arms capture, heartbeat status is shown, polls
+// merge by revision/boot, baseline applies recent errors, and a live
+// error annotates the editor without a Network click. A clean chain
+// must not clear a live/type annotation.
+test("auto capture arming, heartbeat status, and live annotation are wired", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /\/api\/agent\/capture\/arm/);
+  assert.match(app, /runningCapturePorts/);
+  assert.match(app, /captureStatusLabel\(captureStatus, settings\.captureLiveBodies, runningCapturePorts\(\)\)/);
+  assert.match(app, /mergeCapturedEvents\(previous, incoming\)/);
+  assert.match(app, /listed\.bootId/);
+  assert.match(app, /liveIdOffsetRef/);
+  assert.match(app, /Baseline does not skip/);
+  assert.match(app, /source: "live"/);
+  assert.match(app, /previous\.source === "live" \|\| previous\.source === "type"/);
+  assert.match(app, /annotationDisplayLineFor\(annotationFileLine, slice/);
+});
