@@ -713,6 +713,98 @@ test("realistic vite overlay payloads parse to exact line, never try {", async (
   assert.match(parseViteErrorBody(checker).message, /not assignable/);
 });
 
+test("vite overlay with script + template frames: script primary, template listed", async () => {
+  const { codeErrorForEvent, networkTargets, parseViteErrorBody } =
+    await import("./liveEvents.ts");
+  // Feed.vue: template to line 83, <script> at 84, potato at 114.
+  const lines = ["<template>"];
+  while (lines.length < 27) lines.push(`  <!-- filler ${lines.length} -->`);
+  lines.push(
+    "        <v-spacer />", // 28
+    "        <v-btn v-if=\"auth.me\" color=\"deep-purple-darken-3\" @click=\"createDialog = true\">", // 29
+    "          <v-icon start>mdi-plus</v-icon> New post", // 30
+    "        </v-btn>", // 31
+    "        <v-btn v-else variant=\"outlined\" @click=\"$router.push('/register')\">", // 32
+  );
+  while (lines.length < 82) lines.push(`  <!-- filler ${lines.length} -->`);
+  lines.push("</template>", "<script setup lang=\"ts\">"); // 83, 84
+  lines.push("const loading = ref(false);", "async function loadFeed() {", "  try {");
+  while (lines.length < 111) lines.push(`    // filler ${lines.length}`);
+  lines.push(
+    "  } finally {", // 112
+    "    // loading.value = false;", // 113
+    "    loading.value = \"potato\"\";", // 114
+    "  }", // 115
+    "}", // 116
+    "</script>",
+  );
+  assert.equal(lines[83], "<script setup lang=\"ts\">");
+  assert.match(lines[113], /potato/);
+  const project = [{ file: "client/src/views/Feed.vue", text: lines.join("\n") }]
+    .map((entry) => ({ ...entry, blocks: parseBlocks(entry.text, entry.file) }));
+  // Exact overlay text from the live screenshot: script frame
+  // 112-116 unmarked, template frame 28-32 for loc 31:26.
+  const overlay = [
+    "[plugin:vite:vue] [vue/compiler-sfc] Unterminated string constant. (31:26)",
+    "",
+    "/workspace/palette-app/client/src/views/Feed.vue",
+    "112|   } finally {",
+    "113|     // loading.value = false;",
+    "114|     loading.value = \"potato\"\";",
+    "115|   }",
+    "116| }",
+    "",
+    "/workspace/palette-app/client/src/views/Feed.vue:31:26",
+    "28 |         <v-spacer />",
+    "29 |         <v-btn v-if=\"auth.me\" color=\"deep-purple-darken-3\" @click=\"createDialog = true\">",
+    "30 |           <v-icon start>mdi-plus</v-icon> New post",
+    "   |                          ^",
+    "31 |         </v-btn>",
+    "32 |         <v-btn v-else variant=\"outlined\" @click=\"$router.push('/register')\">",
+    "",
+    "    at constructor (/workspace/palette-app/client/node_modules/@babel/parser/lib/index.js:1:1)",
+    "    at readStringContents (/workspace/palette-app/client/node_modules/@babel/parser/lib/index.js:2:2)",
+  ].join("\n");
+  const templateFrame = overlay.split("\n").slice(10, 16).join("\n");
+  const bodies = [
+    overlay,
+    { err: {
+      message: overlay,
+      id: "/workspace/palette-app/client/src/views/Feed.vue",
+      plugin: "vite:vue",
+      frame: templateFrame,
+      loc: { file: "/workspace/palette-app/client/src/views/Feed.vue", line: 31, column: 26 },
+      stack: "Error: Unterminated string constant.\n    at constructor (/workspace/palette-app/client/node_modules/@babel/parser/lib/index.js:1:1)",
+    } },
+  ];
+  bodies.forEach((responseBody, index) => {
+    const failed = { id: 60 + index, method: "GET", path: "/src/views/Feed.vue",
+      status: 500, durationMs: 6, at: "", port: 5173, source: "preview", responseBody };
+    const info = codeErrorForEvent(failed);
+    assert.match(info.message, /Unterminated string constant/, `body ${index}`);
+    // Both frames parsed, script first, template second; deduped.
+    assert.equal(info.frames.length, 2, `body ${index}`);
+    assert.match(info.frames[0].frame, /loading\.value = "potato"/);
+    assert.equal(info.frames[0].startLine, 112);
+    assert.equal(info.frames[0].endLine, 116);
+    assert.match(info.frames[1].frame, /v-icon/);
+    assert.equal(info.frames[1].line, 31);
+    assert.ok(info.locations.some((loc) => loc.line === 31 && loc.column === 26));
+    // Primary annotation: script/type line 114 in loadFeed.
+    // Secondary: template loc 31, listed once despite loc + frame
+    // header + locations all naming it.
+    const targets = networkTargets(failed, project);
+    assert.deepEqual(
+      targets.map((target) => [target.blockName, target.line]),
+      [["loadFeed", 114], ["Feed", 31]],
+      `body ${index}`,
+    );
+    assert.match(targets[0].message, /loading\.value is boolean, but "potato" is string/);
+    assert.match(targets[1].reason, /template/);
+  });
+  assert.equal(parseViteErrorBody(overlay).frames.length, 2);
+});
+
 test("merged bodies survive polls and module floods; capture status labels", async () => {
   const { mergeCapturedEvents, captureStatusLabel, diagnoseRealInputForBlocks, buildLiveFiles } =
     await import("./liveEvents.ts");
