@@ -3255,22 +3255,11 @@ export function App() {
                   <button type="button" className="magentaButton" disabled={Boolean(busy) || collectedTests.length === 0} onClick={() => void runTestsScope("all")}>
                     Run all
                   </button>
+                  <button type="button" disabled={Boolean(busy) || !currentFile} title={scopeName ? `Add a test card for ${scopeName}` : "Select a block first"} onClick={() => void addTestAction()}>
+                    <i className="fa-solid fa-plus" aria-hidden="true" /> Add test
+                  </button>
                 </div>
                 <div className="selectedSpecSection">
-                  <div className="panelActions specSectionActions">
-                    <button
-                      type="button"
-                      className="magentaButton"
-                      disabled={Boolean(busy) || !scopeName || selectedTests.length === 0}
-                      title={scopeName ? `Run tests for ${scopeName}` : "Select a block first"}
-                      onClick={() => void runTestsScope("selected")}
-                    >
-                      {busy === "Running unit tests" ? <span className="spinner" /> : null} Run {scopeName || "block"}
-                    </button>
-                    <button type="button" disabled={Boolean(busy) || !currentFile} title={scopeName ? `Add a test card for ${scopeName}` : "Select a block first"} onClick={() => void addTestAction()}>
-                      <i className="fa-solid fa-plus" aria-hidden="true" /> Add test
-                    </button>
-                  </div>
                   {!scopeName ? (
                     <p className="panelText">Select a block in the graph to see its test cards here.</p>
                   ) : selectedSpecs.length === 0 ? (
