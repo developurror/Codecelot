@@ -7,9 +7,12 @@ import {
   collectTests,
   createStepRun,
   duplicateBlocks,
+  exampleFieldTexts,
   loadRegistry,
   locateInStack,
   locateSyntaxError,
+  parseExampleFields,
+  runExample,
   runGraph,
   stripModuleSyntax,
 } from "./runner.ts";
@@ -166,4 +169,58 @@ test("run input maps to parameters by name, never whole-object into first", asyn
   const singleMismatch = await callBlock(registry, "nextId", { title: "Buy milk" });
   assert.equal(singleMismatch.ok, false);
   assert.match(singleMismatch.error, /needs run input field todos/);
+});
+
+test("run example: function fields, Cat method pick, data value", async () => {
+  const files = [{
+    path: "main.js",
+    text: [
+      "class Cat {",
+      "\tconstructor(name, color) { this.name = name; this.color = color; this.meows = 0; }",
+      "\tmeow(volume) { this.meows += 1; return `${this.name} meows at ${volume}`; }",
+      "}",
+      "function greet(name, color) { return `${name}:${color}`; }",
+      "const answer = 42;",
+    ].join("\n"),
+  }];
+  const registry = loadRegistry(files, sink);
+  const blocks = parseBlocks(files[0].text);
+  const cat = blocks.find((block) => block.name === "Cat");
+  const greet = blocks.find((block) => block.name === "greet");
+  const answer = blocks.find((block) => block.name === "answer");
+
+  // Fields prefill from Sample input by name; generic input gets it whole.
+  assert.deepEqual(exampleFieldTexts(["name", "color"], { name: "lady", color: "calico", id: 1 }), {
+    name: '"lady"',
+    color: '"calico"',
+  });
+  assert.deepEqual(exampleFieldTexts(["input"], { title: "Buy milk" }), { input: '{"title":"Buy milk"}' });
+  assert.deepEqual(exampleFieldTexts(["name"], { title: "Buy milk" }), { name: "" });
+  assert.deepEqual(parseExampleFields({ name: '"lady"', volume: "3", note: "" }).values, {
+    name: "lady",
+    volume: 3,
+    note: undefined,
+  });
+  assert.match(parseExampleFields({ name: "lady" }).error, /Field name is not valid JSON/);
+
+  const greeted = await runExample(registry, greet, { values: { name: "lady", color: "calico" } });
+  assert.equal(greeted.ok, true);
+  assert.equal(greeted.output, "lady:calico");
+
+  const constructed = await runExample(registry, cat, { values: { name: "lady", color: "calico" } });
+  assert.equal(constructed.label, "Cat");
+  assert.deepEqual(constructed.instance, { name: "lady", color: "calico", meows: 0 });
+
+  const meowed = await runExample(registry, cat, {
+    methodName: "meow",
+    values: { name: "lady", color: "calico" },
+    methodValues: { volume: 3 },
+  });
+  assert.equal(meowed.label, "Cat.meow");
+  assert.equal(meowed.output, "lady meows at 3");
+  assert.deepEqual(meowed.instance, { name: "lady", color: "calico", meows: 1 });
+
+  const shown = await runExample(registry, answer, { values: {} });
+  assert.equal(shown.ok, true);
+  assert.equal(shown.output, 42);
 });

@@ -18,10 +18,13 @@ import {
   collectTests,
   createStepRun,
   duplicateBlocks,
+  exampleFieldTexts,
   locateInStack,
   loadRegistry,
+  parseExampleFields,
   parseTestList,
   ruleLabels,
+  runExample,
   runGraph,
   runTests,
   safeJson,
@@ -29,6 +32,7 @@ import {
   type Rule,
   type RuleKind,
   type RuleResult,
+  type ExampleRunResult,
   type RunResult,
   type TestCase,
   type TestResult,
@@ -165,7 +169,7 @@ const tabHelp: Record<InspectorTab, string> = {
   "Unit tests": "Unit tests for the open file or selected block. Write test(\"block\", \"what it should do\", { input, expected }) or test(\"name\", () => { assertEqual(a, b); assertTrue(x); assertThrows(fn); }) in a .test.js file.",
   Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Results say how they were checked; none is a proof.",
   Performance: "Speed numbers from graph and test runs. Slowest block is marked; save a baseline to see changes.",
-  Preview: "The running app when the project has one; otherwise run the selected block with JSON input.",
+  Preview: "The running app when the project has one, plus a Run panel for the selected block: fields per parameter, classes construct then call the method you pick.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API only proposes changes you accept or reject. Harness (OpenCode) edits inside its container after a checkpoint.",
   Console: "Output from runs, tests, rules, and Preview. Terminal runs one command in the agent container, no shell.",
   About: "What this version does, and where its settings and metadata live.",
@@ -305,6 +309,12 @@ export function App() {
   const [renamingTodo, setRenamingTodo] = useState<{ id: number; title: string } | null>(null);
   const [stepState, setStepState] = useState<{ index: number; total: number; currentId: string } | null>(null);
   const [previewOutput, setPreviewOutput] = useState("");
+  // Run panel: one example for the selected block, fields per parameter.
+  const [runMethod, setRunMethod] = useState("");
+  const [runFieldTexts, setRunFieldTexts] = useState<Record<string, string>>({});
+  const [runMethodFieldTexts, setRunMethodFieldTexts] = useState<Record<string, string>>({});
+  const [runFieldError, setRunFieldError] = useState("");
+  const [runExampleResult, setRunExampleResult] = useState<ExampleRunResult | null>(null);
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerForms, setProviderForms] = useState<ProviderForm[]>([]);
   const [providerId, setProviderId] = useState("");
@@ -352,6 +362,7 @@ export function App() {
     })(),
   ));
   const stepRunRef = useRef<StepRun | null>(null);
+  const runPanelKeyRef = useRef("");
   const toastTimerRef = useRef(0);
   const duplicateWarnedRef = useRef("");
   const stashDraftRef = useRef(() => {});
@@ -1611,19 +1622,213 @@ export function App() {
     }
   }
 
-  async function previewRunSelected() {
-    if (!selectedBlock) return;
-    const input = parsedRunInput();
-    if (input === null) return;
+  // Run panel fields follow the selection: function parameters, or class
+  // constructor fields plus the picked method's fields. A selected member
+  // preselects that method. Fields prefill from Sample input by name.
+  const runMethods = selectedBlock?.kind === "class"
+    ? selectedBlock.memberBlocks.length
+      ? selectedBlock.memberBlocks.filter((member) => member.name !== "constructor")
+      : selectedBlock.members
+          .filter((name) => name !== "constructor")
+          .map((name) => ({ name, inputs: [] as string[] }))
+    : [];
+  const runMember = runMethods.find((member) => member.name === runMethod) ?? null;
+
+  useEffect(() => {
+    const key = selectedBlock ? `${currentFile}::${selectedBlock.id}::${selectedMember?.memberName ?? ""}::${selectedBlock.inputs.join(",")}::${selectedBlock.memberBlocks.map((member) => `${member.name}(${member.inputs.join(",")})`).join(";")}` : "";
+    if (key === runPanelKeyRef.current) return;
+    runPanelKeyRef.current = key;
+    setRunExampleResult(null);
+    setRunFieldError("");
+    if (!selectedBlock) {
+      setRunMethod("");
+      setRunFieldTexts({});
+      setRunMethodFieldTexts({});
+      return;
+    }
+    let sample: unknown;
+    try {
+      sample = JSON.parse(runInputText) as unknown;
+    } catch {
+      sample = undefined;
+    }
+    const methodName = selectedMember && selectedMember.memberName !== "constructor" ? selectedMember.memberName : "";
+    setRunMethod(methodName);
+    setRunFieldTexts(exampleFieldTexts(selectedBlock.inputs, sample));
+    const member = selectedBlock.memberBlocks.find((entry) => entry.name === methodName);
+    setRunMethodFieldTexts(member ? exampleFieldTexts(member.inputs, sample) : {});
+    // Data blocks need no run: show the value as soon as one is selected.
+    if (selectedBlock.kind === "data") void runSelectedExample(selectedBlock, "", {}, {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedBlockId, selectedMember, currentFile]);
+
+  // pickRunMethod switches the class method and prefills its fields.
+  function pickRunMethod(methodName: string) {
+    setRunMethod(methodName);
+    setRunExampleResult(null);
+    setRunFieldError("");
+    let sample: unknown;
+    try {
+      sample = JSON.parse(runInputText) as unknown;
+    } catch {
+      sample = undefined;
+    }
+    const member = runMethods.find((entry) => entry.name === methodName);
+    setRunMethodFieldTexts(member ? exampleFieldTexts(member.inputs, sample) : {});
+  }
+
+  // runSelectedExample runs the panel example and mirrors the result onto
+  // the graph box, error annotation, and Preview banner, like other runs.
+  async function runSelectedExample(
+    block: CodeBlock,
+    methodName: string,
+    values: Record<string, unknown>,
+    methodValues: Record<string, unknown>,
+  ) {
     setBusy("Preview");
     try {
-      const result = await previewCall(selectedBlock.name, input);
+      const registry = loadRegistry(projectFiles, consoleSink);
+      const result = await runExample(registry, block, { methodName, values, methodValues }, currentFile);
+      setRunExampleResult(result);
+      setBlockResults((previous) => ({ ...previous, [block.id]: result }));
       setPreviewOutput(result.ok ? safeJson(result.output) : "");
+      if (!result.ok) {
+        const located = locateInStack(result.stack, projectFiles);
+        setFailedBlockId(block.id);
+        setErrorAnnotation({ file: located?.file ?? currentFile, blockName: result.label, message: result.error, line: located?.line });
+        setPreviewError({ block: result.label, message: result.error, stack: result.stack });
+      } else {
+        setFailedBlockId("");
+        setErrorAnnotation(null);
+        setPreviewError(null);
+      }
+      log(result.ok ? `${result.label} -> ${safeJson(result.output)}` : `${result.label} failed: ${result.error}`);
     } catch (error) {
-      log(error instanceof Error ? error.message : "preview run failed");
+      log(error instanceof Error ? error.message : "run failed");
     } finally {
       setBusy("");
     }
+  }
+
+  // previewRunSelected parses the panel fields, then runs the example.
+  async function previewRunSelected() {
+    if (!selectedBlock) return;
+    const fields = parseExampleFields(runFieldTexts);
+    const methodFields = parseExampleFields(runMethodFieldTexts);
+    const error = fields.error || methodFields.error;
+    setRunFieldError(error);
+    if (error) return;
+    await runSelectedExample(selectedBlock, runMethod, fields.values, methodFields.values);
+  }
+
+  // runFieldInputs renders one JSON field per parameter name.
+  function runFieldInputs(
+    parameters: string[],
+    texts: Record<string, string>,
+    setTexts: (next: Record<string, string>) => void,
+  ) {
+    if (parameters.length === 0) return <p className="panelText">No parameters.</p>;
+    return parameters.map((name) => (
+      <label key={name} className="runField">
+        {name}
+        <input
+          value={texts[name] ?? ""}
+          placeholder='JSON value, e.g. "lady" or 3'
+          title={`Value for ${name}, as JSON. Empty means undefined.`}
+          onChange={(event) => setTexts({ ...texts, [name]: event.target.value })}
+          onKeyDown={(event) => { if (event.key === "Enter") void previewRunSelected(); }}
+        />
+      </label>
+    ));
+  }
+
+  // renderRunPanel is the kind-aware example runner in the Preview tab.
+  function renderRunPanel() {
+    if (!selectedBlock) {
+      return (
+        <div className="runPanel">
+          <div className="panelHeading">
+            <span>Run selected block</span>
+            <span className="lightbulb" title="Select a block in the graph, then run one example with fields for its parameters. Classes construct first, then call the method you pick.">
+              <i className="fa-solid fa-lightbulb" aria-hidden="true" />
+            </span>
+          </div>
+          <p className="panelText">Select a block in the graph to run an example.</p>
+        </div>
+      );
+    }
+    const block = selectedBlock;
+    return (
+      <div className="runPanel">
+        <div className="panelHeading">
+          <span>Run {block.name}</span>
+          <span className="lightbulb" title="One example with fields for each parameter, prefilled from Sample input. A class constructs an instance first, then calls the method you pick. Run graph still uses Sample input for the whole file.">
+            <i className="fa-solid fa-lightbulb" aria-hidden="true" />
+          </span>
+        </div>
+        {block.kind === "data" ? (
+          <p className="panelText">Data block. Its value:</p>
+        ) : block.kind === "import" ? (
+          <p className="panelText">Import from {block.source || "another file"}: {block.members.join(", ") || "nothing named"}.</p>
+        ) : block.kind === "class" ? (
+          <>
+            <p className="runPanelLabel">Constructor</p>
+            {runFieldInputs(block.inputs, runFieldTexts, setRunFieldTexts)}
+            <label className="runField">
+              Method
+              <select value={runMethod} onChange={(event) => pickRunMethod(event.target.value)}>
+                <option value="">Constructor only</option>
+                {runMethods.map((member) => (
+                  <option key={member.name} value={member.name}>{member.name}()</option>
+                ))}
+              </select>
+            </label>
+            {runMember ? (
+              <>
+                <p className="runPanelLabel">{runMember.name} parameters</p>
+                {runFieldInputs(runMember.inputs, runMethodFieldTexts, setRunMethodFieldTexts)}
+              </>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <p className="runPanelLabel">Parameters</p>
+            {runFieldInputs(block.inputs, runFieldTexts, setRunFieldTexts)}
+          </>
+        )}
+        {runFieldError ? <p className="runFieldError">{runFieldError}</p> : null}
+        {block.kind !== "data" && block.kind !== "import" ? (
+          <div className="panelActions">
+            <button type="button" disabled={Boolean(busy)} onClick={() => void previewRunSelected()}>
+              {busy === "Preview" ? <span className="spinner" /> : null}
+              {block.kind === "class"
+                ? runMethod ? `Construct and run ${block.name}.${runMethod}()` : `Construct ${block.name}`
+                : `Run ${block.name}`}
+            </button>
+          </div>
+        ) : null}
+        {runExampleResult ? (
+          <div className="runResult">
+            <p className={runExampleResult.ok ? "runResultOk" : "runResultFailed"}>
+              {runExampleResult.ok ? "✓" : "✕"} {runExampleResult.label} · {runExampleResult.durationMs.toFixed(1)} ms
+            </p>
+            {runExampleResult.instance !== undefined ? (
+              <>
+                <p className="runPanelLabel">Instance</p>
+                <pre className="previewOutput">{safeJson(runExampleResult.instance)}</pre>
+              </>
+            ) : null}
+            {runExampleResult.ok && !(block.kind === "class" && !runMethod) ? (
+              <>
+                <p className="runPanelLabel">{block.kind === "data" ? "Value" : "Return"}</p>
+                <pre className="previewOutput">{safeJson(runExampleResult.output)}</pre>
+              </>
+            ) : null}
+            {!runExampleResult.ok ? <p className="runFieldError">{runExampleResult.error}</p> : null}
+          </div>
+        ) : null}
+      </div>
+    );
   }
 
 
@@ -3102,17 +3307,8 @@ export function App() {
                       </p>
                     ) : null}
                   </div>
-                ) : (
-                  <div>
-                    <p className="panelText">Run the selected block with the Sample input by the graph actions.</p>
-                    <div className="panelActions">
-                      <button type="button" disabled={Boolean(busy) || !selectedBlock} onClick={() => void previewRunSelected()}>
-                        {busy === "Preview" ? <span className="spinner" /> : null} Run {selectedBlock?.name ?? "selected block"}
-                      </button>
-                    </div>
-                    {previewOutput ? <pre className="previewOutput">{previewOutput}</pre> : null}
-                  </div>
-                )}
+                ) : null}
+                {renderRunPanel()}
               </div>
                         ) : activeTab === "Chat with your agent" ? (
               <div className="chatPanel">

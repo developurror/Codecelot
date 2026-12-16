@@ -383,6 +383,13 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   color: var(--okGreen);
 }
 .previewOutput { margin: 0 14px; padding: 10px; background: var(--background); border-radius: 8px; overflow: auto; font-size: 12px; }
+.runPanel { border-top: 1px solid var(--border); margin-top: 10px; padding-bottom: 12px; }
+.runPanelLabel { margin: 10px 14px 4px; font-size: 11px; text-transform: uppercase; color: var(--muted); }
+.runField { display: flex; flex-direction: column; gap: 4px; padding: 6px 14px 0; font-size: 12px; color: var(--muted); }
+.runField input, .runField select { font-family: ui-monospace, monospace; font-size: 12px; }
+.runFieldError { margin: 8px 14px 0; color: #e06c6c; font-size: 12px; }
+.runResultOk { margin: 4px 14px; color: var(--okGreen); font-size: 13px; }
+.runResultFailed { margin: 4px 14px; color: #e06c6c; font-size: 13px; }
 .consoleBody { min-height: 4.5em; max-height: 60vh; overflow: auto; padding-bottom: 10px; }
 .block.failed { border-color: #e06c6c; box-shadow: 0 0 0 1px #e06c6c; }
 .block.failed .blockHeader { color: #e06c6c; }

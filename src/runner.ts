@@ -339,6 +339,105 @@ export async function callBlock(
   }
 }
 
+// ExampleRunResult is one Run-panel example: a function call, a class
+// construction, or a construction plus one method call.
+export interface ExampleRunResult extends RunResult {
+  label: string; // "greet", "Cat", or "Cat.meow"
+  instance?: unknown; // class state after the run, when a class ran
+}
+
+// exampleFieldTexts prefills one JSON text field per parameter from the
+// Sample input: named fields by name, a generic input/data/options/props
+// parameter with the whole sample. Missing fields start empty.
+export function exampleFieldTexts(parameters: string[], sampleInput: unknown): Record<string, string> {
+  const texts: Record<string, string> = {};
+  const sample = sampleInput && typeof sampleInput === "object" && !Array.isArray(sampleInput)
+    ? (sampleInput as Record<string, unknown>)
+    : null;
+  for (const name of parameters) {
+    if (parameters.length === 1 && ["input", "data", "options", "props"].includes(name)) {
+      texts[name] = sampleInput === undefined ? "" : safeJson(sampleInput);
+    } else if (sample && name in sample) {
+      texts[name] = safeJson(sample[name]);
+    } else {
+      texts[name] = "";
+    }
+  }
+  return texts;
+}
+
+// parseExampleFields reads the Run panel's JSON fields back into values.
+// An empty field means undefined; bad JSON names the field, nothing runs.
+export function parseExampleFields(
+  texts: Record<string, string>,
+): { values: Record<string, unknown>; error: string } {
+  const values: Record<string, unknown> = {};
+  for (const [name, text] of Object.entries(texts)) {
+    if (!text.trim()) {
+      values[name] = undefined;
+      continue;
+    }
+    try {
+      values[name] = JSON.parse(text) as unknown;
+    } catch {
+      return { values: {}, error: `Field ${name} is not valid JSON. Quote text like "lady", or use a number, true, [], or {}.` };
+    }
+  }
+  return { values, error: "" };
+}
+
+// runExample runs the selected block the way its kind asks: a function
+// with its parameter values, a class by constructing it (then calling
+// the chosen method, when one is picked), data by showing its value.
+// values holds function/constructor fields; methodValues the method's.
+export async function runExample(
+  registry: Registry,
+  block: CodeBlock,
+  choice: { methodName?: string; values: Record<string, unknown>; methodValues?: Record<string, unknown> },
+  file = "",
+): Promise<ExampleRunResult> {
+  const started = performance.now();
+  const methodName = block.kind === "class" && choice.methodName && choice.methodName !== "constructor"
+    ? choice.methodName
+    : "";
+  const label = methodName ? `${block.name}.${methodName}` : block.name;
+  const base = { blockName: block.name, file, input: choice.values, output: undefined as unknown, error: "", stack: "", label };
+  try {
+    const entry = registry[block.name];
+    if (entry === undefined) throw new Error(`Block ${block.name} was not found in the project.`);
+    if (block.kind === "data" || block.kind === "import") {
+      return { ...base, ok: true, output: entry, durationMs: performance.now() - started };
+    }
+    if (typeof entry !== "function") throw new Error(`${block.name} is not runnable.`);
+    if (block.kind === "class") {
+      const instance = new (entry as new (...values: unknown[]) => Record<string, unknown>)(
+        ...block.inputs.map((name) => choice.values[name]),
+      );
+      if (!methodName) {
+        const state = { ...instance };
+        return { ...base, ok: true, output: state, instance: state, durationMs: performance.now() - started };
+      }
+      const member = block.memberBlocks.find((candidate) => candidate.name === methodName);
+      const methodValues = choice.methodValues ?? {};
+      const method = instance[methodName] ?? (entry as unknown as Record<string, unknown>)[methodName];
+      const output = typeof method === "function"
+        ? await (method as (...values: unknown[]) => unknown).apply(
+            instance,
+            (member?.inputs ?? []).map((name) => methodValues[name]),
+          )
+        : method;
+      return { ...base, ok: true, output, instance: { ...instance }, durationMs: performance.now() - started };
+    }
+    const output = await (entry as (...values: unknown[]) => unknown)(
+      ...block.inputs.map((name) => choice.values[name]),
+    );
+    return { ...base, ok: true, output, durationMs: performance.now() - started };
+  } catch (error) {
+    const parts = errorParts(error);
+    return { ...base, ok: false, error: parts.message, stack: parts.stack, durationMs: performance.now() - started };
+  }
+}
+
 // adaptInput picks the value a block's single parameter asks for: a block
 // like nextId(todos) receives the todos list, validateTitle(input) the object.
 export function adaptInput(block: CodeBlock, input: unknown): unknown {
