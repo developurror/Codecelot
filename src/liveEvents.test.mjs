@@ -959,6 +959,77 @@ test("runtime errors match exact block/line and scope into Debugger", async () =
   assert.equal(stacklessTargets[0].line, 90);
   assert.match(stacklessTargets[0].reason, /<script> at line 84/);
 
+  // Live shape after deleting blank lines: <script> at 84, auth at 86,
+  // total at 90. Reported line is Feed.vue?t=...:6:18 and the setup
+  // stack frame is Feed.vue?t=...:86:14. The exact stack line wins;
+  // the offset guess (84 + 6 = 90) annotated total instead.
+  const { dedupeLiveEvents, stackTraceTargets } = await import("./liveEvents.ts");
+  const liveLines = [
+    "<template>",
+    ...Array.from({ length: 81 }, () => "<div />"),
+    "</template>",                       // 83
+    "<script setup lang=\"ts\">",        // 84
+    "",                                  // 85
+    "const auth = useAuth();",           // 86
+    "const notify = inject('notify');",  // 87
+    "const posts = ref([]);",            // 88
+    "const searchUsers = ref([]);",      // 89
+    "const total = ref(0);",             // 90
+    "</script>",
+  ];
+  assert.equal(liveLines[85], "const auth = useAuth();");
+  assert.equal(liveLines[89], "const total = ref(0);");
+  const liveShapeFiles = buildLiveFiles([
+    { path: "client/src/views/Feed.vue", text: liveLines.join("\n") },
+  ]);
+  const stamped = "http://agent-preview-5173.localhost:18080/src/views/Feed.vue?t=1797452654542";
+  const liveRuntime = {
+    ...runtime,
+    id: 102,
+    sourceFile: stamped,
+    stack: "ReferenceError: useAuth is not defined\n"
+      + `    at setup (${stamped}:86:14)\n`
+      + "    at callWithErrorHandling (http://agent-preview-5173.localhost:18080/node_modules/.vite/deps/chunk-KOZD35AO.js?v=edcab98f:199:19)",
+    line: 6, column: 18,
+  };
+  assert.match(liveEventLabel(liveRuntime), /Feed\.vue:86:14/);
+  assert.ok(!liveEventLabel(liveRuntime).includes("?t="));
+  assert.equal(codeErrorForEvent(liveRuntime).line, 86);
+  assert.equal(codeErrorForEvent(liveRuntime).column, 14);
+  assert.ok(!codeErrorForEvent(liveRuntime).file.includes("?t="));
+  assert.deepEqual(
+    matchLiveEvent(liveRuntime, liveShapeFiles).map((match) => match.blockName),
+    ["auth"],
+  );
+  const liveTargets = networkTargets(liveRuntime, liveShapeFiles);
+  assert.equal(liveTargets[0].blockName, "auth");
+  assert.equal(liveTargets[0].line, 86);
+  assert.match(liveTargets[0].reason, /reported line 6 is script-relative/);
+  assert.deepEqual(
+    stackTraceTargets(liveRuntime.stack, liveShapeFiles)
+      .map((target) => [target.blockName, target.line]),
+    [["auth", 86]],
+  );
+
+  // One throw, three reports in a batch: window error (line 6),
+  // unhandled rejection (exact stack), Vue warns. One event survives,
+  // carrying the exact stack.
+  const warn = {
+    ...liveRuntime, id: 103, runtimeKind: "vue-warn",
+    message: "[Vue warn]: Unhandled error during execution of component update",
+    stack: "", line: 2278, column: 13,
+    sourceFile: "http://agent-preview-5173.localhost:18080/node_modules/.vite/deps/chunk-KOZD35AO.js?v=edcab98f",
+  };
+  const rejection = { ...liveRuntime, id: 104, line: 86, column: 14 };
+  const dedupedRuntime = dedupeLiveEvents([warn, liveRuntime, rejection]);
+  assert.equal(dedupedRuntime.length, 1);
+  assert.match(dedupedRuntime[0].stack, /Feed\.vue\?t=\d+:86:14/);
+  assert.deepEqual(
+    networkTargets(dedupedRuntime[0], liveShapeFiles)
+      .map((target) => [target.blockName, target.line]),
+    [["auth", 86]],
+  );
+
   // HTML error bodies never feed real inputs / api mocks, even newest.
   const html = "<!DOCTYPE html><html><head><title>Error</title></head><body>[vue/compiler-sfc] Unterminated string constant.</body></html>";
   const events = [
