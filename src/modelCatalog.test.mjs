@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildFallbackChain, estimateTokenCount, fetchedAgeLabel, filterModelRows, harnessModelOptions, isLocalProvider, migrateSavedProvider, modelPickerOptions, overlayModels, providerCategoryOf, resolveAgentTierChoices, sanitizeAgentTierChoices, sanitizeHarnessTierModels, tierDefaultsFor, usageBadgeLabel } from "./modelCatalog.ts";
+import { buildFallbackChain, estimateTokenCount, fetchedAgeLabel, filterModelRows, harnessModelOptions, isLocalProvider, migrateSavedProvider, modelPickerOptions, overlayModels, providerCategoryOf, resolveAgentTierChoices, sanitizeAgentTierChoices, sanitizeHarnessTierModels, quotaBlockedMessage, quotaStatusLabel, starterAutomaticQuota, tierDefaultsFor, usageBadgeLabel } from "./modelCatalog.ts";
 
 const gemini = { id: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" };
 
@@ -121,4 +121,23 @@ test("answered-by badge labels measured and estimated usage", () => {
     /15 tokens estimated/,
   );
   assert.equal(estimateTokenCount("12345678"), 2);
+});
+
+test("quota labels, starter budget, and stop messages", () => {
+  const status = {
+    quota: { id: "auto", scope: "automatic", period: "day", maxRequests: 10, maxTokens: 1000, maxEstimatedCost: 1, currency: "USD", enabled: true },
+    label: "automatic tasks today", requests: 8, tokens: 500, estimatedCost: 0.25,
+    percent: 80, warning: true, resetAt: "2026-12-17T05:00:00Z",
+  };
+  assert.match(quotaStatusLabel(status), /8\/10 requests/);
+  assert.match(quotaStatusLabel(status), /80% · warning: 80% used/);
+  assert.match(quotaStatusLabel({ ...status, costUnknown: true }), /estimated cost unknown/);
+  assert.deepEqual(starterAutomaticQuota(), {
+    id: "automatic-daily", scope: "automatic", automaticOnly: true,
+    period: "day", maxRequests: 30, maxTokens: 200000,
+    maxEstimatedCost: 1, currency: "USD", enabled: true,
+  });
+  const decisions = [{ candidate: { providerId: "fake", model: "m" }, allowed: false, blockedBy: ["automatic tasks today — request budget used up (30/30)"] }];
+  assert.match(quotaBlockedMessage(decisions, true), /^Automatic task paused: quota reached/);
+  assert.match(quotaBlockedMessage(decisions, false), /Send anyway for this one turn\?$/);
 });

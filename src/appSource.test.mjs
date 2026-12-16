@@ -267,3 +267,15 @@ test("usage ledger and capacity fallback are wired", () => {
   assert.match(app, /apiJson\("\/api\/agent\/usage"/);
   assert.match(app, /estimateTokenCount\(promptText\)/);
 });
+
+test("quotas, prices, and stop-and-ask are wired", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /Quotas and budgets/);
+  assert.match(app, /Price table \(estimated cost\)/);
+  assert.match(app, /\/api\/agent\/quota-check/);
+  assert.match(app, /quotaOverride,/);
+  assert.match(app, /quotaBlockedMessage\(result\.decisions, automatic\)/);
+  assert.match(app, /starterAutomaticQuota\(\)/);
+  assert.match(app, /quotaStatusLabel\(status\)/);
+  assert.match(app, /entry\.quotaWarnings/);
+});

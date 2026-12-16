@@ -1153,6 +1153,8 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		Fallbacks          []chatCandidate   `json:"fallbacks,omitempty"`
 		FallbackEnabled    *bool             `json:"fallbackEnabled,omitempty"` // absent means on
 		AllowCrossProvider bool              `json:"allowCrossProvider,omitempty"`
+		QuotaOverride      bool              `json:"quotaOverride,omitempty"` // user said send anyway, one turn
+		TzOffsetMinutes    int               `json:"tzOffsetMinutes,omitempty"`
 		Project            string            `json:"project,omitempty"`
 		LoadSkills         *bool             `json:"loadSkills,omitempty"` // absent means on
 		Messages           []chatMessage     `json:"messages"`
@@ -1256,12 +1258,43 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	wantStructured := body.ExpectedProposal != nil || body.Structured
 
 	attempts := []chatAttempt{}
+	quotaWarnings := []string{}
 	var lastPlainError string
+	tzOffset := body.TzOffsetMinutes
+	if tzOffset < -14*60 || tzOffset > 14*60 {
+		tzOffset = 0
+	}
 	for index, candidate := range chain {
 		current := candidate.provider
 		fellBackFrom := ""
 		if index > 0 {
 			fellBackFrom = chain[0].provider.Model
+		}
+		// Quotas are checked per candidate, so fallback skips a model that
+		// would break a budget like a cooling-down model. A manual override
+		// covers this one turn only.
+		decision := config.checkQuotaCandidate(quotaCandidate{
+			ProviderID: current.ID, Provider: current.Name, Model: current.Model,
+			Tier: tier, Task: task, Automatic: body.Automatic,
+			EstimatedTokens: estimatedInput,
+		}, time.Now().UTC(), tzOffset)
+		quotaWarnings = append(quotaWarnings, decision.Warnings...)
+		if !decision.Allowed && !body.QuotaOverride {
+			reason := "quota reached"
+			if len(decision.BlockedBy) > 0 {
+				reason = "quota reached: " + strings.Join(decision.BlockedBy, "; ")
+			}
+			attempts = append(attempts, chatAttempt{
+				ProviderID: current.ID, Provider: current.Name, Model: current.Model,
+				Tier: candidate.tier, Reason: reason, Skipped: true,
+			})
+			if body.Automatic {
+				lastPlainError = "Automatic task paused: " + reason + "."
+			} else {
+				lastPlainError = "Quota reached: " + strings.Join(decision.BlockedBy, "; ") +
+					". Raise the quota in Settings ▸ Agent, or send anyway for one turn."
+			}
+			continue
 		}
 		if cooldown, cooling := config.cooldownFor(current.ID, current.Model, time.Now().UTC()); cooling {
 			attempts = append(attempts, chatAttempt{
@@ -1395,6 +1428,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 			"type": "turn-done", "provider": current.Name, "model": current.Model,
 			"answeredBy": answeredBy, "fallbackUsed": fallbackUsed,
 			"fallbackNote": fallbackNote, "attempts": attempts, "usage": usage,
+			"quotaWarnings": quotaWarnings,
 			"structured": structuredUsed, "structuredFallback": structuredFallback,
 			"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
 		})
@@ -1403,6 +1437,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 			"provider": current.Name, "providerId": current.ID, "model": current.Model,
 			"answeredBy": answeredBy, "fallbackUsed": fallbackUsed,
 			"fallbackNote": fallbackNote, "attempts": attempts, "usage": usage,
+			"quotaWarnings": quotaWarnings,
 			"cooldowns": config.activeCooldowns(time.Now().UTC()),
 			"structured": structuredUsed, "structuredFallback": structuredFallback,
 			"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
@@ -1415,14 +1450,20 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		tried = append(tried, fmt.Sprintf("%s (%s)", attempt.Model, attempt.Reason))
 	}
 	message := lastPlainError
-	if len(tried) > 0 {
+	quotaOnly := len(attempts) > 0
+	for _, attempt := range attempts {
+		if !strings.HasPrefix(attempt.Reason, "quota reached") {
+			quotaOnly = false
+		}
+	}
+	if len(tried) > 0 && !quotaOnly {
 		message = fmt.Sprintf("No model could answer right now. Tried: %s. Wait a little and try again, or pick another model in Settings ▸ Agent.", strings.Join(tried, ", "))
 	}
 	if message == "" {
 		message = "No model could answer right now. Try again shortly."
 	}
 	writeJSON(response, http.StatusBadGateway, map[string]any{
-		"error": message, "attempts": attempts,
+		"error": message, "attempts": attempts, "quotaWarnings": quotaWarnings,
 		"cooldowns": config.activeCooldowns(time.Now().UTC()),
 	})
 }
