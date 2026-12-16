@@ -175,3 +175,108 @@ export function providerHost(baseUrl: string): string {
 export function yesNoUnknown(value: boolean | null): string {
   return value === null ? "unknown" : value ? "yes" : "no";
 }
+
+export interface AgentTierChoice { providerId: string; model: string }
+export type AgentTierChoices = Record<TaskTier, AgentTierChoice>;
+export interface ModelPickerOption {
+  id: string; label: string; available: boolean;
+  billing: ModelRow["billing"]; known: boolean;
+}
+export interface HarnessModelOption { id: string; label: string }
+
+// Known OpenCode harness models. The list is a picker aid only: free text
+// still works for models a login offers that this table does not know.
+export const harnessModelOptions: HarnessModelOption[] = [
+  { id: "opencode/muse-ember-1.1-free", label: "Muse Ember 1.1 — free" },
+  { id: "opencode/deepseek-v4.1-flash-free", label: "DeepSeek V4.1 Flash — free" },
+  { id: "opencode/muse-spark-1.3", label: "Muse Spark 1.3 — billed / Go" },
+  { id: "opencode/muse-spark-1.2", label: "Muse Spark 1.2 — billed / Go" },
+];
+
+export const tierJobLabels: Record<TaskTier, string> = {
+  light: "Draft tests/rules, docstrings, brief explanations",
+  standard: "Chat, Ask agent, draft a node, fix one block",
+  heavy: "Auto-fix, multi-file work, hard debugging",
+};
+
+interface AgentProviderLike {
+  id: string; baseUrl: string; model: string;
+  category?: string; local?: boolean;
+  tierModels?: Partial<Record<TaskTier, string>>;
+  models?: string[]; modelEntries?: FetchedModel[];
+}
+
+// modelPickerOptions merges the fetched list with known models for a
+// datalist. Known-but-unlisted models stay visible and labelled, because
+// a key may still accept a model its list endpoint did not return.
+export function modelPickerOptions(provider: AgentProviderLike): ModelPickerOption[] {
+  const fetched = provider.modelEntries ?? (provider.models ?? []).map((id) => ({ id }));
+  return overlayModels(provider, fetched).map((row) => ({
+    id: row.id,
+    available: row.available,
+    billing: row.billing,
+    known: row.known,
+    label: `${row.billing}${row.available ? "" : " · not listed for this key"}${row.known ? "" : " · unknown limits"}`,
+  }));
+}
+
+// defaultTierModel is one provider's model for a tier: its saved tier
+// model first, then the preset default, then its main model.
+export function defaultTierModel(provider: AgentProviderLike, tier: TaskTier): string {
+  return provider.tierModels?.[tier]?.trim() || tierDefaultsFor(provider)[tier] || provider.model || "";
+}
+
+const emptyTierChoices = (): AgentTierChoices => ({
+  light: { providerId: "", model: "" },
+  standard: { providerId: "", model: "" },
+  heavy: { providerId: "", model: "" },
+});
+
+// sanitizeAgentTierChoices keeps only string provider/model pairs from
+// saved settings, so old or hand-edited settings cannot break the picker.
+export function sanitizeAgentTierChoices(value: unknown): AgentTierChoices {
+  const choices = emptyTierChoices();
+  if (!value || typeof value !== "object") return choices;
+  for (const tier of Object.keys(tierLabels) as TaskTier[]) {
+    const entry = (value as Record<string, unknown>)[tier];
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    choices[tier] = {
+      providerId: typeof record.providerId === "string" ? record.providerId : "",
+      model: typeof record.model === "string" ? record.model : "",
+    };
+  }
+  return choices;
+}
+
+export function sanitizeHarnessTierModels(value: unknown): Record<TaskTier, string> {
+  const models: Record<TaskTier, string> = { light: "", standard: "", heavy: "" };
+  if (!value || typeof value !== "object") return models;
+  for (const tier of Object.keys(tierLabels) as TaskTier[]) {
+    const entry = (value as Record<string, unknown>)[tier];
+    if (typeof entry === "string") models[tier] = entry;
+  }
+  return models;
+}
+
+// resolveAgentTierChoices fills empty or stale tier choices from saved
+// providers. A choice pointing at a provider that still exists is kept
+// exactly as the user set it, including a free-typed model.
+export function resolveAgentTierChoices(
+  providers: AgentProviderLike[],
+  saved: AgentTierChoices,
+  preferredProviderId = "",
+): AgentTierChoices {
+  const preferred = providers.find((provider) => provider.id === preferredProviderId) ?? providers[0];
+  const choices = emptyTierChoices();
+  for (const tier of Object.keys(tierLabels) as TaskTier[]) {
+    const choice = saved[tier];
+    const provider = providers.find((entry) => entry.id === choice.providerId);
+    if (provider) {
+      choices[tier] = { providerId: provider.id, model: choice.model.trim() || defaultTierModel(provider, tier) };
+    } else if (preferred) {
+      choices[tier] = { providerId: preferred.id, model: defaultTierModel(preferred, tier) };
+    }
+  }
+  return choices;
+}

@@ -1,7 +1,11 @@
 # Agent integration: providers, model routing, usage, and MCP tools
 
 Status: sub-spec, written 2026-12-16. Slice 1 (provider cards and
-model list) built 2026-12-16; the rest is not built except where
+model list) built 2026-12-16, plus the Settings ▸ Agent picker from
+Slice 3 (route, saved provider, fetched/known/free-text model, and
+Light/Standard/Heavy job mapping for direct and harness routes).
+Usage metering, badges, per-message override, and the rest are not
+built except where
 "today" is stated. It updates the agent part of the
 main spec sheets and the agent providers draft with what live testing
 taught us: free tiers are small, models differ a lot in strength and

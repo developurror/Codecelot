@@ -1078,6 +1078,7 @@ func parseStructuredReply(reply string) (string, []proposal, bool) {
 func (config serverConfig) handleChat(response http.ResponseWriter, request *http.Request) {
 	var body struct {
 		ProviderID       string            `json:"providerId"`
+		Model            string            `json:"model,omitempty"` // tier picker override; empty uses the provider model
 		Project          string            `json:"project,omitempty"`
 		LoadSkills       *bool             `json:"loadSkills,omitempty"` // absent means on
 		Messages         []chatMessage     `json:"messages"`
@@ -1093,6 +1094,13 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	if err != nil {
 		writeError(response, http.StatusBadRequest, err)
 		return
+	}
+	if model := strings.TrimSpace(body.Model); model != "" {
+		if len(model) > 200 || strings.ContainsAny(model, " \t\r\n") {
+			writeError(response, http.StatusBadRequest, fmt.Errorf("model name is not valid"))
+			return
+		}
+		provider.Model = model
 	}
 	if len(body.Messages) == 0 {
 		writeError(response, http.StatusBadRequest, fmt.Errorf("no message to send"))

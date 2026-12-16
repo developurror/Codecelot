@@ -240,6 +240,38 @@ func TestChatAgainstFakeProvider(t *testing.T) {
 	}
 }
 
+func TestChatModelOverrideFromTierPicker(t *testing.T) {
+	var providerRequest string
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		providerRequest = string(body)
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"choices":[{"message":{"content":"Done."}}]}`))
+	}))
+	defer fake.Close()
+
+	handler, _ := providerTestHandler(t)
+	save := `{"providers":[{"id":"fake","name":"Fake","kind":"direct-api","baseUrl":"` + fake.URL + `/v1","model":"standard-model","apiKey":"test-key-value","local":true}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusOK {
+		t.Fatalf("save fake provider: %s", recorder.Body.String())
+	}
+	chat := `{"providerId":"fake","model":"heavy-model","messages":[{"role":"user","content":"fix it"}]}`
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("chat: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(providerRequest, `"model":"heavy-model"`) {
+		t.Fatalf("tier model override not sent: %s", providerRequest)
+	}
+	if !strings.Contains(recorder.Body.String(), `"model":"heavy-model"`) {
+		t.Fatalf("chat response should name the model used: %s", recorder.Body.String())
+	}
+	bad := `{"providerId":"fake","model":"two words","messages":[{"role":"user","content":"fix it"}]}`
+	if recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", bad); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("invalid model should be refused: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+}
+
 func TestProviderModelsListedSortedForPicker(t *testing.T) {
 	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		if request.URL.Path != "/v1/models" {
