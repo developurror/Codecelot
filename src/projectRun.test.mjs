@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { composeServices, detectRunConfigs, filterRunConfigs, scriptPort } from "./projectRun.ts";
+import { bootWindowMs, composeServices, detectRunConfigs, filterRunConfigs, runStatusOf, scriptPort } from "./projectRun.ts";
 
 test("package scripts detected with port guesses and host command", () => {
   const configs = detectRunConfigs("palette-app", [
@@ -87,4 +87,38 @@ test("search keywords all match config text", () => {
     ["server/npm run dev"],
   );
   assert.equal(filterRunConfigs(configs, { devOnly: false, query: "dev missing" }).length, 0);
+});
+
+test("run status: idle, starting, booting, then running by ready log or age", () => {
+  const startedAt = new Date(1_000_000).toISOString();
+  const live = { status: "running", startedAt, exitCode: null, logs: "> vite\n" };
+  assert.equal(runStatusOf(null).kind, "idle");
+  assert.equal(runStatusOf(null, { starting: true }).kind, "booting");
+  assert.equal(runStatusOf(live, { now: 1_002_000 }).kind, "booting");
+  assert.equal(runStatusOf({ ...live, logs: "VITE ready in 300 ms\n  Local: http://localhost:5173/" }, { now: 1_002_000 }).kind, "running");
+  assert.equal(runStatusOf(live, { now: 1_002_000, monitorUp: true }).kind, "running");
+  const aged = runStatusOf(live, { now: 1_000_000 + bootWindowMs + 1, monitorUp: false });
+  assert.equal(aged.kind, "running");
+  assert.match(aged.message, /agent network/);
+});
+
+test("run status: crashed carries exit code and last log lines", () => {
+  const crashed = runStatusOf({
+    status: "failed",
+    startedAt: new Date(0).toISOString(),
+    exitCode: 1,
+    logs: "line one\nline two\n\nError: port in use\n  at listen\n",
+  });
+  assert.equal(crashed.kind, "crashed");
+  assert.match(crashed.message, /code 1/);
+  assert.deepEqual(crashed.errorLines, ["line one", "line two", "Error: port in use", "  at listen"]);
+});
+
+test("run status: stopped and finished are neutral, unknown is idle", () => {
+  const base = { startedAt: new Date(0).toISOString(), logs: "" };
+  assert.equal(runStatusOf({ ...base, status: "stopped", exitCode: null }).kind, "stopped");
+  const finished = runStatusOf({ ...base, status: "exited", exitCode: 0 });
+  assert.equal(finished.kind, "stopped");
+  assert.equal(finished.label, "Finished");
+  assert.equal(runStatusOf({ ...base, status: "mystery", exitCode: null }).kind, "idle");
 });

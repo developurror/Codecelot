@@ -185,8 +185,13 @@ process-group kill, folder confined to the project. Their ports stay on
 the agent network and are not published to the host. Compose and
 Dockerfile entries are never executed by Codecelot — there is no Docker
 socket in either container — they produce the exact host command to
-copy, plainly labelled. Running a command points the monitor at its
-address; the monitor polls a localhost address through
+copy, plainly labelled. Each card shows its state with a gear: grey
+not running, yellow spinning while booting, green spinning slower once
+running (monitor answering, a ready line in the logs, or the process
+alive past the boot window), red crashed with the exit code and last
+log lines under the card, neutral stopped/finished. Start failures
+also show under the card, not only in the Console. Running a command
+points the monitor at its address; the monitor polls a localhost address through
 `GET /api/project-health`, which refuses every non-localhost host, and
 shows up/down, status, and latency, with open-in-new-tab and an embedded
 frame (apps sending X-Frame-Options will stay blank there).
