@@ -193,6 +193,11 @@ test("package script process starts, logs, and stops", async () => {
 test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost app", async () => {
   const { createServer, request: httpRequest } = await import("node:http");
   const app = createServer((request, response) => {
+    if (request.url.startsWith("/src/views/Feed.vue")) {
+      response.writeHead(500, { "Content-Type": "text/plain" });
+      response.end("[vite] Internal server error: Type 'string' is not assignable to type 'boolean'.\n  Plugin: vite:vue\n  File: /app/client/src/views/Feed.vue:114:19\n> 114 |   loading.value = \"potato\";\n      |                     ^\n");
+      return;
+    }
     if (request.url === "/") {
       response.writeHead(200, {
         "Content-Type": "text/html",
@@ -295,10 +300,29 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
     assert.match(headerEvent.query, /token=%5Bredacted%5D/);
     assert.match(headerEvent.query, /page=1/);
     assert.ok(!JSON.stringify(headerEvent).includes("sekrit"));
+    // Failed module body is captured through the proxy (opt-in), so the
+    // UI can parse the Vite code error loc/frame.
+    const moduleError = await fetch(`http://127.0.0.1:18105/preview/${appPort}/src/views/Feed.vue`);
+    assert.equal(moduleError.status, 500);
+    assert.match(await moduleError.text(), /loading\.value = "potato"/);
+    const moduleEvents = await (await fetch("http://127.0.0.1:18105/preview-events?since=0")).json();
+    const moduleEvent = moduleEvents.events.find((entry) => entry.path === "/src/views/Feed.vue");
+    assert.equal(moduleEvent.status, 500);
+    assert.match(moduleEvent.responseBody, /Internal server error/);
+    assert.match(moduleEvent.responseBody, /Feed\.vue:114:19/);
+    assert.ok(moduleEvent.responseSize > 50);
     const plainHtml = await (await fetch(`http://127.0.0.1:18105/preview/${appPort}/?__codecelot_capture=0`, {
       headers: { Accept: "text/html" },
     })).text();
     assert.match(plainHtml, /var capture=false/);
+    // Capture off: the same failed module records no body.
+    const moduleErrorOff = await fetch(`http://127.0.0.1:18105/preview/${appPort}/src/views/Feed.vue`);
+    assert.equal(moduleErrorOff.status, 500);
+    await moduleErrorOff.text();
+    const moduleEventsOff = await (await fetch("http://127.0.0.1:18105/preview-events?since=0")).json();
+    const moduleOffEvents = moduleEventsOff.events.filter((entry) => entry.path === "/src/views/Feed.vue");
+    assert.equal(moduleOffEvents.length, 2);
+    assert.equal(moduleOffEvents[1].responseBody, undefined);
     // Proxy + browser seeing the same call merge into one event that
     // keeps the captured body.
     await fetch(`http://127.0.0.1:18105/preview/${appPort}/api/merge-check`);

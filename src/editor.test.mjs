@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  findTypeMismatches,
   insertLineSpacer,
   paddedOffsetToReal,
   realOffsetToPadded,
@@ -54,4 +55,65 @@ test("selection delete spanning the spacer keeps the real parts straight", () =>
 
 test("unchanged padded text returns the real text", () => {
   assert.equal(stripLineSpacer(padded, padded, spacer), source);
+});
+
+
+test("type check catches loading.value = \"potato\" on ref(false) at its file line", () => {
+  // Feed.vue-shaped: template first, script after, assignment on line 114.
+  const lines = [
+    "<template><main>{{ posts.length }}</main></template>",
+    "<script setup lang=\"ts\">",
+    "const loading = ref(false);",
+    "const page = ref<number>(1);",
+    "let count: number = 0;",
+    "const label: string = \"feed\";",
+    "const ready: Ref<boolean> = ref(false);",
+    "async function loadFeed() {",
+  ];
+  while (lines.length < 113) lines.push(`  // filler ${lines.length}`);
+  lines.push("  loading.value = \"potato\";"); // line 114
+  lines.push(
+    "  page.value = \"2\";",
+    "  count = true;",
+    "  label = 3;",
+    "  ready.value = \"yes\";",
+    "  loading.value = false;",
+    "  page.value = 2;",
+    "}",
+    "</script>",
+  );
+  const issues = findTypeMismatches(lines.join("\n"));
+  assert.deepEqual(
+    issues.map((issue) => [issue.line, issue.target, issue.expected, issue.actual]),
+    [
+      [114, "loading.value", "boolean", "string"],
+      [115, "page.value", "number", "string"],
+      [116, "count", "number", "boolean"],
+      [117, "label", "string", "number"],
+      [118, "ready.value", "boolean", "string"],
+    ],
+  );
+  assert.equal(issues[0].message, "loading.value is boolean, but \"potato\" is string.");
+});
+
+test("type check catches declaration initializers and leaves unsure code alone", () => {
+  const source = [
+    "const count: number = \"potato\";",
+    "const loading = ref<boolean>(\"potato\");",
+    "const maybe = ref<boolean | null>(null);",
+    "maybe.value = null;",
+    "maybe.value = true;",
+    "let either: boolean | string = true;",
+    "either = \"ok\";",
+    "const name = ref(\"feed\");",
+    "if (name.value === 3) {}",
+    "// name.value = 3;",
+    "const note = \"name.value = 3\";",
+    "state.loading = \"potato\";",
+    "loading.value = computeValue();",
+  ].join("\n");
+  assert.deepEqual(
+    findTypeMismatches(source).map((issue) => [issue.line, issue.target]),
+    [[1, "count"], [2, "loading.value"]],
+  );
 });

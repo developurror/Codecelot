@@ -725,6 +725,37 @@ async function handleLiveReport(request, response, target) {
   }
 }
 
+// capturedProxyBody bounds a failed preview response body for the
+// Network inspector. A Vite module 500 body carries the code error
+// (message/frame/loc); without capturing it here, the UI only sees the
+// status. Same opt-in and 16 KiB cap as browser-reported bodies.
+function capturedProxyBody(text, contentType) {
+  if (!text) return {};
+  const truncated = text.length > maxCapturedBodyChars;
+  const kept = truncated ? text.slice(0, maxCapturedBodyChars) : text;
+  const trimmed = kept.trim();
+  const looksJson = trimmed.startsWith("{") || trimmed.startsWith("[");
+  if (looksJson) {
+    try {
+      return {
+        responseBody: JSON.parse(kept),
+        ...(truncated ? { bodyTruncated: true } : {}),
+      };
+    } catch {
+      return {
+        responseBody: kept,
+        bodyTruncated: truncated || undefined,
+        responseBodyMalformed: true,
+      };
+    }
+  }
+  return {
+    responseBody: kept,
+    ...(truncated ? { bodyTruncated: true } : {}),
+    ...(/json/i.test(contentType || "") ? { responseBodyMalformed: true } : {}),
+  };
+}
+
 // proxyPreviewHttp forwards one HTTP request to the dev server and
 // records it as a live event for graph lighting.
 async function proxyPreviewHttp(request, response, target, search) {
@@ -759,7 +790,16 @@ async function proxyPreviewHttp(request, response, target, search) {
   }
   const headers = { ...request.headers, host: `localhost:${target.port}` };
   // HTML is buffered for interceptor injection; ask for it uncompressed.
-  if (String(headers.accept || "").includes("text/html")) headers["accept-encoding"] = "identity";
+  // With body capture on, module/API text is asked uncompressed too, so
+  // a failed response body (Vite code error) stays readable.
+  const captureReadable = captureBodies && (
+    String(headers.accept || "").includes("text/html")
+    || /\.(?:vue|svelte|[tj]sx?|mjs|cjs|css|json|html?)$/i.test(target.appPath)
+    || target.appPath.startsWith("/api/")
+  );
+  if (String(headers.accept || "").includes("text/html") || captureReadable) {
+    headers["accept-encoding"] = "identity";
+  }
   const upstream = httpRequest({
     host: "localhost",
     port: target.port,
@@ -768,19 +808,65 @@ async function proxyPreviewHttp(request, response, target, search) {
     headers,
     createConnection: () => socket,
   }, (reply) => {
-    recordPreviewEvent(request.method, target.appPath, reply.statusCode || 502, target.port, startedAt,
-      "preview", null, captureBodies ? {
-        query: safeQuery(search),
-        requestHeaders: safeHeaders(request.headers),
-        responseHeaders: safeHeaders(reply.headers),
-        requestSize: headerSize(request.headers),
-        responseSize: headerSize(reply.headers),
-      } : null);
-    const isHtml = String(reply.headers["content-type"] || "").includes("text/html") &&
-      !reply.headers["content-encoding"];
+    const status = reply.statusCode || 502;
+    const contentType = String(reply.headers["content-type"] || "");
+    const isHtml = contentType.includes("text/html") && !reply.headers["content-encoding"];
+    // Failed text/JSON/HTML bodies are captured (opt-in only) so the
+    // Network detail can parse the Vite/code error. Successful module
+    // bodies are source code and are not stored.
+    const wantsBody = captureBodies && status >= 400
+      && !reply.headers["content-encoding"]
+      && /json|text|html|javascript|xml/i.test(contentType || "text/plain");
+    let recorded = false;
+    const record = (extra = {}) => {
+      if (recorded) return;
+      recorded = true;
+      recordPreviewEvent(request.method, target.appPath, status, target.port, startedAt,
+        "preview", null, captureBodies ? {
+          query: safeQuery(search),
+          requestHeaders: safeHeaders(request.headers),
+          responseHeaders: safeHeaders(reply.headers),
+          requestSize: headerSize(request.headers),
+          responseSize: headerSize(reply.headers),
+          ...extra,
+        } : null);
+    };
+    if (!wantsBody) record();
     if (!isHtml) {
-      response.writeHead(reply.statusCode || 502, reply.headers);
-      reply.pipe(response);
+      response.writeHead(status, reply.headers);
+      if (!wantsBody) {
+        reply.pipe(response);
+        return;
+      }
+      // Tee the failed body: stream to the browser untouched, keep a
+      // bounded copy for the event.
+      const chunks = [];
+      let kept = 0;
+      let total = 0;
+      reply.on("data", (chunk) => {
+        total += chunk.length;
+        if (kept < maxCapturedBodyChars) {
+          const slice = chunk.subarray(0, maxCapturedBodyChars - kept);
+          chunks.push(slice);
+          kept += slice.length;
+        }
+        response.write(chunk);
+      });
+      reply.on("end", () => {
+        record({
+          ...capturedProxyBody(Buffer.concat(chunks).toString("utf8"), contentType),
+          ...(total > maxCapturedBodyChars ? { bodyTruncated: true } : {}),
+          responseSize: total,
+        });
+        response.end();
+      });
+      reply.on("error", () => {
+        record({
+          ...capturedProxyBody(Buffer.concat(chunks).toString("utf8"), contentType),
+          responseSize: total,
+        });
+        response.destroy();
+      });
       return;
     }
     // Buffer HTML (dev pages are small) and inject the interceptor.
@@ -794,14 +880,31 @@ async function proxyPreviewHttp(request, response, target, search) {
       total += chunk.length;
       if (total > 4 * 1024 * 1024) {
         streaming = true;
-        response.writeHead(reply.statusCode || 502, reply.headers);
+        if (wantsBody) {
+          record({
+            ...capturedProxyBody(
+              Buffer.concat(chunks).subarray(0, maxCapturedBodyChars).toString("utf8"),
+              contentType,
+            ),
+            bodyTruncated: true,
+            responseSize: total,
+          });
+        }
+        response.writeHead(status, reply.headers);
         for (const buffered of chunks) response.write(buffered);
         chunks.length = 0;
       }
     });
     reply.on("end", () => {
       if (streaming) { response.end(); return; }
-      const html = injectLiveInterceptor(Buffer.concat(chunks).toString("utf8"), captureBodies);
+      const originalHtml = Buffer.concat(chunks).toString("utf8");
+      if (wantsBody) {
+        record({
+          ...capturedProxyBody(originalHtml, contentType),
+          responseSize: total,
+        });
+      }
+      const html = injectLiveInterceptor(originalHtml, captureBodies);
       const replyHeaders = { ...reply.headers };
       delete replyHeaders["content-length"];
       delete replyHeaders.etag;
@@ -814,10 +917,18 @@ async function proxyPreviewHttp(request, response, target, search) {
               rest.includes("'unsafe-inline'") ? whole : `script-src${rest} 'unsafe-inline'`)
           : `${policy}; script-src 'self' 'unsafe-inline'`;
       }
-      response.writeHead(reply.statusCode || 502, replyHeaders);
+      response.writeHead(status, replyHeaders);
       response.end(html);
     });
-    reply.on("error", () => response.destroy());
+    reply.on("error", () => {
+      if (wantsBody) {
+        record({
+          ...capturedProxyBody(Buffer.concat(chunks).toString("utf8"), contentType),
+          responseSize: total,
+        });
+      }
+      response.destroy();
+    });
   });
   upstream.on("error", (error) => {
     recordPreviewEvent(request.method, target.appPath, 502, target.port, startedAt);

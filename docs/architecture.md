@@ -186,15 +186,24 @@ slowest individual requests. All three share one per-request detail
 (status meaning, safe headers with cookie/auth values redacted, pretty
 request/response bodies with malformed-JSON flagging, matched
 blocks/stack frames that jump to the faulty editor line with the error
-annotation); clicking a selected row again collapses it. Isolated runs build
+annotation); clicking a selected row again collapses it. A failed Vite
+module load is parsed as a code error (message, plugin, frame, loc from
+the captured body or dev-server log) and targets the exact faulty block
+and line; Debugger's scoped errors include module errors for the active
+file or chain. Saving also runs a simple type check: a boolean/number/
+string ref or typed variable assigned a literal of another type (for
+example `loading.value = "potato"` on `ref(false)`) gets the sandwiched
+editor annotation and a red block on save, and Save on an already-saved
+file runs the check without an edit. Isolated runs build
 input mocks from how the code uses each name (`api.feed()` returns the
 fields read off its result, refs keep shared `{ value }` state, router
 and store stubs, primitives by name); Debugger lists every mock with a
 JSON override field, and each step log names the mocks it touched, so a
 Vue component and its script-setup functions run without the project
 running. With opt-in live body capture (Settings, off by default;
-16 KiB JSON bodies, memory only), the preview interceptor also reports
-request/response bodies and safe headers, and Debugger can feed the latest captured real
+16 KiB bodies, memory only), the preview interceptor also reports
+request/response bodies and safe headers, the preview proxy captures
+failed response bodies (the Vite code error), and Debugger can feed the latest captured real
 input matching the block instead, labelled real versus mock.
 
 Above Project run, **Project install** lists one card per `package.json`
