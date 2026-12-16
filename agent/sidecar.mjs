@@ -458,7 +458,48 @@ function stopProcess(id) {
 // that served it. Poll with ?since=<last id seen>.
 const previewEvents = [];
 let nextPreviewEventId = 1;
-const maxPreviewEvents = 200;
+// Revision counter: every create AND every body-merge bumps it, and
+// polls ask since=<last revision>. Without it, a proxy event polled
+// before the browser report merged its body in was never re-sent, so
+// Real input appeared only when timing happened to line up.
+let nextPreviewEventRev = 1;
+const previewBootId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+const maxPreviewEvents = 400;
+// Capture state per preview port: armed choice (from the preview URL
+// flag or the UI arming a running project's port) plus the open
+// page's heartbeat, so the UI can say armed/waiting/connected instead
+// of guessing. Memory only, like the events themselves.
+const captureState = new Map();
+const interceptorVersion = 2;
+function captureEntry(port) {
+  let entry = captureState.get(port);
+  if (!entry) {
+    entry = {
+      port, armed: false, capture: false, pageCapture: false,
+      interceptorVersion: 0, lastSeenAt: "", path: "",
+    };
+    captureState.set(port, entry);
+  }
+  return entry;
+}
+function armCapture(port, capture) {
+  const entry = captureEntry(port);
+  entry.armed = true;
+  entry.capture = Boolean(capture);
+  return entry;
+}
+function captureStatus() {
+  const now = Date.now();
+  return {
+    bootId: previewBootId,
+    interceptorVersion,
+    ports: [...captureState.values()].map((entry) => ({
+      ...entry,
+      pageConnected: Boolean(entry.lastSeenAt)
+        && now - Date.parse(entry.lastSeenAt) < 6000,
+    })),
+  };
+}
 
 function recordPreviewEvent(method, appPath, status, port, startedAt, source = "preview", durationMs = null, bodies = null) {
   // The browser interceptor and the proxy can both see one API call
@@ -475,10 +516,13 @@ function recordPreviewEvent(method, appPath, status, port, startedAt, source = "
       "requestSize", "responseSize", "requestBodyMalformed", "responseBodyMalformed"]) {
       if (bodies?.[field] !== undefined) duplicate[field] = bodies[field];
     }
+    duplicate.rev = nextPreviewEventRev++;
+    duplicate.at = new Date().toISOString();
     return;
   }
   previewEvents.push({
     id: nextPreviewEventId++,
+    rev: nextPreviewEventRev++,
     method,
     path: appPath,
     status,
@@ -498,7 +542,18 @@ function recordPreviewEvent(method, appPath, status, port, startedAt, source = "
     ...(bodies?.responseBodyMalformed ? { responseBodyMalformed: true } : {}),
   });
   if (previewEvents.length > maxPreviewEvents) {
-    previewEvents.splice(0, previewEvents.length - maxPreviewEvents);
+    // Prune expendable module-load successes first; bodies, errors,
+    // and API calls are the evidence and survive a reload flood.
+    const score = (entry) =>
+      (entry.requestBody !== undefined || entry.responseBody !== undefined ? 4 : 0)
+      + (entry.status >= 400 || entry.status === 0 ? 3 : 0)
+      + (String(entry.path).startsWith("/api/") ? 2 : 0)
+      + (entry.source === "browser" ? 1 : 0);
+    const ranked = [...previewEvents].sort((a, b) => score(b) - score(a) || b.id - a.id);
+    const keep = new Set(ranked.slice(0, maxPreviewEvents).map((entry) => entry.id));
+    for (let index = previewEvents.length - 1; index >= 0; index -= 1) {
+      if (!keep.has(previewEvents[index].id)) previewEvents.splice(index, 1);
+    }
   }
 }
 
@@ -593,7 +648,7 @@ const liveReportPath = "/__codecelot/live-event";
 // first preview URL, but SPA navigation/reload drops the query string,
 // so the choice is remembered here (memory only) until an explicit
 // __codecelot_capture=0 preview URL turns it back off.
-const capturePorts = new Set();
+
 // Body capture is opt-in: the preview URL carries __codecelot_capture=1
 // only when the user enabled it in Settings. Bodies can contain tokens
 // or passwords, so capture is bounded (16 KiB each), JSON/text only,
@@ -602,6 +657,11 @@ const maxCapturedBodyChars = 16 * 1024;
 function liveInterceptor(captureBodies) {
   return `<script data-codecelot="live-events">(function(){if(window.__codecelotLive)return;window.__codecelotLive=1;
 var capture=${captureBodies ? "true" : "false"};
+var version=${interceptorVersion};
+function heartbeat(){try{fetch("/__codecelot/heartbeat",{method:"POST",headers:{"Content-Type":"application/json"},keepalive:true,
+body:JSON.stringify({version:version,capture:capture,path:location.pathname})}).then(function(r){return r.json();}).then(function(state){
+if(state&&typeof state.capture==="boolean")capture=state.capture;}).catch(function(){});}catch(e){}}
+heartbeat();setInterval(heartbeat,2000);
 function parseBody(text,expectJson){if(typeof text!=="string"||!text)return undefined;var truncated=text.length>${maxCapturedBodyChars};var kept=truncated?text.slice(0,${maxCapturedBodyChars}):text;
 var trimmed=kept.trim();var looksJson=trimmed.charAt(0)==="{"||trimmed.charAt(0)==="[";
 try{return{value:JSON.parse(kept),truncated:truncated};}catch(e){return{value:kept,truncated:truncated,malformed:Boolean(expectJson||looksJson)};}}
@@ -677,6 +737,30 @@ function injectLiveInterceptor(html, captureBodies = false) {
   return script + html;
 }
 
+// handleHeartbeat records that an app page with the interceptor is
+// open, and answers with the armed capture choice: a page loaded
+// before capture was enabled switches capturing on within one
+// heartbeat, no reopen needed. Version rides along so a stale page
+// (old interceptor) is visible as such.
+async function handleHeartbeat(request, response, target) {
+  try {
+    const body = await readBody(request);
+    const entry = captureEntry(target.port);
+    entry.lastSeenAt = new Date().toISOString();
+    entry.pageCapture = Boolean(body.capture);
+    entry.interceptorVersion = Math.max(0, Number(body.version) || 0);
+    entry.path = String(body.path || "").slice(0, 512);
+    sendJson(response, 200, {
+      capture: entry.capture,
+      armed: entry.armed,
+      interceptorVersion,
+    });
+  } catch {
+    response.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+    response.end("bad heartbeat\n");
+  }
+}
+
 // handleLiveReport records one browser-reported API call. Guard: known
 // methods, plain absolute path, bounded fields; nothing else is stored.
 async function handleLiveReport(request, response, target) {
@@ -714,6 +798,9 @@ async function handleLiveReport(request, response, target) {
         || JSON.stringify(body.requestBody ?? "").length > maxCapturedBodyChars
         || JSON.stringify(body.responseBody ?? "").length > maxCapturedBodyChars,
     };
+    const seen = captureEntry(target.port);
+    seen.lastSeenAt = new Date().toISOString();
+    if (!seen.interceptorVersion) seen.interceptorVersion = 1;
     recordPreviewEvent(method, appPath, status,
       port >= 1024 && port <= 65535 ? port : target.port,
       performance.now(), "browser", Math.round(durationMs), bodies);
@@ -763,14 +850,18 @@ async function proxyPreviewHttp(request, response, target, search) {
     handleLiveReport(request, response, target);
     return;
   }
+  if (request.method === "POST" && target.appPath === "/__codecelot/heartbeat") {
+    handleHeartbeat(request, response, target);
+    return;
+  }
   const startedAt = performance.now();
   // Opt-in body capture rides on the preview URL; strip it before the
   // app sees the request, and inject the capturing interceptor variant.
   const searchParams = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
   const captureFlag = searchParams.get("__codecelot_capture");
-  if (captureFlag === "1") capturePorts.add(target.port);
-  if (captureFlag === "0") capturePorts.delete(target.port);
-  const captureBodies = capturePorts.has(target.port);
+  if (captureFlag === "1") armCapture(target.port, true);
+  if (captureFlag === "0") armCapture(target.port, false);
+  const captureBodies = captureEntry(target.port).capture;
   if (captureFlag !== null) {
     searchParams.delete("__codecelot_capture");
     const rest = searchParams.toString();
@@ -1043,9 +1134,21 @@ const server = createServer(async (request, response) => {
     } else if (request.method === "GET" && url.pathname === "/preview-events") {
       const since = Number(url.searchParams.get("since") || 0);
       sendJson(response, 200, {
-        events: previewEvents.filter((entry) => entry.id > since),
-        latest: nextPreviewEventId - 1,
+        events: previewEvents.filter((entry) => entry.rev > since),
+        latest: nextPreviewEventRev - 1,
+        bootId: previewBootId,
+        capture: captureStatus(),
       });
+    } else if (request.method === "POST" && url.pathname === "/capture/arm") {
+      // The UI arms capture for a running project's port as soon as
+      // the runner is up (respecting the opt-in setting), so nobody
+      // has to reopen the preview in the right order.
+      const body = await readBody(request);
+      const ports = (Array.isArray(body.ports) ? body.ports : [body.port])
+        .map(Number).filter((value) => value >= 1024 && value <= 65535);
+      if (ports.length === 0) throw new Error("give a preview port to arm");
+      for (const value of ports) armCapture(value, Boolean(body.capture));
+      sendJson(response, 200, { capture: captureStatus() });
     } else if (request.method === "GET" && url.pathname === "/checkpoints") {
       const project = url.searchParams.get("project") || "";
       projectDir(project);

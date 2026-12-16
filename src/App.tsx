@@ -86,7 +86,7 @@ import {
   type SlotId,
   type ViewId,
 } from "./layoutSlots.ts";
-import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, capturedBodyBytes, codeErrorForEvent, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, liveEventLabel, matchLiveEvent, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
+import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, captureStatusLabel, capturedBodyBytes, codeErrorForEvent, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, liveEventLabel, matchLiveEvent, mergeCapturedEvents, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type CaptureStatus, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 
 interface AgentProcess {
@@ -117,6 +117,7 @@ import {
   deleteLine,
   duplicateLine,
   findMatches,
+  annotationDisplayLine as annotationDisplayLineFor,
   findTypeMismatches,
   formatBinding,
   indentLines,
@@ -455,6 +456,9 @@ export function App() {
   const [lastLive, setLastLive] = useState<{ event: LiveRequestEvent; matches: LiveMatch[] } | null>(null);
   const [liveMatched, setLiveMatched] = useState({ events: 0, blocks: 0 });
   const liveSinceRef = useRef<number | null>(null);
+  const liveBootRef = useRef("");
+  const liveIdOffsetRef = useRef(0);
+  const currentFileRef = useRef("");
   const seenLogEventsRef = useRef(new Set<number>());
   const [manualCommands, setManualCommands] = useState<ManualRunCommand[]>([]);
   const [manualDraft, setManualDraft] = useState({ command: "", dir: "", url: "" });
@@ -481,6 +485,7 @@ export function App() {
   // verifiable in Debugger / Run project instead of a guess.
   const [liveEventsSeen, setLiveEventsSeen] = useState(0);
   const [livePollError, setLivePollError] = useState("");
+  const [captureStatus, setCaptureStatus] = useState<CaptureStatus | null>(null);
   // Network inspector: filter + inspected event (source:id key).
   const [networkFilter, setNetworkFilter] = useState<NetworkFilter>("all");
   const [selectedNetworkKey, setSelectedNetworkKey] = useState("");
@@ -506,7 +511,7 @@ export function App() {
   const [findIndex, setFindIndex] = useState(0);
   const [helpOpen, setHelpOpen] = useState(false);
   const [goToLineText, setGoToLineText] = useState("");
-  const [errorAnnotation, setErrorAnnotation] = useState<{ file: string; blockName: string; message: string; line?: number } | null>(null);
+  const [errorAnnotation, setErrorAnnotation] = useState<{ file: string; blockName: string; message: string; line?: number; source?: "live" | "type" | "run" } | null>(null);
   const [newBlockForm, setNewBlockForm] = useState<null | { name: string; kind: "function" | "data" | "class"; description: string; inputs: string; outputs: string }>(null);
   const [classInside, setClassInside] = useState("");
   const [selectedGroupId, setSelectedGroupId] = useState("");
@@ -567,6 +572,7 @@ export function App() {
     [liveSourceFiles, projectFiles, currentFile, fileText, blocks],
   );
   const liveBlocksConsidered = liveFiles.reduce((sum, entry) => sum + entry.blocks.length, 0);
+  currentFileRef.current = currentFile;
   const selectedBlock = blocks.find((block) => block.id === selectedBlockId) ?? null;
   const scopeName = selectedMember ? `${selectedMember.className}.${selectedMember.memberName}` : selectedBlock?.name ?? "";
   const isDirty = editorText !== savedEditorText;
@@ -588,19 +594,15 @@ export function App() {
     ? selectedBlock?.memberBlocks.find((member) => member.name === selectedMember.memberName)
     : undefined;
   const annotationDisplayLine = (() => {
-    if (!errorAnnotation || errorAnnotation.file !== currentFile || showingTests || annotationFileLine < 1) return -1;
-    let line = annotationFileLine;
-    if (editorMode === "member" && selectedMemberBlock) {
-      // Range, not name: an error in loadFeed shows inside the Feed
-      // component block that wraps the whole script.
-      if (annotationFileLine < selectedMemberBlock.startLine || annotationFileLine > selectedMemberBlock.endLine) return -1;
-      line = annotationFileLine - selectedMemberBlock.startLine + 1;
-    } else if (editorMode === "block" && selectedBlock) {
-      if (annotationFileLine < selectedBlock.startLine || annotationFileLine > selectedBlock.endLine) return -1;
-      line = annotationFileLine - selectedBlock.startLine + 1;
-    }
-    const lineCount = displayText.split("\n").length;
-    return line >= 1 && line <= lineCount ? line : -1;
+    if (!errorAnnotation || errorAnnotation.file !== currentFile || showingTests) return -1;
+    // Range, not name: an error in loadFeed shows inside the Feed
+    // component block that wraps the whole script. The component
+    // block starts at its <script> tag line, which the helper accounts
+    // for (file line 114, script at 74 -> display line 41).
+    const slice = editorMode === "member" && selectedMemberBlock
+      ? selectedMemberBlock
+      : editorMode === "block" && selectedBlock ? selectedBlock : null;
+    return annotationDisplayLineFor(annotationFileLine, slice, displayText.split("\n").length);
   })();
   const annotationSpacer = annotationDisplayLine > 0
     ? spacerForLine(displayText, annotationDisplayLine, ANNOTATION_SPACER_LINES)
@@ -820,7 +822,7 @@ export function App() {
         setPreviewTodos((state.previewTodos as { id: number; title: string; done: boolean }[]) ?? []);
         setPreviewError((state.previewError as { block: string; message: string; stack: string } | null) ?? null);
         setPreviewOutput((state.previewOutput as string) ?? "");
-        setErrorAnnotation((state.errorAnnotation as { file: string; blockName: string; message: string; line?: number } | null) ?? null);
+        setErrorAnnotation((state.errorAnnotation as { file: string; blockName: string; message: string; line?: number; source?: "live" | "type" | "run" } | null) ?? null);
         if (Array.isArray(state.consoleLines)) setConsoleLines(state.consoleLines as string[]);
         requestAnimationFrame(() => { applyingRunSyncRef.current = false; });
       } catch {
@@ -1139,6 +1141,7 @@ export function App() {
         blockName: block?.name ?? issue.target,
         message: `Type error: ${issue.message}`,
         line: issue.line,
+        source: "type",
       });
       setFailedBlockId(block?.id ?? "");
       return { issue, block };
@@ -2385,8 +2388,6 @@ export function App() {
     if (fieldError) return;
     setChainResults([]);
     setChainNote("");
-    setFailedBlockId("");
-    setErrorAnnotation(null);
     setPreviewError(null);
     setBusy("Debugger");
     try {
@@ -2434,8 +2435,10 @@ export function App() {
       );
       const failed = steps.find((step) => !step.result.ok);
       if (!failed) {
-        setFailedBlockId("");
-        setErrorAnnotation(null);
+        // A clean isolated chain does not fix a live/type error in
+        // the running app; keep that annotation until it is fixed.
+        setErrorAnnotation((previous) =>
+          previous && (previous.source === "live" || previous.source === "type") ? previous : null);
         setPreviewError(null);
         log(`Chain finished: ${steps.length}/${chainBlocks.length} blocks ran clean.`);
       }
@@ -3252,7 +3255,7 @@ export function App() {
             </tbody>
           </table>
         ) : (
-          <p className="panelText">No headers captured. Headers ride with opt-in body capture (Settings ▸ General); reopen the agent preview after enabling it. Cookie/auth values are always redacted.</p>
+          <p className="panelText">No headers captured. Headers ride with opt-in body capture (Settings ▸ General), armed automatically for running project ports. Cookie/auth values are always redacted.</p>
         )}
       </div>
     );
@@ -3271,8 +3274,8 @@ export function App() {
           {value === undefined ? (
             <p className="panelText">
               {settings.captureLiveBodies
-                ? "No body captured for this event (empty body, module/asset load, or the page loaded before capture was enabled). Reopen the agent preview, then poke the app."
-                : "Body capture is off. Enable it in Settings ▸ General, reopen the agent preview, then poke the app. Bodies stay in memory only."}
+                ? "No body captured for this event (empty body or module/asset load). Check the capture status: page connected means poke the app again."
+                : "Body capture is off. Enable it in Settings ▸ General; capture arms automatically for running project ports. Bodies stay in memory only."}
             </p>
           ) : (
             <>
@@ -3441,6 +3444,9 @@ export function App() {
             {lastLive ? <> · last {liveEventLabel(lastLive.event)} → {lastLive.matches.map((match) => match.blockName).join(", ")}</> : " · no graph match yet"}
           </p>
         )}
+        <p className="panelText">
+          {captureStatusLabel(captureStatus, settings.captureLiveBodies, runningCapturePorts())}
+        </p>
         {livePollError ? (
           <p className="runFieldError">Capture poll failing: {livePollError}</p>
         ) : null}
@@ -3571,9 +3577,9 @@ export function App() {
         ) : diagnosis ? (
           <p className="panelText">{diagnosis.reason}</p>
         ) : null}
-        {!settings.captureLiveBodies ? (
-          <p className="panelText">Live body capture is off. Turn it on in Settings ▸ General, reopen the agent preview, then poke the app.</p>
-        ) : null}
+        <p className="panelText">
+          {captureStatusLabel(captureStatus, settings.captureLiveBodies, runningCapturePorts())}
+        </p>
       </div>
     );
   }
@@ -4539,6 +4545,30 @@ export function App() {
       blocks: previous.blocks + Object.keys(hits).length,
     }));
     setLiveHits((previous) => ({ ...previous, ...hits }));
+    // A fresh live error in the open file annotates the editor line
+    // itself, not only after clicking its Network row. No selection
+    // yank: the annotation shows in whole/block view by line range.
+    const liveError = [...matched].reverse().find(({ event }) =>
+      isLiveEventError(event)
+      && Date.now() - Date.parse(event.at) < 120_000);
+    if (liveError) {
+      const target = networkTargets(liveError.event, liveFilesRef.current)
+        .find((entry) => entry.file === currentFileRef.current && entry.line > 0);
+      if (target) {
+        const codeError = codeErrorForEvent(liveError.event);
+        const excerpt = codeError?.message
+          || bodyExcerpt(liveError.event.responseBody)
+          || bodyExcerpt(liveError.event.requestBody);
+        setErrorAnnotation({
+          file: target.file,
+          blockName: target.blockName,
+          message: `${liveEventLabel(liveError.event)}${excerpt ? ` — ${excerpt}` : ` — ${statusExplanation(liveError.event)}`}`,
+          line: target.line,
+          source: "live",
+        });
+        if (target.blockId) setFailedBlockId(target.blockId);
+      }
+    }
     window.setTimeout(() => {
       setLiveHits((previous) => {
         const next = { ...previous };
@@ -4555,6 +4585,7 @@ export function App() {
     let cancelled = false;
     let failures = 0;
     let inFlight = false;
+    let polls = 0;
     const poll = async () => {
       if (inFlight) return;
       inFlight = true;
@@ -4565,29 +4596,50 @@ export function App() {
       if (failures > 0 && failures % 10 !== 0) { failures += 1; return; }
       try {
         const since = liveSinceRef.current ?? 0;
-        const listed = await apiJson<{ events: LiveRequestEvent[]; latest: number }>(
-          `/api/agent/preview-events?since=${since}`,
-        );
+        const listed = await apiJson<{
+          events: LiveRequestEvent[]; latest: number; bootId?: string; capture?: CaptureStatus;
+        }>(`/api/agent/preview-events?since=${since}`);
         if (cancelled) return;
         failures = 0;
         setLivePollError("");
-        setLiveEventsSeen(listed.latest);
-        // Sidecar restarted: ids reset, old captured events are stale.
-        if (liveSinceRef.current !== null && listed.latest < liveSinceRef.current) {
-          setCapturedEvents([]);
-          liveSinceRef.current = null;
+        if (listed.capture) setCaptureStatus(listed.capture);
+        // Sidecar restarted: revisions/ids reset. Keep the events
+        // already held (bodies are evidence), offset new ids past
+        // them, and refetch from revision 0 next poll.
+        if (listed.bootId && liveBootRef.current && listed.bootId !== liveBootRef.current) {
+          liveBootRef.current = listed.bootId;
+          liveIdOffsetRef.current += 1_000_000;
+          liveSinceRef.current = 0;
           return;
         }
+        if (listed.bootId) liveBootRef.current = listed.bootId;
+        setLiveEventsSeen((previous) => Math.max(previous, listed.latest));
         const baseline = liveSinceRef.current === null;
         liveSinceRef.current = listed.latest;
-        if (listed.events.length) {
-          setCapturedEvents((previous) => {
-            const byId = new Map(previous.map((event) => [event.id, event]));
-            for (const event of listed.events) byId.set(event.id, event);
-            return [...byId.values()].sort((a, b) => a.id - b.id).slice(-100);
-          });
+        const incoming = listed.events.map((event) => ({
+          ...event, id: event.id + liveIdOffsetRef.current,
+        }));
+        if (incoming.length) {
+          setCapturedEvents((previous) => mergeCapturedEvents(previous, incoming));
         }
-        if (!baseline) applyLiveEvents(listed.events);
+        // Baseline does not skip: recent events and the latest error
+        // light/annotate right away; only old history stays quiet.
+        // Keep the process list fresh outside Run project too, so a
+        // runner started before a Codecelot reload still auto-arms.
+        polls += 1;
+        if (polls % 5 === 1) {
+          try {
+            const listedProcesses = await apiJson<{ processes: AgentProcess[] }>(
+              `/api/agent/process?project=${encodeURIComponent(project)}`,
+            );
+            if (!cancelled) setAgentProcesses(listedProcesses.processes);
+          } catch { /* agent off; poll error above covers it */ }
+        }
+        const fresh = baseline
+          ? incoming.filter((event) =>
+              Date.now() - Date.parse(event.at) < 120_000 || isLiveEventError(event))
+          : incoming;
+        if (fresh.length) applyLiveEvents(fresh);
       } catch (error) {
         failures += 1;
         if (!cancelled) setLivePollError(error instanceof Error ? error.message : "request failed");
@@ -4597,6 +4649,43 @@ export function App() {
     const timer = window.setInterval(() => void poll(), 1000);
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [project, applyLiveEvents]);
+
+  // Auto-arm capture for running project ports. The runner being up
+  // is the signal; the opt-in setting is the permission. Arming is
+  // remembered sidecar-side and pushed to an already-open page by
+  // its heartbeat, so order of opening things stops mattering.
+  function runningCapturePorts(): number[] {
+    const ports = new Set<number>();
+    for (const entry of agentProcesses) {
+      if (entry.status !== "running") continue;
+      const config = runConfigs.find((candidate) =>
+        candidate.kind === "package" && candidate.script === entry.script
+        && candidate.dir === entry.dir && !entry.command);
+      const manual = manualCommands.find((candidate) =>
+        candidate.command === entry.command && candidate.dir === entry.dir);
+      const port = portFromUrl(config?.url ?? manual?.url ?? "");
+      if (port) ports.add(port);
+    }
+    if (agentPreview) ports.add(agentPreview.port);
+    const monitorPort = portFromUrl(monitorUrl);
+    if (monitorPort && agentProcesses.some((entry) => entry.status === "running")) {
+      ports.add(monitorPort);
+    }
+    return [...ports].sort((a, b) => a - b);
+  }
+  const runningCapturePortsKey = runningCapturePorts().join(",");
+  useEffect(() => {
+    if (!project || !runningCapturePortsKey) return;
+    const ports = runningCapturePortsKey.split(",").map(Number);
+    void apiJson<{ capture: CaptureStatus }>("/api/agent/capture/arm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ports, capture: settings.captureLiveBodies }),
+    }).then((result) => setCaptureStatus(result.capture)).catch(() => {
+      // Agent profile off: the poll error already says so plainly.
+    });
+  }, [project, runningCapturePortsKey, settings.captureLiveBodies]);
+
   useEffect(() => {
     const fresh: LiveRequestEvent[] = [];
     for (const entry of agentProcesses) {
@@ -6487,7 +6576,7 @@ export function App() {
                   setSettings((previous) => ({ ...previous, captureLiveBodies: event.target.checked }))
                 }
               />
-              Capture live request/response bodies and headers <span className="lightbulb" title="Opt-in. The agent preview interceptor also reports JSON request/response bodies and safe headers (16 KiB bodies, memory only, never written to disk; cookie/auth values redacted) so Debugger Network can inspect requests and feed real captured inputs instead of mocks. Bodies can contain tokens or passwords; only enable for your own local app, then reopen the agent preview."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+              Capture live request/response bodies and headers <span className="lightbulb" title="Opt-in. The agent preview interceptor also reports JSON request/response bodies and safe headers (16 KiB bodies, memory only, never written to disk; cookie/auth values redacted) so Debugger Network can inspect requests and feed real captured inputs instead of mocks. Bodies can contain tokens or passwords; only enable for your own local app. Capture arms automatically when a project command is running, and an open preview page switches on by heartbeat."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
             </label>
 
               </>

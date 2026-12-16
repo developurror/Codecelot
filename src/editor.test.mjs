@@ -117,3 +117,15 @@ test("type check catches declaration initializers and leaves unsure code alone",
     [[1, "count"], [2, "loading.value"]],
   );
 });
+
+test("annotation line mapping accounts for the Vue script offset", async () => {
+  const { annotationDisplayLine } = await import("./editor.ts");
+  // Feed component block: script tag at file line 74, code shown from
+  // there (blank first line, imports on display line 2). The potato
+  // assignment at file line 114 is display line 41.
+  assert.equal(annotationDisplayLine(114, { startLine: 74, endLine: 161 }, 88), 41);
+  assert.equal(annotationDisplayLine(75, { startLine: 74, endLine: 161 }, 88), 2);
+  assert.equal(annotationDisplayLine(10, { startLine: 74, endLine: 161 }, 88), -1);
+  assert.equal(annotationDisplayLine(200, { startLine: 74, endLine: 161 }, 88), -1);
+  assert.equal(annotationDisplayLine(114, null, 200), 114);
+});

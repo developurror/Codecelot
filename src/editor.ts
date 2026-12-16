@@ -60,6 +60,26 @@ export function tokensByLine(source: string): Token[][] {
   return lines;
 }
 
+// annotationDisplayLine maps a whole-file line to the line shown in the
+// editor. Block/member views show a slice of the file: a Vue component
+// block's code starts at its <script> tag line (first code line is the
+// rest of that line, usually blank), so file line 114 in a script that
+// starts at line 74 is display line 41. Returns -1 when the line is
+// outside the shown slice or past the shown text.
+export function annotationDisplayLine(
+  fileLine: number,
+  slice: { startLine: number; endLine: number } | null,
+  displayLineCount: number,
+): number {
+  if (fileLine < 1) return -1;
+  let line = fileLine;
+  if (slice) {
+    if (fileLine < slice.startLine || fileLine > slice.endLine) return -1;
+    line = fileLine - slice.startLine + 1;
+  }
+  return line >= 1 && line <= displayLineCount ? line : -1;
+}
+
 export interface LintSettings {
   indentStyle: "tabs" | "spaces";
   indentWidth: number;

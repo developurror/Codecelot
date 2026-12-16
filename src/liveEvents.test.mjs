@@ -645,3 +645,67 @@ test("vite module 500 body parses to exact faulty target and debugger scope", as
     [],
   );
 });
+
+test("merged bodies survive polls and module floods; capture status labels", async () => {
+  const { mergeCapturedEvents, captureStatusLabel, diagnoseRealInputForBlocks, buildLiveFiles } =
+    await import("./liveEvents.ts");
+  const base = {
+    id: 7, rev: 7, method: "GET", path: "/api/feed", status: 200,
+    durationMs: 8, at: "2026-12-16T19:00:00Z", port: 5173, source: "preview",
+  };
+  // Same id, new revision, body merged in: replaces, never duplicates.
+  const merged = mergeCapturedEvents([base], [{
+    ...base, rev: 40, at: "2026-12-16T19:00:01Z",
+    responseBody: { posts: [{ id: 1 }], total: 1 },
+  }]);
+  assert.equal(merged.length, 1);
+  assert.deepEqual(merged[0].responseBody, { posts: [{ id: 1 }], total: 1 });
+  // A later copy without the body does not regress it.
+  const kept = mergeCapturedEvents(merged, [{ ...base, rev: 41 }]);
+  assert.deepEqual(kept[0].responseBody, { posts: [{ id: 1 }], total: 1 });
+  // Module flood pruning keeps the API body and the module 500.
+  const flood = Array.from({ length: 350 }, (_, index) => ({
+    id: 100 + index, method: "GET", path: `/src/mod${index}.ts`, status: 200,
+    durationMs: 1, at: `2026-12-16T19:01:${String(index % 60).padStart(2, "0")}Z`,
+    port: 5173, source: "preview",
+  }));
+  const pruned = mergeCapturedEvents([...merged, {
+    id: 8, method: "GET", path: "/src/views/Feed.vue", status: 500,
+    durationMs: 6, at: "2026-12-16T19:00:02Z", port: 5173, source: "preview",
+    responseBody: "vite error",
+  }], flood, 300);
+  assert.equal(pruned.length, 300);
+  assert.ok(pruned.some((event) => event.path === "/api/feed" && event.responseBody));
+  assert.ok(pruned.some((event) => event.path === "/src/views/Feed.vue" && event.status === 500));
+
+  assert.match(captureStatusLabel(null, false, [5173]), /capture off/);
+  assert.match(captureStatusLabel(null, true, [5173]), /armed for port 5173.*waiting/);
+  const connected = {
+    bootId: "b", interceptorVersion: 2,
+    ports: [{
+      port: 5173, armed: true, capture: true, pageConnected: true,
+      pageCapture: true, interceptorVersion: 2, lastSeenAt: "", path: "/",
+    }],
+  };
+  assert.match(captureStatusLabel(connected, true, [5173]), /page connected \(port 5173, interceptor v2\)/);
+
+  // Real input from a sibling's api call, stale-labelled by capture time.
+  const files = buildLiveFiles([{
+    path: "client/src/views/Feed.vue",
+    text: [
+      "<template><main /></template>",
+      "<script setup>",
+      "const posts = ref([]);",
+      "async function loadFeed() { return api.feed(1); }",
+      "</script>",
+    ].join("\n"),
+  }]);
+  const posts = files[0].blocks.find((block) => block.name === "posts");
+  const diagnosis = diagnoseRealInputForBlocks(
+    [posts], files[0].file, merged, files,
+    Date.parse("2026-12-16T19:12:00Z"),
+  );
+  assert.ok(diagnosis.choice);
+  assert.match(diagnosis.choice.label, /real · GET \/api\/feed 200/);
+  assert.match(diagnosis.choice.label, /12m ago, may be stale/);
+});

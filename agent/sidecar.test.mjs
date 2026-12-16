@@ -361,6 +361,55 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
     assert.match(feedEvent.query, /token=%5Bredacted%5D/);
     assert.equal(feedEvent.responseSize, 42);
     assert.ok(!JSON.stringify(feedEvent).includes("sekrit"));
+    // Auto-arm + heartbeat: arming a port is remembered, the page
+    // heartbeat reports version/capture and is told the armed choice
+    // (dynamic switch-on without reopening), and status rides along
+    // with preview-events.
+    const armed = await (await fetch("http://127.0.0.1:18105/capture/arm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ports: [appPort], capture: true }),
+    })).json();
+    assert.equal(armed.capture.ports.find((entry) => entry.port === appPort).capture, true);
+    const heartbeat = await (await fetch(
+      `http://127.0.0.1:18105/preview/${appPort}/__codecelot/heartbeat`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ version: 2, capture: false, path: "/" }),
+      },
+    )).json();
+    assert.equal(heartbeat.capture, true);
+    assert.equal(heartbeat.interceptorVersion, 2);
+    const statusEvents = await (await fetch("http://127.0.0.1:18105/preview-events?since=0")).json();
+    assert.ok(statusEvents.bootId);
+    const portStatus = statusEvents.capture.ports.find((entry) => entry.port === appPort);
+    assert.equal(portStatus.pageConnected, true);
+    assert.equal(portStatus.pageCapture, false);
+    assert.equal(portStatus.interceptorVersion, 2);
+    // Merged body re-delivery: proxy event polled first, browser body
+    // merges later under the same id with a new revision, so a poll
+    // since the old latest receives it.
+    await fetch(`http://127.0.0.1:18105/preview/${appPort}/api/rev-check`);
+    const beforeMerge = await (await fetch("http://127.0.0.1:18105/preview-events?since=0")).json();
+    const revBefore = beforeMerge.events.find((entry) => entry.path === "/api/rev-check");
+    assert.equal(revBefore.responseBody, undefined);
+    await fetch(`http://127.0.0.1:18105/preview/${appPort}/__codecelot/live-event`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "GET", path: "/api/rev-check", status: 200, durationMs: 2,
+        port: 3000, responseBody: { rev: true },
+      }),
+    });
+    const afterMerge = await (await fetch(
+      `http://127.0.0.1:18105/preview-events?since=${beforeMerge.latest}`,
+    )).json();
+    const revAfter = afterMerge.events.find((entry) => entry.path === "/api/rev-check");
+    assert.ok(revAfter, "merged event re-delivered by revision");
+    assert.equal(revAfter.id, revBefore.id);
+    assert.ok(revAfter.rev > revBefore.rev);
+    assert.deepEqual(revAfter.responseBody, { rev: true });
     const echoed = await new Promise((resolve, reject) => {
       const upgrade = httpRequest({
         host: "127.0.0.1", port: 18105, path: `/preview/${appPort}/hmr`,
