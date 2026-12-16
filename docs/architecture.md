@@ -174,7 +174,16 @@ local model; it has no Docker socket, home folder, or SSH keys.
 Project install, Project run, manual commands, Monitor, and agent
 preview live in their own **Run project** Tool tab. Preview stays for
 running selected blocks by hand, including Shift-click chains along
-graph wires where each output feeds the next block.
+graph wires where each output feeds the next block. Isolated runs build
+input mocks from how the code uses each name (`api.feed()` returns the
+fields read off its result, refs keep shared `{ value }` state, router
+and store stubs, primitives by name); Preview lists every mock with a
+JSON override field, and each step log names the mocks it touched, so a
+Vue component and its script-setup functions run without the project
+running. With opt-in live body capture (Settings, off by default;
+16 KiB JSON bodies, memory only), the preview interceptor also reports
+request/response bodies, and Preview can feed the latest captured real
+input matching the block instead, labelled real versus mock.
 
 Above Project run, **Project install** lists one card per `package.json`
 folder (nested client/server included). The lockfile picks the manager

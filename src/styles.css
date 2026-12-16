@@ -886,3 +886,11 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .chainStepMain .previewOutput { margin: 0; }
 .chainStepMain .runResultOk, .chainStepMain .runResultFailed { margin: 0; }
 .chainStepFailed .chainBadge { background: #e06c6c; color: #fff; }
+
+/* Isolated-run mocks + input source (Preview) */
+.inputSource { margin-top: 8px; }
+.mocksPanel { margin: 10px 14px 0; }
+.mocksPanel summary { cursor: pointer; font-weight: 600; }
+.mockRow { margin-top: 10px; }
+.mockHead { display: flex; gap: 8px; align-items: baseline; margin: 0 0 2px; }
+.mockRow .previewOutput { margin: 4px 0; max-height: 140px; }

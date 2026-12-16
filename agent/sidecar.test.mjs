@@ -264,6 +264,29 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
       [reported.method, reported.path, reported.status, reported.port],
       ["POST", "/api/posts", 201, 3000],
     );
+    // Opt-in body capture: flag stripped before the app, capturing
+    // interceptor injected, reported bodies stored bounded.
+    const captureHtml = await (await fetch(
+      `http://127.0.0.1:18105/preview/${appPort}/?__codecelot_capture=1`,
+      { headers: { Accept: "text/html" } },
+    )).text();
+    assert.match(captureHtml, /var capture=true/);
+    const plainHtml = await (await fetch(`http://127.0.0.1:18105/preview/${appPort}/`, {
+      headers: { Accept: "text/html" },
+    })).text();
+    assert.match(plainHtml, /var capture=false/);
+    const bodyReport = await fetch(`http://127.0.0.1:18105/preview/${appPort}/__codecelot/live-event`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "GET", path: "/api/feed", status: 200, durationMs: 4, port: 3000,
+        responseBody: { posts: [{ id: 9, title: "Real" }], total: 1 },
+      }),
+    });
+    assert.equal(bodyReport.status, 204);
+    const withBodies = await (await fetch("http://127.0.0.1:18105/preview-events?since=0")).json();
+    const feedEvent = withBodies.events.find((entry) => entry.path === "/api/feed");
+    assert.deepEqual(feedEvent.responseBody, { posts: [{ id: 9, title: "Real" }], total: 1 });
     const echoed = await new Promise((resolve, reject) => {
       const upgrade = httpRequest({
         host: "127.0.0.1", port: 18105, path: `/preview/${appPort}/hmr`,

@@ -4,6 +4,16 @@
 
 import { parseBlocks, type CodeBlock } from "./blocks.ts";
 import { chainInputValues } from "./chain.ts";
+import {
+  buildMockEnvironment,
+  collectMockNames,
+  mocksUsedBy,
+  primitiveFor,
+  refInitial,
+  type MockSpec,
+} from "./mocks.ts";
+
+export type { MockSpec } from "./mocks.ts";
 
 export interface ProjectFile {
   path: string;
@@ -19,6 +29,7 @@ export interface RunResult {
   error: string;
   stack: string;
   durationMs: number;
+  mocksUsed?: MockSpec[]; // isolated-run mocks this block touched
 }
 
 export interface TestCase {
@@ -231,6 +242,210 @@ export function loadRegistry(files: ProjectFile[], sink: ConsoleSink): Registry 
   }
 }
 
+
+// stripTypes removes the TypeScript syntax isolated Vue/TS blocks carry:
+// as-casts, parameter/variable/return annotations, generic call arguments.
+// Heuristic, like the parser; plain JS passes through unchanged.
+export function stripTypes(code: string): string {
+  let text = code;
+  text = text.replace(/\s+as\s+[A-Za-z_$][\w$]*(?:<[^>]*>)?(?:\[\])?/g, "");
+  text = text.replace(/\b(ref|reactive|computed|shallowRef|defineProps|defineEmits)\s*<[^>]*>\s*\(/g, "$1(");
+  text = text.replace(/\b(const|let|var)\s+([A-Za-z_$][\w$]*)\s*:\s*[^=;]+=/g, "$1 $2 =");
+  text = text.replace(/\)\s*:\s*[A-Za-z_$][\w$<>\[\]| ]*\s*(\{|=>)/g, ") $1");
+  text = text.replace(/\(([^()]*)\)(\s*(?:\{|=>))/g, (whole, params: string, tail: string) => {
+    if (!params.includes(":")) return whole;
+    const cleaned = params.split(",").map((part) => {
+      const trimmed = part.trim();
+      const match = trimmed.match(/^(\.\.\.)?([A-Za-z_$][\w$]*)\??\s*(?::[^=]+)?(=.*)?$/);
+      return match ? `${match[1] ?? ""}${match[2]}${match[3] ?? ""}` : trimmed;
+    }).join(", ");
+    return `(${cleaned})${tail}`;
+  });
+  text = text.replace(/([A-Za-z_$][\w$]*|\])!\./g, "$1.");
+  return text;
+}
+
+// blockExpression turns one block's declaration into an expression the
+// isolated runner can evaluate with mock values in scope.
+function blockExpression(block: CodeBlock): string {
+  const code = stripTypes(block.code.trim().replace(/^export\s+(default\s+)?/, ""));
+  if (block.kind === "function") {
+    const declaration = code.match(/^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*([\s\S]+)$/);
+    if (declaration) return declaration[1].replace(/;\s*$/, "");
+    const method = code.match(/^(async\s+)?[A-Za-z_$][\w$]*\s*(\([\s\S]*)$/);
+    if (method && !/^(?:async\s+)?function\b/.test(code)) {
+      return `${method[1] ?? ""}function ${block.name}${method[2]}`;
+    }
+    return code.replace(/;\s*$/, "");
+  }
+  if (block.kind === "data") {
+    const declaration = code.match(/^(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*([\s\S]+)$/);
+    if (declaration) return declaration[1].replace(/;\s*$/, "");
+    const entry = code.match(/^[A-Za-z_$][\w$]*\s*:\s*([\s\S]+)$/);
+    if (entry) return entry[1].replace(/,\s*$/, "");
+    if (/^defineProps\b/.test(code)) return "defineProps()";
+    if (/^defineEmits\b/.test(code)) return "defineEmits()";
+    return code.replace(/;\s*$/, "");
+  }
+  return code.replace(/;\s*$/, "");
+}
+
+// isComponentBlock spots the synthetic Vue component block: its code is
+// the whole script, so it resolves to a value, never evaluates as code.
+function isComponentBlock(block: CodeBlock, fileBlocks: CodeBlock[]): boolean {
+  return block.kind === "data"
+    && block.members.some((member) => fileBlocks.some((entry) => entry !== block && entry.name === member))
+    && (/\bimport\b/.test(block.code) || block.outputs.includes("render"));
+}
+
+export interface PreviewRegistry {
+  registry: Registry;
+  specs: MockSpec[];
+}
+
+// loadPreviewRegistry builds the isolated-run registry for Preview: real
+// JS blocks from loadRegistry when they load, overlaid with the open
+// file's blocks evaluated against generated mocks. That is what lets a
+// Vue component (Feed) and its script-setup functions (loadFeed) run
+// without the project running: imports become api/store/router stubs,
+// sibling refs keep shared { value } state, and every mock is described
+// in specs for the Preview step log. Overrides replace mock values by
+// name; realResponse makes api mocks return a captured live response;
+// realBlockValues replaces a block's value with captured real data.
+export function loadPreviewRegistry(
+  files: ProjectFile[],
+  filePath: string,
+  fileBlocks: CodeBlock[],
+  focusBlocks: CodeBlock[],
+  options: {
+    overrides?: Record<string, unknown>;
+    realResponse?: unknown;
+    realBlockValues?: Record<string, unknown>;
+  },
+  sink: ConsoleSink,
+): PreviewRegistry {
+  let registry: Registry = {};
+  try {
+    registry = loadRegistry(files, sink);
+  } catch {
+    registry = {}; // isolated blocks below still run; graph run reports load errors
+  }
+  const file = files.find((entry) => entry.path === filePath);
+  const usageCode = file?.text ?? fileBlocks.map((block) => block.code).join("\n");
+  const component = fileBlocks.find((block) => isComponentBlock(block, fileBlocks));
+  const props = component?.inputs ?? [];
+  const names = collectMockNames(focusBlocks.length ? focusBlocks : fileBlocks, fileBlocks);
+  const environment = buildMockEnvironment(names, usageCode, {
+    overrides: options.overrides,
+    realResponse: options.realResponse,
+    props,
+  });
+  const env: Record<string, unknown> = { ...environment.values };
+  const specs = [...environment.specs];
+  const consoleValue = makeConsole(sink);
+
+  const evaluate = (block: CodeBlock): unknown => {
+    const envNames = Object.keys(env).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name));
+    const factory = new Function(
+      "console",
+      ...envNames,
+      `"use strict";\nreturn (${blockExpression(block)});`,
+    );
+    return factory(consoleValue, ...envNames.map((name) => env[name]));
+  };
+
+  // Data first, so function closures capture the shared ref objects.
+  const dataBlocks = fileBlocks.filter(
+    (block) => block.kind === "data" && block !== component,
+  );
+  for (const block of dataBlocks) {
+    if (options.overrides && block.name in options.overrides) {
+      env[block.name] = options.overrides[block.name];
+    } else {
+      try {
+        env[block.name] = evaluate(block);
+      } catch {
+        env[block.name] = /\b(?:ref|shallowRef)\b/.test(block.code)
+          ? { value: refInitial(block) }
+          : primitiveFor(block.name);
+      }
+    }
+    if (focusBlocks.some((entry) => entry.calls.includes(block.name)
+      || new RegExp(`\\b${block.name}\\b`).test(entry.code))) {
+      specs.push({
+        name: block.name,
+        kind: /\b(?:ref|reactive)\b/.test(block.code) ? "ref" : "data",
+        source: options.overrides && block.name in options.overrides ? "override" : "mock",
+        description: "sibling state from the same file, starting value as declared",
+        preview: env[block.name],
+      });
+    }
+  }
+
+  // Functions/classes in two passes so siblings can call each other
+  // through the environment regardless of declaration order.
+  const callableBlocks = fileBlocks.filter(
+    (block) => block.kind === "function" || block.kind === "class",
+  );
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (const block of callableBlocks) {
+      try {
+        env[block.name] = evaluate(block);
+      } catch {
+        if (pass === 1 && env[block.name] === undefined) {
+          env[block.name] = async () => ({ ok: true });
+        }
+      }
+    }
+  }
+
+  for (const block of fileBlocks) {
+    if (block.kind === "import") {
+      for (const member of block.members) {
+        if (env[member] !== undefined) registry[member] = env[member];
+      }
+      continue;
+    }
+    if (block === component) continue;
+    if (env[block.name] !== undefined) registry[block.name] = env[block.name];
+  }
+
+  if (component) {
+    const state: Record<string, unknown> = {};
+    for (const block of dataBlocks) state[block.name] = env[block.name];
+    const realValue = options.realBlockValues?.[component.name];
+    registry[component.name] = realValue !== undefined ? realValue : {
+      name: component.name,
+      props: Object.fromEntries(props.map((prop) => [prop, primitiveFor(prop)])),
+      state,
+      blocks: fileBlocks.filter((block) => block.kind !== "import").map((block) => block.name),
+    };
+    specs.push({
+      name: component.name,
+      kind: "component",
+      source: realValue !== undefined ? "real" : "mock",
+      description: realValue !== undefined
+        ? "captured real response used as the component value"
+        : "component value: props guessed, sibling state as declared; not rendered",
+      preview: registry[component.name],
+    });
+  }
+  for (const [name, value] of Object.entries(options.realBlockValues ?? {})) {
+    if (name !== component?.name) registry[name] = value;
+  }
+
+  Object.defineProperty(registry, "__codecelotMockSpecs", {
+    value: specs, enumerable: false,
+  });
+  return { registry, specs };
+}
+
+// registryMockSpecs reads the mock descriptions loadPreviewRegistry hid
+// on the registry, for step logs.
+export function registryMockSpecs(registry: Registry): MockSpec[] {
+  return (registry as { __codecelotMockSpecs?: MockSpec[] }).__codecelotMockSpecs ?? [];
+}
+
 // errorParts splits a thrown value into message and stack text.
 function errorParts(error: unknown): { message: string; stack: string } {
   if (error instanceof Error) return { message: error.message, stack: error.stack ?? error.message };
@@ -402,7 +617,7 @@ export async function runExample(
     ? choice.methodName
     : "";
   const label = methodName ? `${block.name}.${methodName}` : block.name;
-  const base = { blockName: block.name, file, input: choice.values, output: undefined as unknown, error: "", stack: "", label };
+  const base = { blockName: block.name, file, input: choice.values, output: undefined as unknown, error: "", stack: "", label, mocksUsed: mocksUsedBy(block, registryMockSpecs(registry)) };
   try {
     const entry = registry[block.name];
     if (entry === undefined) throw new Error(`Block ${block.name} was not found in the project.`);
@@ -445,6 +660,7 @@ export interface ChainStepResult {
   block: CodeBlock;
   inputValues: Record<string, unknown>;
   result: ExampleRunResult;
+  mocksUsed: MockSpec[];
 }
 
 // runChain runs blocks in the user's picked order. The first block gets
@@ -463,7 +679,7 @@ export async function runChain(
   let values = firstValues;
   for (const [index, block] of blocks.entries()) {
     const result = await runExample(registry, block, { values }, file);
-    const step = { block, inputValues: values, result };
+    const step = { block, inputValues: values, result, mocksUsed: result.mocksUsed ?? [] };
     steps.push(step);
     await onStep?.(step, index);
     if (!result.ok) break;
