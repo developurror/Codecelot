@@ -3,6 +3,7 @@ import { parseBlocks, type CodeBlock } from "./blocks";
 import { OcelotMark } from "./OcelotMark.tsx";
 import { applyProposalToText, proposalActionLabel, type ProposalMode } from "./proposals.ts";
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
+import { applyChainClick, chainCandidates } from "./chain.ts";
 import {
   closeTab as closeFileTab,
   openTab as openFileTab,
@@ -47,6 +48,7 @@ import {
   parseExampleFields,
   parseTestList,
   ruleLabels,
+  runChain,
   runDataConsumers,
   runExample,
   runGraph,
@@ -56,6 +58,7 @@ import {
   type Rule,
   type RuleKind,
   type RuleResult,
+  type ChainStepResult,
   type ConsumerRunResult,
   type ExampleRunResult,
   type RunResult,
@@ -216,7 +219,7 @@ interface Settings {
 
 interface Checkpoint { id: string; at: string; reason: string; kind: string }
 
-const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Chat with your agent", "Console", "About"] as const;
+const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Run project", "Chat with your agent", "Console", "About"] as const;
 type InspectorTab = (typeof inspectorTabs)[number];
 
 const tabIcons: Record<InspectorTab, string> = {
@@ -225,6 +228,7 @@ const tabIcons: Record<InspectorTab, string> = {
   Rules: "fa-shield-halved",
   Performance: "fa-gauge-high",
   Preview: "fa-eye",
+  "Run project": "fa-rocket",
   "Chat with your agent": "fa-comments",
   Console: "fa-terminal",
   About: "fa-circle-question",
@@ -235,7 +239,8 @@ const tabHelp: Record<InspectorTab, string> = {
   "Unit tests": "Unit tests for the open file or selected block. Write test(\"block\", \"what it should do\", { input, expected }) or test(\"name\", () => { assertEqual(a, b); assertTrue(x); assertThrows(fn); }) in a .test.js file.",
   Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Results say how they were checked; none is a proof.",
   Performance: "Speed numbers from graph and test runs. Slowest block is marked; save a baseline to see changes.",
-  Preview: "The running app when the project has one, plus a Run panel for the selected block: fields per parameter, classes construct then call the method you pick.",
+  Preview: "Run selected blocks by hand. Click a block, hold Shift, and shift-click highlighted connected blocks to build a chain; each output feeds the next block.",
+  "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API only proposes changes you accept or reject. Harness (OpenCode) edits inside its container after a checkpoint.",
   Console: "Output from runs, tests, rules, and Preview. Terminal runs one command in the agent container, no shell.",
   About: "What this version does, and where its settings and metadata live.",
@@ -436,6 +441,14 @@ export function App() {
   const [runFieldError, setRunFieldError] = useState("");
   const [runExampleResult, setRunExampleResult] = useState<ExampleRunResult | null>(null);
   const [consumerResults, setConsumerResults] = useState<ConsumerRunResult[]>([]);
+  // Preview chain: ordered block ids picked along graph wires.
+  const [chainIds, setChainIds] = useState<string[]>([]);
+  const [shiftHeld, setShiftHeld] = useState(false);
+  const [chainNote, setChainNote] = useState("");
+  const [chainFieldTexts, setChainFieldTexts] = useState<Record<string, string>>({});
+  const [chainFieldError, setChainFieldError] = useState("");
+  const [chainResults, setChainResults] = useState<ChainStepResult[]>([]);
+  const chainFieldKeyRef = useRef("");
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerForms, setProviderForms] = useState<ProviderForm[]>([]);
   const [providerId, setProviderId] = useState("");
@@ -1208,6 +1221,9 @@ export function App() {
       dragRef.current = null;
       if (drag?.kind === "pan" && shouldDeselectOnPanRelease({ ...drag, button: event.button })) {
         setSelectedGroupId("");
+        setChainIds([]);
+        setChainResults([]);
+        setChainNote("");
         showWholeFile();
       }
       if (drag?.kind === "box" || drag?.kind === "group") {
@@ -1942,6 +1958,9 @@ export function App() {
           .map((name) => ({ name, inputs: [] as string[] }))
     : [];
   const runMember = runMethods.find((member) => member.name === runMethod) ?? null;
+  const chainBlocks = chainIds
+    .map((id) => blocks.find((block) => block.id === id))
+    .filter((block): block is CodeBlock => Boolean(block));
   const selectedGroup = metadata.groups.find(
     (group) => group.id === selectedGroupId && group.file === currentFile,
   ) ?? null;
@@ -1960,6 +1979,63 @@ export function App() {
   useEffect(() => {
     setConsumerResults([]);
   }, [selectedBlockId, currentFile, project]);
+
+  // A chain belongs to one file's graph; changing file or project clears it.
+  useEffect(() => {
+    setChainIds([]);
+    setChainResults([]);
+    setChainNote("");
+    setChainFieldError("");
+    chainFieldKeyRef.current = "";
+  }, [currentFile, project]);
+
+  // Holding Shift highlights the next connected blocks. Escape clears
+  // the chain unless the user is typing in a field.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Shift") setShiftHeld(true);
+      if (event.key === "Escape") {
+        const target = event.target as HTMLElement | null;
+        if (target?.closest("input, textarea, select, [contenteditable]")) return;
+        setChainIds([]);
+        setChainResults([]);
+        setChainNote("");
+      }
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === "Shift") setShiftHeld(false);
+    };
+    const onBlur = () => setShiftHeld(false);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, []);
+
+  // Chain first-block fields prefill from Sample input, like the Run panel.
+  useEffect(() => {
+    const first = chainBlocks[0];
+    const key = first ? `${currentFile}::${first.id}::${first.inputs.join(",")}` : "";
+    if (key === chainFieldKeyRef.current) return;
+    chainFieldKeyRef.current = key;
+    setChainFieldError("");
+    if (!first) {
+      setChainFieldTexts({});
+      return;
+    }
+    let sample: unknown;
+    try {
+      sample = JSON.parse(runInputText) as unknown;
+    } catch {
+      sample = undefined;
+    }
+    setChainFieldTexts(exampleFieldTexts(first.inputs, sample));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chainIds, currentFile]);
 
   useEffect(() => {
     const key = selectedBlock ? `${currentFile}::${selectedBlock.id}::${selectedMember?.memberName ?? ""}::${selectedBlock.inputs.join(",")}::${selectedBlock.memberBlocks.map((member) => `${member.name}(${member.inputs.join(",")})`).join(";")}` : "";
@@ -2093,6 +2169,74 @@ export function App() {
     } catch (error) {
       log(error instanceof Error ? error.message : "consumer run failed");
     } finally {
+      setBusy("");
+    }
+  }
+
+  // runChainAction runs the picked chain in order, updating each graph
+  // box as its step lands and stopping at the first error.
+  async function runChainAction() {
+    if (chainBlocks.length === 0) return;
+    let sample: unknown;
+    try {
+      sample = JSON.parse(runInputText) as unknown;
+    } catch {
+      setChainFieldError("Sample input is not valid JSON. Fix it by the graph actions, then run the chain again.");
+      return;
+    }
+    const fields = parseExampleFields(chainFieldTexts);
+    setChainFieldError(fields.error);
+    if (fields.error) return;
+    setChainResults([]);
+    setChainNote("");
+    setFailedBlockId("");
+    setErrorAnnotation(null);
+    setPreviewError(null);
+    setBusy("Preview");
+    try {
+      const registry = loadRegistry(projectFiles, consoleSink);
+      const steps = await runChain(
+        registry,
+        chainBlocks,
+        fields.values,
+        sample,
+        currentFile,
+        async (step, index) => {
+          setChainResults((previous) => [...previous, step]);
+          setBlockResults((previous) => ({ ...previous, [step.block.id]: step.result }));
+          setStepState({ index, total: chainBlocks.length, currentId: step.block.id });
+          setPreviewOutput(step.result.ok ? safeJson(step.result.output) : "");
+          log(step.result.ok
+            ? `Chain ${index + 1}/${chainBlocks.length} ${step.result.label} -> ${safeJson(step.result.output)}`
+            : `Chain ${index + 1}/${chainBlocks.length} ${step.result.label} failed: ${step.result.error}`);
+          if (!step.result.ok) {
+            const located = locateInStack(step.result.stack, projectFiles);
+            setFailedBlockId(step.block.id);
+            setErrorAnnotation({
+              file: located?.file ?? currentFile,
+              blockName: step.result.label,
+              message: step.result.error,
+              line: located?.line,
+            });
+            setPreviewError({ block: step.result.label, message: step.result.error, stack: step.result.stack });
+          }
+          // A short pause lets the eye follow state moving along the chain.
+          if (index + 1 < chainBlocks.length && step.result.ok) {
+            await new Promise((resolve) => window.setTimeout(resolve, 160));
+          }
+        },
+      );
+      const failed = steps.find((step) => !step.result.ok);
+      if (!failed) {
+        setFailedBlockId("");
+        setErrorAnnotation(null);
+        setPreviewError(null);
+        log(`Chain finished: ${steps.length}/${chainBlocks.length} blocks ran clean.`);
+      }
+    } catch (error) {
+      log(error instanceof Error ? error.message : "chain run failed");
+    } finally {
+      setStepState(null);
       setBusy("");
     }
   }
@@ -2322,9 +2466,9 @@ export function App() {
     }
   }, [project]);
 
-  // Poll monitor health and agent processes while Preview is open.
+  // Poll monitor health and agent processes while Run project is open.
   useEffect(() => {
-    if (activeTab !== "Preview" || !project) return;
+    if (activeTab !== "Run project" || !project) return;
     let cancelled = false;
     const poll = async () => {
       if (monitorUrl.trim()) {
@@ -2886,6 +3030,102 @@ export function App() {
     );
   }
 
+
+  // renderChainPanel lists the picked chain in order, with first-block
+  // fields and per-step input, output or error, and duration.
+  function renderChainPanel() {
+    if (chainBlocks.length === 0) {
+      return (
+        <div className="runPanel chainPanel">
+          <div className="panelHeading">
+            <span>Block chain</span>
+            <span className="lightbulb" title="Click a block, hold Shift to highlight the next connected blocks, then shift-click one to add it. Repeat to build a chain. Each output feeds the next block.">
+              <i className="fa-solid fa-lightbulb" aria-hidden="true" />
+            </span>
+          </div>
+          <p className="panelText">Click a block, hold Shift, then shift-click highlighted connected blocks to build a chain.</p>
+          {chainNote ? <p className="runFieldError">{chainNote}</p> : null}
+        </div>
+      );
+    }
+    const first = chainBlocks[0];
+    return (
+      <div className="runPanel chainPanel">
+        <div className="panelHeading">
+          <span>Block chain</span>
+          <span className="lightbulb" title="Blocks run in this order. The first block uses the fields below; each output feeds the next block by parameter name, with Sample input filling gaps. Shift-click a chained block to remove it and everything after it. Escape clears.">
+            <i className="fa-solid fa-lightbulb" aria-hidden="true" />
+          </span>
+        </div>
+        <ol className="chainList">
+          {chainBlocks.map((block, index) => {
+            const step = chainResults[index];
+            return (
+              <li key={block.id} className={step && !step.result.ok ? "chainStepFailed" : ""}>
+                <span className="chainBadge">{index + 1}</span>
+                <span className="chainStepMain">
+                  <strong>{block.name}</strong>
+                  <span className="usedByFile">{block.kind}</span>
+                  {step ? (
+                    <>
+                      <span className={step.result.ok ? "runResultOk" : "runResultFailed"}>
+                        {step.result.ok ? "✓" : "✕"} {step.result.durationMs.toFixed(1)} ms
+                      </span>
+                      <span className="runPanelLabel">Input</span>
+                      <pre className="previewOutput">{safeJson(step.inputValues)}</pre>
+                      {step.result.ok ? (
+                        <>
+                          <span className="runPanelLabel">Output</span>
+                          <pre className="previewOutput">{safeJson(step.result.output)}</pre>
+                        </>
+                      ) : (
+                        <p className="runFieldError">{step.result.error}</p>
+                      )}
+                    </>
+                  ) : null}
+                </span>
+              </li>
+            );
+          })}
+        </ol>
+        {first.kind !== "data" && first.kind !== "import" ? (
+          <>
+            <p className="runPanelLabel">{first.name} parameters</p>
+            {first.inputs.length === 0 ? (
+              <p className="panelText">No parameters.</p>
+            ) : first.inputs.map((name) => (
+              <label key={name} className="runField">
+                {name}
+                <input
+                  value={chainFieldTexts[name] ?? ""}
+                  placeholder='JSON value, e.g. "lady" or 3'
+                  title={`Value for ${name}, as JSON. Empty means undefined.`}
+                  onChange={(event) => setChainFieldTexts({ ...chainFieldTexts, [name]: event.target.value })}
+                  onKeyDown={(event) => { if (event.key === "Enter") void runChainAction(); }}
+                />
+              </label>
+            ))}
+          </>
+        ) : null}
+        {chainFieldError ? <p className="runFieldError">{chainFieldError}</p> : null}
+        {chainNote ? <p className="runFieldError">{chainNote}</p> : null}
+        <div className="panelActions">
+          <button type="button" disabled={Boolean(busy)} onClick={() => void runChainAction()}>
+            {busy === "Preview" ? <span className="spinner" /> : <i className="fa-solid fa-play runPlayIcon" aria-hidden="true" />}
+            {" "}Run chain
+          </button>
+          <button
+            type="button"
+            disabled={Boolean(busy)}
+            onClick={() => { setChainIds([]); setChainResults([]); setChainNote(""); }}
+          >
+            Clear chain
+          </button>
+        </div>
+        <p className="panelText">Hold Shift to see the next connected blocks. Shift-click a chained block to remove its tail.</p>
+      </div>
+    );
+  }
 
   // --- Agent connection (direct API): model proposes, user accepts. ---
 
@@ -3471,6 +3711,12 @@ export function App() {
     }
     return result;
   }, [blocks]);
+  const chainCandidateIds = shiftHeld
+    ? chainCandidates(chainIds, wires.map((wire) => ({ fromId: wire.from.id, toId: wire.to.id })))
+    : [];
+  const chainWireKeys = new Set(
+    chainIds.slice(1).map((id, index) => `${chainIds[index]}->${id}`),
+  );
 
   if (serverState === "missing") {
     return (
@@ -4490,8 +4736,16 @@ export function App() {
                     ) : null}
                   </div>
                 ) : null}
-                {renderProjectRun()}
+                {renderChainPanel()}
                 {renderRunPanel()}
+              </div>
+            ) : activeTab === "Run project" ? (
+              <div>
+                <div className="panelHeading stickyPanelHeader">
+                  <span>Run project</span>
+                  <span className="lightbulb" title={tabHelp["Run project"]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                </div>
+                {renderProjectRun()}
               </div>
                         ) : activeTab === "Chat with your agent" ? (
               <div className="chatPanel">
@@ -4701,7 +4955,7 @@ export function App() {
                   project (hidden from the tree). Settings and last session live in this browser for now.
                 </p>
                 <p className="panelText">Icons: Font Awesome Free solid, by Fonticons, Inc. (CC BY 4.0 icons, SIL OFL 1.1 font).</p>
-                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Preview, and Console work. Agent chat uses direct model APIs (proposals) or the OpenCode harness in its own container (checkpoint first, then direct edits). Keys and harness logins live outside the workspace. Rules are labelled by check strength; none is a proof.</p>
+                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Preview, Run project, and Console work. Agent chat uses direct model APIs (proposals) or the OpenCode harness in its own container (checkpoint first, then direct edits). Keys and harness logins live outside the workspace. Rules are labelled by check strength; none is a proof.</p>
               </>
             ) : (
               <>
@@ -4888,7 +5142,7 @@ export function App() {
             ) : null}
             {classInside ? <button type="button" title="Back to the whole file graph" onClick={() => setClassInside("")}><i className="fa-solid fa-arrow-left" aria-hidden="true" /> {classInside} inside</button> : null}
             </div>
-            <span className="lightbulb" title="Graph of the open file's code blocks. Click a box to edit it, drag to move it, right-drag to pan, Shift+scroll to zoom.">
+            <span className="lightbulb" title="Graph of the open file's code blocks. Click a box to edit it and start a chain, hold Shift to highlight connected next blocks, shift-click to add one, drag to move, right-drag to pan, Shift+scroll to zoom.">
               <i className="fa-solid fa-lightbulb" aria-hidden="true" />
             </span>
           </div>
@@ -4931,6 +5185,8 @@ export function App() {
                       className={[
                         "wire",
                         wire.from.id === failedBlockId || wire.to.id === failedBlockId ? "failedWire" : "",
+                        chainWireKeys.has(`${wire.from.id}->${wire.to.id}`) ? "chainWire" : "",
+                        shiftHeld && chainIds[chainIds.length - 1] === wire.from.id && chainCandidateIds.includes(wire.to.id) ? "chainCandidateWire" : "",
                         liveHits[`${currentFile}::${wire.from.id}`] || liveHits[`${currentFile}::${wire.to.id}`] ? "liveWire" : "",
                       ].filter(Boolean).join(" ")}
                     />
@@ -5007,15 +5263,46 @@ export function App() {
                     className={[
                       "block",
                       block.id === selectedBlockId ? "selected" : "",
+                      chainIds.includes(block.id) ? "inChain" : "",
+                      chainCandidateIds.includes(block.id) ? "chainCandidate" : "",
                       block.id === highlightBlockId ? "highlighted" : "",
                       block.id === failedBlockId ? "failed" : "",
                       liveHits[`${currentFile}::${block.id}`] ? "liveHit" : "",
                       stepState?.currentId === block.id ? "stepping" : "",
                     ].filter(Boolean).join(" ")}
                     style={{ left: position.x, top: position.y }}
+                    title={chainCandidateIds.includes(block.id)
+                      ? `Shift-click to add ${block.name} to the chain`
+                      : "Click to select and start a chain. Hold Shift to see connected next blocks."}
                     onPointerDown={(event) => {
                       if (event.button !== 0) return;
                       event.stopPropagation();
+                      if (event.shiftKey) {
+                        const result = applyChainClick(
+                          chainIds,
+                          block.id,
+                          wires.map((wire) => ({ fromId: wire.from.id, toId: wire.to.id })),
+                          true,
+                        );
+                        if (result.action === "rejected") {
+                          const last = blocks.find((entry) => entry.id === chainIds[chainIds.length - 1]);
+                          setChainNote(last
+                            ? `${block.name} is not connected after ${last.name}. Shift-click a highlighted block.`
+                            : "Click a block first, then hold Shift to build a chain.");
+                          return;
+                        }
+                        setChainIds(result.chain);
+                        setChainResults([]);
+                        setChainNote("");
+                        const nextSelected = result.action === "truncate"
+                          ? blocks.find((entry) => entry.id === result.chain[result.chain.length - 1])
+                          : block;
+                        if (nextSelected) selectBlock(nextSelected);
+                        return;
+                      }
+                      setChainIds([block.id]);
+                      setChainResults([]);
+                      setChainNote("");
                       selectBlock(block);
                       dragRef.current = {
                         kind: "box",
@@ -5028,7 +5315,14 @@ export function App() {
                     }}
                   >
                     <header className="blockHeader">
-                      <span>{block.name}</span>
+                      <span>
+                        {chainIds.includes(block.id) ? (
+                          <span className="chainBadge" aria-label={`Chain step ${chainIds.indexOf(block.id) + 1}`}>
+                            {chainIds.indexOf(block.id) + 1}
+                          </span>
+                        ) : null}
+                        {block.name}
+                      </span>
                       <span className="blockKind">
                         {block.kind}
                         {block.exported ? " · exported" : ""}
@@ -5100,7 +5394,7 @@ export function App() {
                 </button>
               ) : null}
             </div>
-            <span className="graphHint">Click empty space to deselect · drag to pan · Shift+scroll to zoom</span>
+            <span className="graphHint">Click a block · hold Shift for connected next blocks · shift-click to chain · Esc clears · drag to pan · Shift+scroll to zoom</span>
           </div>
         </section>
         ) : null}
