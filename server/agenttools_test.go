@@ -99,8 +99,8 @@ func agentToolFixture(t *testing.T) (serverConfig, http.Handler, *fakeSidecar, s
 
 func TestAgentToolDefinitionsAndClasses(t *testing.T) {
 	defs := agentToolDefinitions()
-	if len(defs) != 39 {
-		t.Fatalf("tool count %d, want 39", len(defs))
+	if len(defs) != 41 {
+		t.Fatalf("tool count %d, want 41", len(defs))
 	}
 	byName := map[string]readToolDef{}
 	for _, def := range defs {
@@ -114,6 +114,7 @@ func TestAgentToolDefinitionsAndClasses(t *testing.T) {
 		"install_project": "runProject", "delete_file": "destructive",
 		"git_status": "read", "git_diff": "read", "file_history": "read",
 		"git_stage": "write", "git_commit": "write", "git_branch": "write",
+		"list_skills": "read", "propose_skill_change": "write",
 	} {
 		if byName[name].Permission != class {
 			t.Fatalf("%s class %q, want %q", name, byName[name].Permission, class)

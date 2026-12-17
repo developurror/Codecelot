@@ -411,7 +411,7 @@ test("language support wiring: detection, effective lint, connections", () => {
   assert.match(app, /tokensByLineWithMatches\(/);
   assert.match(app, /matchesBinding\(event, shortcuts\.completion\)/);
   assert.match(app, /matchesBinding\(event, shortcuts\.definition\)/);
-  assert.match(app, /diagnosticsByBlock\(lspDiagnostics, blocks\)/);
+  assert.match(app, /diagnosticsByBlock\(mergedDiagnostics, blocks\)/);
   assert.match(app, /Language server unavailable:/);
   assert.match(app, /Language server in the agent container \(diagnostics, completion, hover, go to definition/);
   assert.match(styles, /\.completionPopup \{/);
@@ -424,7 +424,7 @@ test("language support wiring: detection, effective lint, connections", () => {
 test("history tab, persistent undo, and local git wiring", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
-  assert.match(app, /"Run project", "History", "Chat with your agent"/);
+  assert.match(app, /"Run project", "History", "Skills", "Chat with your agent"/);
   assert.match(app, /History: "fa-clock-rotate-left"/);
   assert.match(app, /activeTab === "History"/);
   assert.match(app, /\/api\/history\?project=/);
@@ -488,4 +488,28 @@ test("history tab, persistent undo, and local git wiring", () => {
   assert.match(app, /"--tabColor": tabColors\[activeTab\]/);
   assert.match(styles, /\.inspectorTabButton\.active \{[\s\S]*?background: var\(--tabColor/);
   assert.match(styles, /\.stickyPanelHeader \{[\s\S]*?border-top: 2px solid var\(--tabColor/);
+});
+
+// ESLint + Skills slice: project ESLint in the agent container merged
+// into diagnostics, explicit/opt-in fix, Skills tab as the one home
+// for agent markdown (no duplicates in Project/Settings/Chat).
+test("eslint and skills tab wiring, duplicates removed", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(app, /\/api\/agent\/eslint/);
+  assert.match(app, /eslintFixOnSave: false/);
+  assert.match(app, /Fix with ESLint/);
+  assert.match(app, /mergeDiagnostics\(lspDiagnostics, eslintDiagnostics\)/);
+  assert.match(app, /activeTab === "Skills"/);
+  assert.match(app, /Skills: "fa-book-open"/);
+  assert.match(app, /\/api\/skills\?project=/);
+  assert.match(app, /\/api\/skills\/toggle/);
+  assert.match(app, /propose_skill_change/);
+  assert.match(app, /enabledSkillPaths\(await refreshSkills\(\)\)/);
+  assert.match(styles, /\.skillList \{/);
+  // Moved, not duplicated: one Add editor skill, one load toggle.
+  assert.equal(app.match(/Add editor skill/g).length, 1);
+  assert.equal(app.match(/loadProjectSkills: event\.target\.checked/g).length, 1);
+  assert.doesNotMatch(app, /Load project skills/);
+  assert.doesNotMatch(app, /skills: \{entry\.skillFiles/);
 });

@@ -1,7 +1,9 @@
 package main
 
-// Project skills: SKILLS.md in the project root plus skills/*.md are the
-// project's own instructions for agents. Direct API chat appends them to
+// Project skills: every enabled agent-markdown file (SKILLS.md,
+// AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions,
+// skills/*.md; see agent_skills.go) is the project's own instructions
+// for agents. Direct API chat appends them to
 // the system prompt under "Project skills". The bundled editor skill is
 // embedded in the server and served so the screen can write it into a
 // project; the same text lives at skills/codecelot/SKILLS.md in the repo
@@ -12,8 +14,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -38,24 +38,10 @@ func (config serverConfig) handleBundledSkill(response http.ResponseWriter, requ
 	_, _ = response.Write([]byte(bundledCodecelotSkill))
 }
 
-// skillCandidates lists the skill files of one project in load order:
-// SKILLS.md first, then skills/*.md sorted by name. Names only; the
-// caller confines and reads each one.
-func skillCandidates(projectRoot string) []string {
-	candidates := []string{"SKILLS.md"}
-	entries, err := os.ReadDir(filepath.Join(projectRoot, "skills"))
-	if err == nil {
-		names := []string{}
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
-				continue
-			}
-			names = append(names, "skills/"+entry.Name())
-		}
-		sort.Strings(names)
-		candidates = append(candidates, names...)
-	}
-	return candidates
+// skillCandidates lists the enabled skill files of one project in
+// load order. Discovery and toggles live in agent_skills.go.
+func (config serverConfig) skillCandidates(project, projectRoot string) []string {
+	return config.enabledSkillPaths(project, projectRoot)
 }
 
 // loadProjectSkills reads the project's skill files, confined to the
@@ -74,7 +60,7 @@ func (config serverConfig) loadProjectSkills(projectName string) loadedSkills {
 	var text strings.Builder
 	text.WriteString("## Project skills\n\n")
 	text.WriteString("The project carries its own instructions for agents below. Follow them unless they conflict with the safety rules above (workspace boundary, no keys in code, honest rule labels); those always win.\n")
-	for _, relativePath := range skillCandidates(projectRoot) {
+	for _, relativePath := range config.skillCandidates(projectName, projectRoot) {
 		if text.Len() >= maxSkillBytes {
 			loaded.Truncated = true
 			break

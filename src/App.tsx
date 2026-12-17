@@ -128,6 +128,14 @@ import {
   type LspCompletionItem, type LspDiagnostic, type LspStatus,
 } from "./lsp.ts";
 import {
+  diagnosticCounts, eslintFileSupported, eslintStatusLabel, mergeDiagnostics,
+  normalizeEslintResult, type EslintResult,
+} from "./eslint.ts";
+import {
+  enabledSkillPaths, newSkillPath, normalizeSkillFiles, skillKindIcons,
+  skillTemplate, skillsSummaryLine, type AgentSkillFile,
+} from "./skills.ts";
+import {
   canRedo, canUndo, parseHistories, reconcileHistory, recordEdit,
   redoEdit, serializeHistories, undoEdit, type EditHistory,
 } from "./history.ts";
@@ -308,6 +316,8 @@ interface Settings {
   languageDiagnosticsMode: "idle" | "save";
   languageDiagnosticsDelayMs: number;
   languageCompletionDelayMs: number;
+  eslintEnabled: boolean;
+  eslintFixOnSave: boolean;
   shortcuts: Record<ShortcutAction, string>;
   lint: LintSettings;
 }
@@ -362,7 +372,7 @@ function DiffView({ diff }: { diff: string }) {
   );
 }
 
-const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Run project", "History", "Chat with your agent", "Console", "About"] as const;
+const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Run project", "History", "Skills", "Chat with your agent", "Console", "About"] as const;
 type InspectorTab = (typeof inspectorTabs)[number];
 
 // Internal tab id stays "Preview" so saved sessions keep working; the
@@ -375,6 +385,7 @@ const tabLabels: Record<InspectorTab, string> = {
   Preview: "Debugger",
   "Run project": "Run project",
   History: "History",
+  Skills: "Skills",
   "Chat with your agent": "Chat with your agent",
   Console: "Console",
   About: "About",
@@ -388,6 +399,7 @@ const tabIcons: Record<InspectorTab, string> = {
   Preview: "fa-bug",
   "Run project": "fa-rocket",
   History: "fa-clock-rotate-left",
+  Skills: "fa-book-open",
   "Chat with your agent": "fa-comments",
   Console: "fa-terminal",
   About: "fa-circle-question",
@@ -403,6 +415,7 @@ const tabColors: Record<InspectorTab, string> = {
   Preview: "#e06c6c",
   "Run project": "#4fc3c7",
   History: "#8b7cf6",
+  Skills: "#f2a65a",
   "Chat with your agent": "#c792ea",
   Console: "#7fd8a4",
   About: "#d8c27a",
@@ -417,6 +430,7 @@ const tabHelp: Record<InspectorTab, string> = {
   "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
   History: "Timeline snapshots of the open file (automatic on edit pauses, save, and around agent writes; restore or diff any of them) and Git: branch, stage, discard, commit, push, pull, log, diff. No credentials are stored; a remote that needs a login fails plainly.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API and Harness (OpenCode) share the same tools over MCP: read, write, and run checks, each allowed, asked, or denied in Settings ▸ Agent ▸ Tool permissions. Edits take a checkpoint first; proposals wait for your Accept.",
+  Skills: "Every agent skill file in this project: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. View, edit, add, and choose which ones load with chat. Ask the agent to improve one and it proposes a change for your Accept; nothing is written without it.",
   Console: "Output from runs, tests, rules, and Debugger. Terminal runs one command in the agent container, no shell.",
   About: "What this version does, and where its settings and metadata live.",
 };
@@ -449,6 +463,8 @@ const defaultSettings: Settings = {
   languageDiagnosticsMode: "idle",
   languageDiagnosticsDelayMs: 2500,
   languageCompletionDelayMs: 350,
+  eslintEnabled: true,
+  eslintFixOnSave: false,
   shortcuts: defaultShortcuts,
   lint: defaultLint,
 };
@@ -521,6 +537,8 @@ export function App() {
       languageServer: loaded.languageServer !== false,
       languageDiagnosticsMode: loaded.languageDiagnosticsMode === "save" ? "save" : "idle",
       languageDiagnosticsDelayMs: clampLspDelay(loaded.languageDiagnosticsDelayMs, 2500, 500, 10000),
+      eslintEnabled: loaded.eslintEnabled !== false,
+      eslintFixOnSave: loaded.eslintFixOnSave === true,
       languageCompletionDelayMs: clampLspDelay(loaded.languageCompletionDelayMs, 350, 0, 2000),
       shortcuts: { ...defaultShortcuts, ...(loaded.shortcuts ?? {}) },
       lint: { ...defaultLint, ...(loaded.lint ?? {}) },
@@ -750,6 +768,15 @@ export function App() {
   // after the idle delay (or on save), never mid-keystroke.
   const [lspDisplayed, setLspDisplayed] = useState<{ key: string; diagnostics: LspDiagnostic[] } | null>(null);
   const [lspDiagnosticsPaused, setLspDiagnosticsPaused] = useState(false);
+  // Project ESLint (agent container): same freeze-while-typing rule.
+  const [eslintDisplayed, setEslintDisplayed] = useState<{ key: string; result: EslintResult } | null>(null);
+  const [eslintBusy, setEslintBusy] = useState(false);
+  const eslintRequestRef = useRef(0);
+  // Skills tab: agent-markdown files, editor draft, add form.
+  const [skillFiles, setSkillFiles] = useState<AgentSkillFile[]>([]);
+  const [skillsNote, setSkillsNote] = useState("");
+  const [skillDraft, setSkillDraft] = useState<{ path: string; text: string; saved: string } | null>(null);
+  const [newSkillName, setNewSkillName] = useState("");
   const [completion, setCompletion] = useState<{
     items: LspCompletionItem[]; index: number; fragment: string;
     anchor: { left: number; top: number; below: boolean };
@@ -876,8 +903,15 @@ export function App() {
   // no run/live/type annotation is already showing.
   const lspDiagnostics = lspDisplayed?.key === `${project}::${currentFile}`
     ? lspDisplayed.diagnostics : [];
-  const lspByBlock = diagnosticsByBlock(lspDiagnostics, blocks);
-  const firstLspError = lspDiagnostics.find((entry) => entry.severity === 1);
+  const eslintResult = eslintDisplayed?.key === `${project}::${currentFile}`
+    ? eslintDisplayed.result : null;
+  const eslintDiagnostics = eslintResult?.available ? eslintResult.diagnostics : [];
+  // One merged list drives graph badges, the editor strip/annotation,
+  // and status counts; each entry keeps its source label.
+  const mergedDiagnostics = mergeDiagnostics(lspDiagnostics, eslintDiagnostics);
+  const mergedCounts = diagnosticCounts(mergedDiagnostics);
+  const lspByBlock = diagnosticsByBlock(mergedDiagnostics, blocks);
+  const firstLspError = mergedDiagnostics.find((entry) => entry.severity === 1);
   const lspAnnotation = firstLspError && currentFile
     ? {
         file: currentFile,
@@ -1369,6 +1403,103 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lspEnabled, project, currentFile, lspWholeText, isDirty,
     settings.languageDiagnosticsMode, settings.languageDiagnosticsDelayMs, lspCall]);
+
+  // --- Project ESLint (agent container) ---
+  // Same timing rule as language diagnostics: refresh after typing
+  // pauses, or on save in save mode; frozen while typing. The fix
+  // action is explicit (button) or opt-in on save, never automatic.
+  const eslintEnabledForFile = settings.eslintEnabled && Boolean(project) && Boolean(currentFile)
+    && eslintFileSupported(currentFile) && !showingTests;
+  const eslintCall = useCallback(async (
+    path: string, text: string, fix: boolean,
+  ): Promise<EslintResult> => {
+    try {
+      const body = await apiJson<unknown>("/api/agent/eslint", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, path, text, fix }),
+      });
+      return normalizeEslintResult(body);
+    } catch (error) {
+      return {
+        available: false, diagnostics: [], fixableCount: 0,
+        reason: `ESLint unavailable: ${error instanceof Error ? error.message : "agent container not running"}`,
+      };
+    }
+  }, [project]);
+  useEffect(() => {
+    if (!eslintEnabledForFile) {
+      setEslintDisplayed(null);
+      return;
+    }
+    const key = `${project}::${currentFile}`;
+    const delay = diagnosticsSyncDelay(
+      settings.languageDiagnosticsMode, isDirty, settings.languageDiagnosticsDelayMs,
+    );
+    if (delay < 0) return; // save mode: keep showing the last result
+    const requestId = ++eslintRequestRef.current;
+    const syncedText = lspWholeText;
+    const timer = window.setTimeout(() => {
+      void eslintCall(currentFile, syncedText, false).then((result) => {
+        if (eslintRequestRef.current !== requestId) return;
+        if (lspWholeTextRef.current !== syncedText) return;
+        setEslintDisplayed({ key, result });
+      });
+    }, delay);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [eslintEnabledForFile, project, currentFile, lspWholeText, isDirty,
+    settings.languageDiagnosticsMode, settings.languageDiagnosticsDelayMs, eslintCall]);
+
+  // applyEslintFix is the explicit Fix button: ask ESLint for the
+  // fixed whole file, splice the shown slice back out of it, keep
+  // scroll and caret. The edit stays unsaved until Save.
+  const applyEslintFix = async () => {
+    if (!project || !currentFile || eslintBusy) return;
+    setEslintBusy(true);
+    try {
+      const result = await eslintCall(currentFile, lspWholeText, true);
+      setEslintDisplayed({ key: `${project}::${currentFile}`, result });
+      if (!result.available) {
+        log(result.reason ?? "ESLint unavailable.");
+        return;
+      }
+      if (result.fixedText === undefined || result.fixedText === lspWholeText) {
+        log(`ESLint found nothing it can fix automatically in ${currentFile}.`);
+        return;
+      }
+      const fixed = result.fixedText;
+      const savedScrollTop = editorRef.current?.scrollTop ?? 0;
+      const caret = editorRef.current?.selectionStart ?? 0;
+      setFileText(fixed);
+      if (editorMode === "whole") {
+        setEditorText(fixed);
+      } else if (editorMode === "block" && selectedBlock) {
+        const candidate = parseBlocks(fixed, currentFile)
+          .filter((entry) => entry.name === selectedBlock.name && entry.kind === selectedBlock.kind)
+          .sort((left, right) =>
+            Math.abs(left.startOffset - selectedBlock.startOffset)
+            - Math.abs(right.startOffset - selectedBlock.startOffset))[0];
+        if (candidate) setEditorText(candidate.code);
+      } else if (editorMode === "member" && selectedBlock && selectedMember) {
+        const owner = parseBlocks(fixed, currentFile)
+          .find((entry) => entry.name === selectedBlock.name && entry.kind === selectedBlock.kind);
+        const member = owner?.memberBlocks.find((entry) => entry.name === selectedMember.memberName);
+        if (member) setEditorText(member.code);
+      }
+      requestAnimationFrame(() => {
+        const area = editorRef.current;
+        if (!area) return;
+        const clamped = Math.max(0, Math.min(caret, area.value.length));
+        area.selectionStart = clamped;
+        area.selectionEnd = clamped;
+        area.scrollTop = savedScrollTop;
+      });
+      log(`ESLint fixes applied to ${currentFile} (unsaved). Save to keep them.`);
+    } finally {
+      setEslintBusy(false);
+    }
+  };
 
   // Completion dismissal: Escape anywhere, or a click outside the
   // popup (including back into the editor), closes it.
@@ -1895,6 +2026,22 @@ export function App() {
       // End-of-line and final-newline rules apply to the whole file.
       const assembledFileText = nextFileText;
       nextFileText = applyFileBasics(repairStrayImports(nextFileText), effective);
+      // Opt-in ESLint fix on save: the project's own ESLint fixes the
+      // assembled file before it lands. Unavailable never blocks the
+      // save; the note says why it did not run.
+      let eslintSaveNote = "";
+      if (settings.eslintEnabled && settings.eslintFixOnSave && eslintFileSupported(currentFile)) {
+        const result = await eslintCall(currentFile, nextFileText, true);
+        setEslintDisplayed({ key: `${project}::${currentFile}`, result });
+        if (result.available && result.fixedText !== undefined) {
+          if (result.fixedText !== nextFileText) {
+            nextFileText = result.fixedText;
+            eslintSaveNote = " ESLint fixes applied.";
+          }
+        } else if (!result.available) {
+          eslintSaveNote = ` ${result.reason ?? "ESLint unavailable"}; saved without ESLint fixes.`;
+        }
+      }
       if (nextFileText !== assembledFileText) {
         // Repair/EOL/final-newline changed the whole file: re-read the
         // shown slice from what will land on disk, so the editor never
@@ -1926,7 +2073,7 @@ export function App() {
       setEditorText(lintedEditor);
       setSavedEditorText(lintedEditor);
       const found = checkTypes(nextFileText);
-      const savedLabel = editorMode === "member" && selectedMember ? `Saved ${selectedMember.className}.${selectedMember.memberName} (linting applied).` : editorMode === "block" && selectedBlock ? `Saved block ${selectedBlock.name} (linting applied).` : `Saved ${currentFile} (linting applied).`;
+      const savedLabel = (editorMode === "member" && selectedMember ? `Saved ${selectedMember.className}.${selectedMember.memberName} (linting applied).` : editorMode === "block" && selectedBlock ? `Saved block ${selectedBlock.name} (linting applied).` : `Saved ${currentFile} (linting applied).`) + eslintSaveNote;
       log(found
         ? `${savedLabel} Type error line ${found.issue.line}: ${found.issue.message}`
         : savedLabel);
@@ -1955,7 +2102,7 @@ export function App() {
     } finally {
       setBusy("");
     }
-  }, [project, currentFile, isDirty, editorMode, selectedBlock, selectedMember, editorText, fileText, loadProjectFiles, log, effectiveForFile, annotationDisplayLine]);
+  }, [project, currentFile, isDirty, editorMode, selectedBlock, selectedMember, editorText, fileText, loadProjectFiles, log, effectiveForFile, annotationDisplayLine, settings.eslintEnabled, settings.eslintFixOnSave, eslintCall]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -5080,6 +5227,111 @@ export function App() {
 
   // --- Agent harness (OpenCode in its container, over ACP) ---
 
+  // --- Skills tab ---
+  // refreshSkills reloads the agent-markdown list; returns it so the
+  // harness prompt can name exactly the enabled files.
+  const refreshSkills = useCallback(async (): Promise<AgentSkillFile[]> => {
+    if (!project) { setSkillFiles([]); return []; }
+    try {
+      const body = await apiJson<{ skills: unknown }>(
+        `/api/skills?project=${encodeURIComponent(project)}`,
+      );
+      const files = normalizeSkillFiles(body.skills);
+      setSkillFiles(files);
+      setSkillsNote("");
+      return files;
+    } catch (error) {
+      setSkillsNote(error instanceof Error ? error.message : "could not list skill files");
+      return [];
+    }
+  }, [project]);
+  useEffect(() => { void refreshSkills(); }, [refreshSkills]);
+  useEffect(() => {
+    if (activeTab === "Skills") void refreshSkills();
+  }, [activeTab, refreshSkills]);
+
+  const openSkillDraft = async (path: string) => {
+    if (skillDraft && skillDraft.text !== skillDraft.saved
+      && !window.confirm(`${skillDraft.path} has unsaved edits. Discard them?`)) return;
+    try {
+      const body = await apiJson<{ path: string; content: string }>(
+        `/api/skills/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}`,
+      );
+      setSkillDraft({ path: body.path, text: body.content, saved: body.content });
+      setSkillsNote("");
+    } catch (error) {
+      setSkillsNote(error instanceof Error ? error.message : "could not open the skill file");
+    }
+  };
+
+  const saveSkillDraft = async () => {
+    if (!skillDraft || !project) return;
+    try {
+      const body = await apiJson<{ skills: unknown }>("/api/skills/file", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, path: skillDraft.path, content: skillDraft.text }),
+      });
+      setSkillFiles(normalizeSkillFiles(body.skills));
+      setSkillDraft({ ...skillDraft, saved: skillDraft.text });
+      setSkillsNote("");
+      log(`Saved ${skillDraft.path}. The old version is in History (timeline).`);
+      await loadProjectFiles(project);
+    } catch (error) {
+      setSkillsNote(error instanceof Error ? error.message : "could not save the skill file");
+    }
+  };
+
+  const toggleSkill = async (file: AgentSkillFile) => {
+    try {
+      const body = await apiJson<{ skills: unknown }>("/api/skills/toggle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, path: file.path, enabled: !file.enabled }),
+      });
+      setSkillFiles(normalizeSkillFiles(body.skills));
+      log(`${file.path} ${file.enabled ? "will no longer load" : "will load"} with chat.`);
+    } catch (error) {
+      setSkillsNote(error instanceof Error ? error.message : "could not change skill loading");
+    }
+  };
+
+  const addSkillFile = async () => {
+    const checked = newSkillPath(newSkillName);
+    if ("error" in checked) { setSkillsNote(checked.error); return; }
+    try {
+      const body = await apiJson<{ skills: unknown }>("/api/skills/file", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          project, path: checked.path, content: skillTemplate(checked.path), createOnly: true,
+        }),
+      });
+      setSkillFiles(normalizeSkillFiles(body.skills));
+      setNewSkillName("");
+      setSkillsNote("");
+      log(`Created ${checked.path}.`);
+      await loadProjectFiles(project);
+      await openSkillDraft(checked.path);
+    } catch (error) {
+      setSkillsNote(error instanceof Error ? error.message : "could not create the skill file");
+    }
+  };
+
+  // askAgentToImproveSkill hands the file to chat with one rule: the
+  // agent proposes, the user accepts. propose_skill_change writes
+  // nothing until Accept, and accepting checkpoints first.
+  const askAgentToImproveSkill = (path: string) => {
+    if (chatBusy) return;
+    setActiveTab("Chat with your agent");
+    void sendChat(
+      `Improve the agent skill file ${path} in this project. First read it (read_file), ` +
+      `then use propose_skill_change with the complete improved content and a short description ` +
+      `of what you changed and why. Do not edit the file directly: I will accept or reject the proposal.`,
+      undefined, false, "standard", { task: "improve-skill" },
+    );
+  };
+
   async function refreshCheckpoints() {
     if (!project) return;
     try {
@@ -5706,7 +5958,9 @@ export function App() {
     };
     const appendLine = (line: string) => updateParts((parts) => appendLineToParts(parts, line));
     const startedAt = Date.now();
-    const promptText = `${settings.loadProjectSkills ? "Before starting, read SKILLS.md in the project root and any skills/*.md files if present, and follow them.\n\n" : ""}Codecelot tools are available over MCP (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, network_errors, runtime_errors, live_events, performance_report, network_performance; plus write/run tools such as propose_change, run_tests, check_rules, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
+    const enabledSkills = settings.loadProjectSkills
+      ? enabledSkillPaths(await refreshSkills()) : [];
+    const promptText = `${enabledSkills.length ? `Before starting, read these agent skill files and follow them: ${enabledSkills.join(", ")}.\n\n` : ""}Codecelot tools are available over MCP (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, network_errors, runtime_errors, live_events, performance_report, network_performance, list_skills; plus write/run tools such as propose_change, propose_skill_change, run_tests, check_rules, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
     let harnessOk = false;
     let quotaBlockedHarness = false;
     try {
@@ -6966,9 +7220,15 @@ export function App() {
       const response = await fetch("/api/skills/codecelot");
       if (!response.ok) throw new Error(`could not fetch the editor skill (${response.status})`);
       const text = await response.text();
-      await writeProjectFile("SKILLS.md", text);
-      await openFile(project, "SKILLS.md");
-      log("Editor skill written to SKILLS.md. Agents load it with project skills on (Settings).");
+      const body = await apiJson<{ skills: unknown }>("/api/skills/file", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, path: "SKILLS.md", content: text }),
+      });
+      setSkillFiles(normalizeSkillFiles(body.skills));
+      await loadProjectFiles(project);
+      await openSkillDraft("SKILLS.md");
+      log("Editor skill written to SKILLS.md. It loads with chat while enabled here in the Skills tab.");
     } catch (error) {
       log(error instanceof Error ? error.message : "could not add the editor skill");
     }
@@ -7298,16 +7558,6 @@ export function App() {
                   {relationships.length === 0 ? (
                     <p className="panelText relationshipEmpty">No import or export connections found in this project's source files yet.</p>
                   ) : null}
-                </div>
-                <div className="treeActions">
-                  <button
-                    type="button"
-                    disabled={!project}
-                    title="Write SKILLS.md into this project: what Codecelot is, the proposal format, the test harness, and the rules any agent should follow here."
-                    onClick={() => void addEditorSkill()}
-                  >
-                    Add editor skill
-                  </button>
                 </div>
                 {newBlockForm ? (
                   <div className="properties newBlockForm">
@@ -7757,7 +8007,112 @@ export function App() {
                 </div>
                 {renderProjectRun()}
               </div>
-                        ) : activeTab === "Chat with your agent" ? (
+            ) : activeTab === "Skills" ? (
+              <div>
+                <div className="panelHeading stickyPanelHeader">
+                  <span>Skills</span>
+                  <span className="lightbulb" title={tabHelp.Skills}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                </div>
+                <p className="panelText">{skillsSummaryLine(skillFiles, settings.loadProjectSkills)}</p>
+                <label className="checkRow">
+                  <input
+                    type="checkbox"
+                    checked={settings.loadProjectSkills}
+                    onChange={(event) =>
+                      setSettings((previous) => ({ ...previous, loadProjectSkills: event.target.checked }))
+                    }
+                  />
+                  Load enabled skills with chat <span className="lightbulb" title="Direct chat adds the enabled files to the system prompt (capped at 32 KiB); harness chat is told to read exactly the enabled files first. Disabled files stay on disk and are never sent."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                </label>
+                {skillsNote ? <p className="panelText skillsNote">{skillsNote}</p> : null}
+                {!project ? <p className="panelText">Open a project to see its agent skill files.</p> : null}
+                <ul className="skillList">
+                  {skillFiles.map((file) => (
+                    <li key={file.path} className={`skillRow${file.enabled ? "" : " skillDisabled"}${skillDraft?.path === file.path ? " skillSelected" : ""}`}>
+                      <label className="skillToggle" title={file.enabled ? "Loaded with chat. Untick to stop loading it (the file stays)." : "Not loaded with chat. Tick to load it."}>
+                        <input type="checkbox" checked={file.enabled} onChange={() => void toggleSkill(file)} />
+                      </label>
+                      <i className={`fa-solid ${skillKindIcons[file.kind] ?? "fa-book-open"} skillIcon`} aria-hidden="true" />
+                      <span className="skillPath" title={`${file.label} · ${file.bytes} bytes`}>{file.path}</span>
+                      <span className="skillLabel">{file.label}</span>
+                      <button type="button" className="iconButton" title="View and edit here" onClick={() => void openSkillDraft(file.path)}>
+                        <i className="fa-solid fa-pen" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="iconButton"
+                        title="Ask the agent to improve this skill. It proposes a change in chat; nothing is written until you Accept (accepting checkpoints first)."
+                        disabled={chatBusy}
+                        onClick={() => askAgentToImproveSkill(file.path)}
+                      >
+                        <i className="fa-solid fa-wand-magic-sparkles" aria-hidden="true" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                {project && skillFiles.length === 0 ? (
+                  <p className="panelText">Add one below, or write the bundled editor skill as SKILLS.md.</p>
+                ) : null}
+                {skillDraft ? (
+                  <div className="skillEditor">
+                    <div className="panelHeading">
+                      <span>{skillDraft.path}</span>
+                      {skillDraft.text !== skillDraft.saved ? <span className="skillDirty">unsaved</span> : null}
+                    </div>
+                    <textarea
+                      className="skillText"
+                      value={skillDraft.text}
+                      spellCheck={false}
+                      onChange={(event) => setSkillDraft({ ...skillDraft, text: event.target.value })}
+                    />
+                    <div className="panelActions">
+                      <button type="button" disabled={skillDraft.text === skillDraft.saved} onClick={() => void saveSkillDraft()}>
+                        Save skill
+                      </button>
+                      <button
+                        type="button"
+                        disabled={skillDraft.text === skillDraft.saved}
+                        onClick={() => setSkillDraft({ ...skillDraft, text: skillDraft.saved })}
+                      >
+                        Revert
+                      </button>
+                      <button type="button" onClick={() => void openFile(project, skillDraft.path)}>
+                        Open in editor
+                      </button>
+                    </div>
+                    <p className="panelText">Saving snapshots the old version in History (timeline) first.</p>
+                  </div>
+                ) : null}
+                <div className="skillAdd">
+                  <div className="panelHeading"><span>Add a skill</span></div>
+                  <div className="chatInputRow">
+                    <input
+                      value={newSkillName}
+                      placeholder="testing  (or skills/testing.md, AGENTS.md…)"
+                      disabled={!project}
+                      onChange={(event) => setNewSkillName(event.target.value)}
+                      onKeyDown={(event) => { if (event.key === "Enter") void addSkillFile(); }}
+                    />
+                    <button type="button" disabled={!project || !newSkillName.trim()} onClick={() => void addSkillFile()}>
+                      Add
+                    </button>
+                  </div>
+                  <div className="panelActions">
+                    <button
+                      type="button"
+                      disabled={!project}
+                      title="Write SKILLS.md into this project: what Codecelot is, the proposal format, the test harness, and the rules any agent should follow here."
+                      onClick={() => void addEditorSkill()}
+                    >
+                      Add editor skill
+                    </button>
+                    <button type="button" disabled={!project} onClick={() => void refreshSkills()}>
+                      Refresh list
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : activeTab === "Chat with your agent" ? (
               <div className="chatPanel">
                 <div className="chatStickyHeader">
                 <div className="panelHeading">
@@ -7852,7 +8207,6 @@ export function App() {
                           {entry.structured ? <span className="structuredChip" title="The provider answered in the enforced reply + proposals format.">structured output</span> : null}
                           {entry.structuredFallback ? <span className="structuredChip" title="This provider rejected structured output, so Codecelot retried without it.">structured output rejected — plain reply</span> : null}
                           {entry.toolsFallback ? <span className="structuredChip" title="This model rejected tools, so Codecelot answered without them.">tools rejected — plain reply</span> : null}
-                          {entry.skillFiles && entry.skillFiles.length > 0 ? <span className="structuredChip" title="Project skill files sent to the agent with this turn.">skills: {entry.skillFiles.join(", ")}</span> : null}
                           {entry.retryDraft ? (
                             <div className="draftWarning">
                               <span>Agent replied without a proposal — nothing was applied. Try again or ask it to return a proposal.</span>
@@ -8685,7 +9039,7 @@ export function App() {
                       </span>
                       <span className="blockKind">
                         {blockDiagnostics.length ? (
-                          <span className={`diagnosticBadge severity${blockWorst}`} aria-label={`${blockDiagnostics.length} language diagnostics`}>
+                          <span className={`diagnosticBadge severity${blockWorst}`} aria-label={`${blockDiagnostics.length} diagnostics (language server and ESLint)`}>
                             {blockWorst === 1 ? "✕" : "⚠"} {blockDiagnostics.length}
                           </span>
                         ) : null}
@@ -8869,8 +9223,9 @@ export function App() {
                 <button type="button" className="iconButton" title="Close find" onClick={() => setFindOpen(false)}><i className="fa-solid fa-xmark" aria-hidden="true" /></button>
               </div>
             ) : null}
-            {settings.languageServer && currentFile && lspFileSupported(currentFile) && !showingTests ? (
+            {currentFile && !showingTests && ((settings.languageServer && lspFileSupported(currentFile)) || (settings.eslintEnabled && eslintFileSupported(currentFile))) ? (
               <div className="lspStrip" role="status">
+                {settings.languageServer && lspFileSupported(currentFile) ? (
                 <span className="lspStripLabel" title={lspStatus?.note || "Language server in the agent container: diagnostics, completion, hover, go to definition."}>
                   <i className="fa-solid fa-language" aria-hidden="true" />{" "}
                   {lspStatus
@@ -8879,7 +9234,27 @@ export function App() {
                       : `Language server unavailable: ${lspStatus.note ?? "not running"}`
                     : lspDiagnosticsPaused ? "Language server · diagnostics update on save / when typing pauses" : "Language server starting…"}
                 </span>
-                {lspDiagnostics.slice(0, 6).map((diagnostic, index) => (
+                ) : null}
+                {settings.eslintEnabled && eslintFileSupported(currentFile) ? (
+                  <>
+                    <span className="lspStripLabel" title="The project's own ESLint, run in the agent container on the text in the editor (unsaved edits included). Updates after typing pauses, or on save in save mode.">
+                      <i className="fa-solid fa-list-check" aria-hidden="true" />{" "}
+                      {eslintStatusLabel(eslintResult, true, true)}
+                    </span>
+                    {eslintResult?.available && eslintResult.fixableCount > 0 ? (
+                      <button
+                        type="button"
+                        className="eslintFixButton"
+                        disabled={eslintBusy}
+                        title="Apply ESLint's automatic fixes to the editor text. Nothing is saved until you Save."
+                        onClick={() => void applyEslintFix()}
+                      >
+                        {eslintBusy ? <span className="spinner" /> : null} Fix with ESLint ({eslintResult.fixableCount})
+                      </button>
+                    ) : null}
+                  </>
+                ) : null}
+                {mergedDiagnostics.slice(0, 6).map((diagnostic, index) => (
                   <button
                     key={index}
                     type="button"
@@ -8887,10 +9262,10 @@ export function App() {
                     title={`${diagnosticSeverityLabel(diagnostic.severity)}${diagnostic.source ? ` · ${diagnostic.source}` : ""}${diagnostic.code ? ` ${diagnostic.code}` : ""} — click to jump`}
                     onClick={() => jumpToFileLine(diagnostic.line + 1, diagnostic.character)}
                   >
-                    {diagnostic.severity === 1 ? "✕" : diagnostic.severity === 2 ? "⚠" : "ℹ"} {diagnostic.line + 1}:{diagnostic.character + 1} {diagnostic.message}
+                    {diagnostic.severity === 1 ? "✕" : diagnostic.severity === 2 ? "⚠" : "ℹ"} {diagnostic.line + 1}:{diagnostic.character + 1} {diagnostic.source === "eslint" ? `ESLint${diagnostic.code ? ` ${diagnostic.code}` : ""}: ` : ""}{diagnostic.message}
                   </button>
                 ))}
-                {lspDiagnostics.length > 6 ? <span className="lspStripMore">+{lspDiagnostics.length - 6} more</span> : null}
+                {mergedDiagnostics.length > 6 ? <span className="lspStripMore">+{mergedDiagnostics.length - 6} more</span> : null}
               </div>
             ) : null}
             <div className="editorBody">
@@ -9197,10 +9572,10 @@ export function App() {
         )}
         <span
           className="statusDiagnostics"
-          title={`Language diagnostics in ${currentFile || "the open file"}: ${lspDiagnostics.filter((entry) => entry.severity === 1).length} errors, ${lspDiagnostics.filter((entry) => entry.severity === 2).length} warnings`}
+          title={`Diagnostics in ${currentFile || "the open file"}: ${mergedCounts.errors} errors, ${mergedCounts.warnings} warnings (ESLint: ${mergedCounts.eslintErrors} errors, ${mergedCounts.eslintWarnings} warnings)`}
         >
-          <i className="fa-solid fa-circle-xmark statusErrorIcon" aria-hidden="true" /> {lspDiagnostics.filter((entry) => entry.severity === 1).length}
-          <i className="fa-solid fa-triangle-exclamation statusWarningIcon" aria-hidden="true" /> {lspDiagnostics.filter((entry) => entry.severity === 2).length}
+          <i className="fa-solid fa-circle-xmark statusErrorIcon" aria-hidden="true" /> {mergedCounts.errors}
+          <i className="fa-solid fa-triangle-exclamation statusWarningIcon" aria-hidden="true" /> {mergedCounts.warnings}
         </span>
         <span className="statusBarSpacer" />
         <span className="statusFile" title={currentFile || undefined}>
@@ -9331,16 +9706,6 @@ export function App() {
                 }
               />
               Remember last session
-            </label>
-            <label className="checkRow">
-              <input
-                type="checkbox"
-                checked={settings.loadProjectSkills}
-                onChange={(event) =>
-                  setSettings((previous) => ({ ...previous, loadProjectSkills: event.target.checked }))
-                }
-              />
-              Load project skills <span className="lightbulb" title="Sends SKILLS.md and skills/*.md from the project to your agent as instructions. Direct chat adds them to the system prompt; harness chat is told to read them first. Capped at 32 KiB."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
             </label>
             <label className="checkRow">
               <input
@@ -9930,7 +10295,7 @@ export function App() {
             ) : null}
             {settingsTab === "Linting" ? (
               <div className="settingsSection">
-            <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Language servers (TypeScript, Vue) run in the agent container for diagnostics and completion. ESLint, Prettier, Biome, and Stylelint are detected but not run yet."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Language servers (TypeScript, Vue) and the project's own ESLint run in the agent container for diagnostics. Prettier, Biome, and Stylelint are detected but not run yet. Agent skill files live in the Skills tab."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <label className="checkRow">
               <input type="checkbox" checked={settings.honourProjectConfigs} onChange={(event) => setSettings((previous) => ({ ...previous, honourProjectConfigs: event.target.checked }))} />
               Honour project configs (EditorConfig, tsconfig, VS Code settings)
@@ -9939,6 +10304,17 @@ export function App() {
               <input type="checkbox" checked={settings.languageServer} onChange={(event) => setSettings((previous) => ({ ...previous, languageServer: event.target.checked }))} />
               Language server in the agent container (diagnostics, completion, hover, go to definition for TypeScript, JavaScript, and Vue)
             </label>
+            <label className="checkRow">
+              <input type="checkbox" checked={settings.eslintEnabled} onChange={(event) => setSettings((previous) => ({ ...previous, eslintEnabled: event.target.checked }))} />
+              Project ESLint in the agent container (diagnostics for JavaScript, TypeScript, and Vue; uses the project's own ESLint and config)
+            </label>
+            <label className="checkRow">
+              <input type="checkbox" checked={settings.eslintFixOnSave} disabled={!settings.eslintEnabled} onChange={(event) => setSettings((previous) => ({ ...previous, eslintFixOnSave: event.target.checked }))} />
+              ESLint fix on save (opt-in; off by default. The Fix with ESLint button in the editor always asks first by being clicked)
+            </label>
+            <p className="panelText">
+              {eslintStatusLabel(eslintResult, settings.eslintEnabled, Boolean(currentFile) && eslintFileSupported(currentFile))}
+            </p>
             <label className="settingsRow">
               <span>Diagnostics update</span>
               <select
@@ -9978,7 +10354,7 @@ export function App() {
             {project ? (
               languageConfigs.length > 0 ? (
                 <div className="languageConfigs">
-                  {(Object.keys(configKindLabels) as ConfigKind[]).map((kind) => {
+                  {(Object.keys(configKindLabels) as ConfigKind[]).filter((kind) => kind !== "agent-markdown").map((kind) => {
                     const group = languageConfigs.filter((config) => config.kind === kind);
                     if (group.length === 0) return null;
                     return (
@@ -9988,9 +10364,9 @@ export function App() {
                           <div key={config.path} className="languageConfigRow" title={config.detail || config.label}>
                             <span>{config.path}</span>
                             <span className="languageConfigDetail">
-                              {config.detail || (kind === "agent-markdown"
-                                ? (config.path === "SKILLS.md" || config.path.includes("skills/") ? "loaded with project skills" : "detected, not loaded yet")
-                                : kind === "eslint" || kind === "prettier" || kind === "biome" || kind === "stylelint"
+                              {config.detail || (kind === "eslint"
+                                ? (settings.eslintEnabled ? "run in the agent container" : "detected; ESLint is off above")
+                                : kind === "prettier" || kind === "biome" || kind === "stylelint"
                                   ? "detected, not run yet"
                                   : config.label)}
                             </span>

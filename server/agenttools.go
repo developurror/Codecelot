@@ -51,11 +51,11 @@ var toolClass = map[string]string{
 	"performance_report": "read", "network_performance": "read",
 	"project_status": "read", "list_checkpoints": "read", "monitor_health": "read",
 	"git_status": "read", "git_diff": "read", "git_log": "read",
-	"file_history": "read",
-	"run_tests":    "runChecks", "check_rules": "runChecks", "run_chain": "runChecks",
+	"file_history": "read", "list_skills": "read",
+	"run_tests": "runChecks", "check_rules": "runChecks", "run_chain": "runChecks",
 	"edit_file": "write", "write_file": "write", "propose_change": "write",
-	"apply_change": "write",
-	"git_stage":    "write", "git_unstage": "write", "git_commit": "write",
+	"apply_change": "write", "propose_skill_change": "write",
+	"git_stage": "write", "git_unstage": "write", "git_commit": "write",
 	"git_branch": "write", "git_init": "write",
 	"install_project": "runProject", "run_command": "runProject",
 	"run_terminal_command": "runProject",
@@ -235,6 +235,19 @@ func agentToolDefinitions() []readToolDef {
 				"create": boolArgSchema("Create the branch"),
 				"switch": boolArgSchema("Switch to it after creating"),
 			}, "name")},
+		readToolDef{Name: "list_skills", Annotations: checkAnnotations,
+			Description: "List the project's agent skill files (SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md) with whether each is enabled for loading. The user toggles loading in the Skills tab; read a file with read_file.",
+			InputSchema: toolSchema(map[string]any{})},
+		readToolDef{Name: "propose_skill_change", Annotations: writeAnnotations,
+			Description: "Propose an improvement to one agent skill file for the user to Accept or Reject in chat, with a diff. Path must be a skill file (SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules/*.md, .github/muse-instructions.md, skills/*.md). Nothing is written until the user accepts; accepting takes a checkpoint first. Use path+content or path+oldText+newText.",
+			InputSchema: toolSchema(map[string]any{
+				"title":       stringArg("Short title for the improvement"),
+				"path":        pathArg,
+				"content":     stringArg("Complete new skill file content"),
+				"oldText":     stringArg("Exact existing text to replace"),
+				"newText":     stringArg("Text that replaces oldText"),
+				"description": stringArg("What the improvement does and why"),
+			}, "path")},
 		readToolDef{Name: "git_init", Annotations: writeAnnotations,
 			Description: "Start a Git repository in the project folder (git init -b main), when it is not in one yet.",
 			InputSchema: toolSchema(map[string]any{})},
@@ -1732,6 +1745,28 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 			},
 		}, nil
 
+	case "list_skills":
+		return preparedTool{
+			summary: "List agent skill files",
+			run: func() (readToolResult, error) {
+				skills := config.agentSkillsFor(project, projectRoot)
+				enabled := 0
+				files := []string{}
+				for _, skill := range skills {
+					if skill.Enabled {
+						enabled++
+					}
+					files = append(files, skill.Path)
+				}
+				return readToolResult{
+					Tool:    name,
+					Summary: fmt.Sprintf("%d agent skill files, %d enabled for loading", len(skills), enabled),
+					Data:    map[string]any{"skills": skills},
+					Files:   files,
+				}, nil
+			},
+		}, nil
+
 	case "git_status", "git_log":
 		return preparedTool{
 			summary: "Read Git status",
@@ -2015,12 +2050,20 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 		result, err := config.executeReadTool(ctx, project, name, args)
 		return finish(result, err)
 	}
-	if name == "propose_change" {
+	if name == "propose_change" || name == "propose_skill_change" {
 		// A proposal writes nothing; the user's Accept is the permission.
 		// Only a deny on writes stops proposals too.
 		if config.loadPermissions()["write"] == "deny" {
 			return finish(readToolResult{}, errors.New(
 				"refused: write tools are set to deny in Settings ▸ Agent ▸ Tool permissions, so no proposal was made"))
+		}
+		if name == "propose_skill_change" {
+			skillPath := cleanHistoryPath(argString(args, "path"))
+			if _, _, ok := classifyAgentSkillPath(skillPath); !ok {
+				return finish(readToolResult{}, fmt.Errorf(
+					"refused: %s is not an agent skill file; propose_skill_change only edits SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, or skills/*.md", skillPath))
+			}
+			args["path"] = skillPath
 		}
 		change, item, err := changeFromArgs(projectRoot, args)
 		if err != nil {

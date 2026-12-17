@@ -78,6 +78,13 @@ func (config serverConfig) handleAgentLsp(response http.ResponseWriter, request 
 	config.proxyAgent(response, request, "/lsp")
 }
 
+// handleAgentEslint forwards one ESLint run (diagnostics, or the
+// opt-in fix-dry-run) to the sidecar, where the project's own ESLint
+// runs inside the agent container boundary.
+func (config serverConfig) handleAgentEslint(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/eslint")
+}
+
 func (config serverConfig) handleAgentPrompt(response http.ResponseWriter, request *http.Request) {
 	config.proxyAgent(response, request, "/acp/prompt")
 }

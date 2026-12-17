@@ -1219,3 +1219,27 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   .statusFile, .statusServer, .statusChanged { display: none; }
   .statusBranch select { max-width: 46vw; }
 }
+
+/* Skills tab: agent-markdown list, editor, add form. */
+.skillList { list-style: none; margin: 8px 0; padding: 0 14px; display: grid; gap: 6px; }
+.skillRow {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface);
+}
+.skillRow.skillSelected { border-color: var(--tabColor, var(--accent)); }
+.skillRow.skillDisabled .skillPath, .skillRow.skillDisabled .skillLabel { color: var(--muted); }
+.skillIcon { color: var(--tabColor, var(--accent)); }
+.skillPath {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: ui-monospace, monospace; font-size: 12px;
+}
+.skillLabel { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.skillEditor, .skillAdd { padding: 0 14px; margin-top: 12px; }
+.skillText {
+  width: 100%; min-height: 260px; box-sizing: border-box; resize: vertical;
+  font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.5;
+}
+.skillDirty { color: var(--amber); font-size: 11px; }
+.skillsNote { color: var(--amber); }
+.eslintFixButton { white-space: nowrap; }

@@ -20,8 +20,9 @@ Early. This repo has:
   (Settings). Linting applies on save: tabs by default, imports first.
   Nothing is rewritten while you type unless you opt in. Project
   configs are read, never rewritten: Settings ▸ Linting lists the
-  EditorConfig, tsconfig, VS Code, ESLint, Prettier, Biome, Stylelint,
-  and agent instruction files a project has, shows where each editor
+  EditorConfig, tsconfig, VS Code, ESLint, Prettier, and Biome/Stylelint
+  configs a project has (agent instruction files live in the Skills
+  tab), shows where each editor
   rule came from, and applies EditorConfig/tsconfig basics (indent,
   line endings, trim, final newline) on save. With the agent
   container running, language servers (TypeScript, JavaScript, Vue)
@@ -78,8 +79,12 @@ Early. This repo has:
   every write or command, proposals show a diff for you to accept or
   reject, and secret files like `.env` are always refused
 - optional auto-fix for errors, off by default
-- project skills: `SKILLS.md` plus `skills/*.md` are sent to your agent
-  as instructions (Settings toggle, on by default)
+- project ESLint diagnostics in the editor and on the graph (the
+  project's own ESLint and config, run in the agent container), with
+  a Fix with ESLint button and opt-in fix on save
+- Skills tab: every agent instruction file (`SKILLS.md`, `AGENTS.md`,
+  `CLAUDE.md`, Cursor rules, Copilot instructions, `skills/*.md`) in
+  one place — view, edit, add, and choose which ones load with chat
 - optional agent container with the OpenCode harness: it edits inside
   its container after a checkpoint you can restore; a Terminal
   (commands) box runs one command there, no shell
@@ -187,12 +192,15 @@ A local provider can reach a model server on your computer
 
 ## Teach your agent (optional)
 
-A project can carry instructions for agents: `SKILLS.md` in the project
-root, plus any `skills/*.md` files. They are sent with each chat turn
-(capped at 32 KiB; turn it off in Settings ▸ Load project skills).
-In the Project panel, **Add editor skill** writes a ready-made
-`SKILLS.md` that explains Codecelot itself: blocks, tests, rules, the
-proposal format, and the container boundary. Edit it to fit your project.
+A project can carry instructions for agents: `SKILLS.md`, `AGENTS.md`,
+`CLAUDE.md`, `.cursor/rules/*.md`, `.github/muse-instructions.md`,
+and any `skills/*.md` files. The **Skills** tab lists them all: view,
+edit, add new ones, and tick which ones load with chat (direct chat
+adds them to the system prompt, capped at 32 KiB; harness chat is told
+to read exactly the enabled files). **Add editor skill** there writes a
+ready-made `SKILLS.md` that explains Codecelot itself. The wand button
+asks your agent to improve a skill; it proposes a change in chat and
+nothing is written until you accept it.
 
 ## Run without Docker
 
