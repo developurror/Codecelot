@@ -1067,7 +1067,9 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .lspDiagnostic.severity2 { color: var(--amber); border-color: rgba(224,168,62,0.55); }
 .lspStripMore { color: var(--muted); }
 .completionPopup {
-  position: absolute; left: 14px; bottom: 12px; z-index: 5;
+  /* left/top/transform are set inline from the caret position: the
+     popup sits above the caret line, flipping below near the top. */
+  position: absolute; z-index: 5;
   min-width: 280px; max-width: 480px; max-height: 260px; overflow: auto;
   display: flex; flex-direction: column;
   border: 1px solid var(--border); border-radius: 8px;

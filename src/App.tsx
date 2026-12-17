@@ -121,10 +121,11 @@ import {
   type FileConnections,
 } from "./languageSupport.ts";
 import {
-  applyCompletion, completionKindLabel, diagnosticSeverityLabel, diagnosticsByBlock,
+  applyCompletion, clampLspDelay, completionKindLabel, completionPopupPosition,
+  diagnosticSeverityLabel, diagnosticsByBlock, diagnosticsSyncDelay,
   filterCompletionItems, hoverPlainText, lspFileSupported, offsetToPosition,
   wordBeforeCaret, worstSeverity,
-  type LspCompletionItem, type LspStatus,
+  type LspCompletionItem, type LspDiagnostic, type LspStatus,
 } from "./lsp.ts";
 
 interface AgentProcess {
@@ -171,7 +172,7 @@ import {
   shortcutLabels,
   spacerForLine,
   stripLineSpacer,
-  tokensByLine,
+  tokensByLineWithMatches,
   toggleComment,
   type LintSettings,
   type ShortcutAction,
@@ -300,6 +301,9 @@ interface Settings {
   loadProjectSkills: boolean;
   honourProjectConfigs: boolean;
   languageServer: boolean;
+  languageDiagnosticsMode: "idle" | "save";
+  languageDiagnosticsDelayMs: number;
+  languageCompletionDelayMs: number;
   shortcuts: Record<ShortcutAction, string>;
   lint: LintSettings;
 }
@@ -404,6 +408,9 @@ const defaultSettings: Settings = {
   loadProjectSkills: true,
   honourProjectConfigs: true,
   languageServer: true,
+  languageDiagnosticsMode: "idle",
+  languageDiagnosticsDelayMs: 2500,
+  languageCompletionDelayMs: 350,
   shortcuts: defaultShortcuts,
   lint: defaultLint,
 };
@@ -474,6 +481,9 @@ export function App() {
       fallbackCrossProvider: loaded.fallbackCrossProvider === true,
       honourProjectConfigs: loaded.honourProjectConfigs !== false,
       languageServer: loaded.languageServer !== false,
+      languageDiagnosticsMode: loaded.languageDiagnosticsMode === "save" ? "save" : "idle",
+      languageDiagnosticsDelayMs: clampLspDelay(loaded.languageDiagnosticsDelayMs, 2500, 500, 10000),
+      languageCompletionDelayMs: clampLspDelay(loaded.languageCompletionDelayMs, 350, 0, 2000),
       shortcuts: { ...defaultShortcuts, ...(loaded.shortcuts ?? {}) },
       lint: { ...defaultLint, ...(loaded.lint ?? {}) },
     };
@@ -674,9 +684,21 @@ export function App() {
   // open file, completion popup, hover text. Unavailable is a plain
   // note, never a silent gap.
   const [lspStatus, setLspStatus] = useState<LspStatus | null>(null);
-  const [completion, setCompletion] = useState<{ items: LspCompletionItem[]; index: number; fragment: string } | null>(null);
+  // Diagnostics on screen are frozen while typing: they only refresh
+  // after the idle delay (or on save), never mid-keystroke.
+  const [lspDisplayed, setLspDisplayed] = useState<{ key: string; diagnostics: LspDiagnostic[] } | null>(null);
+  const [lspDiagnosticsPaused, setLspDiagnosticsPaused] = useState(false);
+  const [completion, setCompletion] = useState<{
+    items: LspCompletionItem[]; index: number; fragment: string;
+    anchor: { left: number; top: number; below: boolean };
+    openedAt: number; navigated: boolean;
+    requestText: string; requestCaret: number;
+  } | null>(null);
   const [hoverText, setHoverText] = useState("");
   const lspRequestRef = useRef(0);
+  const completionTimerRef = useRef(0);
+  const completionSeqRef = useRef(0);
+  const completionPopupRef = useRef<HTMLDivElement>(null);
   const [newBlockForm, setNewBlockForm] = useState<null | { name: string; kind: "function" | "data" | "class"; description: string; inputs: string; outputs: string }>(null);
   const [classInside, setClassInside] = useState("");
   const [selectedGroupId, setSelectedGroupId] = useState("");
@@ -790,7 +812,8 @@ export function App() {
   // Language-server diagnostics for the open file, mapped onto blocks
   // for the graph. The first error also sandwiches in the editor when
   // no run/live/type annotation is already showing.
-  const lspDiagnostics = lspStatus?.diagnostics ?? [];
+  const lspDiagnostics = lspDisplayed?.key === `${project}::${currentFile}`
+    ? lspDisplayed.diagnostics : [];
   const lspByBlock = diagnosticsByBlock(lspDiagnostics, blocks);
   const firstLspError = lspDiagnostics.find((entry) => entry.severity === 1);
   const lspAnnotation = firstLspError && currentFile
@@ -1216,33 +1239,81 @@ export function App() {
     }
   }, []);
 
-  // Sync the open file (debounced) and poll diagnostics: servers
-  // publish them asynchronously after each change.
+  // Diagnostics refresh only after typing goes idle (or on save in
+  // save mode). While dirty, the displayed diagnostics stay frozen:
+  // no new error highlights, annotation panels, or graph badges
+  // interrupt unfinished code. Clean text (open/save) syncs promptly,
+  // then polls because servers publish diagnostics asynchronously.
+  const lspWholeTextRef = useRef("");
+  lspWholeTextRef.current = lspWholeText;
   useEffect(() => {
     if (!lspEnabled) {
       setLspStatus(null);
+      setLspDisplayed(null);
+      setLspDiagnosticsPaused(false);
       setCompletion(null);
       setHoverText("");
       return;
     }
+    const key = `${project}::${currentFile}`;
+    const delay = diagnosticsSyncDelay(
+      settings.languageDiagnosticsMode, isDirty, settings.languageDiagnosticsDelayMs,
+    );
+    if (delay < 0) {
+      setLspDiagnosticsPaused(true);
+      return;
+    }
+    setLspDiagnosticsPaused(isDirty);
     const requestId = ++lspRequestRef.current;
+    const syncedText = lspWholeText;
+    let poll = 0;
+    const accept = (status: LspStatus | null) => {
+      if (!status || lspRequestRef.current !== requestId) return;
+      if (lspWholeTextRef.current !== syncedText) return;
+      setLspStatus((previous) => previous
+        && previous.available === status.available
+        && previous.server === status.server
+        && previous.note === status.note
+        && JSON.stringify(previous.diagnostics) === JSON.stringify(status.diagnostics)
+        ? previous : status);
+      setLspDisplayed((previous) => previous?.key === key
+        && JSON.stringify(previous.diagnostics) === JSON.stringify(status.diagnostics ?? [])
+        ? previous : { key, diagnostics: status.diagnostics ?? [] });
+      setLspDiagnosticsPaused(false);
+    };
     const timer = window.setTimeout(() => {
-      void lspCall({ action: "document", project, path: currentFile, text: lspWholeText })
-        .then((status) => { if (lspRequestRef.current === requestId) setLspStatus(status); });
-    }, 700);
-    const poll = window.setInterval(() => {
-      void lspCall({ action: "diagnostics", project, path: currentFile })
-        .then((status) => {
-          if (status && lspRequestRef.current === requestId) {
-            setLspStatus((previous) => previous && status.available === previous.available
-              && JSON.stringify(status.diagnostics) === JSON.stringify(previous.diagnostics)
-              ? previous : status);
-          }
-        });
-    }, 3000);
+      void lspCall({ action: "document", project, path: currentFile, text: syncedText })
+        .then(accept);
+      poll = window.setInterval(() => {
+        if (lspWholeTextRef.current !== syncedText) return;
+        void lspCall({ action: "diagnostics", project, path: currentFile }).then(accept);
+      }, 3000);
+    }, delay);
     return () => { window.clearTimeout(timer); window.clearInterval(poll); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lspEnabled, project, currentFile, lspWholeText, lspCall]);
+  }, [lspEnabled, project, currentFile, lspWholeText, isDirty,
+    settings.languageDiagnosticsMode, settings.languageDiagnosticsDelayMs, lspCall]);
+
+  // Completion dismissal: Escape anywhere, or a click outside the
+  // popup (including back into the editor), closes it.
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      if (!completionPopupRef.current?.contains(event.target as Node)) {
+        window.clearTimeout(completionTimerRef.current);
+        completionSeqRef.current += 1;
+        setCompletion(null);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (completion && event.key === "Escape") { event.preventDefault(); setCompletion(null); }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [completion]);
 
   // lspPositionAtCaret maps the editor caret (display slice) to a
   // whole-file LSP position.
@@ -1255,11 +1326,30 @@ export function App() {
     return { caret, wholeOffset, ...offsetToPosition(lspWholeText, wholeOffset) };
   }
 
+  // completionAnchorAt places the popup above the caret line, using
+  // the textarea's scroll and size. Spacer lines above the caret
+  // count, so the popup tracks the visible line.
+  function completionAnchorAt(display: string, caret: number) {
+    const area = editorRef.current;
+    const caretLineNumber = display.slice(0, caret).split("\n").length;
+    return completionPopupPosition({
+      text: display,
+      caret,
+      scrollTop: area?.scrollTop ?? 0,
+      scrollLeft: area?.scrollLeft ?? 0,
+      width: area?.clientWidth ?? 640,
+      height: area?.clientHeight ?? 480,
+      spacerLines: annotationDisplayLine > 0 && caretLineNumber > annotationDisplayLine
+        ? ANNOTATION_SPACER_LINES : 0,
+    });
+  }
+
   async function requestCompletion(triggerCharacter = "", typed?: { displayText: string; caret: number }) {
     if (!lspEnabled) {
       log(lspStatus?.note || "Language server is off or unavailable for this file. Settings ▸ Linting has the toggle; the agent container must be running.");
       return;
     }
+    const seq = ++completionSeqRef.current;
     const display = typed?.displayText ?? editorText;
     const caret = typed?.caret ?? lspPositionAtCaret().caret;
     const wholeText = lspSlice
@@ -1270,18 +1360,53 @@ export function App() {
       action: "completion", project, path: currentFile, text: wholeText,
       line, character, triggerCharacter,
     });
-    if (!status) return;
-    setLspStatus(status);
+    if (!status || completionSeqRef.current !== seq) return;
+    // A completion response must not refresh diagnostics mid-typing.
+    setLspStatus({ ...status, diagnostics: lspDiagnostics });
     const fragment = wordBeforeCaret(display, caret);
     const items = status.items ?? [];
-    setCompletion(items.length ? { items, index: 0, fragment } : null);
+    setCompletion(items.length ? {
+      items, index: 0, fragment,
+      anchor: completionAnchorAt(display, caret),
+      openedAt: Date.now(), navigated: false,
+      requestText: display, requestCaret: caret,
+    } : null);
     if (!filterCompletionItems(items, fragment).length) {
       log(status.available ? "No completions here." : status.note || "Language server unavailable.");
     }
   }
 
+  // scheduleCompletion debounces automatic completion: it fires only
+  // after the configured pause since the last keystroke, with the
+  // latest text and caret. Manual completion stays immediate.
+  function scheduleCompletion(typed: { displayText: string; caret: number }) {
+    window.clearTimeout(completionTimerRef.current);
+    completionSeqRef.current += 1;
+    completionTimerRef.current = window.setTimeout(() => {
+      void requestCompletion(".", typed);
+    }, clampLspDelay(settings.languageCompletionDelayMs, 350, 0, 2000));
+  }
+
+  function cancelScheduledCompletion() {
+    window.clearTimeout(completionTimerRef.current);
+    completionSeqRef.current += 1;
+  }
+
   function acceptCompletion(item: LspCompletionItem) {
     const { caret, wholeOffset } = lspPositionAtCaret();
+    // Stale popup guard: only the typed fragment may have grown since
+    // the request; anything else means the edit range no longer fits.
+    if (completion) {
+      const grew = editorText.slice(0, completion.requestCaret)
+        === completion.requestText.slice(0, completion.requestCaret)
+        && caret >= completion.requestCaret
+        && /^[\w$]*$/.test(editorText.slice(completion.requestCaret, caret));
+      if (!grew) {
+        setCompletion(null);
+        log("Completion closed because the code changed since it was suggested.");
+        return;
+      }
+    }
     const applied = applyCompletion(lspWholeText, wholeOffset, item);
     const sliceStart = lspSlice?.startOffset ?? 0;
     const nextDisplay = lspSlice
@@ -1314,7 +1439,7 @@ export function App() {
       action: "hover", project, path: currentFile, text: lspWholeText, line, character,
     });
     if (!status) return;
-    setLspStatus(status);
+    setLspStatus({ ...status, diagnostics: lspDiagnostics });
     setHoverText(hoverPlainText(status.hover ?? ""));
     if (!status.hover) log(status.available ? "No hover information here." : status.note || "Language server unavailable.");
   }
@@ -1329,7 +1454,7 @@ export function App() {
       action: "definition", project, path: currentFile, text: lspWholeText, line, character,
     });
     if (!status) return;
-    setLspStatus(status);
+    setLspStatus({ ...status, diagnostics: lspDiagnostics });
     const target = (status.definitions ?? [])[0];
     if (!target) {
       log(status.available ? "No definition found here." : status.note || "Language server unavailable.");
@@ -1610,8 +1735,9 @@ export function App() {
     const checkTypes = (text: string) => {
       const issue = findTypeMismatches(text)[0] ?? null;
       if (!issue) {
-        setErrorAnnotation(null);
-        setFailedBlockId("");
+        // Only clear our own type annotation; a live/run error from
+        // the running app is not this check's to dismiss.
+        setErrorAnnotation((previous) => previous?.source === "type" ? null : previous);
         return null;
       }
       const savedBlocks = /\.(js|jsx|ts|tsx|mjs|cjs|vue)$/.test(currentFile)
@@ -1716,17 +1842,26 @@ export function App() {
       // A block/member save still repairs stray imports elsewhere in the
       // file; the editor slice then re-reads its block from repaired text.
       // End-of-line and final-newline rules apply to the whole file.
+      const assembledFileText = nextFileText;
       nextFileText = applyFileBasics(repairStrayImports(nextFileText), effective);
-      const repairedFileText = nextFileText;
-      if (repairedFileText !== nextFileText) {
-        nextFileText = repairedFileText;
-        if (editorMode === "block" && selectedBlock) {
+      if (nextFileText !== assembledFileText) {
+        // Repair/EOL/final-newline changed the whole file: re-read the
+        // shown slice from what will land on disk, so the editor never
+        // silently differs from the saved file (stale diagnostics).
+        if (editorMode === "whole") {
+          lintedEditor = nextFileText;
+        } else if (editorMode === "block" && selectedBlock) {
           const candidate = parseBlocks(nextFileText, currentFile)
             .filter((entry) => entry.name === selectedBlock.name && entry.kind === selectedBlock.kind)
             .sort((left, right) =>
               Math.abs(left.startOffset - selectedBlock.startOffset)
               - Math.abs(right.startOffset - selectedBlock.startOffset))[0];
           if (candidate) lintedEditor = candidate.code;
+        } else if (editorMode === "member" && selectedBlock && selectedMember) {
+          const owner = parseBlocks(nextFileText, currentFile)
+            .find((entry) => entry.name === selectedBlock.name && entry.kind === selectedBlock.kind);
+          const member = owner?.memberBlocks.find((entry) => entry.name === selectedMember.memberName);
+          if (member) lintedEditor = member.code;
         }
       }
       await apiJson(
@@ -6275,12 +6410,13 @@ export function App() {
   useEffect(() => {
     if (!settings.lint.applyWhileTyping || !displayDirty || showingTests) return;
     const timer = window.setTimeout(() => {
-      const linted = lintCode(editorText, effectiveForFile(currentFile).lint);
+      // Never reorder imports while typing, even when opted in.
+      const linted = lintCode(editorText, { ...effectiveForFile(currentFile).lint, importsFirst: false });
       if (linted !== editorText) setEditorText(linted);
-    }, 900);
+    }, Math.max(1500, settings.languageDiagnosticsDelayMs));
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editorText, settings.lint.applyWhileTyping, effectiveForFile, currentFile]);
+  }, [editorText, settings.lint.applyWhileTyping, settings.languageDiagnosticsDelayMs, effectiveForFile, currentFile]);
 
   // --- Side view parity: relationships, export/import, blocks, groups ---
   // Tree blocks and import/export wires consider every source file
@@ -8103,9 +8239,9 @@ export function App() {
                   <i className="fa-solid fa-language" aria-hidden="true" />{" "}
                   {lspStatus
                     ? lspStatus.available
-                      ? `${lspStatus.server ?? "Language server"} · ${lspDiagnostics.length} diagnostic${lspDiagnostics.length === 1 ? "" : "s"}`
+                      ? `${lspStatus.server ?? "Language server"} · ${lspDiagnostics.length} diagnostic${lspDiagnostics.length === 1 ? "" : "s"}${lspDiagnosticsPaused ? (settings.languageDiagnosticsMode === "save" ? " · updates on save" : " · updates when typing pauses") : ""}`
                       : `Language server unavailable: ${lspStatus.note ?? "not running"}`
-                    : "Language server starting…"}
+                    : lspDiagnosticsPaused ? "Language server · diagnostics update on save / when typing pauses" : "Language server starting…"}
                 </span>
                 {lspDiagnostics.slice(0, 6).map((diagnostic, index) => (
                   <button
@@ -8134,27 +8270,22 @@ export function App() {
               </div>
               <div className="editorStack">
                 <pre className="editorHighlight" ref={highlightRef} aria-hidden="true">
-                  {findOpen && findText && matches.length > 0 ? (
-                    <span className="codeLine">
-                      {(() => {
-                        const parts: React.ReactNode[] = [];
-                        let cursor = 0;
-                        matches.forEach((match, matchIndex) => {
-                          const start = annotationSpacer ? realOffsetToPadded(match.start, annotationSpacer) : match.start;
-                          const end = annotationSpacer ? realOffsetToPadded(match.end, annotationSpacer) : match.end;
-                          parts.push(paddedDisplayText.slice(cursor, start));
-                          parts.push(<mark key={matchIndex} className={matchIndex === findIndex ? "findMatch current" : "findMatch"}>{paddedDisplayText.slice(start, end)}</mark>);
-                          cursor = end;
-                        });
-                        parts.push(paddedDisplayText.slice(cursor));
-                        return parts;
-                      })()}
-                    </span>
-                  ) : tokensByLine(paddedDisplayText).map((lineTokens, lineIndex) => {
+                  {tokensByLineWithMatches(
+                    paddedDisplayText,
+                    findOpen && findText ? matches.map((match) => ({
+                      start: annotationSpacer ? realOffsetToPadded(match.start, annotationSpacer) : match.start,
+                      end: annotationSpacer ? realOffsetToPadded(match.end, annotationSpacer) : match.end,
+                    })) : [],
+                    findIndex,
+                  ).map((lineTokens, lineIndex) => {
                     const paddedCaretLine = caretLine + (annotationDisplayLine > 0 && caretLine > annotationDisplayLine ? ANNOTATION_SPACER_LINES : 0);
                     return (
                       <span key={lineIndex} className={`codeLine${lineIndex + 1 === paddedCaretLine ? " currentLine" : ""}${lineIndex + 1 === annotationDisplayLine ? " errorLine" : ""}`}>
-                        {lineTokens.length ? lineTokens.map((token, tokenIndex) => (
+                        {lineTokens.length ? lineTokens.map((token, tokenIndex) => token.match ? (
+                          <mark key={tokenIndex} className={token.currentMatch ? "findMatch current" : "findMatch"}>
+                            <span className={token.className}>{token.text}</span>
+                          </mark>
+                        ) : (
                           <span key={tokenIndex} className={token.className}>{token.text}</span>
                         )) : " "}
                       </span>
@@ -8170,31 +8301,52 @@ export function App() {
                   placeholder={currentFile ? "" : "Open a file from the Project tree."}
                   onChange={(event) => {
                     const area = event.currentTarget;
-                    const typedChar = area.value[area.selectionStart - 1] ?? "";
-                    if (!annotationSpacer) {
-                      setDisplayText(area.value);
-                      if (!showingTests && lspEnabled && typedChar === ".") {
-                        void requestCompletion(".", { displayText: area.value, caret: area.selectionStart });
-                      } else if (completion) {
-                        setCompletion({ ...completion, index: 0, fragment: wordBeforeCaret(area.value, area.selectionStart) });
-                      }
-                      return;
-                    }
-                    const nextReal = stripLineSpacer(paddedDisplayText, area.value, annotationSpacer);
+                    const nextReal = annotationSpacer
+                      ? stripLineSpacer(paddedDisplayText, area.value, annotationSpacer)
+                      : area.value;
+                    const caret = annotationSpacer
+                      ? paddedOffsetToReal(area.selectionStart, annotationSpacer)
+                      : area.selectionStart;
+                    const typedChar = nextReal[caret - 1] ?? "";
                     setDisplayText(nextReal);
-                    // If the edit reshaped the padded value (Enter above the
-                    // panel, joining lines), React resetting the value would
-                    // lose the caret; restore it in the new padded coords.
-                    const nextSpacer = spacerForLine(nextReal, annotationDisplayLine, ANNOTATION_SPACER_LINES);
-                    if (insertLineSpacer(nextReal, nextSpacer) !== area.value) {
-                      const realStart = paddedOffsetToReal(area.selectionStart, annotationSpacer);
-                      const realEnd = paddedOffsetToReal(area.selectionEnd, annotationSpacer);
-                      requestAnimationFrame(() => {
-                        if (document.activeElement !== area) return;
-                        area.selectionStart = realOffsetToPadded(realStart, nextSpacer);
-                        area.selectionEnd = realOffsetToPadded(realEnd, nextSpacer);
-                        prevCaretRef.current = area.selectionStart;
-                      });
+                    if (!showingTests && lspEnabled) {
+                      if (typedChar === ".") {
+                        setCompletion(null);
+                        scheduleCompletion({ displayText: nextReal, caret });
+                      } else if (completion) {
+                        if (/[\w$]/.test(typedChar) && /[\w$]+\.[\w$]*$/.test(nextReal.slice(0, caret))) {
+                          setCompletion({
+                            ...completion, index: 0,
+                            fragment: wordBeforeCaret(nextReal, caret),
+                            anchor: completionAnchorAt(nextReal, caret),
+                          });
+                        } else {
+                          cancelScheduledCompletion();
+                          setCompletion(null);
+                        }
+                      } else if (/[\w$]/.test(typedChar)
+                        && /[\w$]+\.[\w$]*$/.test(nextReal.slice(0, caret))) {
+                        // Still typing a member name: restart the pause.
+                        scheduleCompletion({ displayText: nextReal, caret });
+                      } else {
+                        cancelScheduledCompletion();
+                      }
+                    }
+                    if (annotationSpacer) {
+                      // If the edit reshaped the padded value (Enter above the
+                      // panel, joining lines), React resetting the value would
+                      // lose the caret; restore it in the new padded coords.
+                      const nextSpacer = spacerForLine(nextReal, annotationDisplayLine, ANNOTATION_SPACER_LINES);
+                      if (insertLineSpacer(nextReal, nextSpacer) !== area.value) {
+                        const realStart = paddedOffsetToReal(area.selectionStart, annotationSpacer);
+                        const realEnd = paddedOffsetToReal(area.selectionEnd, annotationSpacer);
+                        requestAnimationFrame(() => {
+                          if (document.activeElement !== area) return;
+                          area.selectionStart = realOffsetToPadded(realStart, nextSpacer);
+                          area.selectionEnd = realOffsetToPadded(realEnd, nextSpacer);
+                          prevCaretRef.current = area.selectionStart;
+                        });
+                      }
                     }
                   }}
                   onClick={onEditorCaret}
@@ -8209,6 +8361,12 @@ export function App() {
                     if (highlightRef.current) {
                       highlightRef.current.scrollTop = area.scrollTop;
                       highlightRef.current.scrollLeft = area.scrollLeft;
+                    }
+                    if (completion) {
+                      const caret = annotationSpacer
+                        ? paddedOffsetToReal(area.selectionStart, annotationSpacer)
+                        : area.selectionStart;
+                      setCompletion({ ...completion, anchor: completionAnchorAt(displayText, caret) });
                     }
                   }}
                   onKeyDown={(event) => {
@@ -8226,13 +8384,19 @@ export function App() {
                       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                         event.preventDefault();
                         const step = event.key === "ArrowDown" ? 1 : -1;
-                        setCompletion({ ...completion, index: (completion.index + step + visible.length) % Math.max(1, visible.length) });
+                        setCompletion({ ...completion, navigated: true, index: (completion.index + step + visible.length) % Math.max(1, visible.length) });
                         return;
                       }
                       if ((event.key === "Enter" || event.key === "Tab") && visible.length) {
-                        event.preventDefault();
-                        acceptCompletion(visible[Math.min(completion.index, visible.length - 1)]);
-                        return;
+                        // A popup that just appeared must not steal the
+                        // Enter the user was already pressing.
+                        if (!completion.navigated && Date.now() - completion.openedAt < 300) {
+                          setCompletion(null);
+                        } else {
+                          event.preventDefault();
+                          acceptCompletion(visible[Math.min(completion.index, visible.length - 1)]);
+                          return;
+                        }
                       }
                       if (event.key === "Escape") { event.preventDefault(); setCompletion(null); return; }
                     }
@@ -8304,7 +8468,17 @@ export function App() {
                   if (!visible.length) return null;
                   const selected = Math.min(completion.index, visible.length - 1);
                   return (
-                    <div className="completionPopup" role="listbox" aria-label="Code completion">
+                    <div
+                      ref={completionPopupRef}
+                      className="completionPopup"
+                      role="listbox"
+                      aria-label="Code completion"
+                      style={{
+                        left: completion.anchor.left,
+                        top: completion.anchor.top,
+                        transform: completion.anchor.below ? undefined : "translateY(-100%)",
+                      }}
+                    >
                       {visible.map((item, index) => (
                         <button
                           key={`${item.label}-${index}`}
@@ -9065,6 +9239,33 @@ export function App() {
             <label className="checkRow">
               <input type="checkbox" checked={settings.languageServer} onChange={(event) => setSettings((previous) => ({ ...previous, languageServer: event.target.checked }))} />
               Language server in the agent container (diagnostics, completion, hover, go to definition for TypeScript, JavaScript, and Vue)
+            </label>
+            <label className="settingsRow">
+              <span>Diagnostics update</span>
+              <select
+                value={settings.languageDiagnosticsMode}
+                onChange={(event) => setSettings((previous) => ({ ...previous, languageDiagnosticsMode: event.target.value as Settings["languageDiagnosticsMode"] }))}
+              >
+                <option value="idle">After typing pauses</option>
+                <option value="save">On save only</option>
+              </select>
+            </label>
+            <label className="settingsRow">
+              <span>Diagnostics pause (seconds)</span>
+              <input
+                type="number" min={0.5} max={10} step={0.5}
+                value={settings.languageDiagnosticsDelayMs / 1000}
+                disabled={settings.languageDiagnosticsMode === "save"}
+                onChange={(event) => setSettings((previous) => ({ ...previous, languageDiagnosticsDelayMs: clampLspDelay(Number(event.target.value) * 1000, 2500, 500, 10000) }))}
+              />
+            </label>
+            <label className="settingsRow">
+              <span>Completion pause (milliseconds)</span>
+              <input
+                type="number" min={0} max={2000} step={50}
+                value={settings.languageCompletionDelayMs}
+                onChange={(event) => setSettings((previous) => ({ ...previous, languageCompletionDelayMs: clampLspDelay(Number(event.target.value), 350, 0, 2000) }))}
+              />
             </label>
             <p className="panelText">
               {settings.languageServer

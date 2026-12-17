@@ -26,7 +26,9 @@ Early. This repo has:
   line endings, trim, final newline) on save. With the agent
   container running, language servers (TypeScript, JavaScript, Vue)
   add diagnostics in the editor and on graph blocks, code completion
-  (Ctrl+Space, or type a dot), hover, and go to definition (F12);
+  (Ctrl+Space, or type a dot), hover, and go to definition (F12).
+  Diagnostics refresh only after typing pauses (or on save, in
+  Settings ▸ Linting), and completion waits a short pause too;
   project servers and TypeScript win over the bundled ones, and
   Settings ▸ Linting says which server is running or why not
 - visual groups, classes you can open, and export/import between files

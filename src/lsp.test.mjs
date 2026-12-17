@@ -75,3 +75,36 @@ test("hover fences strip, kinds name plainly", () => {
   assert.equal(lsp.lspFileSupported("client/src/views/Feed.vue"), true);
   assert.equal(lsp.lspFileSupported("README.md"), false);
 });
+
+test("diagnostics wait for idle or save, completion delays clamp", () => {
+  assert.equal(lsp.diagnosticsSyncDelay("idle", true, 2500), 2500);
+  assert.equal(lsp.diagnosticsSyncDelay("save", true, 2500), -1);
+  assert.equal(lsp.diagnosticsSyncDelay("save", false, 2500), 250);
+  assert.equal(lsp.diagnosticsSyncDelay("idle", true, 10), 500);
+  assert.equal(lsp.clampLspDelay("nope", 350, 0, 2000), 350);
+  assert.equal(lsp.clampLspDelay(99999, 350, 0, 2000), 2000);
+});
+
+test("stale completion range replaces typed suffix, not duplicates it", () => {
+  const item = {
+    label: "value", filterText: "value", insertText: "value",
+    editRange: { startLine: 0, startCharacter: 6, endLine: 0, endCharacter: 6 },
+  };
+  const applied = lsp.applyCompletion("posts.va", "posts.va".length, item);
+  assert.equal(applied.text, "posts.value");
+});
+
+test("completion popup anchors above the caret line", () => {
+  const text = Array.from({ length: 30 }, (_, i) => `line${i}`).join("\n") + "\nposts.";
+  const pos = lsp.completionPopupPosition({
+    text, caret: text.length, scrollTop: 0, scrollLeft: 0, width: 800, height: 600,
+  });
+  assert.equal(pos.below, false);
+  // Caret line top is 12 + 30 * 20.15; popup bottom sits 6px above it.
+  assert.ok(Math.abs(pos.top - (12 + 30 * 20.15 - 6)) < 1);
+  assert.ok(pos.left >= 8 && pos.left < 200);
+  const top = lsp.completionPopupPosition({
+    text: "posts.", caret: 6, scrollTop: 0, scrollLeft: 0, width: 800, height: 600,
+  });
+  assert.equal(top.below, true);
+});
