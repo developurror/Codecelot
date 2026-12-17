@@ -777,6 +777,7 @@ export function App() {
   const [skillsNote, setSkillsNote] = useState("");
   const [skillDraft, setSkillDraft] = useState<{ path: string; text: string; saved: string } | null>(null);
   const [newSkillName, setNewSkillName] = useState("");
+  const [skillAddOpen, setSkillAddOpen] = useState(false);
   const [completion, setCompletion] = useState<{
     items: LspCompletionItem[]; index: number; fragment: string;
     anchor: { left: number; top: number; below: boolean };
@@ -5309,6 +5310,7 @@ export function App() {
       });
       setSkillFiles(normalizeSkillFiles(body.skills));
       setNewSkillName("");
+      setSkillAddOpen(false);
       setSkillsNote("");
       log(`Created ${checked.path}.`);
       await loadProjectFiles(project);
@@ -7220,15 +7222,24 @@ export function App() {
       const response = await fetch("/api/skills/codecelot");
       if (!response.ok) throw new Error(`could not fetch the editor skill (${response.status})`);
       const text = await response.text();
-      const body = await apiJson<{ skills: unknown }>("/api/skills/file", {
+      await apiJson<{ skills: unknown }>("/api/skills/file", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ project, path: "SKILLS.md", content: text }),
       });
-      setSkillFiles(normalizeSkillFiles(body.skills));
+      // The bundled editor skill is enabled by default, even when an
+      // older SKILLS.md had been switched off in this project.
+      const enabledBody = await apiJson<{ skills: unknown }>("/api/skills/toggle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, path: "SKILLS.md", enabled: true }),
+      });
+      setSkillFiles(normalizeSkillFiles(enabledBody.skills));
+      setSettings((previous) => ({ ...previous, loadProjectSkills: true }));
+      setSkillAddOpen(false);
       await loadProjectFiles(project);
       await openSkillDraft("SKILLS.md");
-      log("Editor skill written to SKILLS.md. It loads with chat while enabled here in the Skills tab.");
+      log("Editor skill written to SKILLS.md and enabled. It loads with chat; switch it off in the Skills tab if you do not want that.");
     } catch (error) {
       log(error instanceof Error ? error.message : "could not add the editor skill");
     }
@@ -8008,109 +8019,150 @@ export function App() {
                 {renderProjectRun()}
               </div>
             ) : activeTab === "Skills" ? (
-              <div>
+              <div className="skillsPanel">
                 <div className="panelHeading stickyPanelHeader">
                   <span>Skills</span>
                   <span className="lightbulb" title={tabHelp.Skills}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                  <button
+                    type="button"
+                    className="skillsAddButton"
+                    disabled={!project}
+                    title="Add or import an agent skill file"
+                    onClick={() => setSkillAddOpen(true)}
+                  >
+                    <i className="fa-solid fa-plus" aria-hidden="true" /> Add skill
+                  </button>
                 </div>
-                <p className="panelText">{skillsSummaryLine(skillFiles, settings.loadProjectSkills)}</p>
-                <label className="checkRow">
-                  <input
-                    type="checkbox"
-                    checked={settings.loadProjectSkills}
-                    onChange={(event) =>
-                      setSettings((previous) => ({ ...previous, loadProjectSkills: event.target.checked }))
-                    }
-                  />
-                  Load enabled skills with chat <span className="lightbulb" title="Direct chat adds the enabled files to the system prompt (capped at 32 KiB); harness chat is told to read exactly the enabled files first. Disabled files stay on disk and are never sent."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
-                </label>
-                {skillsNote ? <p className="panelText skillsNote">{skillsNote}</p> : null}
-                {!project ? <p className="panelText">Open a project to see its agent skill files.</p> : null}
-                <ul className="skillList">
-                  {skillFiles.map((file) => (
-                    <li key={file.path} className={`skillRow${file.enabled ? "" : " skillDisabled"}${skillDraft?.path === file.path ? " skillSelected" : ""}`}>
-                      <label className="skillToggle" title={file.enabled ? "Loaded with chat. Untick to stop loading it (the file stays)." : "Not loaded with chat. Tick to load it."}>
-                        <input type="checkbox" checked={file.enabled} onChange={() => void toggleSkill(file)} />
+                <div className="skillsBody">
+                  <p className="skillsSummary">{skillsSummaryLine(skillFiles, settings.loadProjectSkills)}</p>
+                  <div className="skillsLoadRow">
+                    <label className="switchRow">
+                      <span className="switchControl">
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          aria-label="Load enabled skills with chat"
+                          checked={settings.loadProjectSkills}
+                          onChange={(event) =>
+                            setSettings((previous) => ({ ...previous, loadProjectSkills: event.target.checked }))
+                          }
+                        />
+                        <span className="switchTrack" aria-hidden="true" />
+                      </span>
+                      <span>Load skills</span>
+                    </label>
+                    <span className="lightbulb" title="Direct chat adds the enabled files to the system prompt (capped at 32 KiB); harness chat is told to read exactly the enabled files first. Disabled files stay on disk and are never sent."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                  </div>
+                  {skillsNote ? <p className="skillsNote">{skillsNote}</p> : null}
+                  {!project ? <p className="skillsEmpty">Open a project to see its agent skill files.</p> : null}
+                  {project && skillFiles.length === 0 ? (
+                    <p className="skillsEmpty">No agent skill files in this project yet. Use Add skill to create one or write the bundled editor skill.</p>
+                  ) : null}
+                  <ul className="skillList">
+                    {skillFiles.map((file) => (
+                      <li key={file.path} className={`skillRow${file.enabled ? "" : " skillDisabled"}${skillDraft?.path === file.path ? " skillSelected" : ""}`}>
+                        <i className={`fa-solid ${skillKindIcons[file.kind] ?? "fa-book-open"} skillIcon`} aria-hidden="true" />
+                        <span className="skillPath" title={`${file.label} · ${file.bytes} bytes`}>{file.path}</span>
+                        <span className="skillLabel">{file.label}</span>
+                        <button type="button" className="iconButton" title="View and edit here" onClick={() => void openSkillDraft(file.path)}>
+                          <i className="fa-solid fa-pen" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="iconButton"
+                          title="Ask the agent to improve this skill. It proposes a change in chat; nothing is written until you Accept (accepting checkpoints first)."
+                          disabled={chatBusy}
+                          onClick={() => askAgentToImproveSkill(file.path)}
+                        >
+                          <i className="fa-solid fa-wand-magic-sparkles" aria-hidden="true" />
+                        </button>
+                        <label
+                          className="switchControl skillSwitch"
+                          title={file.enabled ? "Loaded with chat. Switch off to stop loading it (the file stays)." : "Not loaded with chat. Switch on to load it."}
+                        >
+                          <input
+                            type="checkbox"
+                            role="switch"
+                            aria-label={`Load ${file.path} with chat`}
+                            checked={file.enabled}
+                            onChange={() => void toggleSkill(file)}
+                          />
+                          <span className="switchTrack" aria-hidden="true" />
+                        </label>
+                      </li>
+                    ))}
+                  </ul>
+                  {skillDraft ? (
+                    <div className="skillEditor">
+                      <div className="panelHeading skillEditorHeading">
+                        <span>{skillDraft.path}</span>
+                        {skillDraft.text !== skillDraft.saved ? <span className="skillDirty">unsaved</span> : null}
+                      </div>
+                      <textarea
+                        className="skillText"
+                        value={skillDraft.text}
+                        spellCheck={false}
+                        onChange={(event) => setSkillDraft({ ...skillDraft, text: event.target.value })}
+                      />
+                      <div className="skillEditorActions">
+                        <button type="button" disabled={skillDraft.text === skillDraft.saved} onClick={() => void saveSkillDraft()}>
+                          Save skill
+                        </button>
+                        <button
+                          type="button"
+                          disabled={skillDraft.text === skillDraft.saved}
+                          onClick={() => setSkillDraft({ ...skillDraft, text: skillDraft.saved })}
+                        >
+                          Revert
+                        </button>
+                        <button type="button" onClick={() => void openFile(project, skillDraft.path)}>
+                          Open in editor
+                        </button>
+                      </div>
+                      <p className="skillsEditorNote">Saving snapshots the old version in History (timeline) first.</p>
+                    </div>
+                  ) : null}
+                </div>
+                {skillAddOpen ? (
+                  <div className="modalOverlay" onClick={() => setSkillAddOpen(false)}>
+                    <div className="modal skillAddModal" role="dialog" aria-modal="true" aria-label="Add a skill" onClick={(event) => event.stopPropagation()}>
+                      <h2>Add a skill</h2>
+                      <p className="panelText skillModalText">
+                        Create a skill file by name or path, or write the bundled editor skill into this project.
+                      </p>
+                      <label className="skillAddField">
+                        Skill name or path
+                        <input
+                          autoFocus
+                          value={newSkillName}
+                          placeholder="testing  (or skills/testing.md, AGENTS.md…)"
+                          disabled={!project}
+                          onChange={(event) => setNewSkillName(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") void addSkillFile();
+                            if (event.key === "Escape") setSkillAddOpen(false);
+                          }}
+                        />
                       </label>
-                      <i className={`fa-solid ${skillKindIcons[file.kind] ?? "fa-book-open"} skillIcon`} aria-hidden="true" />
-                      <span className="skillPath" title={`${file.label} · ${file.bytes} bytes`}>{file.path}</span>
-                      <span className="skillLabel">{file.label}</span>
-                      <button type="button" className="iconButton" title="View and edit here" onClick={() => void openSkillDraft(file.path)}>
-                        <i className="fa-solid fa-pen" aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        className="iconButton"
-                        title="Ask the agent to improve this skill. It proposes a change in chat; nothing is written until you Accept (accepting checkpoints first)."
-                        disabled={chatBusy}
-                        onClick={() => askAgentToImproveSkill(file.path)}
-                      >
-                        <i className="fa-solid fa-wand-magic-sparkles" aria-hidden="true" />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-                {project && skillFiles.length === 0 ? (
-                  <p className="panelText">Add one below, or write the bundled editor skill as SKILLS.md.</p>
-                ) : null}
-                {skillDraft ? (
-                  <div className="skillEditor">
-                    <div className="panelHeading">
-                      <span>{skillDraft.path}</span>
-                      {skillDraft.text !== skillDraft.saved ? <span className="skillDirty">unsaved</span> : null}
+                      {skillsNote ? <p className="skillsNote skillModalNote">{skillsNote}</p> : null}
+                      <div className="skillModalActions">
+                        <button
+                          type="button"
+                          disabled={!project}
+                          title="Write SKILLS.md into this project: what Codecelot is, the proposal format, the test harness, and the rules any agent should follow here."
+                          onClick={() => void addEditorSkill()}
+                        >
+                          Add editor skill
+                        </button>
+                        <span className="skillModalSpacer" />
+                        <button type="button" onClick={() => setSkillAddOpen(false)}>Cancel</button>
+                        <button type="button" disabled={!project || !newSkillName.trim()} onClick={() => void addSkillFile()}>
+                          Add skill
+                        </button>
+                      </div>
                     </div>
-                    <textarea
-                      className="skillText"
-                      value={skillDraft.text}
-                      spellCheck={false}
-                      onChange={(event) => setSkillDraft({ ...skillDraft, text: event.target.value })}
-                    />
-                    <div className="panelActions">
-                      <button type="button" disabled={skillDraft.text === skillDraft.saved} onClick={() => void saveSkillDraft()}>
-                        Save skill
-                      </button>
-                      <button
-                        type="button"
-                        disabled={skillDraft.text === skillDraft.saved}
-                        onClick={() => setSkillDraft({ ...skillDraft, text: skillDraft.saved })}
-                      >
-                        Revert
-                      </button>
-                      <button type="button" onClick={() => void openFile(project, skillDraft.path)}>
-                        Open in editor
-                      </button>
-                    </div>
-                    <p className="panelText">Saving snapshots the old version in History (timeline) first.</p>
                   </div>
                 ) : null}
-                <div className="skillAdd">
-                  <div className="panelHeading"><span>Add a skill</span></div>
-                  <div className="chatInputRow">
-                    <input
-                      value={newSkillName}
-                      placeholder="testing  (or skills/testing.md, AGENTS.md…)"
-                      disabled={!project}
-                      onChange={(event) => setNewSkillName(event.target.value)}
-                      onKeyDown={(event) => { if (event.key === "Enter") void addSkillFile(); }}
-                    />
-                    <button type="button" disabled={!project || !newSkillName.trim()} onClick={() => void addSkillFile()}>
-                      Add
-                    </button>
-                  </div>
-                  <div className="panelActions">
-                    <button
-                      type="button"
-                      disabled={!project}
-                      title="Write SKILLS.md into this project: what Codecelot is, the proposal format, the test harness, and the rules any agent should follow here."
-                      onClick={() => void addEditorSkill()}
-                    >
-                      Add editor skill
-                    </button>
-                    <button type="button" disabled={!project} onClick={() => void refreshSkills()}>
-                      Refresh list
-                    </button>
-                  </div>
-                </div>
               </div>
             ) : activeTab === "Chat with your agent" ? (
               <div className="chatPanel">

@@ -84,7 +84,7 @@ Early. This repo has:
   a Fix with ESLint button and opt-in fix on save
 - Skills tab: every agent instruction file (`SKILLS.md`, `AGENTS.md`,
   `CLAUDE.md`, Cursor rules, Copilot instructions, `skills/*.md`) in
-  one place — view, edit, add, and choose which ones load with chat
+  one place — view, edit, add, and switch which ones load with chat
 - optional agent container with the OpenCode harness: it edits inside
   its container after a checkpoint you can restore; a Terminal
   (commands) box runs one command there, no shell
@@ -195,12 +195,13 @@ A local provider can reach a model server on your computer
 A project can carry instructions for agents: `SKILLS.md`, `AGENTS.md`,
 `CLAUDE.md`, `.cursor/rules/*.md`, `.github/muse-instructions.md`,
 and any `skills/*.md` files. The **Skills** tab lists them all: view,
-edit, add new ones, and tick which ones load with chat (direct chat
-adds them to the system prompt, capped at 32 KiB; harness chat is told
-to read exactly the enabled files). **Add editor skill** there writes a
-ready-made `SKILLS.md` that explains Codecelot itself. The wand button
-asks your agent to improve a skill; it proposes a change in chat and
-nothing is written until you accept it.
+edit, add new ones from the Add skill button, and switch which ones
+load with chat (direct chat adds them to the system prompt, capped at
+32 KiB; harness chat is told to read exactly the enabled files).
+**Add editor skill** there writes a ready-made `SKILLS.md` that
+explains Codecelot itself; it is enabled by default when added. The
+wand button asks your agent to improve a skill; it proposes a change
+in chat and nothing is written until you accept it.
 
 ## Run without Docker
 

@@ -7,13 +7,17 @@ description: How to work inside Codecelot, the code editor with a graph of code 
 
 Codecelot is a code editor with two views of the same code: text, and a
 graph of boxes. Each box is one block of code: a function, a variable, a
-class, or an import. Wires show calls and imports between blocks. The text
-and the graph must always agree; if they disagree, the text file is truth.
+class, a component, or an import. Wires show calls and imports between
+blocks. The text and the graph must always agree; if they disagree, the
+text file is truth.
 
 AI help is optional in Codecelot. The user may write everything by hand.
 Your job is to help inside the same view the user sees, not around it.
+Only claim a feature below when its tool or route is actually available
+in the current turn. Tool names may carry a `codecelot` prefix in a
+harness. If a tool is missing, say so plainly instead of pretending.
 
-## Blocks, files, and metadata
+## Project, blocks, and metadata
 
 - A project is one folder. The Project tree root is the project folder.
   Paths you use are relative to that folder, like `main.js` or
@@ -26,22 +30,71 @@ Your job is to help inside the same view the user sees, not around it.
   Do not hand-edit that file unless asked; Codecelot manages it.
 - A visual group is only a labelled box around blocks. It has no code
   meaning. A class is real code: it has a constructor, properties, and
-  methods, and other blocks can import it.
+  methods, and other blocks can import it. A class method port carries
+  a method reference; it is not yet callable by other graph blocks.
 - Exporting a block shares it with other files. Importing brings another
   file's exported block into the open file as a normal import line.
+  `relationships` reports imports and exports between files, including
+  TypeScript and Vue files and tsconfig path aliases when they resolve.
+- The block parser is a heuristic reader, not a full compiler. Verify
+  unusual syntax against the file text and the project's own checks.
 
-## Running, tests, rules, performance
+## Inspect first: read tools
+
+Use these instead of asking the user to paste context:
+
+- Files and text: `list_files`, `read_file`, `search_code`.
+- Graph: `list_blocks`, `read_block`, `block_wires`, `relationships`.
+  `read_block` includes code, inputs, outputs, calls, description,
+  tests, and rules when Codecelot has them.
+- Tests and rules: `list_tests`, `list_rules`.
+- Running app evidence: `network_errors`, `runtime_errors`,
+  `live_events`, `network_performance`, `monitor_health`.
+  Network tools return method, path, status, and timing evidence, not
+  captured bodies or headers.
+- Performance: `performance_report` and `network_performance`.
+- Project and recovery state: `project_status`, `list_checkpoints`,
+  `file_history`.
+- Git, local only: `git_status`, `git_diff`, `git_log`.
+- Agent instructions: `list_skills`, then `read_file` for a skill file.
+
+Secret files (`.env`, keys, credential stores) are always refused.
+Report a refusal; never work around it. Search and listing skip
+dependency, build, `.git`, and `.codecelot` folders.
+
+## Check in the editor: run-check tools
+
+- `run_tests` runs the same runner as the Unit tests tab, for the whole
+  project or one file or block. Results light the graph.
+- `check_rules` runs the same checker as the Rules tab, for the whole
+  project or one file or block.
+- `run_chain` runs blocks in the visual debugger in the order given.
+  Each output feeds the next block's input. One block is a chain of
+  one. It can use the editor's guessed mocks or captured real inputs
+  when those are available; read its result instead of assuming which
+  source was used.
+- These check tools need the project open in the editor. If the result
+  says the editor did not answer, report that; do not invent results.
+- The built-in runner is strongest for plain JavaScript blocks. Vue and
+  TypeScript blocks can be graphed and chain-tested with mocks, but a
+  full app or server should be verified by running the project and its
+  own test or type-check commands.
+
+## Tests, rules, and performance evidence
 
 - Run graph runs the open file's blocks in dependency order. Each box
   shows its latest input, output or error, and time. A failed box is red.
 - Unit tests live in `.test.js` files next to the code they test.
+  Spec-card tests and `test(...)` calls are both listed by `list_tests`.
 - Rules say what a block, or the whole project, must never break. Each
   rule result is labelled by how it was checked: static check, runtime
   check, generated cases, or not checked yet. No rule is ever "proven";
   there is no proof checker. Never claim a rule is proven.
-- Performance numbers come from real runs: last time, average, run count,
-  slowest block marked, and change against a saved baseline. Use these
-  numbers when you claim a change is faster or slower. Do not guess.
+- Performance numbers come from real runs: last time, average, run
+  count, slowest block marked, and change against a saved baseline.
+  Network performance is per route: average, p95, max, calls, and
+  errors. Use these numbers when you claim a change is faster or
+  slower. Do not guess.
 
 ## The test harness (exact)
 
@@ -63,7 +116,9 @@ Rules for tests:
 
 - Only `test`, `assertEqual(actual, expected)`, `assertTrue(value)`, and
   `assertThrows(fn)` exist. Never use `expect().toBe`, jest, vitest, or
-  any other test library; they do not exist here.
+  any other test library in a Codecelot `.test.js` file; they do not
+  exist in this harness. A project's own separate test suite is
+  different: run it with its own command and follow its conventions.
 - Use the real method and property names from the code you were given.
   Do not invent methods.
 - A method that only `console.log(...)`s returns `undefined`. To check
@@ -71,35 +126,105 @@ Rules for tests:
   the captured text.
 - `assertEqual` compares deep values, so objects and arrays work.
 
-## Tools: inspect, check, then change
+## Change code: proposals and writes
 
-Tools may be offered: read (list_files, read_file, search_code,
-list_blocks, read_block, block_wires, relationships, list_tests,
-list_rules, network_errors, runtime_errors, live_events,
-performance_report, network_performance, project_status,
-list_checkpoints, monitor_health, git_status, git_diff, git_log,
-file_history), run checks in the editor
-(run_tests, check_rules, run_chain), write (edit_file, write_file,
-apply_change, propose_change, git_stage, git_unstage, git_commit,
-git_branch, git_init), run the project in its container
-(install_project, run_command, run_terminal_command), and destructive
-(delete_file, stop_command, restore_checkpoint). Use them to inspect
-the project instead of asking the user to paste context. Secret files
-(.env, keys) are always refused. The user's permission table
-(allow/ask/deny per class) decides what runs; ask pauses for their
-answer and deny refuses plainly — report that, do not retry around it.
-Writes and commands checkpoint first; name the checkpoint when you
-changed something, and verify fixes with run_tests or check_rules.
-Use propose_change when the user should decide before anything is
-written; its diff shows on a card they accept or reject.
-Git tools are local only: there is no push, pull, or remote tool and
-no credentials are used; commit hooks are not run. Stage and commit
-only when the user asked for it. file_history lists the timeline
-snapshots saved around saves and writes; restoring one is the user's
-action in the History tab.
+- `propose_change` shows a diff card for the user to Accept or Reject.
+  Nothing is written until they accept. Prefer it when the user should
+  decide first, when the change is large, or when no checkpoint can be
+  made.
+- `edit_file` replaces exact text and can require an exact occurrence
+  count. `write_file` writes a whole file and can refuse to overwrite
+  with `createOnly`. `apply_change` applies a block append/replace,
+  whole-file, or exact-text change now.
+- Direct writes checkpoint first through the agent container. Without
+  that checkpoint, writes refuse; read, check, and propose instead.
+  Name the checkpoint from the result when you changed something.
+- `delete_file` and `restore_checkpoint` are destructive. Expect the
+  user's permission table to ask first. Never use them to tidy up
+  without being asked.
+- There is no rename or move tool. Create the new file with
+  `write_file`, update references, and delete the old file only when
+  the user asked for that move.
+- Verify a fix with `run_tests`, `check_rules`, `run_chain`, or the
+  project's own command, whichever matches the change. Report what
+  actually ran and what it returned.
 
-When a code change would help, end your reply with exactly one fenced
-json block in exactly this shape:
+## Run the project
+
+- `install_project` installs dependencies in the agent container,
+  choosing the package manager from the lockfile. A checkpoint is made
+  first.
+- `run_command` runs a package script, a manual command line, or an
+  argv list in the agent container. Scripts and manual commands can
+  keep running as project processes; use `project_status` to see them
+  and `stop_command` only when asked or when you started a process that
+  must not keep running.
+- `run_terminal_command` runs one argv command without a shell,
+  confined to the project. Use it for the project's own checks, for
+  example its test, type-check, or ESLint command when the project has
+  one installed. There is no interactive terminal or PTY tool.
+- `monitor_health` checks a localhost-style URL. The running app can
+  light graph blocks and feed `live_events`, `network_errors`, and
+  `runtime_errors` when it is reached through Codecelot's preview or
+  monitor. If no events arrive, say capture may not be connected
+  instead of claiming the app is healthy.
+- Commands run inside the agent container, not on the user's host.
+  A dev server port there is reached through Codecelot's agent
+  preview; do not tell the user to open a container-only address as if
+  it were a host address.
+
+## Language support: what you can and cannot call
+
+- Codecelot reads project configs (EditorConfig, tsconfig/jsconfig,
+  VS Code settings, ESLint, Prettier, Biome, Stylelint) and honours
+  EditorConfig and tsconfig basics on save. It does not rewrite those
+  config files for you; edit them only when asked, like any file.
+- The editor has TypeScript, JavaScript, and Vue language-server
+  diagnostics, completion, hover, and go-to-definition, plus project
+  ESLint diagnostics and an explicit fix button. There is no agent
+  tool that calls the language server or the ESLint fix button
+  directly. To verify from chat, run the project's own type-check,
+  lint, or test command with `run_terminal_command`, or ask the user
+  what the editor strip shows.
+- Diagnostics refresh after typing pauses or on save, by design. Do
+  not treat a mid-typing unfinished line as a finished error.
+
+## History, checkpoints, and Git
+
+- `list_checkpoints` lists recovery points. Writes, commands, harness
+  turns, and terminal commands checkpoint first. `restore_checkpoint`
+  undoes everything since one checkpoint and is destructive.
+- `file_history` lists timeline snapshots for one file, saved around
+  saves, edit pauses, and agent writes. With a snapshot id it returns
+  that snapshot's diff against the current file. Restoring a timeline
+  snapshot is the user's action in the History tab; there is no agent
+  tool for it. Editor undo is also the user's, in the editor.
+- Git agent tools are local only: `git_status`, `git_diff`, `git_log`,
+  `git_stage`, `git_unstage`, `git_commit`, `git_branch`, `git_init`.
+  There is no agent push, pull, fetch, clone, or remote tool, and no
+  credentials are used. Commit hooks and signing are not run. Stage,
+  commit, branch, or init only when the user asked for it. Secret
+  files cannot be staged. If the user wants a push or pull, tell them
+  to use the History tab or their own terminal.
+
+## Permissions, quotas, and settings you cannot change
+
+- The user's permission table (allow, ask, or deny per tool class:
+  read, run checks, write, run project, destructive) decides what
+  runs. Ask pauses for their answer; deny refuses plainly. Report a
+  refusal and stop; never retry around it or rephrase the same action
+  to slip past it.
+- Provider choice, model tiers, fallback, usage quotas, tool
+  permissions, layout, and editor settings belong to the user. There
+  is no agent tool to change them. If a quota or busy model stops a
+  turn, report the plain reason Codecelot gave.
+- A proposal's Accept is the user's permission for that proposal.
+  Accepting checkpoints first.
+
+## Proposal format in plain chat replies
+
+When tools are not offered, or a draft turn asks for a proposal, end
+your reply with exactly one fenced json block in exactly this shape:
 
 ```json
 {"proposals":[{"title":"Short title","file":"main.js","blockName":"validateTitle","mode":"replace","description":"what it does","newCode":"full replacement code for that block"}]}
@@ -135,14 +260,25 @@ Draft turns ask for exactly one proposal for a known target:
 Structured output: on draft and fix turns, Codecelot may force your
 reply into the shape `{"reply":"...","proposals":[...]}` with the same
 proposal fields. When that happens, fill that shape and nothing else:
-one short sentence in `reply`, the proposals in `proposals`.
+one short sentence in `reply`, the proposals in `proposals`. Tools and
+structured output may not ride in the same request; follow whichever
+shape the current turn gives you.
 
-## Harness chat: you edit, after a checkpoint
+## Direct chat and harness chat
 
-In harness mode (OpenCode in the agent container) you edit files
-directly. A checkpoint is saved before each of your turns and each
-terminal command; the user can restore it, which overwrites project
-files. Work in small, checkable steps, and say what you changed.
+- Direct API chat: Codecelot offers the tools above as function calls
+  on normal turns. Draft turns use structured proposals instead.
+  Replies stream, tool calls show as one collapsed group and light the
+  graph, and Stop keeps partial text and finished tool results.
+- Harness chat (OpenCode in the agent container): the same Codecelot
+  tools are available over MCP, under the same permission table, plus
+  the harness's own file and terminal tools inside the container. A
+  checkpoint is saved before each harness turn and each terminal
+  command; the user can restore it, which overwrites project files.
+  Work in small, checkable steps, and say what you changed.
+- In both routes, inspect before changing, checkpoint before writing,
+  and verify after changing. If a route lacks a tool named here, use
+  the proposal format or say what is unavailable.
 
 ## The boundary
 
@@ -154,18 +290,23 @@ files. Work in small, checkable steps, and say what you changed.
   put a key, token, or password in a project file, a proposal, or chat.
 - Free model tiers may train on what is sent. Treat project code sent
   to a free tier as shared; keep secrets out of it.
+- Captured request or response bodies are opt-in for the user and are
+  never returned by the network tools. Do not ask the user to paste
+  secrets, cookies, or tokens to debug a request.
 
 ## Project skills
 
 A project can carry its own instructions for agents: `SKILLS.md`,
 `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/*.md`,
 `.github/muse-instructions.md`, and `skills/*.md` files. The Skills
-tab lists them all; the user ticks which ones load. In direct API chat
-the enabled files are added to your instructions. In harness mode you
-are told exactly which enabled files to read first. `list_skills`
-shows the files and their enabled state. To improve a skill, use
-`propose_skill_change`: it writes nothing until the user accepts the
-proposal in chat (accepting checkpoints first). Never edit a skill
-file directly when asked to improve it. Follow project skills unless
-they conflict with this file's safety rules (boundary, keys, honest
-rule labels); those always win.
+tab lists them all with a switch beside each file; the user chooses
+which ones load. This bundled editor skill is enabled by default when
+it is added. In direct API chat the enabled files are added to your
+instructions. In harness mode you are told exactly which enabled files
+to read first. `list_skills` shows the files and their enabled state;
+there is no agent tool to toggle, add, or delete a skill file. To
+improve a skill, use `propose_skill_change`: it writes nothing until
+the user accepts the proposal in chat (accepting checkpoints first).
+Never edit a skill file directly when asked to improve it. Follow
+project skills unless they conflict with this file's safety rules
+(boundary, keys, honest rule labels); those always win.
