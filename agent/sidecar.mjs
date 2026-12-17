@@ -110,7 +110,8 @@ async function copyProject(fromDir, toDir) {
 
 async function makeCheckpoint(project, reason) {
   const dir = projectDir(project);
-  const id = new Date().toISOString().replace(/[:.]/g, "-");
+  const id = new Date().toISOString().replace(/[:.]/g, "-") +
+    "-" + Math.random().toString(36).slice(2, 6);
   const entry = { id, at: new Date().toISOString(), reason, kind: "copy" };
   if (existsSync(path.join(dir, ".git"))) {
     const stash = await runCommand(["git", "stash", "create"], dir);
@@ -158,25 +159,166 @@ async function restoreCheckpoint(project, id) {
   return entry;
 }
 
+// secretFileName mirrors the server refusal: checkpoint diffs never
+// show secret file contents, even though the snapshot holds them.
+function secretFileName(name) {
+  const base = path.basename(name).toLowerCase();
+  return base === ".env" || base.startsWith(".env.") || base.endsWith(".env") ||
+    [".pem", ".key", ".p12", ".pfx", ".keystore"].some((suffix) => base.endsWith(suffix)) ||
+    base.startsWith("id_rsa") || base.startsWith("id_ed25519") ||
+    base.startsWith("credentials") || base === ".npmrc" || base === ".netrc";
+}
+
+const maxCheckpointDiffChars = 200000;
+const maxCheckpointFileDiffChars = 20000;
+
+// cleanGitDiff rewrites git's a/ b/ headers to the project-relative path
+// and caps one file's diff.
+function cleanGitDiff(diff, relativePath) {
+  const lines = diff.split("\n").filter((line) =>
+    !line.startsWith("diff --git") && !line.startsWith("index ") &&
+    !line.startsWith("new file mode") && !line.startsWith("deleted file mode") &&
+    !line.startsWith("old mode") && !line.startsWith("new mode") &&
+    !line.startsWith("similarity index") && !line.startsWith("rename from") &&
+    !line.startsWith("rename to"));
+  const cleaned = lines.map((line) => {
+    if (line.startsWith("--- ")) return `--- a/${relativePath}`;
+    if (line.startsWith("+++ ")) return `+++ b/${relativePath}`;
+    return line;
+  }).join("\n").trimEnd();
+  if (cleaned.length > maxCheckpointFileDiffChars) {
+    return cleaned.slice(0, maxCheckpointFileDiffChars) + "\n[diff trimmed]";
+  }
+  return cleaned ? cleaned + "\n" : "";
+}
+
+// listProjectFiles walks a tree for checkpoint diffs, skipping
+// dependency/VCS folders like the checkpoint copy does.
+async function listProjectFiles(root) {
+  const files = [];
+  async function walk(dir, prefix) {
+    let entries;
+    try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.name === "node_modules" || entry.name === ".git") continue;
+      const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) await walk(path.join(dir, entry.name), relative);
+      else if (entry.isFile()) files.push(relative);
+      if (files.length >= 2000) return;
+    }
+  }
+  await walk(root, "");
+  return files.sort();
+}
+
+// diffCheckpoint reports what changed since one checkpoint: per-file
+// status and unified diff, capped, secret contents hidden.
+async function diffCheckpoint(project, id) {
+  const dir = projectDir(project);
+  const entries = await readCheckpointIndex(project);
+  const entry = entries.find((item) => item.id === id);
+  if (!entry) throw new Error("checkpoint not found");
+  const files = [];
+  let totalChars = 0;
+  let truncated = false;
+  const addFile = (relativePath, status, diff) => {
+    if (secretFileName(relativePath)) diff = "[secret file: diff hidden]\n";
+    if (totalChars + diff.length > maxCheckpointDiffChars) {
+      truncated = true;
+      diff = "";
+    }
+    totalChars += diff.length;
+    files.push({ path: relativePath, status, diff });
+  };
+  if (entry.kind === "git") {
+    const statusResult = await runCommand(
+      ["git", "diff", "--name-status", entry.sha, "--", "."], dir);
+    const seen = new Set();
+    for (const line of statusResult.stdout.split("\n").filter(Boolean)) {
+      const [code, ...rest] = line.split("\t");
+      const relativePath = rest[rest.length - 1];
+      if (!relativePath || relativePath.startsWith("node_modules/")) continue;
+      seen.add(relativePath);
+      const status = code.startsWith("A") ? "added" : code.startsWith("D") ? "deleted" : "modified";
+      const diffResult = await runCommand(
+        ["git", "diff", entry.sha, "--", relativePath], dir);
+      addFile(relativePath, status, cleanGitDiff(diffResult.stdout, relativePath));
+      if (files.length >= 200) { truncated = true; break; }
+    }
+    // Untracked files git diff cannot see: they were created since.
+    const untracked = await runCommand(
+      ["git", "ls-files", "--others", "--exclude-standard"], dir);
+    for (const relativePath of untracked.stdout.split("\n").filter(Boolean)) {
+      if (seen.has(relativePath) || relativePath.startsWith("node_modules/")) continue;
+      const diffResult = await runCommand(
+        ["git", "diff", "--no-index", "--", "/dev/null", path.join(dir, relativePath)], dir);
+      addFile(relativePath, "added", cleanGitDiff(diffResult.stdout, relativePath));
+      if (files.length >= 200) { truncated = true; break; }
+    }
+  } else {
+    const filesDir = path.join(agentHome, "checkpoints", project, id, "files");
+    const before = new Set(await listProjectFiles(filesDir));
+    const after = new Set(await listProjectFiles(dir));
+    const all = [...new Set([...before, ...after])].sort();
+    for (const relativePath of all) {
+      const wasThere = before.has(relativePath);
+      const isThere = after.has(relativePath);
+      let status = "modified";
+      if (!wasThere) status = "added";
+      if (!isThere) status = "deleted";
+      if (wasThere && isThere) {
+        const [oldText, newText] = await Promise.all([
+          readFile(path.join(filesDir, relativePath), "utf8").catch(() => null),
+          readFile(path.join(dir, relativePath), "utf8").catch(() => null),
+        ]);
+        if (oldText === newText) continue;
+        if (oldText === null || newText === null ||
+            oldText.includes("\0") || newText.includes("\0")) {
+          addFile(relativePath, status, "[binary or unreadable file]\n");
+          continue;
+        }
+      }
+      const diffResult = await runCommand(["git", "diff", "--no-index", "--",
+        wasThere ? path.join(filesDir, relativePath) : "/dev/null",
+        isThere ? path.join(dir, relativePath) : "/dev/null"], dir);
+      addFile(relativePath, status, cleanGitDiff(diffResult.stdout, relativePath));
+      if (files.length >= 200) { truncated = true; break; }
+    }
+  }
+  files.sort((left, right) => left.path.localeCompare(right.path));
+  return { checkpoint: entry, files, truncated };
+}
+
 // --- ACP client ------------------------------------------------------------
 // One OpenCode process per prompt: initialize, session/new, session/prompt,
 // streamed session/update notifications, permission requests answered by
 // policy, session/cancel on disconnect or timeout.
 
-// Codecelot's own MCP read tools (agent/mcp-server.mjs). They only read
-// project state through the server, so they are allow-class under the
-// workspace policy whatever kind the harness reports for them.
-const codecelotReadTools = [
-  "list_files", "read_file", "search_code", "list_blocks", "read_block",
-  "block_wires", "relationships", "list_tests", "list_rules",
-  "network_errors", "runtime_errors", "live_events",
-  "performance_report", "network_performance",
-];
+// Codecelot's own MCP tools (agent/mcp-server.mjs) and their permission
+// classes. Calls to them are answered allow here because the Codecelot
+// server enforces the user's table, confinement, secret refusal, and
+// checkpoints itself; asking twice would double-prompt. The env
+// deny-all policy still refuses everything.
+const codecelotToolClasses = {
+  list_files: "read", read_file: "read", search_code: "read",
+  list_blocks: "read", read_block: "read", block_wires: "read",
+  relationships: "read", list_tests: "read", list_rules: "read",
+  network_errors: "read", runtime_errors: "read", live_events: "read",
+  performance_report: "read", network_performance: "read",
+  project_status: "read", list_checkpoints: "read", monitor_health: "read",
+  run_tests: "runChecks", check_rules: "runChecks", run_chain: "runChecks",
+  edit_file: "write", write_file: "write", propose_change: "write",
+  apply_change: "write",
+  install_project: "runProject", run_command: "runProject",
+  run_terminal_command: "runProject",
+  delete_file: "destructive", stop_command: "destructive",
+  restore_checkpoint: "destructive",
+};
 
-// readToolName extracts a Codecelot read tool name from a harness tool
+// codecelotToolName extracts a Codecelot tool name from a harness tool
 // title or kind, tolerating the prefixes harnesses add (codecelot_,
-// codecelot-, mcp...). Returns "" when the text names no read tool.
-function readToolName(text) {
+// codecelot-, mcp...). Returns "" when the text names no Codecelot tool.
+function codecelotToolName(text) {
   for (const token of String(text || "").toLowerCase().split(/[^a-z0-9_-]+/)) {
     let candidate = token.replace(/^[_-]+/, "");
     let stripped = true;
@@ -189,14 +331,14 @@ function readToolName(text) {
         }
       }
     }
-    if (codecelotReadTools.includes(candidate)) return candidate;
+    if (candidate in codecelotToolClasses) return candidate;
   }
   return "";
 }
 
 // codecelotMcpServers is the session/new MCP list: one stdio server, the
-// read-tools wrapper next to this sidecar, told which project it serves
-// and where the Codecelot server lives.
+// tools wrapper next to this sidecar, told which project it serves and
+// where the Codecelot server lives.
 function codecelotMcpServers(project) {
   return [{
     name: "codecelot",
@@ -210,19 +352,66 @@ function codecelotMcpServers(project) {
   }];
 }
 
-function permissionAllowed(params, dir) {
-  if (permissionPolicy === "allow-all") return true;
-  if (permissionPolicy === "deny-all") return false;
+// nativeToolClass classes a harness-native tool call the same way the
+// Codecelot tools are classed, so one table governs both routes.
+function nativeToolClass(kind) {
+  switch (kind) {
+    case "read": case "search": return "read";
+    case "edit": case "move": return "write";
+    case "delete": return "destructive";
+    case "execute": return "runProject";
+    default: return "";
+  }
+}
+
+// permissionDecision answers one ACP permission request. Codecelot MCP
+// tools pass (the server enforces the table). Native calls must stay
+// inside the project, never touch secret files, and then follow the
+// same allow/ask/deny table through the server's permission check,
+// which pauses for the user when the class is set to ask.
+async function permissionDecision(params, project, dir) {
+  if (permissionPolicy === "allow-all") return { allowed: true, reason: "allow-all policy" };
+  if (permissionPolicy === "deny-all") return { allowed: false, reason: "deny-all policy" };
   const toolCall = params.toolCall || {};
-  if (readToolName(toolCall.title) || readToolName(toolCall.kind) ||
-      readToolName(toolCall.name) || readToolName(toolCall.toolName)) return true;
+  const toolName = codecelotToolName(toolCall.title) || codecelotToolName(toolCall.kind) ||
+    codecelotToolName(toolCall.name) || codecelotToolName(toolCall.toolName);
+  if (toolName) return { allowed: true, reason: "Codecelot tool; the server enforces permissions", toolName };
   const kind = toolCall.kind || "";
-  if (kind !== "read" && kind !== "edit" && kind !== "search") return false;
+  const toolClass = nativeToolClass(kind);
+  if (!toolClass) {
+    return { allowed: false, reason: `tool kind "${kind || "unknown"}" is not offered inside the project` };
+  }
   const locations = toolCall.locations || [];
-  return locations.every((location) => {
+  for (const location of locations) {
     const target = path.resolve(dir, location.path || "");
-    return target === dir || target.startsWith(dir + path.sep);
-  });
+    if (target !== dir && !target.startsWith(dir + path.sep)) {
+      return { allowed: false, reason: "path escapes the project folder" };
+    }
+    if (secretFileName(target)) {
+      return { allowed: false, reason: "secret files are always refused" };
+    }
+  }
+  const title = toolCall.title || kind;
+  const serverUrl = (process.env.CODECELOT_SERVER_URL || "http://codecelot:8080").replace(/\/+$/, "");
+  try {
+    const response = await fetch(serverUrl + "/api/agent/permissions/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        project, tool: title, class: toolClass,
+        summary: `${title} (${kind})`,
+        detail: locations.length
+          ? "Files: " + locations.map((location) => location.path).join(", ")
+          : "Inside the project folder, in the agent container.",
+      }),
+      signal: AbortSignal.timeout(9.5 * 60 * 1000),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (body.allowed) return { allowed: true, reason: "permission table", toolClass };
+    return { allowed: false, reason: body.reason || "refused by the permission table", toolClass };
+  } catch (error) {
+    return { allowed: false, reason: `permission check unreachable (${error.message}); refused`, toolClass };
+  }
 }
 
 function pickPermissionOption(options, allowed) {
@@ -239,11 +428,13 @@ function normalizeUpdate(params) {
   }
   if (kind === "tool_call" || kind === "tool_call_update") {
     const locations = (update.locations || []).map((location) => location.path);
-    const edited = update.kind === "edit" && update.status === "completed";
-    // name names the Codecelot read tool behind the call when the title
+    // name names the Codecelot tool behind the call when the title
     // carries one, so the UI can label and light the graph for it.
-    const name = readToolName(update.title) || readToolName(update.kind) ||
-      readToolName(update.name) || readToolName(update.toolName);
+    const name = codecelotToolName(update.title) || codecelotToolName(update.kind) ||
+      codecelotToolName(update.name) || codecelotToolName(update.toolName);
+    const writeTools = ["edit_file", "write_file", "apply_change", "delete_file", "restore_checkpoint"];
+    const edited = update.status === "completed" &&
+      (update.kind === "edit" || update.kind === "delete" || writeTools.includes(name));
     return {
       type: edited ? "file-changed" : "tool",
       // toolCallId lets the UI fold pending/in_progress/completed updates
@@ -325,17 +516,23 @@ async function runAcpPrompt(project, prompt, model, emit, isGone) {
         emit(normalizeUpdate(message.params || {}));
       } else if (message.method === "session/request_permission") {
         const params = message.params || {};
-        const allowed = permissionAllowed(params, dir);
-        const option = pickPermissionOption(params.options || [], allowed);
-        emit({
-          type: "permission",
-          title: params.toolCall?.title || params.toolCall?.kind || "tool",
-          allowed,
-        });
-        send({
-          jsonrpc: "2.0",
-          id: message.id,
-          result: { outcome: { outcome: "selected", optionId: option?.optionId } },
+        // The decision can pause on the user's approval prompt, so it
+        // answers asynchronously; other ACP messages keep flowing.
+        permissionDecision(params, project, dir).then((decision) => {
+          const option = pickPermissionOption(params.options || [], decision.allowed);
+          emit({
+            type: "permission",
+            title: params.toolCall?.title || params.toolCall?.kind || "tool",
+            allowed: decision.allowed,
+            reason: decision.reason,
+            ...(decision.toolName ? { name: decision.toolName } : {}),
+            ...(decision.toolClass ? { toolClass: decision.toolClass } : {}),
+          });
+          send({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: { outcome: { outcome: "selected", optionId: option?.optionId } },
+          });
         });
       } else if (message.method) {
         // fs/*, terminal/* and friends: not offered; the harness has the
@@ -1284,7 +1481,19 @@ const server = createServer(async (request, response) => {
           !argv.every((part) => typeof part === "string" && part.length > 0)) {
         throw new Error("command must be an array of words, like [\"npm\", \"test\"]");
       }
-      const dir = projectDir(body.project);
+      const root = await realpath(projectDir(body.project));
+      let dir = root;
+      if (body.dir) {
+        if (String(body.dir).startsWith("/") || String(body.dir).split("/").includes("..")) {
+          throw new Error("bad command folder");
+        }
+        dir = await realpath(path.join(root, String(body.dir))).catch(() => {
+          throw new Error(`command folder not found: ${body.dir}`);
+        });
+        if (dir !== root && !dir.startsWith(root + path.sep)) {
+          throw new Error("command folder escapes the project");
+        }
+      }
       const checkpoint = await makeCheckpoint(body.project, `before command: ${argv.join(" ")}`);
       const timeoutMs = Math.min(300000, Math.max(1000, Number(body.timeoutMs || 60000)));
       const result = await runCommand(argv, dir, timeoutMs);
@@ -1324,6 +1533,13 @@ const server = createServer(async (request, response) => {
       const project = url.searchParams.get("project") || "";
       projectDir(project);
       sendJson(response, 200, { checkpoints: await readCheckpointIndex(project) });
+    } else if (request.method === "POST" && url.pathname === "/checkpoints/create") {
+      const body = await readBody(request);
+      const checkpoint = await makeCheckpoint(body.project, String(body.reason || "before agent change"));
+      sendJson(response, 200, { checkpoint });
+    } else if (request.method === "POST" && url.pathname === "/checkpoints/diff") {
+      const body = await readBody(request);
+      sendJson(response, 200, await diffCheckpoint(body.project, body.id));
     } else if (request.method === "POST" && url.pathname === "/checkpoints/restore") {
       const body = await readBody(request);
       const entry = await restoreCheckpoint(body.project, body.id);

@@ -1,9 +1,11 @@
-// Codecelot read-tools MCP server. Speaks MCP (JSON-RPC 2.0, one message
-// per line) on stdio to the harness, and forwards tool calls to the
-// Codecelot server's read-tool endpoints. Read-only by construction: only
-// the 14 named read tools can be called, anything else is refused here and
-// never reaches the server. No dependencies: Node standard library only.
-// Stdout carries protocol messages only; logs go to stderr.
+// Codecelot tools MCP server. Speaks MCP (JSON-RPC 2.0, one message per
+// line) on stdio to the harness, and forwards tool calls to the Codecelot
+// server's tool endpoints: read, run checks, write, run project, and
+// destructive tools. The server owns the permission table (allow/ask/deny
+// per class), project confinement, secret refusal, and checkpoint-before-
+// write; this wrapper only refuses names that are not Codecelot tools.
+// No dependencies: Node standard library only. Stdout carries protocol
+// messages only; logs go to stderr.
 
 const serverUrl = (process.env.CODECELOT_SERVER_URL || "http://codecelot:8080").replace(/\/+$/, "");
 const project = process.env.CODECELOT_PROJECT || "";
@@ -12,24 +14,41 @@ const latestProtocolVersion = "2025-06-18";
 // Tool list is a quick local lookup; a slow answer means the server is
 // down, so fall back to the built-in definitions instead of hanging.
 const listTimeoutMs = 2000;
-const callTimeoutMs = 30000;
+// A call can wait on a permission prompt, an install, or the editor
+// running tests, so the cap is generous; the server times out first.
+const callTimeoutMs = 10 * 60 * 1000;
 // Result text cap: keeps one tool result from flooding the model's
 // context. structuredContent still carries the full result object.
 const maxResultTextChars = 16000;
 
 const readOnlyAnnotations = {
-  readOnlyHint: true,
-  destructiveHint: false,
-  idempotentHint: true,
-  openWorldHint: false,
+  readOnlyHint: true, destructiveHint: false,
+  idempotentHint: true, openWorldHint: false,
+};
+const checkAnnotations = {
+  readOnlyHint: false, destructiveHint: false,
+  idempotentHint: true, openWorldHint: false,
+};
+const writeAnnotations = {
+  readOnlyHint: false, destructiveHint: false,
+  idempotentHint: false, openWorldHint: false,
+};
+const destructiveAnnotations = {
+  readOnlyHint: false, destructiveHint: true,
+  idempotentHint: false, openWorldHint: false,
+};
+const runAnnotations = {
+  readOnlyHint: false, destructiveHint: false,
+  idempotentHint: false, openWorldHint: true,
 };
 
 // objectSchema builds one tool input schema from { name: [type, text] }
-// properties and the required names.
+// properties (a third element merges extra schema, for arrays/objects)
+// and the required names.
 function objectSchema(properties, required = []) {
   const built = {};
-  for (const [name, [type, description]] of Object.entries(properties)) {
-    built[name] = { type, description };
+  for (const [name, [type, description, extra]] of Object.entries(properties)) {
+    built[name] = { type, description, ...(extra || {}) };
   }
   return { type: "object", properties: built, required, additionalProperties: false };
 }
@@ -37,95 +56,165 @@ function objectSchema(properties, required = []) {
 const fileProperty = ["string", "Project-relative file path, for example src/views/Feed.vue."];
 const blockNameProperty = ["string", "Block (function or component) name."];
 const limitProperty = ["integer", "Maximum number of entries to return."];
+const argvProperty = ["array", "Command words, run without a shell.", { items: { type: "string" } }];
+const proposalProperties = {
+  title: ["string", "Short title for the change."],
+  file: fileProperty,
+  path: fileProperty,
+  blockName: blockNameProperty,
+  mode: ["string", "append, replace, or file (whole file)."],
+  newCode: ["string", "Complete new code for the block, append, or whole file."],
+  content: ["string", "Complete whole-file content."],
+  oldText: ["string", "Exact existing text to replace."],
+  newText: ["string", "Text that replaces oldText."],
+  description: ["string", "What the change does and why."],
+};
 
 // Built-in tool definitions, used when the Codecelot server cannot be
 // reached for tools/list so discovery still works. The server's own
 // definitions win whenever it answers.
 const builtInTools = [
-  {
-    name: "list_files",
+  { name: "list_files", annotations: readOnlyAnnotations,
     description: "List the project's files. Read-only.",
     inputSchema: objectSchema({
       path: ["string", "Folder to list, project-relative. Empty lists the whole project."],
       limit: limitProperty,
-    }),
-  },
-  {
-    name: "read_file",
-    description: "Read one project file's text. Read-only.",
+    }) },
+  { name: "read_file", annotations: readOnlyAnnotations,
+    description: "Read one project file's text. Secret files (.env, keys) are refused. Read-only.",
     inputSchema: objectSchema({
       path: fileProperty,
       startLine: ["integer", "First line to return, 1-based."],
       endLine: ["integer", "Last line to return, inclusive."],
-    }, ["path"]),
-  },
-  {
-    name: "search_code",
-    description: "Search the project's code for a text or pattern and return matching lines. Read-only.",
+    }, ["path"]) },
+  { name: "search_code", annotations: readOnlyAnnotations,
+    description: "Search the project's code for literal text and return matching lines. Read-only.",
     inputSchema: objectSchema({
       query: ["string", "Literal text to search for."],
       path: ["string", "Folder to limit the search to, project-relative."],
       limit: limitProperty,
-    }, ["query"]),
-  },
-  {
-    name: "list_blocks",
+    }, ["query"]) },
+  { name: "list_blocks", annotations: readOnlyAnnotations,
     description: "List the graph blocks (functions and components) in the project, or in one file. Read-only.",
-    inputSchema: objectSchema({ file: fileProperty, limit: limitProperty }),
-  },
-  {
-    name: "read_block",
+    inputSchema: objectSchema({ file: fileProperty, limit: limitProperty }) },
+  { name: "read_block", annotations: readOnlyAnnotations,
     description: "Read one graph block: its code, description, tests, and rules. Read-only.",
-    inputSchema: objectSchema({ file: fileProperty, name: blockNameProperty }, ["name"]),
-  },
-  {
-    name: "block_wires",
+    inputSchema: objectSchema({ file: fileProperty, name: blockNameProperty }, ["name"]) },
+  { name: "block_wires", annotations: readOnlyAnnotations,
     description: "List the wires (calls and data flow) into and out of one graph block. Read-only.",
-    inputSchema: objectSchema({ file: fileProperty, name: blockNameProperty }),
-  },
-  {
-    name: "relationships",
+    inputSchema: objectSchema({ file: fileProperty, name: blockNameProperty }) },
+  { name: "relationships", annotations: readOnlyAnnotations,
     description: "Show file relationships: imports between project files and the blocks each file exports. Read-only.",
-    inputSchema: objectSchema({ file: fileProperty }),
-  },
-  {
-    name: "list_tests",
-    description: "List the project's unit tests and their last results. Read-only.",
-    inputSchema: objectSchema({ file: fileProperty, block: blockNameProperty }),
-  },
-  {
-    name: "list_rules",
-    description: "List the project's rules and laws and their last check results. Read-only.",
-    inputSchema: objectSchema({ file: fileProperty, block: blockNameProperty }),
-  },
-  {
-    name: "network_errors",
+    inputSchema: objectSchema({ file: fileProperty }) },
+  { name: "list_tests", annotations: readOnlyAnnotations,
+    description: "List the project's unit tests. Read-only.",
+    inputSchema: objectSchema({ file: fileProperty, block: blockNameProperty }) },
+  { name: "list_rules", annotations: readOnlyAnnotations,
+    description: "List the project's rules with honest check labels (none is a proof). Read-only.",
+    inputSchema: objectSchema({ file: fileProperty, block: blockNameProperty }) },
+  { name: "network_errors", annotations: readOnlyAnnotations,
     description: "List recent failed network requests from the running preview. Read-only.",
-    inputSchema: objectSchema({ limit: limitProperty }),
-  },
-  {
-    name: "runtime_errors",
+    inputSchema: objectSchema({ limit: limitProperty }) },
+  { name: "runtime_errors", annotations: readOnlyAnnotations,
     description: "List recent runtime errors from the running preview. Read-only.",
-    inputSchema: objectSchema({ limit: limitProperty }),
-  },
-  {
-    name: "live_events",
+    inputSchema: objectSchema({ limit: limitProperty }) },
+  { name: "live_events", annotations: readOnlyAnnotations,
     description: "List recent live events (requests and runtime errors) from the running preview. Read-only.",
-    inputSchema: objectSchema({ limit: limitProperty }),
-  },
-  {
-    name: "performance_report",
+    inputSchema: objectSchema({ limit: limitProperty }) },
+  { name: "performance_report", annotations: readOnlyAnnotations,
     description: "Report measured per-block performance from saved graph and test runs. Read-only.",
-    inputSchema: objectSchema({}),
-  },
-  {
-    name: "network_performance",
+    inputSchema: objectSchema({}) },
+  { name: "network_performance", annotations: readOnlyAnnotations,
     description: "Report per-route request timing from live capture: average, p95, max, calls, errors. Read-only.",
-    inputSchema: objectSchema({}),
-  },
-].map((tool) => ({ ...tool, annotations: { ...readOnlyAnnotations } }));
+    inputSchema: objectSchema({}) },
+  { name: "edit_file", annotations: writeAnnotations,
+    description: "Replace exact text in one project file. A checkpoint is made before writing; the result carries the diff. Secret files are refused.",
+    inputSchema: objectSchema({
+      path: fileProperty,
+      oldText: ["string", "Exact existing text."],
+      newText: ["string", "Replacement text."],
+      expectedOccurrences: ["integer", "How many times oldText must occur, default 1."],
+    }, ["path", "oldText", "newText"]) },
+  { name: "write_file", annotations: destructiveAnnotations,
+    description: "Write a whole project file, creating folders as needed. A checkpoint is made before writing; the result carries the diff. Secret files are refused.",
+    inputSchema: objectSchema({
+      path: fileProperty,
+      content: ["string", "Complete file content."],
+      createOnly: ["boolean", "Refuse when the file already exists."],
+    }, ["path", "content"]) },
+  { name: "propose_change", annotations: writeAnnotations,
+    description: "Propose a change for the user to Accept or Reject in chat, with a diff. Nothing is written until they accept. Use file+mode+newCode, path+content, or path+oldText+newText.",
+    inputSchema: objectSchema(proposalProperties) },
+  { name: "apply_change", annotations: writeAnnotations,
+    description: "Apply a change now: file+mode+newCode, path+content, or path+oldText+newText. A checkpoint is made before writing; the result carries the diff.",
+    inputSchema: objectSchema(proposalProperties) },
+  { name: "delete_file", annotations: destructiveAnnotations,
+    description: "Delete one project file. A checkpoint is made first. Secret files are refused.",
+    inputSchema: objectSchema({ path: fileProperty }, ["path"]) },
+  { name: "run_tests", annotations: checkAnnotations,
+    description: "Run the project's unit tests in the editor, optionally for one file or block. Results light the graph.",
+    inputSchema: objectSchema({ file: fileProperty, block: blockNameProperty }) },
+  { name: "check_rules", annotations: checkAnnotations,
+    description: "Check the project's rules in the editor, optionally for one file or block.",
+    inputSchema: objectSchema({ file: fileProperty, block: blockNameProperty }) },
+  { name: "run_chain", annotations: checkAnnotations,
+    description: "Run a graph chain in the editor debugger: blocks in order, each output feeding the next input.",
+    inputSchema: objectSchema({
+      blocks: ["array", "Blocks to run, in order, each {file, name}.", {
+        items: {
+          type: "object",
+          properties: {
+            file: { type: "string", description: "Project-relative file." },
+            name: { type: "string", description: "Block name." },
+          },
+          required: ["name"], additionalProperties: false,
+        },
+      }],
+      input: ["object", "Input values for the first block.", { additionalProperties: true }],
+    }, ["blocks"]) },
+  { name: "project_status", annotations: checkAnnotations,
+    description: "Project run status: processes in the agent container and recent checkpoints.",
+    inputSchema: objectSchema({}) },
+  { name: "install_project", annotations: runAnnotations,
+    description: "Install project dependencies in the agent container. A checkpoint is made first.",
+    inputSchema: objectSchema({
+      dir: ["string", "Folder holding package.json, empty for project root."],
+      waitSeconds: ["integer", "Seconds to wait for completion, default 120."],
+    }) },
+  { name: "run_command", annotations: runAnnotations,
+    description: "Run a project command in the agent container: package script, manual command line, or argv without a shell. A checkpoint is made first.",
+    inputSchema: objectSchema({
+      script: ["string", "package.json script name."],
+      command: ["string", "Manual command line."],
+      argv: argvProperty,
+      dir: ["string", "Project-relative folder to run in."],
+      waitSeconds: ["integer", "Seconds to wait for exit, default 0 for scripts."],
+      timeoutSeconds: ["integer", "Kill an argv command after this long, default 60."],
+    }) },
+  { name: "run_terminal_command", annotations: runAnnotations,
+    description: "Run one argv command without a shell inside the agent container, confined to the project. A checkpoint is made first.",
+    inputSchema: objectSchema({
+      argv: argvProperty,
+      dir: ["string", "Project-relative folder to run in."],
+      timeoutSeconds: ["integer", "Kill after this long, default 60."],
+    }, ["argv"]) },
+  { name: "stop_command", annotations: destructiveAnnotations,
+    description: "Stop one running project process by id.",
+    inputSchema: objectSchema({ id: ["integer", "Process id."] }, ["id"]) },
+  { name: "monitor_health", annotations: checkAnnotations,
+    description: "Check whether the user's app answers on a localhost URL.",
+    inputSchema: objectSchema({
+      url: ["string", "Localhost URL, for example http://localhost:5173."],
+    }, ["url"]) },
+  { name: "list_checkpoints", annotations: checkAnnotations,
+    description: "List checkpoints for this project, newest last.",
+    inputSchema: objectSchema({}) },
+  { name: "restore_checkpoint", annotations: destructiveAnnotations,
+    description: "Restore the project to one checkpoint by id, undoing changes since it.",
+    inputSchema: objectSchema({ id: ["string", "Checkpoint id."] }, ["id"]) },
+].map((tool) => ({ ...tool, annotations: { ...tool.annotations } }));
 
-const readToolNames = new Set(builtInTools.map((tool) => tool.name));
+const toolNames = new Set(builtInTools.map((tool) => tool.name));
 
 // send writes one JSON-RPC message to stdout.
 function send(message) {
@@ -160,21 +249,25 @@ async function fetchJson(pathname, options, timeoutMs) {
   return { ok: response.ok, status: response.status, body, text };
 }
 
-// listTools asks the server for its tool definitions and keeps only the
-// read tools this wrapper is allowed to run. Any failure (server down,
-// bad shape, nothing left after filtering) falls back to the built-ins.
+// listTools asks the server for its tool definitions and keeps only
+// Codecelot tools this wrapper knows how to run. Any failure (server
+// down, bad shape, nothing left after filtering) falls back to the
+// built-ins.
 async function listTools() {
   try {
     const { ok, body } = await fetchJson("/api/agent/tools", { method: "GET" }, listTimeoutMs);
     const fetched = ok && Array.isArray(body?.tools) ? body.tools : [];
-    const readTools = fetched
-      .filter((tool) => tool && readToolNames.has(tool.name))
-      .map((tool) => ({
-        ...tool,
-        inputSchema: tool.inputSchema || { type: "object", properties: {} },
-        annotations: tool.annotations || { ...readOnlyAnnotations },
-      }));
-    if (readTools.length) return readTools;
+    const knownTools = fetched
+      .filter((tool) => tool && toolNames.has(tool.name))
+      .map((tool) => {
+        const { permission, ...rest } = tool;
+        return {
+          ...rest,
+          inputSchema: tool.inputSchema || { type: "object", properties: {} },
+          annotations: tool.annotations || { ...readOnlyAnnotations },
+        };
+      });
+    if (knownTools.length) return knownTools;
     process.stderr.write("codecelot mcp: server tool list empty or unusable, using built-in definitions\n");
   } catch (error) {
     process.stderr.write(`codecelot mcp: tool list fetch failed (${error.message}), using built-in definitions\n`);
@@ -182,14 +275,14 @@ async function listTools() {
   return builtInTools;
 }
 
-// callTool runs one read tool on the server. Write or unknown tools are
-// refused here, before any request is made.
+// callTool runs one tool on the server, which applies the permission
+// table. Unknown names are refused here, before any request is made.
 async function callTool(params) {
   const name = params?.name;
-  if (!readToolNames.has(name)) {
+  if (!toolNames.has(name)) {
     return toolError(
-      `"${String(name || "")}" is not a Codecelot read tool and was not run. ` +
-      `Available read tools: ${[...readToolNames].join(", ")}.`,
+      `"${String(name || "")}" is not a Codecelot tool and was not run. ` +
+      `Available tools: ${[...toolNames].join(", ")}.`,
     );
   }
   let reply;
@@ -222,12 +315,16 @@ function initializeResult(params) {
   return {
     protocolVersion: supportedProtocolVersions.includes(asked) ? asked : latestProtocolVersion,
     capabilities: { tools: { listChanged: false } },
-    serverInfo: { name: "codecelot-read-tools", version: "0.0.1" },
+    serverInfo: { name: "codecelot-tools", version: "0.0.1" },
     instructions:
-      `Read-only Codecelot tools for the "${project || "current"}" project: files, graph blocks ` +
-      "and wires, tests, rules, network and runtime errors, live events, and performance. " +
-      "These tools only read; they never change code, run commands, or write files. " +
-      "Prefer them over asking the user to paste context you can fetch yourself.",
+      `Codecelot tools for the "${project || "current"}" project: read files, graph blocks and ` +
+      "wires, tests, rules, errors, and performance; run tests, rules, and graph chains in the " +
+      "editor; edit or write files; install and run the project in its container. The user's " +
+      "permission table (allow/ask/deny per class) decides what runs: ask pauses for their " +
+      "answer in the editor, deny refuses plainly. Writes and commands checkpoint first, so " +
+      "name the checkpoint when you changed something. Secret files (.env, keys) are always " +
+      "refused. Prefer these tools over asking the user to paste context you can fetch yourself, " +
+      "and verify fixes with run_tests or check_rules.",
   };
 }
 
@@ -295,4 +392,4 @@ process.stdin.on("end", () => {
   queue.then(() => process.exit(0));
 });
 
-process.stderr.write(`codecelot mcp: read tools for project "${project}" via ${serverUrl}\n`);
+process.stderr.write(`codecelot mcp: tools for project "${project}" via ${serverUrl}\n`);

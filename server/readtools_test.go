@@ -120,7 +120,7 @@ func TestReadToolsProjectGraphTestsRulesPerformance(t *testing.T) {
 	}
 }
 
-func TestReadToolsRefuseSecretsEscapesAndWrites(t *testing.T) {
+func TestReadToolsRefuseSecretsAndEscapes(t *testing.T) {
 	config, handler := readToolFixture(t)
 	ctx := context.Background()
 	if _, err := config.executeReadTool(ctx, "demo", "read_file", map[string]any{"path": ".env"}); err == nil ||
@@ -131,11 +131,13 @@ func TestReadToolsRefuseSecretsEscapesAndWrites(t *testing.T) {
 		t.Fatal("path escape must be refused")
 	}
 	if _, err := config.executeReadTool(ctx, "demo", "apply_change", map[string]any{}); err == nil {
-		t.Fatal("write tools are not offered in the read slice")
+		t.Fatal("write tools must not run through the read path")
 	}
 	recorder := doProviderRequest(handler, http.MethodGet, "/api/agent/tools", "")
 	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"readOnlyHint":true`) ||
-		!strings.Contains(recorder.Body.String(), `"class":"read","default":"allow"`) {
+		!strings.Contains(recorder.Body.String(), `"name":"edit_file"`) ||
+		!strings.Contains(recorder.Body.String(), `"id":"destructive"`) ||
+		!strings.Contains(recorder.Body.String(), `"destructive":"ask"`) {
 		t.Fatalf("tools list: %s", recorder.Body.String())
 	}
 	recorder = doProviderRequest(handler, http.MethodPost, "/api/agent/tools/call",

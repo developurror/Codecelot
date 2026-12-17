@@ -1,7 +1,13 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseBlocks, type CodeBlock } from "./blocks";
 import { OcelotMark } from "./OcelotMark.tsx";
-import { applyProposalToText, proposalActionLabel, type ProposalMode } from "./proposals.ts";
+import { applyProposalToText, normalizeProposal, proposalActionLabel, type ProposalMode } from "./proposals.ts";
+import {
+  chainJobResult, diffLines, firstChainValues, permissionRows, ruleJobResult,
+  testJobResult, testMatchesJob, withPermission,
+  type Approval, type ChainJobStep, type JobResult, type PermissionMode,
+  type PermissionsData, type ToolEvent, type ToolJob,
+} from "./agentTools.ts";
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
 import { applyChainClick, chainCandidates } from "./chain.ts";
 import {
@@ -38,6 +44,7 @@ import {
 import {
   appendLineToParts,
   appendTextToParts,
+  checkpointIdOf,
   appendToolToParts,
   partsToText,
   segmentsFromText,
@@ -193,7 +200,7 @@ interface Provider {
 interface ProviderForm extends Provider { apiKey: string; clearKey?: boolean; testNote?: string; modelSearch?: string; showModels?: boolean }
 interface Proposal {
   title: string; file: string; blockName?: string; mode?: ProposalMode;
-  newCode: string; description?: string;
+  newCode: string; code?: string; description?: string; diff?: string;
   state: "pending" | "applied" | "rejected";
 }
 interface ExpectedProposal {
@@ -259,6 +266,38 @@ interface Settings {
 
 interface Checkpoint { id: string; at: string; reason: string; kind: string }
 
+interface CheckpointDiffFile { path: string; status: string; diff: string }
+interface CheckpointDiffState {
+  checkpoint: Checkpoint;
+  loading: boolean;
+  error: string;
+  files: CheckpointDiffFile[];
+  truncated: boolean;
+}
+
+// DiffView renders one unified diff: added lines green, removed red,
+// context muted, headers amber. Shared by proposal cards, the approval
+// prompt, and the checkpoint diff. Long diffs are capped with a count.
+function DiffView({ diff }: { diff: string }) {
+  const { lines, hidden } = diffLines(diff);
+  const colors = {
+    add: { color: "var(--okGreen)", background: "rgba(87, 201, 138, 0.08)" },
+    remove: { color: "var(--errorRed)", background: "rgba(224, 108, 108, 0.08)" },
+    context: { color: "var(--muted)", background: "transparent" },
+    meta: { color: "var(--amber)", background: "transparent" },
+  } as const;
+  return (
+    <pre className="stackTrace" style={{ margin: 0, maxHeight: 320 }}>
+      {lines.map((line, index) => (
+        <span key={index} style={{ display: "block", ...colors[line.kind] }}>
+          {line.text || " "}
+        </span>
+      ))}
+      {hidden > 0 ? <span style={{ display: "block", color: "var(--muted)" }}>… {hidden} more lines</span> : null}
+    </pre>
+  );
+}
+
 const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Run project", "Chat with your agent", "Console", "About"] as const;
 type InspectorTab = (typeof inspectorTabs)[number];
 
@@ -295,7 +334,7 @@ const tabHelp: Record<InspectorTab, string> = {
   Performance: "Speed numbers from graph and test runs, plus network response times per route. Slowest block is marked; save a baseline to see changes.",
   Preview: "Run and Debug: visual debugger. Run a graph chain (one selected block, or Shift-click connected blocks to add steps) and watch inputs, outputs, errors, mocks, and live capture from the running app.",
   "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
-  "Chat with your agent": "Talk to your agent about the selected block. Direct API reads the project with read-only tools and proposes changes you accept or reject. Harness (OpenCode) gets the same read tools over MCP and edits inside its container after a checkpoint.",
+  "Chat with your agent": "Talk to your agent about the selected block. Direct API and Harness (OpenCode) share the same tools over MCP: read, write, and run checks, each allowed, asked, or denied in Settings ▸ Agent ▸ Tool permissions. Edits take a checkpoint first; proposals wait for your Accept.",
   Console: "Output from runs, tests, rules, and Debugger. Terminal runs one command in the agent container, no shell.",
   About: "What this version does, and where its settings and metadata live.",
 };
@@ -559,6 +598,17 @@ export function App() {
   const [autoFixNote, setAutoFixNote] = useState("");
   const [agentHealth, setAgentHealth] = useState("");
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
+  // Agent write/run tools: permissions (Settings), pending approvals
+  // (modal), checkpoint diff, and a note when the agent changed the
+  // open file under unsaved edits.
+  const [permissionsData, setPermissionsData] = useState<PermissionsData | null>(null);
+  const [permissionsNote, setPermissionsNote] = useState("");
+  const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [approvalError, setApprovalError] = useState("");
+  const [approvalBusy, setApprovalBusy] = useState<string | number>("");
+  const [checkpointDiff, setCheckpointDiff] = useState<CheckpointDiffState | null>(null);
+  const [agentFileNote, setAgentFileNote] = useState("");
+  const [agentChainSteps, setAgentChainSteps] = useState<ChainJobStep[]>([]);
   const [terminalCommand, setTerminalCommand] = useState("");
   const [terminalBusy, setTerminalBusy] = useState(false);
   const [caretLine, setCaretLine] = useState(1);
@@ -588,6 +638,16 @@ export function App() {
   const chatBodyRef = useRef<HTMLDivElement>(null);
   const refreshedInstallIdsRef = useRef(new Set<number>());
   const chatEntriesRef = useRef<ChatEntry[]>([]);
+  // Tool-event ids already applied (direct chat and the poll share this
+  // set, so one edit never lights or reloads twice), job ids already
+  // run, and the tool-events cursor (null until the baseline fetch).
+  const seenToolEventIdsRef = useRef(new Set<string>());
+  const handledJobIdsRef = useRef(new Set<string | number>());
+  const jobRunningRef = useRef(false);
+  const approvalPollBusyRef = useRef(false);
+  const eventPollBusyRef = useRef(false);
+  const eventCursorRef = useRef<number | null>(null);
+  const agentPollRef = useRef({ approvals: async () => {}, jobs: async () => {}, events: async () => {} });
   // Unsaved editor drafts, keyed project::file::block (or ::whole / test path).
   // Selecting or deselecting never silently throws a draft away.
   const draftsRef = useRef(new Map<string, string>(
@@ -749,7 +809,13 @@ export function App() {
     }
   }, []);
   useEffect(() => {
-    if (settingsModalOpen) { void refreshUsageSummary(); void refreshQuotas(); }
+    if (settingsModalOpen) {
+      void refreshUsageSummary();
+      void refreshQuotas();
+      if (settingsTab === "Agent") void refreshPermissions();
+    }
+    // refreshPermissions is a plain function declaration below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settingsModalOpen, settingsTab, refreshUsageSummary, refreshQuotas]);
 
   // Persist settings and (when allowed) the session.
@@ -1987,11 +2053,15 @@ export function App() {
     }
   }
 
+  // runTestsAction is the one test runner: Unit tests tab and the
+  // agent run_tests job both land results here. Agent runs return the
+  // results, rethrow load errors, and never trigger auto-fix.
   async function runTestsAction(
     testsToRun: TestCase[] = visibleTests,
     scopeLabel = scopeName || currentFile || "file",
     files: ProjectFile[] = projectFiles,
-  ) {
+    options: { fromAgent?: boolean } = {},
+  ): Promise<TestResult[]> {
     setBusy("Running unit tests");
     try {
       const wanted = new Set(testsToRun.map((test) => `${test.file}::${test.blockName}::${test.description}`));
@@ -2025,10 +2095,13 @@ export function App() {
       } else if (!firstFailure) setErrorAnnotation(null);
       const passed = results.filter((result) => result.ok).length;
       log(`Unit tests (${scopeLabel}): ${passed}/${results.length} passed.`);
-      if (passed < results.length) maybeAutoFix(`Unit tests failing: ${results.filter((result) => !result.ok).map((result) => `${result.test.description}: ${result.error}`).join("; ")}`);
+      if (!options.fromAgent && passed < results.length) maybeAutoFix(`Unit tests failing: ${results.filter((result) => !result.ok).map((result) => `${result.test.description}: ${result.error}`).join("; ")}`);
       await recordPerformance("unit tests", timings);
+      return results;
     } catch (error) {
       log(error instanceof Error ? error.message : "unit tests failed to run");
+      if (options.fromAgent) throw error;
+      return [];
     } finally {
       setBusy("");
     }
@@ -2108,12 +2181,24 @@ export function App() {
     }
   }
 
-  async function checkRulesAction() {
-    const input = parsedRunInput();
-    if (input === null) return;
+  // checkRulesAction is the one rule checker: Rules tab and the agent
+  // check_rules job both land results here. Agent runs may filter to
+  // one file/block, pass fresh files/metadata, and get results back.
+  async function checkRulesAction(options: {
+    file?: string;
+    block?: string;
+    files?: ProjectFile[];
+    meta?: ProjectMeta;
+    fromAgent?: boolean;
+  } = {}): Promise<RuleResult[]> {
+    const parsedInput = parsedRunInput();
+    if (parsedInput === null && !options.fromAgent) return [];
+    const input = parsedInput ?? {};
+    const files = options.files ?? projectFiles;
+    const meta = options.meta ?? metadata;
     setBusy("Checking rules");
     try {
-      const blocksByFile = projectFiles
+      const allBlocksByFile = files
         .filter((file) => !file.path.includes(".test."))
         .map((file) => {
           const parsed = parseBlocks(file.text, file.path);
@@ -2137,20 +2222,46 @@ export function App() {
           );
           return { file: file.path, blocks: [...parsed, ...memberBlocks] };
         });
+      // Agent filter: one file and/or one block (a class name includes
+      // its members). Project rules then check only what is in scope.
+      let blocksByFile = allBlocksByFile;
+      if (options.file) {
+        blocksByFile = blocksByFile.filter((entry) => entry.file === options.file);
+        if (blocksByFile.length === 0) {
+          throw new Error(`check_rules: no source file ${options.file} in this project.`);
+        }
+      }
+      if (options.block) {
+        const wanted = options.block;
+        blocksByFile = blocksByFile
+          .map((entry) => ({
+            file: entry.file,
+            blocks: entry.blocks.filter(
+              (block) => block.name === wanted || block.name.startsWith(`${wanted}.`),
+            ),
+          }))
+          .filter((entry) => entry.blocks.length > 0);
+        if (blocksByFile.length === 0) {
+          throw new Error(`check_rules: no block ${wanted} found${options.file ? ` in ${options.file}` : ""}.`);
+        }
+      }
       const results = await checkRules(
-        projectFiles,
+        files,
         blocksByFile,
-        metadata.blockRules,
-        metadata.projectRules,
+        meta.blockRules,
+        meta.projectRules,
         input,
         consoleSink,
       );
       setRuleResults(results);
-      const held = results.filter((result) => result.ok).length;
+      const held = results.filter((result) => result.ok === true).length;
       log(`Rules: ${held} held, ${results.length - held} broken. None is a proof.`);
-      if (held < results.length) maybeAutoFix(`Rules broken: ${results.filter((result) => !result.ok).map((result) => `${result.rule.text}: ${result.detail}`).join("; ")}`);
+      if (!options.fromAgent && held < results.length) maybeAutoFix(`Rules broken: ${results.filter((result) => !result.ok).map((result) => `${result.rule.text}: ${result.detail}`).join("; ")}`);
+      return results;
     } catch (error) {
       log(error instanceof Error ? error.message : "rule check failed");
+      if (options.fromAgent) throw error;
+      return [];
     } finally {
       setBusy("");
     }
@@ -2430,36 +2541,45 @@ export function App() {
   // realDiagnosisFor finds the latest captured real input for a block
   // or chain (any block in it: Feed, loadFeed, its api.feed() call),
   // with a plain reason when nothing captured matches.
-  function realDiagnosisFor(focus: CodeBlock[]) {
-    return diagnoseRealInputForBlocks(focus, currentFile, capturedEvents, liveFiles);
+  function realDiagnosisFor(focus: CodeBlock[], filePath = currentFile) {
+    return diagnoseRealInputForBlocks(focus, filePath, capturedEvents, liveFiles);
   }
 
-  function realChoiceFor(block: CodeBlock, focus: CodeBlock[] = [block]) {
-    return realDiagnosisFor(focus).choice;
+  function realChoiceFor(block: CodeBlock, focus: CodeBlock[] = [block], filePath = currentFile) {
+    return realDiagnosisFor(focus, filePath).choice;
   }
 
   // realResponsesForFocus maps each api method used in this file to the
   // newest captured response whose path matches it (api.feed -> the
   // real /api/feed body), for api mocks in isolated runs.
-  function realResponsesForFocus(focus: CodeBlock[]) {
+  function realResponsesForFocus(focus: CodeBlock[], sourceText = fileText) {
     const methods = [...new Set([
-      ...apiMethodCalls(fileText),
+      ...apiMethodCalls(sourceText),
       ...focus.flatMap((block) => apiMethodCalls(block.code)),
     ].map((call) => call.method))];
     return realResponsesForApiMethods(methods, capturedEvents);
   }
 
   // previewRegistryFor builds the isolated registry with mocks (or the
-  // real captured response) for the given focus blocks.
-  function previewRegistryFor(focus: CodeBlock[], firstBlock: CodeBlock | null) {
+  // real captured response) for the given focus blocks. The Debugger
+  // passes the open file; an agent chain may name another file, with
+  // its fresh text and blocks, and fresh project files as the base.
+  function previewRegistryFor(
+    focus: CodeBlock[],
+    firstBlock: CodeBlock | null,
+    filePath = currentFile,
+    fileBlocks: CodeBlock[] = blocks,
+    sourceText = fileText,
+    baseFiles: ProjectFile[] = projectFiles,
+  ) {
     const { overrides, error } = parseMockOverrides();
     if (error) throw new Error(error);
-    const real = inputSource === "real" && firstBlock ? realChoiceFor(firstBlock, focus) : null;
-    const realResponses = inputSource === "real" ? realResponsesForFocus(focus) : undefined;
+    const real = inputSource === "real" && firstBlock ? realChoiceFor(firstBlock, focus, filePath) : null;
+    const realResponses = inputSource === "real" ? realResponsesForFocus(focus, sourceText) : undefined;
     const { registry } = loadPreviewRegistry(
-      projectFiles,
-      currentFile,
-      blocks,
+      baseFiles,
+      filePath,
+      fileBlocks,
       focus,
       {
         overrides,
@@ -3845,6 +3965,37 @@ export function App() {
   // a graph chain of one, Shift-click adds connected steps. First-block
   // fields, class method picker, data/import detail, input source, and
   // mocks all live here instead of a separate selected-block panel.
+  // renderAgentChainSteps shows the last agent run_chain steps, even
+  // when the chain lives in a file that is not open in the graph.
+  function renderAgentChainSteps() {
+    if (agentChainSteps.length === 0) return null;
+    return (
+      <div className="runPanel">
+        <div className="panelHeading">
+          <span>Agent chain run</span>
+          <button type="button" className="iconButton" onClick={() => setAgentChainSteps([])}>Clear</button>
+        </div>
+        <ol className="chainList">
+          {agentChainSteps.map((step, index) => (
+            <li key={`${step.file}-${step.name}-${index}`} className={step.ok ? "" : "chainStepFailed"}>
+              <span className="chainBadge">{index + 1}</span>
+              <span className="chainStepMain">
+                <strong>{step.name}</strong>
+                <span className="usedByFile">{step.file}</span>
+                <span className={step.ok ? "runResultOk" : "runResultFailed"}>
+                  {step.ok ? "✓" : "✕"} {step.durationMs.toFixed(1)} ms
+                </span>
+                {step.ok
+                  ? <pre className="previewOutput">{displayValue(step.output, 2000)}</pre>
+                  : <p className="runFieldError">{step.error}</p>}
+              </span>
+            </li>
+          ))}
+        </ol>
+      </div>
+    );
+  }
+
   function renderChainPanel() {
     const heading = (
       <div className="panelHeading">
@@ -3891,6 +4042,7 @@ export function App() {
             {graphRunControls}
             {chainNote ? <p className="runFieldError">{chainNote}</p> : null}
           </div>
+          {renderAgentChainSteps()}
           {renderGroupPanel()}
           {renderTestFilePanel()}
         </>
@@ -4015,6 +4167,7 @@ export function App() {
         {renderUsedBy()}
         {renderImporters()}
       </div>
+      {renderAgentChainSteps()}
       {renderGroupPanel()}
       {renderTestFilePanel()}
       </>
@@ -4188,7 +4341,7 @@ export function App() {
         log(message);
         return [];
       }
-      const result = await apiJson<{ reply: string; proposals: Omit<Proposal, "state">[]; structured?: boolean; structuredFallback?: boolean; toolsFallback?: boolean; toolEvents?: ToolCall[]; skillFiles?: string[]; skillsTruncated?: boolean; answeredBy?: AnsweredBy; fallbackNote?: string; usage?: ChatUsage; quotaWarnings?: string[] }>("/api/chat", {
+      const result = await apiJson<{ reply: string; proposals?: unknown[]; structured?: boolean; structuredFallback?: boolean; toolsFallback?: boolean; toolEvents?: ToolCall[]; skillFiles?: string[]; skillsTruncated?: boolean; answeredBy?: AnsweredBy; fallbackNote?: string; usage?: ChatUsage; quotaWarnings?: string[] }>("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -4208,20 +4361,43 @@ export function App() {
           context: chatContext().detail,
           expectedProposal,
           structured,
-          // Read tools on normal turns; draft turns keep structured
-          // output (Gemini refuses tools + structured in one request).
+          // Tools on normal turns; draft turns keep structured output
+          // (Gemini refuses tools + structured in one request).
           tools: !expectedProposal,
         }),
       });
-      const proposals = result.proposals.map((proposal) => ({ ...proposal, state: "pending" as const }));
-      // Tool events collapse into one group above the reply, and the
-      // blocks they touched light on the graph.
+      // Proposals arrive as draft cards and/or propose_change tool
+      // calls; both normalise to the same card, duplicates dropped.
+      const proposals: Proposal[] = [];
+      const addProposal = (raw: unknown) => {
+        const proposal = normalizeProposal(raw);
+        if (!proposal) return;
+        const duplicate = proposals.some((entry) =>
+          entry.file === proposal.file && entry.mode === proposal.mode
+          && entry.newCode === proposal.newCode);
+        if (!duplicate) proposals.push({ ...proposal, state: "pending" as const });
+      };
+      (result.proposals ?? []).forEach(addProposal);
+      (result.toolEvents ?? []).forEach((call) => addProposal(call.proposal));
+      // Tool events collapse into one group above the reply. Applying
+      // them lights the graph and reloads edited files once; the poll
+      // later sees the same ids and skips them.
       let parts: ChatPart[] | undefined;
       if (result.toolEvents?.length) {
         parts = [];
         for (const call of result.toolEvents) parts = appendToolToParts(parts, call);
         parts = appendTextToParts(parts, result.reply);
-        lightToolBlocks(result.toolEvents);
+        void applyToolEvents(result.toolEvents.map((call, index) => ({
+          id: call.id ?? `direct-${Date.now()}-${index}`,
+          tool: call.name ?? call.title,
+          summary: call.summary ?? call.detail,
+          blocks: call.blocks,
+          files: call.files ?? call.locations,
+          edited: call.edited,
+          checkpoint: call.checkpoint,
+          diff: call.diff,
+          proposal: call.proposal,
+        })), false);
       }
       chatEntriesRef.current = [
         ...history,
@@ -4253,7 +4429,7 @@ export function App() {
         log(`${choice.provider.name} rejected structured output; retried without it and will skip it this session.`);
       }
       if (result.toolsFallback) {
-        log(`${choice.provider.name} model ${choice.model} rejected read tools; answered without them and will skip tools this session.`);
+        log(`${choice.provider.name} model ${choice.model} rejected tools; answered without them and will skip tools this session.`);
       }
       if (result.skillFiles && result.skillFiles.length > 0) {
         log(`Loaded project skills: ${result.skillFiles.join(", ")}${result.skillsTruncated ? " (trimmed at 32 KiB)" : ""}.`);
@@ -4319,6 +4495,574 @@ export function App() {
     }
   }
 
+  // --- Agent write/run tools: permissions, approvals, tool events,
+  // browser-run check jobs, checkpoint diff. The server enforces the
+  // permissions; this side shows them, asks when told to, runs the
+  // checks in this browser, and keeps files/graph in step. ---
+
+  const projectRef = useRef("");
+  projectRef.current = project;
+  // Latest editor state for reload decisions made after an await: the
+  // closure that started a poll may predate the user's last keystroke.
+  const editorStateRef = useRef({
+    currentFile: "", isDirty: false, dirtyFiles: [] as string[],
+    editorMode: "whole" as "whole" | "block" | "member",
+    selectedBlockName: "", selectedMemberName: "",
+    testPath: "", testDirty: false,
+  });
+  editorStateRef.current = {
+    currentFile,
+    isDirty,
+    dirtyFiles,
+    editorMode,
+    selectedBlockName: selectedBlock?.name ?? "",
+    selectedMemberName: selectedMember?.memberName ?? "",
+    testPath: testEditor?.path ?? "",
+    testDirty: Boolean(testEditor && testEditor.text !== testEditor.saved),
+  };
+
+  async function refreshPermissions() {
+    try {
+      const data = await apiJson<PermissionsData>("/api/agent/permissions");
+      setPermissionsData(data);
+      setPermissionsNote("");
+    } catch (error) {
+      setPermissionsNote(`Tool permissions unavailable: ${error instanceof Error ? error.message : "request failed"}`);
+    }
+  }
+
+  // savePermission applies one Allow/Ask/Deny change right away and
+  // puts the old mode back if the server refuses it.
+  async function savePermission(classId: string, mode: PermissionMode) {
+    if (!permissionsData) return;
+    const previous = permissionsData;
+    const nextPermissions = withPermission(previous, classId, mode);
+    setPermissionsData({
+      permissions: nextPermissions,
+      classes: previous.classes.map((entry) => (entry.id === classId ? { ...entry, mode } : entry)),
+    });
+    setPermissionsNote("");
+    try {
+      const saved = await apiJson<PermissionsData>("/api/agent/permissions", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ permissions: nextPermissions }),
+      });
+      setPermissionsData(saved);
+    } catch (error) {
+      setPermissionsData(previous);
+      setPermissionsNote(`Could not save tool permissions: ${error instanceof Error ? error.message : "request failed"}`);
+    }
+  }
+
+  // pollApprovals fetches actions waiting on the user. The agent turn
+  // is paused server-side, so the modal below is hard to miss; a
+  // hidden tab just waits until it is visible again.
+  async function pollApprovals() {
+    if (!project || approvalPollBusyRef.current || document.hidden) return;
+    approvalPollBusyRef.current = true;
+    try {
+      const data = await apiJson<{ approvals: Approval[] }>(
+        `/api/agent/approvals?project=${encodeURIComponent(project)}`,
+      );
+      if (projectRef.current === project) {
+        setApprovals((data.approvals ?? []).filter((entry) => !entry.project || entry.project === project));
+      }
+    } catch {
+      // No approvals endpoint yet, or server busy: stay quiet, retry.
+    } finally {
+      approvalPollBusyRef.current = false;
+    }
+  }
+
+  async function decideApproval(approval: Approval, decision: "allow_once" | "allow_session" | "deny") {
+    setApprovalBusy(approval.id);
+    try {
+      await apiJson(`/api/agent/approvals/${encodeURIComponent(approval.id)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision }),
+      });
+      setApprovals((previous) => previous.filter((entry) => entry.id !== approval.id));
+      setApprovalError("");
+    } catch (error) {
+      setApprovalError(error instanceof Error ? error.message : "could not send the decision");
+    } finally {
+      setApprovalBusy("");
+    }
+  }
+
+  // openCheckpointDiff loads what one checkpoint would change back.
+  async function openCheckpointDiff(checkpoint: Checkpoint) {
+    setCheckpointDiff({ checkpoint, loading: true, error: "", files: [], truncated: false });
+    try {
+      const data = await apiJson<{ files: CheckpointDiffFile[]; truncated?: boolean }>(
+        "/api/agent/checkpoints/diff",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ project, id: checkpoint.id }),
+        },
+      );
+      setCheckpointDiff({
+        checkpoint, loading: false, error: "",
+        files: data.files ?? [], truncated: Boolean(data.truncated),
+      });
+    } catch (error) {
+      setCheckpointDiff({
+        checkpoint, loading: false, files: [], truncated: false,
+        error: error instanceof Error ? error.message : "could not load the checkpoint diff",
+      });
+    }
+  }
+
+  // reloadAfterAgentEdit refreshes the tree and file contents after a
+  // write tool. The open file reloads only when it has no unsaved
+  // edits; a dirty editor keeps the user's text and gets a note.
+  async function reloadAfterAgentEdit(editedFiles: string[]) {
+    const startProject = project;
+    await loadEntries(startProject);
+    const loaded = await loadProjectFiles(startProject);
+    if (projectRef.current !== startProject) return;
+    const editor = editorStateRef.current;
+    if (editor.testPath && editedFiles.includes(editor.testPath)) {
+      if (editor.testDirty) {
+        setAgentFileNote(`Agent changed ${editor.testPath} on disk. Your unsaved test edits are still in the editor; saving will overwrite the agent's change.`);
+      } else {
+        const updated = loaded.find((file) => file.path === editor.testPath);
+        if (updated) setTestEditor({ path: updated.path, text: updated.text, saved: updated.text });
+      }
+    }
+    if (!editor.currentFile || !editedFiles.includes(editor.currentFile)) return;
+    const draft = draftsRef.current.get(`${startProject}::${editor.currentFile}::whole`);
+    if (editor.isDirty || editor.dirtyFiles.includes(editor.currentFile) || draft !== undefined) {
+      const note = `Agent changed ${editor.currentFile} on disk. Your unsaved edits are still in the editor; saving will overwrite the agent's change.`;
+      setAgentFileNote(note);
+      log(note);
+      return;
+    }
+    const response = await fetch(
+      `/api/file?project=${encodeURIComponent(startProject)}&path=${encodeURIComponent(editor.currentFile)}`,
+    );
+    if (!response.ok || projectRef.current !== startProject) return;
+    const text = await response.text();
+    setFileText(text);
+    const block = parseBlocks(text, editor.currentFile)
+      .find((entry) => entry.name === editor.selectedBlockName);
+    const member = block?.memberBlocks.find((entry) => entry.name === editor.selectedMemberName);
+    const shown = editor.editorMode === "member" && member ? member.code
+      : editor.editorMode === "block" && block ? block.code
+        : text;
+    setEditorText(shown);
+    setSavedEditorText(shown);
+    setAgentFileNote("");
+  }
+
+  // applyToolEvents lights the graph and reloads files for tool calls
+  // seen once, whichever path reported them (direct chat response or
+  // the tool-events poll for harness/MCP calls). Proposals from the
+  // poll become chat cards; direct proposals already render as cards.
+  async function applyToolEvents(events: ToolEvent[], renderProposals: boolean) {
+    const fresh = events.filter((event) => {
+      const key = String(event.id);
+      if (seenToolEventIdsRef.current.has(key)) return false;
+      seenToolEventIdsRef.current.add(key);
+      return true;
+    });
+    if (fresh.length === 0) return;
+    lightToolBlocks(fresh.map((event) => ({
+      id: event.id,
+      title: event.tool || "tool",
+      name: event.tool,
+      summary: event.summary,
+      blocks: event.blocks,
+      files: event.files,
+      edited: event.edited,
+      checkpoint: event.checkpoint,
+      status: "completed",
+    })));
+    if (renderProposals) {
+      const proposals = fresh
+        .map((event) => normalizeProposal(event.proposal))
+        .filter((proposal): proposal is NonNullable<typeof proposal> => Boolean(proposal));
+      if (proposals.length > 0) {
+        chatEntriesRef.current = [
+          ...chatEntriesRef.current,
+          {
+            role: "assistant",
+            text: "Agent proposed a change. Nothing is applied until you accept.",
+            proposals: proposals.map((proposal) => ({ ...proposal, state: "pending" as const })),
+          },
+        ];
+        setChatEntries(chatEntriesRef.current);
+      }
+    }
+    if (fresh.some((event) => event.edited || event.checkpoint)) void refreshCheckpoints();
+    const editedFiles = [...new Set(
+      fresh.filter((event) => event.edited).flatMap((event) => event.files ?? []),
+    )];
+    if (editedFiles.length > 0) {
+      await reloadAfterAgentEdit(editedFiles);
+      const summary = fresh.find((event) => event.edited && event.summary)?.summary;
+      log(summary ?? `Agent edited ${editedFiles.join(", ")}.`);
+    }
+  }
+
+  // pollToolEvents keeps the graph and files in step with harness/MCP
+  // tool calls, which do not stream through chat. The first fetch only
+  // learns the cursor, so old events never replay on project open.
+  async function pollToolEvents() {
+    if (!project || eventPollBusyRef.current) return;
+    eventPollBusyRef.current = true;
+    const pollProject = project;
+    try {
+      const since = eventCursorRef.current ?? 0;
+      const data = await apiJson<{ events: ToolEvent[]; latest: number }>(
+        `/api/agent/tool-events?project=${encodeURIComponent(pollProject)}&since=${since}`,
+      );
+      if (projectRef.current !== pollProject) return;
+      if (eventCursorRef.current === null) {
+        eventCursorRef.current = data.latest ?? 0;
+        return;
+      }
+      eventCursorRef.current = data.latest ?? eventCursorRef.current;
+      const fresh = (data.events ?? []).filter(
+        (event) => !event.project || event.project === pollProject,
+      );
+      if (fresh.length > 0) await applyToolEvents(fresh, true);
+    } catch {
+      // Endpoint not there yet, or server busy: stay quiet, retry.
+    } finally {
+      eventPollBusyRef.current = false;
+    }
+  }
+
+  // stringArg reads one optional string tool argument, plainly.
+  function stringArg(args: Record<string, unknown>, name: string): string | undefined {
+    const value = args[name];
+    return typeof value === "string" && value.trim() ? value.trim() : undefined;
+  }
+
+  // freshProjectFiles reloads entries and runnable files from disk, so
+  // a check job sees the agent's latest writes, not stale state.
+  async function freshProjectFiles() {
+    const freshEntries = await loadEntries(project);
+    const files = await loadProjectFiles(project, freshEntries);
+    return { entries: freshEntries, files };
+  }
+
+  // blockFileIn names the file a block (or Class.member) lives in.
+  function blockFileIn(files: ProjectFile[], blockName: string): string | undefined {
+    const baseName = blockName.split(".")[0];
+    return files.find((file) => !file.path.includes(".test.")
+      && parseBlocks(file.text, file.path).some((block) => block.name === baseName))?.path;
+  }
+
+  // lightJobBlocks pulses the blocks a check job touched. Member
+  // scopes light their class block, which is what the graph draws.
+  function lightJobBlocks(tool: string, result: JobResult) {
+    lightToolBlocks([{
+      title: tool,
+      name: tool,
+      status: "completed",
+      blocks: result.blocks.map((ref) => ({ file: ref.file, name: ref.name.split(".")[0] })),
+      files: result.files,
+    }]);
+  }
+
+  async function runAgentTestJob(args: Record<string, unknown>): Promise<JobResult> {
+    const file = stringArg(args, "file");
+    const block = stringArg(args, "block");
+    const flushed = await flushSpecDrafts();
+    if (!flushed) {
+      throw new Error("run_tests: a test card has invalid JSON. Fix it in the Unit tests tab first.");
+    }
+    const { entries: freshEntries, files } = await freshProjectFiles();
+    if (file && !freshEntries.some((entry) => entry.path === file)) {
+      throw new Error(`run_tests: no file ${file} in this project.`);
+    }
+    const tests = parseTestList(files).filter((test) => testMatchesJob(test, { file, block }));
+    const results = await runTestsAction(tests, block || file || "all", files, { fromAgent: true });
+    const result = testJobResult(results, (name) => blockFileIn(files, name));
+    if (tests.length === 0) {
+      result.summary = `No tests matched${file ? ` file ${file}` : ""}${block ? ` block ${block}` : ""} (0/0 tests passed)`;
+    }
+    lightJobBlocks("run_tests", result);
+    return result;
+  }
+
+  async function runAgentRuleJob(args: Record<string, unknown>): Promise<JobResult> {
+    const file = stringArg(args, "file");
+    const block = stringArg(args, "block");
+    const { entries: freshEntries, files } = await freshProjectFiles();
+    if (file && !freshEntries.some((entry) => entry.path === file)) {
+      throw new Error(`check_rules: no file ${file} in this project.`);
+    }
+    // Rules live in the metadata sidecar; read it fresh in case the
+    // agent just changed a rule.
+    let meta = metadata;
+    try {
+      const response = await fetch(
+        `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(".codecelot/project.json")}`,
+      );
+      if (response.ok) {
+        const parsed = JSON.parse(await response.text()) as Partial<ProjectMeta>;
+        meta = {
+          ...emptyMeta(),
+          blocks: parsed.blocks ?? {},
+          blockRules: parsed.blockRules ?? {},
+          projectRules: parsed.projectRules ?? [],
+          performance: parsed.performance ?? { runs: [], baseline: {} },
+          groups: parsed.groups ?? [],
+        };
+        setMetadata(meta);
+      }
+    } catch {
+      // Keep the metadata already in state.
+    }
+    const results = await checkRulesAction({ file, block, files, meta, fromAgent: true });
+    const result = ruleJobResult(results, (scope) => blockFileIn(files, scope));
+    if (results.length === 0) {
+      result.summary = `No rules matched${file ? ` file ${file}` : ""}${block ? ` block ${block}` : ""} (0/0 rules held)`;
+    }
+    lightJobBlocks("check_rules", result);
+    return result;
+  }
+
+  // runAgentChainJob runs the named blocks through the same preview
+  // registry and chain runner as the Debugger Graph chain panel, so
+  // mocks, Vue handling, step results, and graph boxes all match.
+  async function runAgentChainJob(args: Record<string, unknown>): Promise<JobResult> {
+    const rawBlocks = Array.isArray(args.blocks) ? args.blocks : [];
+    const refs = rawBlocks.map((entry) => {
+      const item = (entry ?? {}) as Record<string, unknown>;
+      return {
+        file: typeof item.file === "string" ? item.file.trim() : "",
+        name: typeof item.name === "string" ? item.name.trim() : "",
+      };
+    });
+    if (refs.length === 0 || refs.some((ref) => !ref.file || !ref.name)) {
+      throw new Error("run_chain needs blocks: [{ file, name }, ...] with both parts filled in.");
+    }
+    if (args.input !== undefined
+      && (!args.input || typeof args.input !== "object" || Array.isArray(args.input))) {
+      throw new Error("run_chain input must be an object of parameter values.");
+    }
+    const { files } = await freshProjectFiles();
+    // Fetch each named file fresh: a Vue/TS file is not in the runnable
+    // set, and the agent may have just edited it.
+    const fileTexts = new Map<string, string>();
+    for (const file of [...new Set(refs.map((ref) => ref.file))]) {
+      const response = await fetch(
+        `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(file)}`,
+      );
+      if (!response.ok) throw new Error(`run_chain: file ${file} was not found in this project.`);
+      fileTexts.set(file, await response.text());
+    }
+    interface ChainTarget { file: string; name: string; block: CodeBlock; memberName: string }
+    const targets: ChainTarget[] = [];
+    const unknown: string[] = [];
+    for (const ref of refs) {
+      const parsed = parseBlocks(fileTexts.get(ref.file) ?? "", ref.file);
+      const exact = parsed.find((block) => block.name === ref.name);
+      if (exact) {
+        targets.push({ ...ref, block: exact, memberName: "" });
+        continue;
+      }
+      const [className, memberName] = ref.name.split(".", 2);
+      const owner = memberName ? parsed.find((block) => block.name === className) : undefined;
+      if (owner && owner.memberBlocks.some((member) => member.name === memberName)) {
+        targets.push({ ...ref, block: owner, memberName });
+      } else {
+        unknown.push(`${ref.name} in ${ref.file}`);
+      }
+    }
+    if (unknown.length > 0) {
+      throw new Error(`run_chain: unknown block${unknown.length > 1 ? "s" : ""}: ${unknown.join(", ")}.`);
+    }
+    // One preview registry per named file, merged: the open-file
+    // overlay logic (mocks, Vue component, sibling state) per file,
+    // runnable JS from the whole project underneath.
+    let registry: Record<string, unknown> = {};
+    let firstReal: ReturnType<typeof realChoiceFor> = null;
+    for (const file of [...new Set(refs.map((ref) => ref.file))]) {
+      const focus = targets.filter((target) => target.file === file).map((target) => target.block);
+      const built = previewRegistryFor(
+        focus, focus[0] ?? null, file,
+        parseBlocks(fileTexts.get(file) ?? "", file), fileTexts.get(file) ?? "", files,
+      );
+      registry = { ...registry, ...built.registry };
+      if (file === refs[0].file) firstReal = built.real;
+    }
+    let sample: Record<string, unknown> = {};
+    if (args.input) {
+      sample = args.input as Record<string, unknown>;
+    } else {
+      try {
+        const parsedSample = JSON.parse(runInputText) as unknown;
+        if (parsedSample && typeof parsedSample === "object" && !Array.isArray(parsedSample)) {
+          sample = parsedSample as Record<string, unknown>;
+        }
+      } catch {
+        sample = {};
+      }
+    }
+    const first = targets[0];
+    const member = first.memberName
+      ? first.block.memberBlocks.find((entry) => entry.name === first.memberName)
+      : undefined;
+    const pickValues = (parameters: string[]) => Object.fromEntries(
+      parameters.filter((name) => name in sample).map((name) => [name, sample[name]]),
+    );
+    let firstValues = member ? pickValues(first.block.inputs) : firstChainValues(first.block.inputs, sample);
+    if (firstReal) {
+      firstValues = Object.fromEntries(Object.entries(firstValues).map(([name, value]) => [
+        name, firstReal.values[name] !== undefined ? firstReal.values[name] : value,
+      ]));
+      log(`Chain input source: ${firstReal.label}`);
+    }
+    setChainResults([]);
+    setAgentChainSteps([]);
+    if (targets.every((target) => target.file === currentFile)) {
+      if (!editorStateRef.current.isDirty) await reloadAfterAgentEdit([currentFile]);
+      setChainIds(targets.map((target) => target.block.id));
+    }
+    setBusy("Debugger");
+    const shapedSteps: ChainJobStep[] = [];
+    try {
+      const steps = await runChain(
+        registry,
+        targets.map((target) => target.block),
+        firstValues,
+        sample,
+        first.file,
+        async (step, index) => {
+          const target = targets[index];
+          const shaped: ChainJobStep = {
+            file: target.file, name: target.name, ok: step.result.ok,
+            output: step.result.output, error: step.result.error,
+            durationMs: step.result.durationMs,
+          };
+          shapedSteps.push(shaped);
+          setAgentChainSteps([...shapedSteps]);
+          setChainResults((previous) => [...previous, step]);
+          setBlockResults((previous) => ({ ...previous, [step.block.id]: step.result }));
+          setStepState({ index, total: targets.length, currentId: step.block.id });
+          setPreviewOutput(step.result.ok ? displayValue(step.result.output, 2000) : "");
+          log(step.result.ok
+            ? `Chain ${index + 1}/${targets.length} ${step.result.label} -> ${displayValue(step.result.output, 2000)}`
+            : `Chain ${index + 1}/${targets.length} ${step.result.label} failed: ${step.result.error}`);
+          if (!step.result.ok) {
+            const located = locateInStack(step.result.stack, files);
+            setFailedBlockId(step.block.id);
+            setErrorAnnotation({
+              file: located?.file ?? target.file,
+              blockName: step.result.label,
+              message: step.result.error,
+              line: located?.line,
+            });
+            setPreviewError({ block: step.result.label, message: step.result.error, stack: step.result.stack });
+          }
+        },
+        {
+          firstMethodName: first.memberName,
+          firstMethodValues: member ? firstChainValues(member.inputs, sample) : {},
+        },
+      );
+      if (!steps.some((step) => !step.result.ok)) {
+        setErrorAnnotation((previous) =>
+          previous && (previous.source === "live" || previous.source === "type") ? previous : null);
+        setPreviewError(null);
+      }
+    } finally {
+      setStepState(null);
+      setBusy("");
+    }
+    const result = chainJobResult(shapedSteps, targets.length);
+    lightJobBlocks("run_chain", result);
+    log(result.summary);
+    return result;
+  }
+
+  // runToolJob runs one browser check job and posts its result back.
+  // The id is marked handled first, so a poll overlap never runs it
+  // twice; a failure posts the plain error instead of timing out.
+  async function runToolJob(job: ToolJob) {
+    handledJobIdsRef.current.add(job.id);
+    const args = job.arguments ?? {};
+    try {
+      const result = job.tool === "run_tests" ? await runAgentTestJob(args)
+        : job.tool === "check_rules" ? await runAgentRuleJob(args)
+          : job.tool === "run_chain" ? await runAgentChainJob(args)
+            : null;
+      if (!result) throw new Error(`Unknown browser tool: ${job.tool}`);
+      await apiJson(`/api/agent/tool-jobs/${encodeURIComponent(job.id)}/result`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ result }),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${job.tool} failed in the browser`;
+      log(message);
+      try {
+        await apiJson(`/api/agent/tool-jobs/${encodeURIComponent(job.id)}/result`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ error: message }),
+        });
+      } catch {
+        log(`Could not report ${job.tool} result to the server.`);
+      }
+    }
+  }
+
+  // pollToolJobs runs queued browser check jobs one at a time. Jobs
+  // for another project are left alone; the server times them out.
+  async function pollToolJobs() {
+    if (!project || jobRunningRef.current) return;
+    jobRunningRef.current = true;
+    try {
+      const data = await apiJson<{ jobs: ToolJob[] }>(
+        `/api/agent/tool-jobs?project=${encodeURIComponent(project)}`,
+      );
+      for (const job of data.jobs ?? []) {
+        if (job.project && job.project !== project) continue;
+        if (handledJobIdsRef.current.has(job.id)) continue;
+        await runToolJob(job);
+      }
+    } catch {
+      // Endpoint not there yet, or server busy: stay quiet, retry.
+    } finally {
+      jobRunningRef.current = false;
+    }
+  }
+
+  // Polling runs through a ref so intervals always call the latest
+  // render's handlers, with current file/dirty/project state.
+  agentPollRef.current = { approvals: pollApprovals, jobs: pollToolJobs, events: pollToolEvents };
+  useEffect(() => {
+    seenToolEventIdsRef.current.clear();
+    eventCursorRef.current = null;
+    setApprovals([]);
+    setApprovalError("");
+    setAgentFileNote("");
+    setAgentChainSteps([]);
+  }, [project]);
+  useEffect(() => {
+    if (!project || singleView) return;
+    void agentPollRef.current.approvals();
+    void agentPollRef.current.jobs();
+    void agentPollRef.current.events();
+    const approvalTimer = window.setInterval(() => void agentPollRef.current.approvals(), 1500);
+    const jobTimer = window.setInterval(() => void agentPollRef.current.jobs(), 1000);
+    const eventTimer = window.setInterval(() => void agentPollRef.current.events(), 2000);
+    return () => {
+      window.clearInterval(approvalTimer);
+      window.clearInterval(jobTimer);
+      window.clearInterval(eventTimer);
+    };
+  }, [project, singleView]);
+
   // sendHarnessChat streams ACP events into one assistant entry, then
   // refreshes files and rechecks tests/rules: the harness edits directly,
   // inside its container, after a checkpoint.
@@ -4346,7 +5090,7 @@ export function App() {
     };
     const appendLine = (line: string) => updateParts((parts) => appendLineToParts(parts, line));
     const startedAt = Date.now();
-    const promptText = `${settings.loadProjectSkills ? "Before starting, read SKILLS.md in the project root and any skills/*.md files if present, and follow them.\n\n" : ""}Codecelot read tools are available over MCP (list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, network_errors, runtime_errors, live_events, performance_report, network_performance; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context. They are read-only.\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
+    const promptText = `${settings.loadProjectSkills ? "Before starting, read SKILLS.md in the project root and any skills/*.md files if present, and follow them.\n\n" : ""}Codecelot tools are available over MCP (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, network_errors, runtime_errors, live_events, performance_report, network_performance; plus write/run tools such as propose_change, run_tests, check_rules, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
     let harnessOk = false;
     let quotaBlockedHarness = false;
     try {
@@ -5529,6 +6273,7 @@ export function App() {
             onClick={() => {
               setActiveTab(tab);
               setViewCollapsed("tools", false);
+              if (tab === "Chat with your agent") void refreshCheckpoints();
             }}
           >
             {tab === "Preview" ? (
@@ -6133,7 +6878,7 @@ export function App() {
                       if (mode === "harness") { void checkAgentHealth(); void refreshCheckpoints(); }
                     }}
                   >
-                    <option value="direct">Direct API (read tools + proposals)</option>
+                    <option value="direct">Direct API (tools + proposals)</option>
                     <option value="harness">Harness (OpenCode)</option>
                   </select>
                 </label>
@@ -6177,7 +6922,7 @@ export function App() {
                       </div>
                     ) : null}
                     <div className="chatBody" ref={chatBodyRef}>
-                      {chatEntries.length === 0 ? <p className="panelText">Ask about the selected block, or ask for a change. Changes arrive as proposals.</p> : null}
+                      {chatEntries.length === 0 ? <p className="panelText">Ask about the selected block, or ask for a change. The agent reads, edits, and runs checks within your tool permissions (Settings ▸ Agent).</p> : null}
                       {chatEntries.map((entry, entryIndex) => (
                         <div key={entryIndex} className={`chatEntry ${entry.role}`}>
                           <span className="chatRole">{entry.role === "user" ? "You" : settings.chatMode === "harness" ? "OpenCode" : activeProvider?.name ?? "Agent"}</span>
@@ -6190,7 +6935,14 @@ export function App() {
                                   <summary>{summarizeToolCalls(part.calls)}</summary>
                                   <ul>
                                     {part.calls.map((call, callIndex) => (
-                                      <li key={callIndex}>{toolCallDetail(call)}</li>
+                                      <li key={callIndex}>
+                                        {toolCallDetail(call)}
+                                        {checkpointIdOf(call) ? (
+                                          <span style={{ display: "block", color: "var(--muted)", fontSize: 11 }}>
+                                            Checkpoint {checkpointIdOf(call)} — Restore in Chat ▸ Checkpoints
+                                          </span>
+                                        ) : null}
+                                      </li>
                                     ))}
                                   </ul>
                                 </details>
@@ -6203,7 +6955,7 @@ export function App() {
                           {entry.quotaWarnings?.map((warning) => <span key={warning} className="structuredChip quotaWarningChip" title="A quota budget is at least 80% used. Nothing stops yet; automatic tasks pause at the limit and manual turns ask.">⚠ {warning}</span>)}
                           {entry.structured ? <span className="structuredChip" title="The provider answered in the enforced reply + proposals format.">structured output</span> : null}
                           {entry.structuredFallback ? <span className="structuredChip" title="This provider rejected structured output, so Codecelot retried without it.">structured output rejected — plain reply</span> : null}
-                          {entry.toolsFallback ? <span className="structuredChip" title="This model rejected read tools, so Codecelot answered without them.">read tools rejected — plain reply</span> : null}
+                          {entry.toolsFallback ? <span className="structuredChip" title="This model rejected tools, so Codecelot answered without them.">tools rejected — plain reply</span> : null}
                           {entry.skillFiles && entry.skillFiles.length > 0 ? <span className="structuredChip" title="Project skill files sent to the agent with this turn.">skills: {entry.skillFiles.join(", ")}</span> : null}
                           {entry.retryDraft ? (
                             <div className="draftWarning">
@@ -6222,6 +6974,12 @@ export function App() {
                               <strong>{proposal.state === "pending" ? "Proposal ready — not applied yet" : `Proposal ${proposal.state}`}: {proposal.title}</strong>
                               <span className="proposalMeta">{proposalActionLabel(proposal)}</span>
                               {proposal.description ? <p>{proposal.description}</p> : null}
+                              {proposal.diff ? (
+                                <details open>
+                                  <summary>Diff</summary>
+                                  <DiffView diff={proposal.diff} />
+                                </details>
+                              ) : null}
                               <details>
                                 <summary>Code</summary>
                                 <pre className="stackTrace">{proposal.newCode}</pre>
@@ -6265,14 +7023,23 @@ export function App() {
                     <div className="checkpointList">
                       <div className="panelHeading">
                         <span>Checkpoints</span>
-                        <span className="lightbulb" title="Saved before each harness turn and terminal command. Restore overwrites project files."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                        <span className="lightbulb" title="Saved before agent edits, harness turns, and terminal commands. Diff shows what changed since; Restore overwrites project files."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                         <button type="button" className="iconButton" onClick={() => void refreshCheckpoints()}>Refresh</button>
                       </div>
-                      {checkpoints.length === 0 ? <p className="panelText">No checkpoints yet. They appear before harness turns and terminal commands.</p> : null}
+                      {checkpoints.length === 0 ? <p className="panelText">No checkpoints yet. They appear before agent edits, harness turns, and terminal commands.</p> : null}
                       {checkpoints.slice(0, 10).map((checkpoint) => (
                         <p key={checkpoint.id} className="checkpointRow">
                           <span>{new Date(checkpoint.at).toLocaleString()} · {checkpoint.kind} · {checkpoint.reason}</span>
-                          <button type="button" onClick={() => void restoreCheckpoint(checkpoint)}>Restore</button>
+                          <span style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              title="Show what changed since this checkpoint"
+                              onClick={() => void openCheckpointDiff(checkpoint)}
+                            >
+                              Diff
+                            </button>
+                            <button type="button" onClick={() => void restoreCheckpoint(checkpoint)}>Restore</button>
+                          </span>
                         </p>
                       ))}
                     </div>
@@ -7011,6 +7778,20 @@ export function App() {
         ) : null}
       </main>
 
+      {agentFileNote ? (
+        <div
+          role="status"
+          style={{
+            display: "flex", gap: 10, alignItems: "center", justifyContent: "space-between",
+            padding: "6px 14px", fontSize: 12, color: "var(--amber)",
+            borderTop: "1px solid var(--amber)", background: "rgba(224, 168, 62, 0.08)",
+          }}
+        >
+          <span>{agentFileNote}</span>
+          <button type="button" className="iconButton" onClick={() => setAgentFileNote("")}>Dismiss</button>
+        </div>
+      ) : null}
+
       {notice ? <footer className="notice">{notice}</footer> : null}
 
       {projectModalOpen ? (
@@ -7143,7 +7924,7 @@ export function App() {
             ) : null}
             {settingsTab === "Agent" ? (
               <div className="agentSettings">
-            <h3>Agent route <span className="lightbulb" title="Direct API talks to a saved provider and only proposes changes. Harness runs OpenCode in the agent container and edits after a checkpoint."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            <h3>Agent route <span className="lightbulb" title="Direct API talks to a saved provider; Harness runs OpenCode in the agent container. Both use the same tools, under the tool permissions below. Edits take a checkpoint first."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <label>
               Route
               <select
@@ -7154,7 +7935,7 @@ export function App() {
                   if (mode === "harness") { void checkAgentHealth(); void refreshCheckpoints(); }
                 }}
               >
-                <option value="direct">Direct API (read tools + proposals)</option>
+                <option value="direct">Direct API (tools + proposals)</option>
                 <option value="harness">Harness (OpenCode)</option>
               </select>
             </label>
@@ -7264,6 +8045,51 @@ export function App() {
                   </label>
                 ))}
               </>
+            )}
+            <h3>Tool permissions <span className="lightbulb" title="What the agent may do with its tools, on either route. Allow runs it, Ask pauses the turn for your approval, Deny refuses it. Changes save right away."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            {permissionsNote ? <p className="panelText">{permissionsNote}</p> : null}
+            {permissionsData ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {permissionRows(permissionsData).map((row) => (
+                  <div
+                    key={row.id}
+                    style={{ display: "flex", gap: 10, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap" }}
+                  >
+                    <span style={{ minWidth: 0 }}>
+                      <strong style={{ fontSize: 13 }}>{row.label}</strong>
+                      {row.description ? (
+                        <span className="panelText" style={{ display: "block" }}>{row.description}</span>
+                      ) : null}
+                    </span>
+                    <span role="group" aria-label={`${row.label} permission`} style={{ display: "flex", gap: 4 }}>
+                      {(["allow", "ask", "deny"] as PermissionMode[]).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          aria-pressed={row.mode === mode}
+                          title={mode === "allow" ? `Allow ${row.label.toLowerCase()} without asking`
+                            : mode === "ask" ? `Ask before each ${row.label.toLowerCase()} action`
+                              : `Refuse ${row.label.toLowerCase()} actions`}
+                          style={row.mode === mode
+                            ? { background: "var(--surfaceRaised)", borderColor: "var(--accent)", color: "var(--text)" }
+                            : { color: "var(--muted)" }}
+                          onClick={() => void savePermission(row.id, mode)}
+                        >
+                          {mode === "allow" ? "Allow" : mode === "ask" ? "Ask" : "Deny"}
+                        </button>
+                      ))}
+                    </span>
+                  </div>
+                ))}
+                <p className="panelText">
+                  Outside the project is always refused; secret files (.env, keys) are always refused.
+                </p>
+              </div>
+            ) : (
+              <p className="panelText">
+                {permissionsNote ? null : "Loading tool permissions… "}
+                <button type="button" onClick={() => void refreshPermissions()}>Retry</button>
+              </p>
             )}
             <h3>Usage today <span className="lightbulb" title="Codecelot's own count from its usage ledger in the config folder. Measured means the provider reported token counts; estimated means counted from text length. Other tools using the same key are not counted here."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             {usageNote ? <p className="panelText">Usage unavailable: {usageNote}</p> : null}
@@ -7773,6 +8599,94 @@ export function App() {
               <button type="button" onClick={() => setLayout((previous) => cancelPending(previous))}>
                 {layout.pending.applied ? "First free slot" : "Cancel"}
               </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {approvals.length > 0 ? (
+        <div className="modalOverlay" style={{ zIndex: 30 }}>
+          <div className="modal modalWide" role="alertdialog" aria-label="Agent approval needed">
+            <h2>Agent approval needed{approvals.length > 1 ? ` (1 of ${approvals.length})` : ""}</h2>
+            <p className="panelText">
+              The agent is paused, waiting for your decision on this exact action.
+            </p>
+            <p>
+              <strong>{approvals[0].summary}</strong>
+            </p>
+            <p className="proposalMeta">
+              {approvals[0].tool}{approvals[0].class ? ` · ${approvals[0].class}` : ""}
+              {approvals[0].createdAt ? ` · ${new Date(approvals[0].createdAt).toLocaleTimeString()}` : ""}
+            </p>
+            {approvals[0].detail ? (
+              <pre className="stackTrace" style={{ whiteSpace: "pre-wrap" }}>{approvals[0].detail}</pre>
+            ) : null}
+            {approvals[0].diff ? <DiffView diff={approvals[0].diff} /> : null}
+            {approvalError ? <p className="errorText">{approvalError}</p> : null}
+            <div className="modalActions" style={{ justifyContent: "flex-start", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                disabled={Boolean(approvalBusy)}
+                title="Allow this one action, then ask again next time"
+                onClick={() => void decideApproval(approvals[0], "allow_once")}
+              >
+                {approvalBusy === approvals[0].id ? <span className="spinner" /> : null} Allow once
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(approvalBusy)}
+                title="Allow this kind of action for the rest of this session"
+                onClick={() => void decideApproval(approvals[0], "allow_session")}
+              >
+                Allow for this session
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(approvalBusy)}
+                title="Refuse this action; the agent is told no"
+                onClick={() => void decideApproval(approvals[0], "deny")}
+              >
+                Deny
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {checkpointDiff ? (
+        <div className="modalOverlay" style={{ zIndex: 20 }} onClick={() => setCheckpointDiff(null)}>
+          <div
+            className="modal modalWide"
+            role="dialog"
+            aria-label="Checkpoint diff"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2>Checkpoint diff</h2>
+            <p className="panelText">
+              Changes since {new Date(checkpointDiff.checkpoint.at).toLocaleString()}
+              {" · "}{checkpointDiff.checkpoint.kind} · {checkpointDiff.checkpoint.reason}
+            </p>
+            {checkpointDiff.loading ? (
+              <p className="panelText"><span className="spinner" /> Loading diff…</p>
+            ) : checkpointDiff.error ? (
+              <p className="errorText">{checkpointDiff.error}</p>
+            ) : checkpointDiff.files.length === 0 ? (
+              <p className="panelText">No file changes since this checkpoint.</p>
+            ) : (
+              checkpointDiff.files.map((file, index) => (
+                <details key={file.path} open={index === 0} style={{ marginBottom: 8 }}>
+                  <summary>
+                    {file.path} <span className="proposalMeta">{file.status}</span>
+                  </summary>
+                  {file.diff ? <DiffView diff={file.diff} /> : <p className="panelText">No diff text for this file.</p>}
+                </details>
+              ))
+            )}
+            {checkpointDiff.truncated ? (
+              <p className="panelText">Diff truncated by the server; the largest changes are shortened.</p>
+            ) : null}
+            <div className="modalActions">
+              <button type="button" onClick={() => setCheckpointDiff(null)}>Close</button>
             </div>
           </div>
         </div>

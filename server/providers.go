@@ -851,7 +851,9 @@ func (config serverConfig) handleProviderModels(response http.ResponseWriter, re
 
 // proposal is one suggested change. Nothing is written until accepted.
 // Mode "append" adds newCode at the end of the file and never replaces an
-// existing block; mode "replace" swaps the block named by BlockName.
+// existing block; mode "replace" swaps the block named by BlockName;
+// mode "file" replaces the whole file with newCode. Diff, when present,
+// is the unified diff the card shows.
 type proposal struct {
 	Title       string `json:"title"`
 	File        string `json:"file"`
@@ -859,6 +861,7 @@ type proposal struct {
 	Mode        string `json:"mode,omitempty"`
 	NewCode     string `json:"newCode"`
 	Description string `json:"description,omitempty"`
+	Diff        string `json:"diff,omitempty"`
 }
 
 type chatMessage struct {
@@ -881,7 +884,7 @@ type expectedProposal struct {
 
 // agentSystemPrompt tells the model the proposal contract, every turn.
 const agentSystemPrompt = `You are the agent inside Codecelot, a code editor with a graph of code blocks.
-You never edit files directly. When a code change would help, propose it.
+When tools are offered, use them: read before changing, run tests and rules to check your work, and either apply a change with edit_file/write_file/apply_change (a checkpoint is made first and the user can restore it) or propose_change when the user should decide first. Without tools, propose changes instead of claiming you edited anything.
 Reply in plain language first. Then, only if you propose changes, end with one fenced json block exactly like:
 ` + "```json" + `
 {"proposals":[{"title":"Short title","file":"main.js","blockName":"validateTitle","mode":"replace","newCode":"full replacement code for that block","description":"what it does"}]}
@@ -1146,10 +1149,12 @@ func parseChatToolCalls(data []byte) (map[string]any, []chatToolCall) {
 	return message, calls
 }
 
-// directToolDefinitions renders the read tools as OpenAI-style functions.
+// directToolDefinitions renders every agent tool as an OpenAI-style
+// function: read, run checks, write, run project, destructive. The
+// permission table decides what actually runs.
 func directToolDefinitions() []map[string]any {
 	definitions := []map[string]any{}
-	for _, def := range readToolDefinitions() {
+	for _, def := range agentToolDefinitions() {
 		definitions = append(definitions, map[string]any{
 			"type": "function",
 			"function": map[string]any{
@@ -1248,7 +1253,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		Context            string            `json:"context"`
 		ExpectedProposal   *expectedProposal `json:"expectedProposal,omitempty"`
 		Structured         bool              `json:"structured,omitempty"`
-		Tools              *bool             `json:"tools,omitempty"` // absent means read tools on
+		Tools              *bool             `json:"tools,omitempty"` // absent means tools on
 	}
 	if err := decodeJSONBody(request, &body); err != nil {
 		writeError(response, http.StatusBadRequest, err)
@@ -1313,14 +1318,14 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	if body.Project != "" && (body.LoadSkills == nil || *body.LoadSkills) {
 		skills = config.loadProjectSkills(body.Project)
 	}
-	// Read tools ride normal chat turns. Draft turns keep structured
+	// Tools ride normal chat turns. Draft turns keep structured
 	// output instead: Gemini's OpenAI-compatible endpoint refuses tools
 	// and structured output in one request, so a turn picks one.
 	toolsEnabled := body.Project != "" && body.ExpectedProposal == nil &&
 		(body.Tools == nil || *body.Tools)
 	systemPrompt := agentSystemPrompt
 	if toolsEnabled {
-		systemPrompt += "\n\nRead-only tools may be offered with this turn (list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, network_errors, runtime_errors, live_events, performance_report, network_performance). Use them to inspect the project yourself instead of asking the user to paste files or context. They cannot write, run, or delete anything; code changes still arrive as proposals the user accepts."
+		systemPrompt += "\n\nTools may be offered with this turn: read (list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, network_errors, runtime_errors, live_events, performance_report, network_performance, project_status, list_checkpoints, monitor_health), run checks in the editor (run_tests, check_rules, run_chain), write (edit_file, write_file, apply_change, propose_change), run the project in its container (install_project, run_command, run_terminal_command), and destructive (delete_file, stop_command, restore_checkpoint). The user's permission table (allow/ask/deny per class) decides what runs; ask pauses for their answer and deny refuses plainly. Writes and commands checkpoint first. Secret files (.env, keys) are always refused. Prefer inspecting with tools over asking the user to paste context, verify fixes with run_tests/check_rules, and name the checkpoint when you changed something."
 	}
 	if skills.Text != "" {
 		systemPrompt += "\n\n" + skills.Text
@@ -1405,7 +1410,7 @@ candidateLoop:
 		// Structured output per provider setting. Auto tries it, retries
 		// plain once on a schema rejection, remembers the rejection.
 		mode := normalizeStructuredOutput(current.StructuredOutput)
-		// Read tools only on the chat style for now; the Responses style
+		// Tools only on the chat style for now; the Responses style
 		// keeps structured output. Tools and structured output never ride
 		// together (Gemini refuses the combination), so tools win a turn.
 		useTools := toolsEnabled && effectiveAPIStyle(current) != "responses" &&
@@ -1416,6 +1421,7 @@ candidateLoop:
 		structuredFallback := false
 		toolsFallback := false
 		toolEvents := []map[string]any{}
+		toolProposals := []proposal{}
 		toolUsage := []usageEntry{}
 		toolMessages := []map[string]any{}
 		for _, message := range messages {
@@ -1463,9 +1469,10 @@ candidateLoop:
 				Milliseconds: time.Since(started).Milliseconds(),
 			})
 		}
-		// The read-tool loop: the model may ask for read tools, Codecelot
-		// runs them (allow class, project-confined) and hands results
-		// back, capped per turn. Each provider call is recorded.
+		// The tool loop: the model may ask for tools, Codecelot runs
+		// them through the permission table (project-confined, secret
+		// files refused, writes checkpointed) and hands results back,
+		// capped per turn. Each provider call is recorded.
 		const maxToolRounds = 6
 		const maxToolCalls = 12
 		var status int
@@ -1521,7 +1528,7 @@ candidateLoop:
 					if strings.TrimSpace(call.Arguments) != "" {
 						_ = json.Unmarshal([]byte(call.Arguments), &arguments)
 					}
-					result, toolErr := config.executeReadTool(request.Context(), body.Project, call.Name, arguments)
+					result, toolErr := config.executeAgentTool(request.Context(), body.Project, call.Name, arguments)
 					if toolErr != nil {
 						encoded, _ := json.Marshal(map[string]any{"error": toolErr.Error()})
 						content = string(encoded)
@@ -1533,10 +1540,23 @@ candidateLoop:
 						if len(content) > 16000 {
 							content = content[:16000] + "\n[tool result trimmed]"
 						}
+						event["id"] = result.EventID
+						event["toolCallId"] = call.ID
 						event["detail"] = result.Summary
 						event["blocks"] = result.Blocks
 						event["files"] = result.Files
 						event["locations"] = result.Files
+						event["edited"] = result.Edited
+						if result.Checkpoint != nil {
+							event["checkpoint"] = result.Checkpoint
+						}
+						if result.Diff != "" {
+							event["diff"] = result.Diff
+						}
+						if result.Proposal != nil {
+							event["proposal"] = result.Proposal
+							toolProposals = append(toolProposals, *result.Proposal)
+						}
 					}
 				}
 				toolEvents = append(toolEvents, event)
@@ -1623,6 +1643,9 @@ candidateLoop:
 			cleanReply, proposals = recoverDraftProposal(reply, *body.ExpectedProposal)
 		}
 		proposals = applyExpectedProposal(proposals, body.ExpectedProposal)
+		// Proposals the model made with propose_change join the reply's
+		// cards; Accept is still the user's call.
+		proposals = append(proposals, toolProposals...)
 		answeredBy := map[string]any{
 			"providerId": current.ID, "provider": current.Name,
 			"model": current.Model, "tier": candidate.tier,
@@ -1999,7 +2022,7 @@ func cleanProposal(item proposal) (proposal, bool) {
 	item.File = strings.TrimSpace(strings.ReplaceAll(item.File, "\\", "/"))
 	item.BlockName = strings.TrimSpace(item.BlockName)
 	item.Mode = strings.ToLower(strings.TrimSpace(item.Mode))
-	if item.Mode != "append" && item.Mode != "replace" {
+	if item.Mode != "append" && item.Mode != "replace" && item.Mode != "file" {
 		item.Mode = ""
 	}
 	item.Description = strings.TrimSpace(item.Description)

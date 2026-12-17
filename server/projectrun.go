@@ -57,15 +57,21 @@ func monitorCandidates(parsed *url.URL) []string {
 	return []string{viaHost.String(), parsed.String()}
 }
 
-// handleProjectHealth polls one localhost URL and reports up/down,
-// HTTP status, and latency. Any HTTP answer counts as up; redirects are
-// reported, not followed, so a redirect cannot smuggle the poll elsewhere.
+// handleProjectHealth polls one localhost URL and reports up/down.
 func (config serverConfig) handleProjectHealth(response http.ResponseWriter, request *http.Request) {
 	parsed, err := validateMonitorURL(request.URL.Query().Get("url"))
 	if err != nil {
 		writeError(response, http.StatusBadRequest, err)
 		return
 	}
+	writeJSON(response, http.StatusOK, checkProjectHealth(parsed))
+}
+
+// checkProjectHealth reports HTTP status and latency for one validated
+// localhost URL. Any HTTP answer counts as up; redirects are reported,
+// not followed, so a redirect cannot smuggle the poll elsewhere. The
+// monitor_health agent tool shares this with the Monitor tab.
+func checkProjectHealth(parsed *url.URL) map[string]any {
 	client := &http.Client{
 		Timeout: 3 * time.Second,
 		CheckRedirect: func(next *http.Request, via []*http.Request) error {
@@ -81,16 +87,15 @@ func (config serverConfig) handleProjectHealth(response http.ResponseWriter, req
 			continue
 		}
 		reply.Body.Close()
-		writeJSON(response, http.StatusOK, map[string]any{
+		return map[string]any{
 			"up":         true,
 			"status":     reply.StatusCode,
 			"latencyMs":  time.Since(started).Milliseconds(),
 			"checkedUrl": candidate,
-		})
-		return
+		}
 	}
-	writeJSON(response, http.StatusOK, map[string]any{
+	return map[string]any{
 		"up":    false,
 		"error": fmt.Sprintf("no answer from %s (%v)", parsed.String(), lastErr),
-	})
+	}
 }

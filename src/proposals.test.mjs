@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyProposalToText, proposalActionLabel } from "./proposals.ts";
+import { applyProposalToText, normalizeProposal, proposalActionLabel } from "./proposals.ts";
 
 const catFile = `class Cat {
 \tconstructor(color) {
@@ -99,4 +99,55 @@ test("labels say append or replace plainly", () => {
     proposalActionLabel({ file: "main.test.js", blockName: "Cat", mode: "append", newCode: "test(\"x\", () => {});" }),
     "Append to main.test.js · for Cat",
   );
+});
+
+test("file mode replaces the whole file with code, exactly", () => {
+  const next = applyProposalToText(catFile, {
+    file: "main.js",
+    mode: "file",
+    code: "const cat = 1;",
+  });
+  assert.equal(next, "const cat = 1;");
+  // Creating a new file is the same path with empty base text.
+  assert.equal(
+    applyProposalToText("", { file: "notes/todo.md", mode: "file", code: "# Todo\n" }),
+    "# Todo\n",
+  );
+  // newCode still works when a draft carries the whole file.
+  assert.equal(
+    applyProposalToText(catFile, { file: "main.js", mode: "file", newCode: "x\n" }),
+    "x\n",
+  );
+});
+
+test("normalizeProposal accepts propose_change and draft shapes", () => {
+  const fromTool = normalizeProposal({
+    file: "src/feed.js",
+    mode: "file",
+    code: "export const feed = [];\n",
+    diff: "--- a/src/feed.js\n+++ b/src/feed.js\n+export const feed = [];",
+    description: "Start the feed module",
+  });
+  assert.equal(fromTool.title, "Write src/feed.js");
+  assert.equal(fromTool.newCode, "export const feed = [];\n");
+  assert.equal(fromTool.mode, "file");
+  assert.match(fromTool.diff, /\+export const feed/);
+  assert.equal(proposalActionLabel(fromTool), "Write src/feed.js (whole file)");
+
+  const draft = normalizeProposal({
+    title: "Add Dog", file: "main.js", blockName: "Cat", mode: "append", newCode: dogCode,
+  });
+  assert.equal(draft.title, "Add Dog");
+  assert.equal(draft.newCode, dogCode);
+  assert.equal(draft.diff, undefined);
+});
+
+test("normalizeProposal refuses proposals it cannot apply", () => {
+  assert.equal(normalizeProposal(null), null);
+  assert.equal(normalizeProposal({ mode: "file", code: "x" }), null);
+  assert.equal(normalizeProposal({ file: "main.js", mode: "file" }), null);
+  assert.equal(normalizeProposal({ file: "  ", code: "x" }), null);
+  // An unknown mode is dropped, not trusted; code still applies as legacy.
+  const odd = normalizeProposal({ file: "main.js", mode: "delete", code: "x\n" });
+  assert.equal(odd.mode, undefined);
 });

@@ -83,11 +83,16 @@ container, never outside it.
 
 ## Agent connection
 
-Chat talks to direct model APIs: any OpenAI-compatible address (Gemini,
-OpenRouter, Groq, Meta, local Ollama, custom). Codecelot owns the loop.
-The model only proposes changes as a JSON block; nothing is written until
-the user accepts a proposal, and unit tests plus rules are rechecked
-after applying. Provider settings and keys live outside the workspace in
+Chat talks to direct model APIs: any OpenAI-compatible address (Google
+AI Studio, OpenRouter, Groq, Meta, local Ollama, custom). Codecelot owns
+the loop. On normal turns the model is offered the same tools the user
+has — read, run checks in the editor, write, run the project,
+destructive — behind one allow/ask/deny permission table
+(`server/agenttools.go`, Settings ▸ Agent). Writes and commands
+checkpoint through the agent sidecar first and return a diff;
+proposals wait for the user's Accept. The harness route reaches the
+same tools over MCP (`agent/mcp-server.mjs`), and native harness calls
+are classed into the same table by the sidecar. Provider settings and keys live outside the workspace in
 `CODECELOT_CONFIG_DIR` (Docker: the `codecelot-config` named volume at
 `/config`; local: `~/.config/codecelot`), file permissions 0600. Keys are
 write-only from the screen: the server reports only whether one is set.

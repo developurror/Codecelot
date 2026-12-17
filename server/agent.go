@@ -87,6 +87,12 @@ func (config serverConfig) handleAgentCheckpointRestore(response http.ResponseWr
 	config.proxyAgent(response, request, "/checkpoints/restore")
 }
 
+// handleAgentCheckpointDiff forwards the checkpoint diff request: what
+// changed since one checkpoint, per file, with unified diffs.
+func (config serverConfig) handleAgentCheckpointDiff(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/checkpoints/diff")
+}
+
 func (config serverConfig) handleAgentProcessStart(response http.ResponseWriter, request *http.Request) {
 	config.proxyAgent(response, request, "/process/start")
 }

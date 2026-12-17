@@ -3,18 +3,23 @@
 // A chat entry is a list of parts; message text stays its own part.
 
 export interface ToolCall {
-  id?: string;
+  id?: string | number;
   title: string;
   status?: string;
   locations?: string[];
   edited?: boolean;
-  // Codecelot read tools (direct loop and MCP) name themselves and the
+  // Codecelot tools (direct loop and MCP) name themselves and the
   // blocks/files they touched, so chat can label them and the graph can
-  // light up like the user clicked there.
+  // light up like the user clicked there. Write tools also carry the
+  // checkpoint taken before the edit, and propose_change its proposal.
   name?: string;
   detail?: string;
+  summary?: string;
   blocks?: { file: string; name: string }[];
   files?: string[];
+  checkpoint?: string | { id?: string };
+  diff?: string;
+  proposal?: unknown;
 }
 
 export type ChatPart =
@@ -59,8 +64,12 @@ function mergeToolCall(previous: ToolCall, next: ToolCall): ToolCall {
     edited: previous.edited || next.edited,
     name: next.name || previous.name,
     detail: next.detail || previous.detail,
+    summary: next.summary || previous.summary,
     blocks: next.blocks?.length ? next.blocks : previous.blocks,
     files: next.files?.length ? next.files : previous.files,
+    checkpoint: next.checkpoint || previous.checkpoint,
+    diff: next.diff || previous.diff,
+    proposal: next.proposal ?? previous.proposal,
   };
 }
 
@@ -157,7 +166,8 @@ export function summarizeToolCalls(calls: ToolCall[]): string {
 export function toolCallDetail(call: ToolCall): string {
   const status = call.status ? ` · ${call.status}` : "";
   const locations = call.locations?.length ? ` (${call.locations.join(", ")})` : "";
-  const detail = call.detail ? ` — ${call.detail}` : "";
+  const detailText = call.detail || call.summary;
+  const detail = detailText ? ` — ${detailText}` : "";
   return `${toolCallLabel(call)}${status}${detail}${locations}`;
 }
 
@@ -191,4 +201,11 @@ export function segmentsFromText(text: string): ChatPart[] {
     }
   }
   return parts;
+}
+
+// checkpointIdOf reads the checkpoint id off a write tool event. The
+// server sends the whole checkpoint entry; older events sent the id.
+export function checkpointIdOf(call: ToolCall): string {
+  if (!call.checkpoint) return "";
+  return typeof call.checkpoint === "string" ? call.checkpoint : call.checkpoint.id ?? "";
 }

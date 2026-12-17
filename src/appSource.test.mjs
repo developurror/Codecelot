@@ -53,7 +53,7 @@ test("live matching considers vue/ts sources, not just runnable js", () => {
   assert.match(app, /const loaded = allSources\.filter\(\(file\) => \/\\\.\(js\|mjs\|cjs\)\$\/\.test\(file\.path\)\);/);
   assert.match(app, /buildLiveFiles\(\s*liveSourceFiles\.length \? liveSourceFiles : projectFiles,/s);
   assert.match(app, /liveFilesRef\.current = liveFiles;/);
-  assert.match(app, /diagnoseRealInputForBlocks\(focus, currentFile, capturedEvents, liveFiles\)/);
+  assert.match(app, /diagnoseRealInputForBlocks\(focus, filePath, capturedEvents, liveFiles\)/);
   // Diagnostics say how much was considered, so zero is checkable.
   assert.match(app, /liveBlocksConsidered\} block/);
   assert.match(app, /considered/);
@@ -240,7 +240,7 @@ test("provider cards and model overlay are wired", () => {
 test("agent settings picker is wired and persisted", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   assert.match(app, /Agent route/);
-  assert.match(app, /Direct API \(read tools \+ proposals\)/);
+  assert.match(app, /Direct API \(tools \+ proposals\)/);
   assert.match(app, /Harness \(OpenCode\)/);
   assert.match(app, /renderProviderOptions\(\)/);
   assert.match(app, /modelPickerOptions\(savedProviderWithModels\(provider\)\)/);
@@ -280,11 +280,67 @@ test("quotas, prices, and stop-and-ask are wired", () => {
   assert.match(app, /entry\.quotaWarnings/);
 });
 
-test("direct read tools collapse in chat and light the graph; drafts keep structured", () => {
+test("direct tools collapse in chat and light the graph; drafts keep structured", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   assert.match(app, /tools: !expectedProposal,/);
   assert.match(app, /appendToolToParts\(parts, call\)/);
-  assert.match(app, /lightToolBlocks\(result\.toolEvents\)/);
-  assert.match(app, /Codecelot read tools are available over MCP/);
-  assert.match(app, /Direct API \(read tools \+ proposals\)/);
+  assert.match(app, /applyToolEvents\(result\.toolEvents\.map/);
+  assert.match(app, /Codecelot tools are available over MCP/);
+  assert.match(app, /Direct API \(tools \+ proposals\)/);
+});
+
+// Slice 7 write/run tools: permissions in Settings ▸ Agent, approval
+// modal for ask mode, browser-run check jobs, tool-event polling with
+// a baseline cursor, proposal/checkpoint diffs through one DiffView.
+test("agent write/run tools are wired in the UI", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  // Permissions: load, segmented control, immediate save, hard refusals.
+  assert.match(app, /<h3>Tool permissions /);
+  assert.match(app, /apiJson<PermissionsData>\("\/api\/agent\/permissions"\)/);
+  assert.match(app, /method: "PUT",\n\s+headers: \{ "Content-Type": "application\/json" \},\n\s+body: JSON\.stringify\(\{ permissions: nextPermissions \}\)/);
+  assert.match(app, /\["allow", "ask", "deny"\] as PermissionMode\[\]/);
+  assert.match(app, /Outside the project is always refused; secret files \(\.env, keys\) are always refused\./);
+  // Approvals: poll, modal with exact action, three decisions, queue count.
+  assert.match(app, /\/api\/agent\/approvals\?project=/);
+  assert.match(app, /Agent approval needed/);
+  assert.match(app, /1 of \$\{approvals\.length\}/);
+  assert.match(app, /decideApproval\(approvals\[0\], "allow_once"\)/);
+  assert.match(app, /Allow for this session/);
+  assert.match(app, /decideApproval\(approvals\[0\], "deny"\)/);
+  assert.match(app, /<DiffView diff=\{approvals\[0\]\.diff\} \/>/);
+  // Browser-run jobs: poll, one at a time, handled ids, result post.
+  assert.match(app, /\/api\/agent\/tool-jobs\?project=/);
+  assert.match(app, /handledJobIdsRef\.current\.add\(job\.id\)/);
+  assert.match(app, /job\.tool === "run_tests" \? await runAgentTestJob\(args\)/);
+  assert.match(app, /job\.tool === "check_rules" \? await runAgentRuleJob\(args\)/);
+  assert.match(app, /job\.tool === "run_chain" \? await runAgentChainJob\(args\)/);
+  assert.match(app, /\/result`, \{\n\s+method: "POST",/);
+  assert.match(app, /runTestsAction\(tests, block \|\| file \|\| "all", files, \{ fromAgent: true \}\)/);
+  assert.match(app, /checkRulesAction\(\{ file, block, files, meta, fromAgent: true \}\)/);
+  assert.match(app, /previewRegistryFor\(/);
+  assert.match(app, /Agent chain run/);
+  // Agent runs never trigger auto-fix.
+  assert.match(app, /if \(!options\.fromAgent && passed < results\.length\) maybeAutoFix/);
+  assert.match(app, /if \(!options\.fromAgent && held < results\.length\) maybeAutoFix/);
+  // Tool events: baseline cursor, seen ids shared with direct chat,
+  // dirty open file keeps user text with a note.
+  assert.match(app, /\/api\/agent\/tool-events\?project=\$\{encodeURIComponent\(pollProject\)\}&since=\$\{since\}/);
+  assert.match(app, /eventCursorRef\.current = data\.latest \?\? 0;/);
+  assert.match(app, /seenToolEventIdsRef\.current\.has\(key\)/);
+  assert.match(app, /applyToolEvents\(result\.toolEvents\.map/);
+  assert.match(app, /Your unsaved edits are still in the editor/);
+  // Proposals: normalised (draft + propose_change), diff card, file mode.
+  assert.match(app, /normalizeProposal\(raw\)/);
+  assert.match(app, /addProposal\(call\.proposal\)/);
+  assert.match(app, /<DiffView diff=\{proposal\.diff\} \/>/);
+  // Checkpoint diff modal next to Restore, truncated note.
+  assert.match(app, /openCheckpointDiff\(checkpoint\)/);
+  assert.match(app, /"\/api\/agent\/checkpoints\/diff"/);
+  assert.match(app, /Diff truncated by the server/);
+  // Write tool events name their checkpoint in chat.
+  assert.match(app, /Checkpoint \{checkpointIdOf\(call\)\} — Restore in Chat ▸ Checkpoints/);
+  // Poll cadence: approvals 1.5s, jobs 1s, events 2s.
+  assert.match(app, /agentPollRef\.current\.approvals\(\), 1500\)/);
+  assert.match(app, /agentPollRef\.current\.jobs\(\), 1000\)/);
+  assert.match(app, /agentPollRef\.current\.events\(\), 2000\)/);
 });

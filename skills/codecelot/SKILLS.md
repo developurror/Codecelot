@@ -71,17 +71,25 @@ Rules for tests:
   the captured text.
 - `assertEqual` compares deep values, so objects and arrays work.
 
-## Direct API chat: you propose, the user accepts
+## Tools: inspect, check, then change
 
-Read tools may be offered (list_files, read_file, search_code,
+Tools may be offered: read (list_files, read_file, search_code,
 list_blocks, read_block, block_wires, relationships, list_tests,
 list_rules, network_errors, runtime_errors, live_events,
-performance_report, network_performance). Use them to inspect the
-project instead of asking the user to paste context. They are
-read-only and refuse secret files. In direct API chat you never edit
-files. You propose changes, and the
-user accepts or rejects each one. After an accepted change, Codecelot
-rechecks unit tests and rules.
+performance_report, network_performance, project_status,
+list_checkpoints, monitor_health), run checks in the editor
+(run_tests, check_rules, run_chain), write (edit_file, write_file,
+apply_change, propose_change), run the project in its container
+(install_project, run_command, run_terminal_command), and destructive
+(delete_file, stop_command, restore_checkpoint). Use them to inspect
+the project instead of asking the user to paste context. Secret files
+(.env, keys) are always refused. The user's permission table
+(allow/ask/deny per class) decides what runs; ask pauses for their
+answer and deny refuses plainly — report that, do not retry around it.
+Writes and commands checkpoint first; name the checkpoint when you
+changed something, and verify fixes with run_tests or check_rules.
+Use propose_change when the user should decide before anything is
+written; its diff shows on a card they accept or reject.
 
 When a code change would help, end your reply with exactly one fenced
 json block in exactly this shape:
