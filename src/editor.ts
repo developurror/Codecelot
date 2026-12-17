@@ -759,7 +759,8 @@ export function findTypeMismatches(source: string): TypeMismatch[] {
 
 export type ShortcutAction =
   | "find" | "replace" | "save" | "comment" | "duplicateLine" | "moveLineUp"
-  | "moveLineDown" | "deleteLine" | "indent" | "outdent" | "goToLine" | "closeDialog";
+  | "moveLineDown" | "deleteLine" | "indent" | "outdent" | "goToLine" | "closeDialog"
+  | "completion" | "hover" | "definition";
 
 export const shortcutLabels: Record<ShortcutAction, string> = {
   find: "Find",
@@ -774,6 +775,9 @@ export const shortcutLabels: Record<ShortcutAction, string> = {
   outdent: "Outdent",
   goToLine: "Go to line",
   closeDialog: "Close dialog",
+  completion: "Code completion",
+  hover: "Hover information",
+  definition: "Go to definition",
 };
 
 export const defaultShortcuts: Record<ShortcutAction, string> = {
@@ -789,6 +793,9 @@ export const defaultShortcuts: Record<ShortcutAction, string> = {
   outdent: "shift+tab",
   goToLine: "ctrl+g",
   closeDialog: "escape",
+  completion: "ctrl+space",
+  hover: "alt+h",
+  definition: "f12",
 };
 
 // bindingFromEvent names a key press like "ctrl+shift+d" for storage.
@@ -798,7 +805,7 @@ export function bindingFromEvent(event: { key: string; ctrlKey: boolean; metaKey
   if (event.altKey) parts.push("alt");
   if (event.shiftKey && event.key.length > 1) parts.push("shift");
   else if (event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) parts.push("shift");
-  parts.push(event.key.toLowerCase());
+  parts.push(event.key === " " ? "space" : event.key.toLowerCase());
   return parts.join("+");
 }
 
@@ -810,7 +817,8 @@ export function matchesBinding(
   if (!binding) return false;
   const wanted = binding.split("+");
   const key = wanted[wanted.length - 1];
-  if (event.key.toLowerCase() !== key) return false;
+  const pressed = event.key === " " ? "space" : event.key.toLowerCase();
+  if (pressed !== key) return false;
   if (wanted.includes("ctrl") !== (event.ctrlKey || event.metaKey)) return false;
   if (wanted.includes("alt") !== event.altKey) return false;
   // Shift is implied by symbols like "/" on some layouts; only enforce it

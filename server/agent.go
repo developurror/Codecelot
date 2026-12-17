@@ -71,6 +71,13 @@ func (config serverConfig) handleAgentHealth(response http.ResponseWriter, reque
 	config.proxyAgent(response, request, "/health")
 }
 
+// handleAgentLsp forwards one language-server action (diagnostics,
+// completion, hover, definition) to the sidecar, where the servers
+// run inside the agent container boundary.
+func (config serverConfig) handleAgentLsp(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/lsp")
+}
+
 func (config serverConfig) handleAgentPrompt(response http.ResponseWriter, request *http.Request) {
 	config.proxyAgent(response, request, "/acp/prompt")
 }

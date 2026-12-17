@@ -115,6 +115,7 @@ func newHandler(config serverConfig) http.Handler {
 	mux.HandleFunc("GET /api/skills/codecelot", config.handleBundledSkill)
 	mux.HandleFunc("GET /api/language", config.handleLanguageConfigs)
 	mux.HandleFunc("GET /api/agent/health", config.handleAgentHealth)
+	mux.HandleFunc("POST /api/agent/lsp", config.handleAgentLsp)
 	mux.HandleFunc("POST /api/agent/prompt", config.handleAgentPrompt)
 	mux.HandleFunc("POST /api/agent/run", config.handleAgentRun)
 	mux.HandleFunc("GET /api/project-health", config.handleProjectHealth)

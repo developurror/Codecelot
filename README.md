@@ -23,7 +23,12 @@ Early. This repo has:
   EditorConfig, tsconfig, VS Code, ESLint, Prettier, Biome, Stylelint,
   and agent instruction files a project has, shows where each editor
   rule came from, and applies EditorConfig/tsconfig basics (indent,
-  line endings, trim, final newline) on save
+  line endings, trim, final newline) on save. With the agent
+  container running, language servers (TypeScript, JavaScript, Vue)
+  add diagnostics in the editor and on graph blocks, code completion
+  (Ctrl+Space, or type a dot), hover, and go to definition (F12);
+  project servers and TypeScript win over the bundled ones, and
+  Settings ▸ Linting says which server is running or why not
 - visual groups, classes you can open, and export/import between files
   from the Project panel: file badges count imports and exports, and
   angular wires in the tree connect each importing file to its source
@@ -71,8 +76,8 @@ Early. This repo has:
 - a small server, and a Docker setup that shares only the workspace folder
 - a small example project in `examples/todo-crud`
 
-Not here yet: a real terminal (PTY), Git panel, language servers (LSP),
-other harnesses (Claude Code, Codex).
+Not here yet: a real terminal (PTY), Git panel, other harnesses
+(Claude Code, Codex), language servers beyond TypeScript/JavaScript/Vue.
 
 ## Run with Docker
 

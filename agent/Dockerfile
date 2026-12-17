@@ -3,12 +3,22 @@
 # Harness logins (opencode auth login) live in agent-home, never the workspace.
 FROM node:24-alpine
 
+# Bundled language servers (open licenses, no VS Code extensions):
+# typescript-language-server + TypeScript (Apache-2.0) and Volar
+# @vue/language-server (MIT). Volar is pinned to 2.2.10, the last line
+# with a standalone mode; 3.x needs a tsserver bridge (see agent/lsp.mjs).
+# Project copies win when they can run standalone.
 RUN apk add --no-cache git \
-    && npm install --global --no-audit --no-fund opencode-ai@1.19.6
+    && npm install --global --no-audit --no-fund \
+      opencode-ai@1.19.6 \
+      typescript-language-server@6.1.0 \
+      typescript@5.9.3 \
+      @vue/language-server@2.2.10
 
 WORKDIR /agent
 COPY agent/sidecar.mjs ./sidecar.mjs
 COPY agent/mcp-server.mjs ./mcp-server.mjs
+COPY agent/lsp.mjs ./lsp.mjs
 
 # Harness home on the private volume, owned by the runtime user so a fresh
 # named volume is writable. HOME/XDG point there too, so a plain
