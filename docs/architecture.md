@@ -282,12 +282,26 @@ latency, with open-in-new-window and an embedded frame (host apps
 sending X-Frame-Options will stay blank there; agent previews have that
 header stripped by the proxy).
 
+## Language support
+
+Slice 1 (2026-12-17) reads the configs a project already has instead
+of inventing new ones. The Go server detects them read-only
+(`GET /api/language`, `server/language.go`): EditorConfig,
+tsconfig/jsconfig, VS Code settings, ESLint, Prettier, Biome,
+Stylelint, package.json tool keys, and agent markdown (`SKILLS.md`,
+`AGENTS.md`, `CLAUDE.md`, `.cursor/rules`, Copilot instructions).
+Small declarative configs ship their text; code configs and markdown
+are named only, never executed. `src/languageSupport.ts` parses
+EditorConfig (globs, nearest-folder merge, `root = true`), tsconfig
+basics (`newLine`, `baseUrl`, `paths`), and VS Code settings, and
+layers them over Codecelot's lint settings with a named source per
+rule, shown in Settings ▸ Linting. Indent, trim, end-of-line, and
+final-newline rules apply on save; config files are never rewritten.
+tsconfig aliases resolve the Project panel's import/export
+connections across TS/Vue sources. Running project lint tools and
+LSP language servers are later slices; see `docs/design-notes.md`.
+
 ## Shelved ideas
 
-`docs/design-notes.md` holds ideas that are noted but not built. The
-first one: language support, linting, and agent markdown files should
-be configurable and follow existing conventions — ESLint, Prettier,
-`.editorconfig`, `tsconfig.json`, LSP language servers, VS Code
-settings, `AGENTS.md` / `SKILLS.md` — instead of Codecelot inventing
-its own. Not implemented; see the note for why and for the first step
-when it is unshelved.
+`docs/design-notes.md` holds ideas that are noted but not built, and
+the remaining slices of the language-support note above.
