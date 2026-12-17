@@ -722,6 +722,14 @@ export const treeWireMinWidth = 330;
 // Right-hand gutter the wires run in, reserved only while they show.
 export const treeWireGutter = 76;
 
+export interface TreeWireAnchor {
+  y: number;
+  // Right edge of the row's visible content (name, type, badges),
+  // including its depth indent. Wires hug this edge instead of
+  // running to the panel's far right.
+  contentRight: number;
+}
+
 export interface TreeWire {
   key: string;
   kind: ConnectionRow["kind"];
@@ -732,63 +740,95 @@ export interface TreeWire {
   laneX: number;
   sourceY: number;
   targetY: number;
-  contentRight: number;
+  sourceRight: number;
+  targetRight: number;
   focused: boolean;
 }
 
+// Space between a row's content and its wire lane / arrowhead.
+const treeWireClearance = 14;
+// Minimum horizontal distance between overlapping vertical lanes.
+const treeWireLaneSpacing = 7;
+
 // treeWirePaths turns connections between visible file rows into
-// angular wire paths in the tree's right gutter, Space style: dot on
-// the source (exporter) row, straight run in its own lane, arrowhead
-// into the importing row. Overlapping spans get separate lanes so
-// wires never merge into one line. Slim panels get no wires at all.
+// angular wire paths, Space style: dot beside the source (exporter)
+// row, straight run in its own lane, arrowhead into the importing
+// row. Each lane sits just right of the wider endpoint row's actual
+// content (name and badges, depth included), so arrows land beside
+// the files they connect even in a wide panel. Overlapping spans
+// step outward only as far as needed to stay readable. Slim panels
+// get no wires at all.
 export function treeWirePaths(
   rows: ConnectionRow[],
-  rowCenters: Map<string, number>,
+  rowAnchors: Map<string, TreeWireAnchor | number>,
   width: number,
   currentFile = "",
 ): TreeWire[] {
   if (width < treeWireMinWidth) return [];
-  const contentRight = width - treeWireGutter;
+  // Rows measured before content edges existed (and plain tests) may
+  // pass only a centre; treat their content as ending at the gutter.
+  const anchorOf = (path: string): TreeWireAnchor | undefined => {
+    const anchor = rowAnchors.get(path);
+    if (anchor === undefined) return undefined;
+    return typeof anchor === "number"
+      ? { y: anchor, contentRight: width - treeWireGutter }
+      : anchor;
+  };
   const seen = new Set<string>();
-  const candidates: { row: ConnectionRow; sourceY: number; targetY: number }[] = [];
+  const candidates: {
+    row: ConnectionRow;
+    source: TreeWireAnchor;
+    target: TreeWireAnchor;
+  }[] = [];
   for (const row of rows) {
     if (!row.fromFile || !row.toFile || row.fromFile === row.toFile) continue;
     const pair = `${row.kind}:${row.fromFile}->${row.toFile}`;
     if (seen.has(pair)) continue;
     seen.add(pair);
-    const sourceY = rowCenters.get(row.toFile);
-    const targetY = rowCenters.get(row.fromFile);
-    if (sourceY === undefined || targetY === undefined) continue;
-    candidates.push({ row, sourceY, targetY });
+    const source = anchorOf(row.toFile);
+    const target = anchorOf(row.fromFile);
+    if (!source || !target) continue;
+    candidates.push({ row, source, target });
   }
   // Longest spans first, so short wires fill the lanes they leave free.
   candidates.sort((left, right) =>
-    Math.abs(right.sourceY - right.targetY) - Math.abs(left.sourceY - left.targetY));
-  const laneSpans: { low: number; high: number }[][] = [];
+    Math.abs(right.source.y - right.target.y) - Math.abs(left.source.y - left.target.y));
+  const placed: { laneX: number; low: number; high: number }[] = [];
   const wires: TreeWire[] = [];
-  for (const { row, sourceY, targetY } of candidates) {
-    const low = Math.min(sourceY, targetY) - 3;
-    const high = Math.max(sourceY, targetY) + 3;
-    let lane = laneSpans.findIndex((spans) =>
-      spans.every((span) => high < span.low || low > span.high));
-    if (lane < 0 && laneSpans.length < 9) {
-      lane = laneSpans.length;
-      laneSpans.push([]);
+  for (const { row, source, target } of candidates) {
+    const low = Math.min(source.y, target.y) - 3;
+    const high = Math.max(source.y, target.y) + 3;
+    const widestEndpoint = Math.max(source.contentRight, target.contentRight);
+    // Start beside the wider endpoint, then step right until this
+    // vertical run clears every overlapping lane already placed.
+    let laneX = widestEndpoint + treeWireClearance;
+    for (;;) {
+      const clash = placed.find((other) =>
+        high >= other.low && low <= other.high &&
+        Math.abs(other.laneX - laneX) < treeWireLaneSpacing);
+      if (!clash) break;
+      laneX = clash.laneX + treeWireLaneSpacing;
     }
-    if (lane < 0) lane = 8; // gutter full: share the innermost lane
-    laneSpans[lane].push({ low, high });
-    const laneX = width - 12 - lane * 7;
+    // Keep the lane inside the panel; only a row whose content fills
+    // the whole width can push it this far, and the reserved gutter
+    // normally leaves room for several lanes.
+    laneX = Math.min(laneX, width - 10);
+    placed.push({ laneX, low, high });
+    const sourceRight = Math.round(source.contentRight);
+    const targetRight = Math.round(target.contentRight);
+    const roundedLaneX = Math.round(laneX);
     wires.push({
       key: row.key,
       kind: row.kind,
       label: row.label,
       fromFile: row.fromFile,
       toFile: row.toFile,
-      path: `M ${contentRight} ${sourceY} H ${laneX} V ${targetY} H ${contentRight + 9}`,
-      laneX,
-      sourceY,
-      targetY,
-      contentRight,
+      path: `M ${sourceRight + 4} ${source.y} H ${roundedLaneX} V ${target.y} H ${targetRight + 11}`,
+      laneX: roundedLaneX,
+      sourceY: source.y,
+      targetY: target.y,
+      sourceRight,
+      targetRight,
       focused: row.fromFile === currentFile || row.toFile === currentFile,
     });
   }

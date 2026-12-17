@@ -9022,11 +9022,13 @@ function performanceRows(metadata: ProjectMeta) {
 
 
 // TreeWires draws the import/export/test connections as angular wires
-// in the tree's right gutter (Space style) instead of a separate list:
-// dot on the source row, lane run, arrowhead into the importing row.
-// It measures the visible file rows, so collapsed or filtered-out
-// files simply have no wire. When the panel is too slim the wires
-// hide entirely and only the count badges remain.
+// beside the tree rows (Space style) instead of a separate list: dot
+// beside the source row, lane run just right of the rows' content,
+// arrowhead into the importing row. It measures each visible file
+// row's content edge (name, type, badges, depth indent included), so
+// lanes stay close to the files even in a wide panel, and collapsed
+// or filtered-out files simply have no wire. When the panel is too
+// slim the wires hide entirely and only the count badges remain.
 function TreeWires({
   rows,
   currentFile,
@@ -9037,9 +9039,11 @@ function TreeWires({
   onOpenFile: (path: string) => void;
 }) {
   const svgRef = useRef<SVGSVGElement>(null);
-  const [geometry, setGeometry] = useState<{ width: number; height: number; centers: Map<string, number> }>(
-    { width: 0, height: 0, centers: new Map() },
-  );
+  const [geometry, setGeometry] = useState<{
+    width: number;
+    height: number;
+    anchors: Map<string, { y: number; contentRight: number }>;
+  }>({ width: 0, height: 0, anchors: new Map() });
   const geometryKey = useRef("");
   useEffect(() => {
     const wrap = svgRef.current?.parentElement;
@@ -9049,19 +9053,30 @@ function TreeWires({
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
         const wrapRect = wrap.getBoundingClientRect();
-        const centers = new Map<string, number>();
+        const anchors = new Map<string, { y: number; contentRight: number }>();
         wrap.querySelectorAll<HTMLElement>("[data-tree-path]").forEach((row) => {
           const path = row.dataset.treePath;
           if (!path) return;
           const rect = row.getBoundingClientRect();
-          centers.set(path, rect.top - wrapRect.top + rect.height / 2);
+          // The row button stretches the full panel width; its
+          // children (icon, name, type, test link, count badges) end
+          // where the visible content ends. That edge, depth indent
+          // included, is what the wire lane hugs.
+          let contentRight = rect.left - wrapRect.left;
+          row.querySelectorAll<HTMLElement>(".treeMain > *").forEach((child) => {
+            contentRight = Math.max(contentRight, child.getBoundingClientRect().right - wrapRect.left);
+          });
+          anchors.set(path, {
+            y: rect.top - wrapRect.top + rect.height / 2,
+            contentRight,
+          });
         });
         // Height from the tree list itself: the overlay svg must not
         // feed its own old height back into the measurement.
         const treeRect = wrap.querySelector("ul.tree")?.getBoundingClientRect();
         const height = treeRect ? Math.ceil(treeRect.bottom - wrapRect.top) : wrap.clientHeight;
-        const next = { width: wrap.clientWidth, height, centers };
-        const key = `${next.width}x${next.height}:${[...centers].map(([path, y]) => `${path}@${Math.round(y)}`).join("|")}`;
+        const next = { width: wrap.clientWidth, height, anchors };
+        const key = `${next.width}x${next.height}:${[...anchors].map(([path, anchor]) => `${path}@${Math.round(anchor.y)},${Math.round(anchor.contentRight)}`).join("|")}`;
         if (key !== geometryKey.current) {
           geometryKey.current = key;
           setGeometry(next);
@@ -9075,7 +9090,7 @@ function TreeWires({
     if (treeList) observer.observe(treeList);
     return () => { cancelAnimationFrame(frame); observer.disconnect(); };
   }, [rows, currentFile]);
-  const wires = treeWirePaths(rows, geometry.centers, geometry.width, currentFile);
+  const wires = treeWirePaths(rows, geometry.anchors, geometry.width, currentFile);
   // Reserve the gutter only while wires show, so a slim panel (or a
   // project with no visible connections) keeps the full row width.
   useEffect(() => {
@@ -9104,9 +9119,9 @@ function TreeWires({
         >
           <title>{`${wire.label} — click to open ${wire.toFile}`}</title>
           <path d={wire.path} fill="none" />
-          <circle cx={wire.laneX} cy={wire.sourceY} r="3" />
+          <circle cx={wire.sourceRight + 4} cy={wire.sourceY} r="3" />
           <polygon
-            points={`${wire.contentRight + 1},${wire.targetY} ${wire.contentRight + 10},${wire.targetY - 4.5} ${wire.contentRight + 10},${wire.targetY + 4.5}`}
+            points={`${wire.targetRight + 2},${wire.targetY} ${wire.targetRight + 11},${wire.targetY - 4.5} ${wire.targetRight + 11},${wire.targetY + 4.5}`}
           />
         </g>
       ))}
