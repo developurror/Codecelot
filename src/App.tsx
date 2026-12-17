@@ -9023,12 +9023,12 @@ function performanceRows(metadata: ProjectMeta) {
 
 // TreeWires draws the import/export/test connections as angular wires
 // beside the tree rows (Space style) instead of a separate list: dot
-// beside the source row, lane run just right of the rows' content,
-// arrowhead into the importing row. It measures each visible file
-// row's content edge (name, type, badges, depth indent included), so
-// lanes stay close to the files even in a wide panel, and collapsed
-// or filtered-out files simply have no wire. When the panel is too
-// slim the wires hide entirely and only the count badges remain.
+// beside the source row's content, bend lane near the panel's right
+// edge, arrowhead beside the importing row's content. It measures
+// each visible file row's content edge (name, type, badges, depth
+// indent included) for the dot and arrowhead, and collapsed or
+// filtered-out files simply have no wire. When the panel is too slim
+// the wires hide entirely and only the count badges remain.
 function TreeWires({
   rows,
   currentFile,
@@ -9061,7 +9061,7 @@ function TreeWires({
           // The row button stretches the full panel width; its
           // children (icon, name, type, test link, count badges) end
           // where the visible content ends. That edge, depth indent
-          // included, is what the wire lane hugs.
+          // included, is what the dot and arrowhead hug.
           let contentRight = rect.left - wrapRect.left;
           row.querySelectorAll<HTMLElement>(".treeMain > *").forEach((child) => {
             contentRight = Math.max(contentRight, child.getBoundingClientRect().right - wrapRect.left);
