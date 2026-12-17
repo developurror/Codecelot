@@ -1107,3 +1107,40 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 }
 .diagnosticBadge.severity1 { color: #f0a3a3; }
 .diagnosticBadge.severity2 { color: var(--amber); }
+
+/* History tab: timeline snapshots + local Git. */
+.historySection { padding: 4px 14px 14px; border-bottom: 1px solid var(--border); }
+.historySection h3 { margin: 10px 0 6px; font-size: 13px; }
+.historySection h4 { margin: 14px 0 6px; font-size: 12px; color: var(--muted); }
+.historySection .panelText { padding: 0; }
+.historyNote { color: var(--amber); }
+.historyRow {
+  display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center;
+  justify-content: space-between; padding: 6px 0;
+  border-bottom: 1px solid rgba(42, 47, 58, 0.55); font-size: 12px;
+}
+.historyRowMain { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; min-width: 0; }
+.historyReason { color: var(--muted); font-size: 11px; }
+.historyRowActions { display: flex; gap: 6px; flex-wrap: wrap; }
+.historyRowActions button, .gitBulkRow button { padding: 3px 8px; font-size: 12px; }
+.historyDiff { flex-basis: 100%; min-width: 0; }
+.gitBranchRow { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin: 6px 0; }
+.gitBulkRow { display: flex; gap: 8px; align-items: center; margin: 8px 0 2px; font-size: 12px; color: var(--muted); }
+.gitBadges { display: inline-flex; gap: 4px; }
+.gitBadge {
+  border: 1px solid currentColor; border-radius: 999px;
+  padding: 0 6px; font-size: 10px; line-height: 1.6;
+}
+.gitBadge.staged { color: var(--okGreen); }
+.gitBadge.unstaged { color: var(--amber); }
+.gitBadge.untracked { color: #7cc7e0; }
+.gitBadge.conflict { color: var(--errorRed); }
+.gitFileName {
+  border: none; background: none; padding: 2px 0; text-align: left;
+  font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all;
+}
+.gitFileName:hover:not(:disabled) { color: var(--accent); }
+.gitCommitBox { display: grid; gap: 8px; margin-top: 12px; }
+.gitCommitBox > input { width: 100%; }
+.gitLogRow { margin: 4px 0; font-size: 12px; }
+.gitLogRow code { color: var(--amber); }

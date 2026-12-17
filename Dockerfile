@@ -18,6 +18,8 @@ COPY server/skills ./skills
 RUN CGO_ENABLED=0 go build -trimpath -o /codecelot-server .
 
 FROM alpine:3.21
+# git for the local-only Git panel (status/stage/commit/branches; no remotes).
+RUN apk add --no-cache git
 # Fixed ids so compose can run the container as the workspace owner.
 RUN addgroup -g 1000 codecelot && adduser -D -u 1000 -G codecelot codecelot
 WORKDIR /app

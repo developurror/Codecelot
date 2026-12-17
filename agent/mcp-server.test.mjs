@@ -17,6 +17,8 @@ const allToolNames = [
   "run_tests", "check_rules", "run_chain", "project_status",
   "install_project", "run_command", "run_terminal_command", "stop_command",
   "monitor_health", "list_checkpoints", "restore_checkpoint",
+  "git_status", "git_diff", "git_log", "file_history",
+  "git_stage", "git_unstage", "git_commit", "git_branch", "git_init",
 ];
 
 // startMcp spawns the MCP server against one Codecelot server URL and

@@ -127,6 +127,10 @@ import {
   wordBeforeCaret, worstSeverity,
   type LspCompletionItem, type LspDiagnostic, type LspStatus,
 } from "./lsp.ts";
+import {
+  canRedo, canUndo, parseHistories, reconcileHistory, recordEdit,
+  redoEdit, serializeHistories, undoEdit, type EditHistory,
+} from "./history.ts";
 
 interface AgentProcess {
   id: number;
@@ -319,6 +323,22 @@ interface CheckpointDiffState {
   truncated: boolean;
 }
 
+// Timeline snapshot metadata from /api/history (content stays server-side
+// until a diff or restore asks for it).
+interface TimelineEntry { id: string; at: string; reason: string; bytes: number }
+
+interface GitFileStatus {
+  path: string; origPath?: string; index: string; worktree: string;
+  staged: boolean; unstaged: boolean; untracked: boolean;
+  conflicted: boolean; outsideProject: boolean;
+}
+interface GitLogEntry { hash: string; short: string; author: string; date: string; subject: string }
+interface GitStatusView {
+  isRepo: boolean; repoRoot?: string; branch: string; upstream?: string;
+  ahead: number; behind: number; detached: boolean;
+  files: GitFileStatus[]; branches: string[]; log: GitLogEntry[]; note?: string;
+}
+
 // DiffView renders one unified diff: added lines green, removed red,
 // context muted, headers amber. Shared by proposal cards, the approval
 // prompt, and the checkpoint diff. Long diffs are capped with a count.
@@ -342,7 +362,7 @@ function DiffView({ diff }: { diff: string }) {
   );
 }
 
-const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Run project", "Chat with your agent", "Console", "About"] as const;
+const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Run project", "History", "Chat with your agent", "Console", "About"] as const;
 type InspectorTab = (typeof inspectorTabs)[number];
 
 // Internal tab id stays "Preview" so saved sessions keep working; the
@@ -354,6 +374,7 @@ const tabLabels: Record<InspectorTab, string> = {
   Performance: "Performance",
   Preview: "Debugger",
   "Run project": "Run project",
+  History: "History",
   "Chat with your agent": "Chat with your agent",
   Console: "Console",
   About: "About",
@@ -366,6 +387,7 @@ const tabIcons: Record<InspectorTab, string> = {
   Performance: "fa-gauge-high",
   Preview: "fa-bug",
   "Run project": "fa-rocket",
+  History: "fa-clock-rotate-left",
   "Chat with your agent": "fa-comments",
   Console: "fa-terminal",
   About: "fa-circle-question",
@@ -378,6 +400,7 @@ const tabHelp: Record<InspectorTab, string> = {
   Performance: "Speed numbers from graph and test runs, plus network response times per route. Slowest block is marked; save a baseline to see changes.",
   Preview: "Run and Debug: visual debugger. Run a graph chain (one selected block, or Shift-click connected blocks to add steps) and watch inputs, outputs, errors, mocks, and live capture from the running app.",
   "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
+  History: "Timeline snapshots of the open file (saved on save and around agent writes; restore or diff any of them) and local Git: status, stage, unstage, commit, branches, log, diff. No push or pull, no credentials.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API and Harness (OpenCode) share the same tools over MCP: read, write, and run checks, each allowed, asked, or denied in Settings ▸ Agent ▸ Tool permissions. Edits take a checkpoint first; proposals wait for your Accept.",
   Console: "Output from runs, tests, rules, and Debugger. Terminal runs one command in the agent container, no shell.",
   About: "What this version does, and where its settings and metadata live.",
@@ -670,6 +693,26 @@ export function App() {
   const [agentChainSteps, setAgentChainSteps] = useState<ChainJobStep[]>([]);
   const [terminalCommand, setTerminalCommand] = useState("");
   const [terminalBusy, setTerminalBusy] = useState(false);
+  // History tab: timeline snapshots for the open file + local Git.
+  const [timelineEntries, setTimelineEntries] = useState<TimelineEntry[]>([]);
+  const [timelineNote, setTimelineNote] = useState("");
+  const [timelineDiff, setTimelineDiff] = useState<{ id: string; diff: string } | null>(null);
+  const [gitStatus, setGitStatus] = useState<GitStatusView | null>(null);
+  const [gitNote, setGitNote] = useState("");
+  const [gitBusy, setGitBusy] = useState(false);
+  const [gitDiffView, setGitDiffView] = useState<{ path: string; staged: boolean; diff: string } | null>(null);
+  const [commitMessage, setCommitMessage] = useState("");
+  const [newBranchName, setNewBranchName] = useState("");
+  const [gitIdentity, setGitIdentity] = useState<{ name: string; email: string }>(() =>
+    loadJson("codecelot.gitIdentity", { name: "", email: "" }));
+  // Persistent undo/redo stacks per editor view, kept in this browser so
+  // they survive save and reload. undoVersion re-renders the buttons.
+  const editHistoriesRef = useRef<Map<string, EditHistory>>(
+    new Map(Object.entries(parseHistories(localStorage.getItem("codecelot.undo")))),
+  );
+  const undoSeenRef = useRef<{ key: string; text: string }>({ key: "", text: "" });
+  const applyingUndoRef = useRef(false);
+  const [undoVersion, setUndoVersion] = useState(0);
   const [caretLine, setCaretLine] = useState(1);
   const [findOpen, setFindOpen] = useState(false);
   const [replaceOpen, setReplaceOpen] = useState(false);
@@ -6333,6 +6376,228 @@ export function App() {
     if (!annotationSpacer) return { start, end };
     return { start: paddedOffsetToReal(start, annotationSpacer), end: paddedOffsetToReal(end, annotationSpacer) };
   };
+  // Persistent undo/redo: one stack per editor view (whole file, block,
+  // member, test file), stored in this browser. Saving does not clear
+  // it, and it is still there after a reload. Typing bursts group into
+  // one step (see src/history.ts).
+  const undoKey = !project
+    ? ""
+    : showingTests
+      ? `${project}::${testEditor.path}::test`
+      : currentFile
+        ? `${project}::${currentFile}::${editorMode === "member" && selectedMember
+            ? `${selectedMember.className}.${selectedMember.memberName}`
+            : editorMode === "block" && selectedBlock ? selectedBlock.id : "whole"}`
+        : "";
+  const persistEditHistories = () => {
+    try {
+      localStorage.setItem(
+        "codecelot.undo",
+        serializeHistories(Object.fromEntries(editHistoriesRef.current)),
+      );
+    } catch { /* convenience only; a full storage must not break typing */ }
+  };
+  useEffect(() => {
+    if (!undoKey) return;
+    const seen = undoSeenRef.current;
+    if (applyingUndoRef.current) {
+      applyingUndoRef.current = false;
+      undoSeenRef.current = { key: undoKey, text: displayText };
+      return;
+    }
+    if (seen.key !== undoKey) {
+      // Opening a view: keep its stack when the text still matches the
+      // stack top (save + reload), else start fresh on the real text.
+      const reconciled = reconcileHistory(editHistoriesRef.current.get(undoKey), displayText);
+      editHistoriesRef.current.set(undoKey, reconciled);
+      undoSeenRef.current = { key: undoKey, text: displayText };
+      persistEditHistories();
+      setUndoVersion((version) => version + 1);
+      return;
+    }
+    if (seen.text === displayText) return;
+    const current = editHistoriesRef.current.get(undoKey)
+      ?? reconcileHistory(undefined, seen.text);
+    const caret = editorSelection().start;
+    editHistoriesRef.current.set(undoKey, recordEdit(current, displayText, caret, Date.now()));
+    undoSeenRef.current = { key: undoKey, text: displayText };
+    persistEditHistories();
+    setUndoVersion((version) => version + 1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [undoKey, displayText]);
+  const currentEditHistory = undoKey ? editHistoriesRef.current.get(undoKey) : undefined;
+  void undoVersion; // read so the buttons re-render when stacks change
+  const undoAvailable = currentEditHistory ? canUndo(currentEditHistory) : false;
+  const redoAvailable = currentEditHistory ? canRedo(currentEditHistory) : false;
+  const applyUndoStep = (step: (history: EditHistory) => EditHistory | null) => {
+    if (!undoKey) return;
+    const current = editHistoriesRef.current.get(undoKey);
+    if (!current) return;
+    const next = step(current);
+    if (!next) return;
+    editHistoriesRef.current.set(undoKey, next);
+    applyingUndoRef.current = true;
+    persistEditHistories();
+    setUndoVersion((version) => version + 1);
+    applyTextEdit({
+      text: next.present.text,
+      selectionStart: Math.min(next.present.caret, next.present.text.length),
+      selectionEnd: Math.min(next.present.caret, next.present.text.length),
+    });
+  };
+  const doUndo = () => applyUndoStep(undoEdit);
+  const doRedo = () => applyUndoStep(redoEdit);
+
+  // History tab data: timeline snapshots for the open file and the
+  // project's local Git status. Both refresh on tab open, file change,
+  // and after every action; failures land in a plain note.
+  const refreshHistoryGit = useCallback(async () => {
+    if (!project) return;
+    if (currentFile) {
+      try {
+        const body = await apiJson<{ entries: TimelineEntry[] }>(
+          `/api/history?project=${encodeURIComponent(project)}&path=${encodeURIComponent(currentFile)}`,
+        );
+        setTimelineEntries(body.entries ?? []);
+        setTimelineNote("");
+      } catch (error) {
+        setTimelineEntries([]);
+        setTimelineNote(error instanceof Error ? error.message : String(error));
+      }
+    } else {
+      setTimelineEntries([]);
+    }
+    try {
+      const status = await apiJson<GitStatusView>(`/api/git?project=${encodeURIComponent(project)}`);
+      setGitStatus(status);
+      setGitNote("");
+    } catch (error) {
+      setGitStatus(null);
+      setGitNote(error instanceof Error ? error.message : String(error));
+    }
+  }, [project, currentFile]);
+  useEffect(() => {
+    if (activeTab === "History") void refreshHistoryGit();
+  }, [activeTab, refreshHistoryGit]);
+
+  const runGitAction = async (action: string, extra: Record<string, unknown> = {}) => {
+    if (!project || gitBusy) return;
+    setGitBusy(true);
+    try {
+      const body = await apiJson<{ summary: string; status: GitStatusView }>("/api/git", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, action, ...extra }),
+      });
+      setGitStatus(body.status);
+      setGitNote("");
+      log(body.summary);
+      if (action === "commit") setCommitMessage("");
+      if (action === "branch-create-switch" || action === "branch-create") setNewBranchName("");
+      // A branch switch can change files on disk; reload the open file
+      // when it has no unsaved edits, and refresh the tree either way.
+      await loadProjectFiles(project).catch(() => {});
+      if ((action === "branch-switch" || action === "branch-create-switch") && currentFile && !isDirty) {
+        await openFile(project, currentFile, "activate").catch(() => {});
+      }
+    } catch (error) {
+      setGitNote(error instanceof Error ? error.message : String(error));
+    } finally {
+      setGitBusy(false);
+    }
+  };
+
+  const showGitDiff = async (path: string, staged: boolean) => {
+    if (gitDiffView?.path === path && gitDiffView.staged === staged) {
+      setGitDiffView(null);
+      return;
+    }
+    try {
+      const body = await apiJson<{ diff: string }>(
+        `/api/git/diff?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}${staged ? "&staged=1" : ""}`,
+      );
+      setGitDiffView({ path, staged, diff: body.diff });
+    } catch (error) {
+      setGitNote(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const showTimelineDiff = async (entry: TimelineEntry) => {
+    if (timelineDiff?.id === entry.id) {
+      setTimelineDiff(null);
+      return;
+    }
+    try {
+      const body = await apiJson<{ diff: string }>(
+        `/api/history/entry?project=${encodeURIComponent(project)}&path=${encodeURIComponent(currentFile)}&id=${encodeURIComponent(entry.id)}`,
+      );
+      setTimelineDiff({ id: entry.id, diff: body.diff });
+    } catch (error) {
+      setTimelineNote(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const snapshotNow = async () => {
+    if (!project || !currentFile) return;
+    try {
+      // Whole-file view snapshots what you see (draft included, labelled);
+      // block/member views snapshot the file on disk.
+      const body = await apiJson<{ entries: TimelineEntry[] }>("/api/history/snapshot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(editorMode === "whole" && !showingTests
+          ? { project, path: currentFile, content: editorText, reason: isDirty ? "manual snapshot (unsaved draft)" : "manual snapshot" }
+          : { project, path: currentFile, reason: "manual snapshot" }),
+      });
+      setTimelineEntries(body.entries ?? []);
+      setTimelineNote("");
+      log(`Snapshot saved for ${currentFile}.`);
+    } catch (error) {
+      setTimelineNote(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const restoreTimeline = async (entry: TimelineEntry) => {
+    if (!project || !currentFile) return;
+    if (!window.confirm(
+      `Restore ${currentFile} to the snapshot from ${new Date(entry.at).toLocaleString()} (${entry.reason})? `
+      + "The current file is snapshotted first, so this can be undone from the same list.",
+    )) return;
+    try {
+      if (isDirty && editorMode === "whole" && !showingTests) {
+        // Keep the unsaved draft reachable in the timeline too.
+        await apiJson("/api/history/snapshot", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            project, path: currentFile, content: editorText,
+            reason: "unsaved draft before restore",
+          }),
+        }).catch(() => {});
+      }
+      const body = await apiJson<{ content: string; entries: TimelineEntry[] }>("/api/history/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, path: currentFile, id: entry.id }),
+      });
+      draftsRef.current.delete(`${project}::${currentFile}::whole`);
+      localStorage.setItem("codecelot.drafts", JSON.stringify(Object.fromEntries(draftsRef.current)));
+      setFileText(body.content);
+      setEditorText(body.content);
+      setSavedEditorText(body.content);
+      setEditorMode("whole");
+      setSelectedBlockId("");
+      setTimelineEntries(body.entries ?? []);
+      setTimelineDiff(null);
+      setTimelineNote("");
+      log(`Restored ${currentFile} from the ${entry.reason} snapshot.`);
+      await loadProjectFiles(project).catch(() => {});
+      void refreshHistoryGit();
+    } catch (error) {
+      setTimelineNote(error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const lineOp = (op: (text: string, start: number, end: number) => TextEdit) => {
     const { start, end } = editorSelection();
     applyTextEdit(op(displayText, start, end));
@@ -7648,7 +7913,244 @@ export function App() {
                   </>
                 )}
               </div>
-) : activeTab === "Console" ? (
+) : activeTab === "History" ? (
+              <>
+                <div className="panelHeading stickyPanelHeader">
+                  <span>History</span>
+                  <span className="lightbulb" title={tabHelp.History}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                  <button type="button" className="iconButton" title="Refresh timeline and Git status" disabled={!project} onClick={() => void refreshHistoryGit()}>
+                    <i className="fa-solid fa-rotate" aria-hidden="true" /> Refresh
+                  </button>
+                </div>
+                <div className="historySection">
+                  <h3>Timeline{currentFile ? ` — ${currentFile}` : ""}</h3>
+                  {!currentFile ? <p className="panelText">Open a file to see its snapshots.</p> : null}
+                  {currentFile ? (
+                    <p className="panelText">
+                      Snapshots are saved on save and around agent writes, outside the project folder.
+                      Undo in the editor (Ctrl+Z) also survives save and reload.
+                    </p>
+                  ) : null}
+                  {timelineNote ? <p className="panelText historyNote">{timelineNote}</p> : null}
+                  {currentFile && timelineEntries.length === 0 && !timelineNote ? (
+                    <p className="panelText">No snapshots yet. Save the file, or take one now.</p>
+                  ) : null}
+                  {timelineEntries.map((entry) => (
+                    <div key={entry.id} className="historyRow">
+                      <span className="historyRowMain">
+                        <strong>{new Date(entry.at).toLocaleString()}</strong>
+                        <span className="historyReason">{entry.reason} · {entry.bytes} bytes</span>
+                      </span>
+                      <span className="historyRowActions">
+                        <button type="button" title="Diff the current file against this snapshot (what Restore would change)" onClick={() => void showTimelineDiff(entry)}>
+                          {timelineDiff?.id === entry.id ? "Hide diff" : "Diff"}
+                        </button>
+                        <button type="button" title="Write this snapshot back to the file. The current file is snapshotted first." onClick={() => void restoreTimeline(entry)}>
+                          Restore
+                        </button>
+                      </span>
+                      {timelineDiff?.id === entry.id ? (
+                        <div className="historyDiff">
+                          {timelineDiff.diff ? <DiffView diff={timelineDiff.diff} /> : <p className="panelText">Same as the current file.</p>}
+                        </div>
+                      ) : null}
+                    </div>
+                  ))}
+                  {currentFile ? (
+                    <button type="button" onClick={() => void snapshotNow()}>
+                      <i className="fa-solid fa-camera" aria-hidden="true" /> Snapshot now
+                    </button>
+                  ) : null}
+                </div>
+                <div className="historySection">
+                  <h3>Git</h3>
+                  {gitNote ? <p className="panelText historyNote">{gitNote}</p> : null}
+                  {gitStatus && !gitStatus.isRepo ? (
+                    <>
+                      <p className="panelText">{gitStatus.note || "This project is not in a Git repository yet."}</p>
+                      <button type="button" disabled={gitBusy || !project} onClick={() => void runGitAction("init")}>
+                        {gitBusy ? <span className="spinner" /> : null} Start Git repository
+                      </button>
+                    </>
+                  ) : null}
+                  {gitStatus?.isRepo ? (
+                    <>
+                      <div className="gitBranchRow">
+                        <label>
+                          Branch{" "}
+                          <select
+                            value={gitStatus.branch}
+                            disabled={gitBusy}
+                            title="Switch branch. Git refuses a switch that would overwrite local changes."
+                            onChange={(event) => void runGitAction("branch-switch", { branch: event.target.value })}
+                          >
+                            {gitStatus.detached ? <option value={gitStatus.branch}>{gitStatus.branch} (detached)</option> : null}
+                            {(gitStatus.branches ?? []).map((branch) => (
+                              <option key={branch} value={branch}>{branch}</option>
+                            ))}
+                          </select>
+                        </label>
+                        {gitStatus.upstream ? (
+                          <span className="historyReason">
+                            {gitStatus.upstream}
+                            {gitStatus.ahead ? ` · ${gitStatus.ahead} ahead` : ""}
+                            {gitStatus.behind ? ` · ${gitStatus.behind} behind` : ""}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="entryForm">
+                        <input
+                          value={newBranchName}
+                          placeholder="new branch name"
+                          onChange={(event) => setNewBranchName(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" && newBranchName.trim()) {
+                              void runGitAction("branch-create-switch", { branch: newBranchName.trim() });
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          disabled={gitBusy || !newBranchName.trim()}
+                          title="Create this branch and switch to it"
+                          onClick={() => void runGitAction("branch-create-switch", { branch: newBranchName.trim() })}
+                        >
+                          Create branch
+                        </button>
+                      </div>
+                      <div className="gitBulkRow">
+                        <span>{(gitStatus.files ?? []).length} changed file{(gitStatus.files ?? []).length === 1 ? "" : "s"}</span>
+                        <button
+                          type="button"
+                          disabled={gitBusy || !(gitStatus.files ?? []).some((file) => (file.unstaged || file.untracked) && !file.outsideProject)}
+                          onClick={() => void runGitAction("stage", {
+                            paths: (gitStatus.files ?? [])
+                              .filter((file) => (file.unstaged || file.untracked) && !file.outsideProject)
+                              .map((file) => file.path),
+                          })}
+                        >
+                          Stage all
+                        </button>
+                        <button
+                          type="button"
+                          disabled={gitBusy || !(gitStatus.files ?? []).some((file) => file.staged && !file.outsideProject)}
+                          onClick={() => void runGitAction("unstage", {
+                            paths: (gitStatus.files ?? [])
+                              .filter((file) => file.staged && !file.outsideProject)
+                              .map((file) => file.path),
+                          })}
+                        >
+                          Unstage all
+                        </button>
+                      </div>
+                      {(gitStatus.files ?? []).length === 0 ? <p className="panelText">Working tree clean.</p> : null}
+                      {(gitStatus.files ?? []).map((file) => (
+                        <div key={`${file.path}-${file.index}${file.worktree}`} className="historyRow">
+                          <span className="historyRowMain">
+                            <span className="gitBadges">
+                              {file.conflicted ? <span className="gitBadge conflict">conflict</span> : null}
+                              {file.untracked ? <span className="gitBadge untracked">untracked</span> : null}
+                              {file.staged ? <span className="gitBadge staged">staged</span> : null}
+                              {file.unstaged && !file.untracked ? <span className="gitBadge unstaged">modified</span> : null}
+                            </span>
+                            <button
+                              type="button"
+                              className="gitFileName"
+                              title={file.outsideProject
+                                ? "Outside this project folder; shown for context, not editable here"
+                                : "Show the diff (staged diff when only staged changes exist)"}
+                              disabled={file.outsideProject}
+                              onClick={() => void showGitDiff(file.path, file.staged && !file.unstaged)}
+                            >
+                              {file.origPath ? `${file.origPath} → ${file.path}` : file.path}
+                            </button>
+                          </span>
+                          {!file.outsideProject ? (
+                            <span className="historyRowActions">
+                              {file.unstaged || file.untracked ? (
+                                <button type="button" disabled={gitBusy} onClick={() => void runGitAction("stage", { paths: [file.path] })}>Stage</button>
+                              ) : null}
+                              {file.staged ? (
+                                <button type="button" disabled={gitBusy} onClick={() => void runGitAction("unstage", { paths: [file.path] })}>Unstage</button>
+                              ) : null}
+                              {file.staged && file.unstaged ? (
+                                <button type="button" title="Diff the staged version" onClick={() => void showGitDiff(file.path, true)}>Staged diff</button>
+                              ) : null}
+                            </span>
+                          ) : null}
+                          {gitDiffView?.path === file.path ? (
+                            <div className="historyDiff">
+                              <p className="panelText">{gitDiffView.staged ? "Staged diff" : "Working-tree diff"}</p>
+                              {gitDiffView.diff ? <DiffView diff={gitDiffView.diff} /> : <p className="panelText">No diff.</p>}
+                            </div>
+                          ) : null}
+                        </div>
+                      ))}
+                      <div className="gitCommitBox">
+                        <input
+                          value={commitMessage}
+                          placeholder="Commit message"
+                          onChange={(event) => setCommitMessage(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" && commitMessage.trim()) {
+                              void runGitAction("commit", {
+                                message: commitMessage.trim(),
+                                authorName: gitIdentity.name.trim(),
+                                authorEmail: gitIdentity.email.trim(),
+                              });
+                            }
+                          }}
+                        />
+                        <div className="entryForm">
+                          <input
+                            value={gitIdentity.name}
+                            placeholder="Author name (if repo has none)"
+                            title="Used only when the repo has no local git identity. Kept in this browser."
+                            onChange={(event) => {
+                              const next = { ...gitIdentity, name: event.target.value };
+                              setGitIdentity(next);
+                              localStorage.setItem("codecelot.gitIdentity", JSON.stringify(next));
+                            }}
+                          />
+                          <input
+                            value={gitIdentity.email}
+                            placeholder="Author email"
+                            title="Used only when the repo has no local git identity. Kept in this browser."
+                            onChange={(event) => {
+                              const next = { ...gitIdentity, email: event.target.value };
+                              setGitIdentity(next);
+                              localStorage.setItem("codecelot.gitIdentity", JSON.stringify(next));
+                            }}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          disabled={gitBusy || !commitMessage.trim() || !(gitStatus.files ?? []).some((file) => file.staged)}
+                          title="Commit the staged files. Hooks and signing are not run; nothing is pushed."
+                          onClick={() => void runGitAction("commit", {
+                            message: commitMessage.trim(),
+                            authorName: gitIdentity.name.trim(),
+                            authorEmail: gitIdentity.email.trim(),
+                          })}
+                        >
+                          {gitBusy ? <span className="spinner" /> : null} Commit staged
+                        </button>
+                        <p className="panelText">Local only: no push or pull, no credentials, hooks not run.</p>
+                      </div>
+                      <h4>Recent commits</h4>
+                      {(gitStatus.log ?? []).length === 0 ? <p className="panelText">No commits yet.</p> : null}
+                      {(gitStatus.log ?? []).map((entry) => (
+                        <p key={entry.hash} className="gitLogRow" title={`${entry.hash}\n${entry.author} · ${entry.date}`}>
+                          <code>{entry.short}</code> {entry.subject}
+                          <span className="historyReason"> — {entry.author}, {new Date(entry.date).toLocaleDateString()}</span>
+                        </p>
+                      ))}
+                    </>
+                  ) : null}
+                  {!gitStatus && !gitNote ? <p className="panelText">Reading Git status…</p> : null}
+                </div>
+              </>
+            ) : activeTab === "Console" ? (
               <>
                 <div className="panelHeading stickyPanelHeader">
                   <span>Console</span>
@@ -8187,6 +8689,8 @@ export function App() {
         {!editorCollapsed ? (
           <>
             <div className="editorToolbar" aria-label="Editor tools">
+              <button type="button" className="iconButton" title="Undo (Ctrl+Z). Kept across save and reload." disabled={!undoAvailable} onClick={doUndo}><i className="fa-solid fa-rotate-left" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title="Redo (Ctrl+Shift+Z). Kept across save and reload." disabled={!redoAvailable} onClick={doRedo}><i className="fa-solid fa-rotate-right" aria-hidden="true" /></button>
               <button type="button" className="iconButton" title={`Find (${formatBinding(settings.shortcuts.find)})`} onClick={() => { setFindOpen(!findOpen); setReplaceOpen(false); }}><i className="fa-solid fa-magnifying-glass" aria-hidden="true" /></button>
               <button type="button" className="iconButton" title={`Find and replace (${formatBinding(settings.shortcuts.replace)})`} onClick={() => { setFindOpen(true); setReplaceOpen(!replaceOpen); }}><i className="fa-solid fa-arrow-right-arrow-left" aria-hidden="true" /></button>
               <button type="button" className="iconButton" title={`Duplicate line (${formatBinding(settings.shortcuts.duplicateLine)})`} onClick={() => lineOp(duplicateLine)}><i className="fa-solid fa-copy" aria-hidden="true" /></button>
@@ -8210,6 +8714,7 @@ export function App() {
                 {(Object.keys(shortcutLabels) as ShortcutAction[]).map((action) => (
                   <span key={action}>{shortcutLabels[action]}: <strong>{formatBinding(settings.shortcuts[action])}</strong></span>
                 ))}
+                <span>Undo: <strong>Ctrl+Z</strong> · Redo: <strong>Ctrl+Shift+Z</strong> (kept across save and reload)</span>
                 <span>Enter keeps indentation · brackets close themselves · Home goes to first text</span>
                 <span>Remap shortcuts in Settings ▸ Shortcuts.</span>
               </div>
@@ -8399,6 +8904,16 @@ export function App() {
                         }
                       }
                       if (event.key === "Escape") { event.preventDefault(); setCompletion(null); return; }
+                    }
+                    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "z") {
+                      event.preventDefault();
+                      if (event.shiftKey) doRedo(); else doUndo();
+                      return;
+                    }
+                    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "y") {
+                      event.preventDefault();
+                      doRedo();
+                      return;
                     }
                     if (matchesBinding(event, shortcuts.completion)) { event.preventDefault(); void requestCompletion(); return; }
                     if (matchesBinding(event, shortcuts.hover)) { event.preventDefault(); void requestHover(); return; }

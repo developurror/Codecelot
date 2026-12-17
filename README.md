@@ -61,6 +61,11 @@ Early. This repo has:
   monitor a host app at its localhost address, with the full network
   request list (click a request to inspect it, click again to close)
 - a Console panel with output from runs, tests, rules, and Debugger
+- History panel: timeline snapshots of the open file (saved on save
+  and around agent writes; diff or restore any of them) and local Git
+  (status, stage, unstage, commit, branches, log, diff). No push or
+  pull and no credentials; commit hooks are not run. Editor undo
+  (Ctrl+Z) and redo are kept across save and reload
 - Chat with your agent: direct model APIs (Google AI Studio,
   OpenRouter, Groq, Meta, local Ollama, or any OpenAI-compatible
   address). The agent uses the same tools you do: read files and
@@ -78,7 +83,7 @@ Early. This repo has:
 - a small server, and a Docker setup that shares only the workspace folder
 - a small example project in `examples/todo-crud`
 
-Not here yet: a real terminal (PTY), Git panel, other harnesses
+Not here yet: a real terminal (PTY), other harnesses
 (Claude Code, Codex), language servers beyond TypeScript/JavaScript/Vue.
 
 ## Run with Docker

@@ -102,6 +102,13 @@ func newHandler(config serverConfig) http.Handler {
 	mux.HandleFunc("DELETE /api/file", config.handleDeleteEntry)
 	mux.HandleFunc("POST /api/folders", config.handleCreateFolder)
 	mux.HandleFunc("POST /api/move", config.handleMoveEntry)
+	mux.HandleFunc("GET /api/history", config.handleHistoryList)
+	mux.HandleFunc("POST /api/history/snapshot", config.handleHistorySnapshot)
+	mux.HandleFunc("GET /api/history/entry", config.handleHistoryEntry)
+	mux.HandleFunc("POST /api/history/restore", config.handleHistoryRestore)
+	mux.HandleFunc("GET /api/git", config.handleGitStatus)
+	mux.HandleFunc("GET /api/git/diff", config.handleGitDiff)
+	mux.HandleFunc("POST /api/git", config.handleGitAction)
 	mux.HandleFunc("GET /api/providers", config.handleListProviders)
 	mux.HandleFunc("PUT /api/providers", config.handleSaveProviders)
 	mux.HandleFunc("POST /api/providers/test", config.handleTestProvider)
@@ -346,10 +353,19 @@ func (config serverConfig) handleWriteFile(response http.ResponseWriter, request
 		writeError(response, http.StatusBadRequest, err)
 		return
 	}
+	// Timeline history: keep the old content before overwriting it, then
+	// the new content after. Best effort; a refused file is just skipped.
+	projectName := request.URL.Query().Get("project")
+	filePath := request.URL.Query().Get("path")
+	if oldContent, err := readLimitedFile(absolutePath); err == nil &&
+		string(oldContent) != string(content) {
+		config.snapshotFileHistory(projectName, filePath, string(oldContent), "before save")
+	}
 	if err := os.WriteFile(absolutePath, content, 0o644); err != nil {
 		writeError(response, http.StatusInternalServerError, err)
 		return
 	}
+	config.snapshotFileHistory(projectName, filePath, string(content), "saved")
 	writeJSON(response, http.StatusOK, map[string]any{"written": len(content)})
 }
 
@@ -439,6 +455,12 @@ func (config serverConfig) handleMoveEntry(response http.ResponseWriter, request
 	if targetFolder != "" {
 		movedPath = filepath.ToSlash(filepath.Join(cleanTarget, movedPath))
 	}
+	// A moved file keeps its timeline history. Folder moves do not migrate
+	// the history of the files inside (known limit).
+	if !sourceInfo.IsDir() {
+		config.moveFileHistory(request.URL.Query().Get("project"),
+			filepath.ToSlash(cleanSource), movedPath)
+	}
 	writeJSON(response, http.StatusOK, map[string]any{"moved": movedPath})
 }
 
@@ -463,6 +485,14 @@ func (config serverConfig) handleDeleteEntry(response http.ResponseWriter, reque
 		if len(children) > 0 {
 			writeError(response, http.StatusConflict, errors.New("folder is not empty; delete its contents first"))
 			return
+		}
+	}
+	// Timeline history: keep the file's last content before deleting it,
+	// so the delete can be undone from the history panel.
+	if !info.IsDir() {
+		if projectRoot, err := resolveProjectRoot(config.workspaceRoot, request.URL.Query().Get("project")); err == nil {
+			config.snapshotDiskFileHistory(request.URL.Query().Get("project"),
+				projectRoot, request.URL.Query().Get("path"), "before delete")
 		}
 	}
 	if err := os.Remove(absolutePath); err != nil {

@@ -328,6 +328,35 @@ plainly and the built-in save-time checks still run. Secret files
 are never sent to a server. Running project lint tools is the next
 slice; see `docs/design-notes.md`.
 
+## History: undo, timeline, and Git
+
+Three layers, because they answer different questions. Editor
+undo/redo (`src/history.ts`) is one stack per editor view, kept in the
+browser: typing bursts group into one step, saving does not clear the
+stack, and it is still there after a reload when the text still
+matches the stack top. Timeline snapshots (`server/history.go`) are
+per-file states the server saves outside the project, in the config
+folder, on every save and around every agent write or delete (before
+and after, deduplicated, capped per file). The History tab lists
+them for the open file with a diff against the current file and a
+Restore that snapshots the current file first, so restoring is itself
+undoable from the same list. Secret files are never snapshotted.
+Git (`server/git.go`) is the shared, committed history: the History
+tab shows status, branches, and recent log, and can stage, unstage,
+commit, create or switch branches, diff any file (working tree or
+staged), and init a repository. It runs the system `git` in the
+server container, confined to the project subtree of a repository
+inside the workspace. There are deliberately no remote operations —
+no push, pull, fetch, or clone — and no credentials: global/system
+git config and credential helpers are disabled, hooks and signing are
+not run, and the commit identity comes from the tab's fields or the
+repo's local config. The agent gets the same surface as tools
+(`git_status`, `git_diff`, `git_log`, `file_history` read;
+`git_stage`, `git_unstage`, `git_commit`, `git_branch`, `git_init`
+write) behind the same permission table; restoring a timeline
+snapshot stays a user action. One diff view renders proposal,
+approval, checkpoint, timeline, and Git diffs.
+
 ## Shelved ideas
 
 `docs/design-notes.md` holds ideas that are noted but not built, and
