@@ -6,10 +6,9 @@ description: How to write clean, safe, fast code in Codecelot and turn its bound
 # Rules for clean, safe, fast code
 
 Tests answer "does it do what I want in these cases?" Rules answer
-"can it ever do something I do not want?" Write both. A change is not
-done when it merely works once: it is done when its boundaries are
-stated, checked at the strongest honest level available, and measured
-when speed matters.
+"can it ever do something I do not want?" Write both. A change is
+done when its boundaries are stated, checked at the strongest honest
+level, and measured when speed matters.
 
 ## The honest ladder of checks
 
@@ -27,13 +26,11 @@ Never upgrade a label. From weakest to strongest:
    stated domain. Complete inside that domain, silent outside it.
    Say the domain when you claim it.
 5. **Proof checked (model)** — Z3 found no counterexample to the
-   stated result model and contract. This proves the model you wrote,
-   not yet the code body. The drift guard also compares the model
-   with the actual block on generated cases (saved counterexamples
-   first): agreement earns "proof checked (model) + generated drift
-   guard", disagreement is **model drift**, a stale-model failure
-   even when Z3 proved the model, and proof with no drift comparison
-   is not a pass. Update the model or the code, then re-check both.
+   stated result model. That proves the model, not yet the code
+   body. The drift guard compares model and block on generated
+   cases (saved counterexamples first): agreement earns "+ generated
+   drift guard", disagreement is **model drift** (stale model), and
+   proof with no drift comparison is not a pass.
 
 "Not checked yet" is a real answer. Say it plainly instead of
 implying safety you did not measure.
@@ -79,12 +76,10 @@ template is a starting point, not a claim. If a rule needs more,
 split the block or state the rule at the level the expression can
 say.
 
-Good rules are falsifiable: a concrete input could break them. "Be
-careful with money" is not a rule. "result >= 0 && result <= 100" is.
-Prefer rules about boundaries that must never break (ranges, totals
-conserved, nothing deleted, order kept, no duplicate ids) over rules
-that restate the implementation line by line; the second kind breaks
-on every refactor and teaches nothing.
+Good rules are falsifiable: a concrete input could break them.
+Prefer boundaries that must never break (ranges, totals conserved,
+nothing deleted, order kept, no duplicate ids) over rules restating
+the implementation; those break on every refactor.
 
 One rule, one promise. When a counterexample appears, decide which of
 three things is wrong before editing: the code, the rule, or the
@@ -105,11 +100,13 @@ write those paths as files yourself.
 ### Scope: project or block
 
 - **Project** (omit `blockName`): whole-project promises, above all
-  static text rules. A project contract is checked against every
-  block, and a project proof has no block for the drift guard, so it
-  can never pass.
+  static text rules. A project contract only checks blocks whose
+  inputs match the domain exactly; no match is not checked. A
+  project proof has no block for the drift guard, so it never passes.
 - **Block** (`blockName` set): every rule over `result`, a domain, or
   a model. Read the block first so domain keys are its real inputs.
+  Pure TS/Vue functions run in the agent container; imports or side
+  effects are not checked, with the reason — extract a pure core.
 
 ### Required fields by kind
 

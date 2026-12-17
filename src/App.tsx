@@ -90,6 +90,8 @@ import {
   type TestCase,
   type TestResult,
 } from "./runner.ts";
+import { createPureBlockExecutor } from "./pureBlocks.ts";
+import type { PureBlockBatchResult } from "./runner.ts";
 import type { StepRun } from "./runner.ts";
 import { agentPreviewUrl, detectInstallTargets, detectRunConfigs, filterRunConfigs, installStatusOf, isRunConfigPath, portFromUrl, runStatusOf, type InstallTarget, type ManualRunCommand, type RunConfig, type RunStatus } from "./projectRun.ts";
 import {
@@ -3059,7 +3061,18 @@ export function App() {
             return { status: "unavailable" as const, detail: error instanceof Error ? error.message : "solver unreachable" };
           }
         },
-        { sourceFiles: scopedSources },
+        {
+          sourceFiles: scopedSources,
+          pureExecutor: createPureBlockExecutor({
+            project,
+            sourceFiles: allSources,
+            post: (path, body) => apiJson<PureBlockBatchResult>(path, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body),
+            }),
+          }),
+        },
       );
       // Persist new counterexamples on their rules so the next check
       // replays them first. Only input counterexamples are saved;
@@ -6496,11 +6509,53 @@ export function App() {
     const testOutcome = await runTests(loaded, tests, consoleSink);
     setTestResults(testOutcome);
     const blocksByFile = sources
-      .map((file) => ({ file: file.path, blocks: parseBlocks(file.text, file.path) }));
+      .map((file) => {
+        const parsed = parseBlocks(file.text, file.path);
+        const memberBlocks = parsed.flatMap((block) =>
+          block.memberBlocks.map((member) => ({
+            ...block,
+            id: `${block.name}.${member.name}@${member.startLine}`,
+            name: `${block.name}.${member.name}`,
+            kind: "function" as const,
+            startLine: member.startLine,
+            endLine: member.endLine,
+            startOffset: member.startOffset,
+            endOffset: member.endOffset,
+            code: member.code,
+            inputs: member.inputs,
+            outputs: ["result"],
+            members: [],
+            memberBlocks: [],
+            calls: [],
+          })),
+        );
+        return { file: file.path, blocks: [...parsed, ...memberBlocks] };
+      });
     const input = (() => { try { return JSON.parse(runInputText) as unknown; } catch { return {}; } })();
     const ruleOutcome = await checkRules(
       loaded, blocksByFile, metadata.blockRules, metadata.projectRules, input, consoleSink,
-      undefined, { sourceFiles: sources },
+      async (obligation) => {
+        try {
+          return await apiJson<{ status: "sat" | "unsat" | "unknown" | "unavailable"; model?: string; detail?: string }>(
+            "/api/proof/check",
+            { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ obligation }) },
+          );
+        } catch (error) {
+          return { status: "unavailable" as const, detail: error instanceof Error ? error.message : "solver unreachable" };
+        }
+      },
+      {
+        sourceFiles: sources,
+        pureExecutor: createPureBlockExecutor({
+          project,
+          sourceFiles: sources,
+          post: (path, body) => apiJson<PureBlockBatchResult>(path, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+        }),
+      },
     );
     setRuleResults(ruleOutcome);
     const testsPassed = testOutcome.filter((result) => result.ok).length;

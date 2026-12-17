@@ -37,7 +37,28 @@ export interface RunResult {
   stack: string;
   durationMs: number;
   mocksUsed?: MockSpec[]; // isolated-run mocks this block touched
+  unavailable?: string; // pure adapter could not run it: not checked, not broken
 }
+
+// PureBlockExecutor runs one TS/Vue block on a batch of adapted JSON
+// inputs in the agent container (see src/pureBlocks.ts). Available
+// false carries the plain not-checked reason: impure block, imports,
+// side effects, or the agent container being down.
+export interface PureBlockCallResult {
+  ok: boolean;
+  output?: unknown;
+  error?: string;
+}
+export interface PureBlockBatchResult {
+  available: boolean;
+  reason?: string;
+  results: PureBlockCallResult[];
+}
+export type PureBlockExecutor = (
+  file: string,
+  block: CodeBlock,
+  inputs: unknown[],
+) => Promise<PureBlockBatchResult>;
 
 export interface TestCase {
   file: string;
@@ -1578,6 +1599,102 @@ function savedInputs(rule: Rule): Record<string, unknown>[] {
     .map((entry) => structuredClone(entry));
 }
 
+// BlockCaller runs one block for contract/drift/runtime cases.
+// JavaScript blocks call the editor registry directly; TS/Vue blocks
+// batch through the agent container's pure adapter, so generated and
+// bounded cases are one or a few requests, not one per input.
+// prefetch returns the not-checked reason when the block cannot run
+// at all (impure, imports, agent down), "" when it can.
+interface BlockCaller {
+  description: string; // "" for the registry, else how it ran
+  prefetch: (inputs: unknown[]) => Promise<string>;
+  call: (input: unknown) => Promise<RunResult>;
+}
+
+function registryCaller(registry: Registry, block: CodeBlock, file: string): BlockCaller {
+  return {
+    description: "",
+    prefetch: async () => "",
+    call: (input) => callBlock(registry, block.name, adaptInput(block, input), file),
+  };
+}
+
+function pureCaller(
+  executor: PureBlockExecutor | undefined,
+  block: CodeBlock,
+  file: string,
+): BlockCaller {
+  const cache = new Map<string, PureBlockCallResult>();
+  let unavailable = executor
+    ? ""
+    : "the agent container is needed to run pure TypeScript/Vue blocks for contract rules; start it with docker compose --profile agent up";
+  const keyFor = (input: unknown) => JSON.stringify(adaptInput(block, input)) ?? "undefined";
+  const prefetch = async (inputs: unknown[]): Promise<string> => {
+    if (unavailable || !executor) return unavailable;
+    const missing = new Map<string, unknown>();
+    for (const input of inputs) {
+      const adapted = adaptInput(block, structuredClone(input));
+      const key = JSON.stringify(adapted) ?? "undefined";
+      if (!cache.has(key)) missing.set(key, adapted);
+    }
+    if (missing.size === 0) return "";
+    const batch = await executor(file, block, [...missing.values()]);
+    if (!batch.available) {
+      unavailable = batch.reason || "pure block adapter is unavailable";
+      return unavailable;
+    }
+    [...missing.keys()].forEach((key, index) => {
+      cache.set(key, batch.results[index] ?? { ok: false, error: "pure block adapter returned no result" });
+    });
+    return "";
+  };
+  return {
+    description: "pure TS/Vue adapter in the agent container",
+    prefetch,
+    call: async (input) => {
+      const started = performance.now();
+      const base = {
+        blockName: block.name, file, input, output: undefined as unknown,
+        error: "", stack: "", durationMs: 0,
+      };
+      const reason = await prefetch([input]);
+      if (reason) {
+        return { ...base, ok: false, error: reason, unavailable: reason, durationMs: performance.now() - started };
+      }
+      const result = cache.get(keyFor(input));
+      if (!result) {
+        const missing = "pure block adapter returned no result for this input";
+        return { ...base, ok: false, error: missing, unavailable: missing, durationMs: performance.now() - started };
+      }
+      return {
+        ...base,
+        ok: result.ok,
+        output: result.output,
+        error: result.error ?? "",
+        durationMs: performance.now() - started,
+      };
+    },
+  };
+}
+
+// callerFor picks how one block runs: registry for JavaScript, pure
+// adapter for TS/Vue functions, null for blocks that cannot run
+// (data, imports, classes as a whole, other languages).
+function callerFor(
+  block: CodeBlock,
+  registry: Registry,
+  file: string,
+  pureExecutor?: PureBlockExecutor,
+): BlockCaller | null {
+  if (block.kind === "import" || block.kind === "data") return null;
+  if (!file || isScriptPath(file)) return registryCaller(registry, block, file);
+  if (/\.(?:vue|tsx?|jsx?|mts|cts)$/i.test(file)
+    && (block.kind === "function" || block.name.includes("."))) {
+    return pureCaller(pureExecutor, block, file);
+  }
+  return null;
+}
+
 // contractCase runs one input and reports which clause failed, or
 // "discard" when the precondition does not hold (the caller's
 // obligation, not a counterexample against this block). When the rule
@@ -1586,10 +1703,10 @@ function savedInputs(rule: Rule): Record<string, unknown>[] {
 async function contractCase(
   rule: Rule,
   block: CodeBlock,
-  registry: Registry,
+  caller: BlockCaller,
   input: Record<string, unknown>,
 ): Promise<{
-  state: "held" | "discard" | "broken";
+  state: "held" | "discard" | "broken" | "unavailable";
   detail: string;
   drift?: boolean;
   modelResult?: unknown;
@@ -1600,7 +1717,8 @@ async function contractCase(
   if (!contractHolds(rule.invariant, before)) {
     return { state: "broken", detail: `invariant failed before the call on ${displayValue(input)}` };
   }
-  const result = await callBlock(registry, block.name, adaptInput(block, structuredClone(input)));
+  const result = await caller.call(structuredClone(input));
+  if (result.unavailable) return { state: "unavailable", detail: result.unavailable };
   if (!result.ok) return { state: "broken", detail: `threw on ${displayValue(input)}: ${result.error}` };
   let secondResult: unknown;
   if (rule.template === "idempotence") {
@@ -1609,7 +1727,8 @@ async function contractCase(
       : result.output && typeof result.output === "object" && !Array.isArray(result.output)
         ? structuredClone(result.output as Record<string, unknown>)
         : { [block.inputs[0] ?? "value"]: structuredClone(result.output) };
-    const second = await callBlock(registry, block.name, adaptInput(block, secondInput));
+    const second = await caller.call(secondInput);
+    if (second.unavailable) return { state: "unavailable", detail: second.unavailable };
     if (!second.ok) {
       return { state: "broken", detail: `second application threw on ${displayValue(secondInput)}: ${second.error}` };
     }
@@ -1648,10 +1767,10 @@ async function contractCase(
 async function driftCase(
   rule: Rule,
   block: CodeBlock,
-  registry: Registry,
+  caller: BlockCaller,
   input: Record<string, unknown>,
 ): Promise<{
-  state: "held" | "discard" | "broken";
+  state: "held" | "discard" | "broken" | "unavailable";
   detail: string;
   modelResult?: unknown;
   actualResult?: unknown;
@@ -1662,7 +1781,10 @@ async function driftCase(
     return { state: "broken", detail: `invariant failed before the call on ${displayValue(input)}` };
   }
   const predicted = modelResult(rule, structuredClone(input));
-  const result = await callBlock(registry, block.name, adaptInput(block, structuredClone(input)));
+  const result = await caller.call(structuredClone(input));
+  if (result.unavailable) {
+    return { state: "unavailable", detail: result.unavailable, modelResult: predicted };
+  }
   if (!result.ok) {
     return {
       state: "broken",
@@ -1688,7 +1810,7 @@ async function driftCase(
 async function runDriftGuard(
   rule: Rule,
   block: CodeBlock,
-  registry: Registry,
+  caller: BlockCaller,
 ): Promise<DriftEvidence> {
   let domain;
   try {
@@ -1713,11 +1835,25 @@ async function runDriftGuard(
       .filter((input) => !seen.has(JSON.stringify(input)))
       .map((input) => ({ input, saved: false })),
   ];
+  const unavailable = await caller.prefetch(inputs.map((entry) => entry.input));
+  if (unavailable) {
+    return {
+      status: "not checked", casesRun: 0, discarded: 0, replayedSavedCounterexamples: 0,
+      detail: `drift guard not checked: ${unavailable}`,
+    };
+  }
   let run = 0;
   let discarded = 0;
   let replayed = 0;
   for (const { input, saved: fromSaved } of inputs) {
-    const outcome = await driftCase(rule, block, registry, input);
+    const outcome = await driftCase(rule, block, caller, input);
+    if (outcome.state === "unavailable") {
+      return {
+        status: "not checked", casesRun: run, discarded,
+        replayedSavedCounterexamples: replayed,
+        detail: `drift guard not checked: ${outcome.detail}`,
+      };
+    }
     if (outcome.state === "discard") { discarded += 1; continue; }
     run += 1;
     if (fromSaved) replayed += 1;
@@ -1725,8 +1861,8 @@ async function runDriftGuard(
       const counterexample = fromSaved
         ? input
         : await shrinkCounterexample(input, async (candidate) =>
-          (await driftCase(rule, block, registry, candidate)).state === "broken");
-      const finalOutcome = fromSaved ? outcome : await driftCase(rule, block, registry, counterexample);
+          (await driftCase(rule, block, caller, candidate)).state === "broken");
+      const finalOutcome = fromSaved ? outcome : await driftCase(rule, block, caller, counterexample);
       return {
         status: "broken",
         casesRun: run,
@@ -1760,7 +1896,7 @@ async function runDriftGuard(
 async function checkContractRule(
   rule: Rule,
   block: CodeBlock,
-  registry: Registry,
+  caller: BlockCaller,
 ): Promise<{ ok: boolean | null; detail: string; evidence: ProofEvidence }> {
   const bounded = rule.kind === "contract-bounded";
   const hasModel = Boolean(rule.model?.trim());
@@ -1803,11 +1939,26 @@ async function checkContractRule(
       .filter((input) => !seen.has(JSON.stringify(input)))
       .map((input) => ({ input, saved: false })),
   ];
+  const unavailable = await caller.prefetch(inputs.map((entry) => entry.input));
+  if (unavailable) {
+    return {
+      ok: null,
+      detail: `not checked: ${unavailable}`,
+      evidence: { level: "not checked yet", casesRun: 0, discarded: 0, seed, domainSize: bounded ? size : undefined },
+    };
+  }
   let run = 0;
   let discarded = 0;
   let replayed = 0;
   for (const { input, saved: fromSaved } of inputs) {
-    const outcome = await contractCase(rule, block, registry, input);
+    const outcome = await contractCase(rule, block, caller, input);
+    if (outcome.state === "unavailable") {
+      return {
+        ok: null,
+        detail: `not checked: ${outcome.detail}`,
+        evidence: { level: "not checked yet", casesRun: run, discarded, seed, domainSize: bounded ? size : undefined },
+      };
+    }
     if (outcome.state === "discard") { discarded += 1; continue; }
     run += 1;
     if (fromSaved) replayed += 1;
@@ -1815,8 +1966,8 @@ async function checkContractRule(
       const counterexample = fromSaved
         ? input
         : await shrinkCounterexample(input, async (candidate) =>
-          (await contractCase(rule, block, registry, candidate)).state === "broken");
-      const finalOutcome = fromSaved ? outcome : await contractCase(rule, block, registry, counterexample);
+          (await contractCase(rule, block, caller, candidate)).state === "broken");
+      const finalOutcome = fromSaved ? outcome : await contractCase(rule, block, caller, counterexample);
       return {
         ok: false,
         detail: `${fromSaved ? "replayed saved counterexample: " : ""}${finalOutcome.detail} (${fromSaved ? "saved case" : "shrunk counterexample"}; seed ${seed})`,
@@ -1851,9 +2002,10 @@ async function checkContractRule(
     : "";
   return {
     ok: true,
-    detail: bounded
+    detail: (bounded
       ? `held on all ${run} domain combinations${replayNote}${discarded ? ` (${discarded} discarded by precondition)` : ""}${hasModel ? "; model matched the block on every case" : ""}`
-      : `held on ${run} generated cases (seed ${seed}${replayNote}${discarded ? `, ${discarded} discarded by precondition` : ""})${hasModel ? "; model matched the block on those cases" : ""}; not a proof`,
+      : `held on ${run} generated cases (seed ${seed}${replayNote}${discarded ? `, ${discarded} discarded by precondition` : ""})${hasModel ? "; model matched the block on those cases" : ""}; not a proof`)
+      + (caller.description ? `; ran through the ${caller.description}` : ""),
     evidence: {
       level, casesRun: run, discarded, seed, domainSize: bounded ? size : undefined,
       replayedSavedCounterexamples: replayed,
@@ -1877,20 +2029,15 @@ async function checkProofRule(
   rule: Rule,
   proofChecker?: ProofChecker,
   block?: CodeBlock,
-  registry?: Registry,
+  caller?: BlockCaller,
   file = "",
 ): Promise<{ ok: boolean | null; detail: string; evidence: ProofEvidence }> {
   const seed = rule.seed ?? 1;
   let drift: DriftEvidence;
-  if (!block || !registry) {
+  if (!block || !caller) {
     drift = {
       status: "not checked", casesRun: 0, discarded: 0, replayedSavedCounterexamples: 0,
       detail: "drift guard not checked: this proof rule is not tied to one runnable block, so the model was not compared with code",
-    };
-  } else if (file && !isScriptPath(file)) {
-    drift = {
-      status: "not checked", casesRun: 0, discarded: 0, replayedSavedCounterexamples: 0,
-      detail: `drift guard not checked: ${file} is not runnable JavaScript in the editor, so the model was not compared with code`,
     };
   } else if (!rule.model?.trim()) {
     drift = {
@@ -1898,7 +2045,7 @@ async function checkProofRule(
       detail: "drift guard not checked: no result model to compare with the block",
     };
   } else {
-    drift = await runDriftGuard(rule, block, registry);
+    drift = await runDriftGuard(rule, block, caller);
   }
   const driftEvidence = {
     drift,
@@ -2115,9 +2262,10 @@ function checkProjectStaticRule(
     : { ok: true, detail: `no "${rule.pattern}" in ${fileCount}` };
 }
 
-// checkOneRule checks one rule against one block. file names where the
-// block lives; runtime kinds only run for runnable script files, so a
-// Vue/TS block reports not checked instead of a false break.
+// checkOneRule checks one rule against one block. JavaScript blocks
+// run in the editor registry; TS/Vue pure functions run through the
+// agent container adapter. Impure blocks, imports, and side effects
+// report not checked with the adapter's reason, never a false break.
 async function checkOneRule(
   rule: Rule,
   block: CodeBlock,
@@ -2125,13 +2273,15 @@ async function checkOneRule(
   runInput: unknown,
   proofChecker?: ProofChecker,
   file = "",
+  pureExecutor?: PureBlockExecutor,
 ): Promise<{
   ok: boolean | null; detail: string; evidence?: ProofEvidence;
   locations?: RuleLocation[]; locationCount?: number;
 }> {
   const blockLocation = file ? [blockRuleLocation(file, block)] : undefined;
   if (rule.kind === "contract-proof") {
-    const checked = await checkProofRule(rule, proofChecker, block, registry, file);
+    const caller = callerFor(block, registry, file, pureExecutor) ?? undefined;
+    const checked = await checkProofRule(rule, proofChecker, block, caller, file);
     return checked.ok === false && blockLocation
       ? { ...checked, locations: blockLocation, locationCount: 1 } : checked;
   }
@@ -2153,22 +2303,32 @@ async function checkOneRule(
       : { ok: true, detail: `code avoids "${rule.pattern}"` };
   }
   if (block.kind === "import") return { ok: true, detail: "import box, nothing to run" };
-  if (file && !isScriptPath(file)) {
-    return { ok: null, detail: `not checked: ${file} is not runnable JavaScript in the editor` };
+  const caller = callerFor(block, registry, file, pureExecutor);
+  if (!caller) {
+    return {
+      ok: null,
+      detail: file && !isScriptPath(file)
+        ? `not checked: ${block.name} in ${file} is not a pure function the adapter can run`
+        : `not checked: ${block.name} is not a runnable function`,
+    };
   }
   if (rule.kind === "contract-generated" || rule.kind === "contract-bounded") {
-    return checkContractRule(rule, block, registry);
+    return checkContractRule(rule, block, caller);
   }
   if (rule.kind === "runtime-no-throw") {
-    const result = await callBlock(registry, block.name, adaptInput(block, runInput ?? {}));
+    const result = await caller.call(runInput ?? {});
+    if (result.unavailable) return { ok: null, detail: `not checked: ${result.unavailable}` };
     if (!result.ok) return { ok: false, detail: `threw: ${result.error}` };
     if (rule.pattern && !(result.output && typeof result.output === "object" && rule.pattern in result.output)) {
       return { ok: false, detail: `output has no "${rule.pattern}"` };
     }
     return { ok: true, detail: "ran without throwing" };
   }
+  const unavailable = await caller.prefetch(generatedInputs());
+  if (unavailable) return { ok: null, detail: `not checked: ${unavailable}` };
   for (const input of generatedInputs()) {
-    const result = await callBlock(registry, block.name, adaptInput(block, input));
+    const result = await caller.call(input);
+    if (result.unavailable) return { ok: null, detail: `not checked: ${result.unavailable}` };
     if (!result.ok) return { ok: false, detail: `threw on ${displayValue(input)}: ${result.error}` };
     if (rule.pattern && !(result.output && typeof result.output === "object" && rule.pattern in result.output)) {
       return { ok: false, detail: `output for ${displayValue(input)} has no "${rule.pattern}"` };
@@ -2182,7 +2342,8 @@ async function checkOneRule(
 // runnable JavaScript set for the registry; options.sourceFiles is
 // every project source file, which project static rules scan as whole
 // text (Vue/TS and code outside blocks included). Without it, files
-// doubles as the source set.
+// doubles as the source set. options.pureExecutor runs TS/Vue pure
+// functions in the agent container for contract/runtime rules.
 export async function checkRules(
   files: ProjectFile[],
   blocksByFile: { file: string; blocks: CodeBlock[] }[],
@@ -2191,7 +2352,7 @@ export async function checkRules(
   runInput: unknown,
   sink: ConsoleSink,
   proofChecker?: ProofChecker,
-  options: { sourceFiles?: ProjectFile[] } = {},
+  options: { sourceFiles?: ProjectFile[]; pureExecutor?: PureBlockExecutor } = {},
 ): Promise<RuleResult[]> {
   const registry = loadRegistry(files, sink);
   const results: RuleResult[] = [];
@@ -2208,7 +2369,7 @@ export async function checkRules(
           });
           continue;
         }
-        const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file);
+        const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file, options.pureExecutor);
         results.push({
           rule, scope: block.name, ...identity, ok: checked.ok,
           label: checked.evidence?.level ?? ruleLabels[rule.kind],
@@ -2221,12 +2382,16 @@ export async function checkRules(
       }
     }
   }
-  // Runtime project rules aggregate over runnable blocks only; static
-  // and proof rules are checked once, not once per block.
+  // Runtime project rules aggregate over runnable JavaScript blocks
+  // plus TS/Vue pure functions; static and proof rules are checked
+  // once, not once per block. Contract project rules only aggregate
+  // blocks whose inputs match the rule domain, so a page rule does
+  // not run against every unrelated function in the project.
   const everyBlock = blocksByFile
-    .filter((entry) => isScriptPath(entry.file) && !isTestPath(entry.file))
+    .filter((entry) => !isTestPath(entry.file))
     .flatMap((entry) => entry.blocks.map((block) => ({ file: entry.file, block })))
-    .filter(({ block }) => block.kind !== "import");
+    .filter(({ file, block }) => block.kind !== "import"
+      && (isScriptPath(file) || block.kind === "function" || block.name.includes(".")));
   for (let ruleIndex = 0; ruleIndex < projectRules.length; ruleIndex += 1) {
     const rule = projectRules[ruleIndex];
     const identity = { ruleIndex, ruleKey: "project" };
@@ -2255,7 +2420,31 @@ export async function checkRules(
       });
       continue;
     }
-    if (everyBlock.length === 0) {
+    let candidates = everyBlock;
+    if (rule.kind === "contract-generated" || rule.kind === "contract-bounded") {
+      let domainKeys: string[] = [];
+      try {
+        domainKeys = Object.keys(parseDomain(rule.domain));
+      } catch {
+        domainKeys = [];
+      }
+      if (domainKeys.length) {
+        candidates = everyBlock.filter(({ block }) => {
+          const inputs = [...new Set(block.inputs)];
+          if (inputs.length === 1 && ["input", "data", "options", "props"].includes(inputs[0])) return true;
+          return inputs.length === domainKeys.length
+            && inputs.every((name) => domainKeys.includes(name));
+        });
+        if (candidates.length === 0) {
+          results.push({
+            rule, scope: "project", ...identity, ok: null, label: "not checked yet",
+            detail: `not checked: no runnable or pure TS/Vue block takes exactly the domain input${domainKeys.length === 1 ? "" : "s"} ${domainKeys.join(", ")}; add the rule to the block it promises about`,
+          });
+          continue;
+        }
+      }
+    }
+    if (candidates.length === 0) {
       results.push({
         rule, scope: "project", ...identity, ok: null, label: "not checked yet",
         detail: "not checked: no runnable blocks in the project",
@@ -2264,17 +2453,23 @@ export async function checkRules(
     }
     const breakers: string[] = [];
     const breakerLocations: RuleLocation[] = [];
+    const uncheckedDetails: string[] = [];
     let unchecked = 0;
     let evidence: ProofEvidence | undefined;
-    for (const { file, block } of everyBlock) {
-      const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file);
+    for (const { file, block } of candidates) {
+      const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file, options.pureExecutor);
       if (checked.ok === false) {
         breakers.push(block.name);
         breakerLocations.push(...(checked.locations?.length
           ? checked.locations
           : [blockRuleLocation(file, block)]));
       }
-      if (checked.ok === null) unchecked += 1;
+      if (checked.ok === null) {
+        unchecked += 1;
+        if (uncheckedDetails.length < 3 && !uncheckedDetails.includes(checked.detail)) {
+          uncheckedDetails.push(checked.detail);
+        }
+      }
       if (!evidence || (checked.ok === false && checked.evidence?.savedCounterexample)) {
         evidence = checked.evidence;
       }
@@ -2283,15 +2478,15 @@ export async function checkRules(
       rule,
       scope: "project",
       ...identity,
-      ok: breakers.length ? false : unchecked === everyBlock.length ? null : true,
+      ok: breakers.length ? false : unchecked === candidates.length ? null : true,
       label: evidence?.level ?? ruleLabels[rule.kind],
       detail: breakers.length
         ? `broken by ${breakers.join(", ")}`
-        : unchecked === everyBlock.length
-          ? "not checked on any block"
+        : unchecked === candidates.length
+          ? uncheckedDetails.join("; ") || "not checked on any block"
           : unchecked
-            ? `held where checked; ${unchecked} block(s) not checked`
-            : `held on ${everyBlock.length} blocks`,
+            ? `held where checked; ${unchecked} block(s) not checked (${uncheckedDetails.join("; ")})`
+            : `held on ${candidates.length} block${candidates.length === 1 ? "" : "s"}`,
       evidence,
       locations: breakerLocations.length
         ? breakerLocations.slice(0, 50) : undefined,

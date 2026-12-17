@@ -556,7 +556,7 @@ test("eslint and skills tab wiring, duplicates removed", () => {
 test("project static rules scan all sources; rule cards expand with a switch", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
-  assert.match(app, /\{ sourceFiles: scopedSources \}/);
+  assert.match(app, /sourceFiles: scopedSources,/);
   assert.match(app, /sourceFiles: sources, meta, fromAgent: true/);
   assert.match(app, /className=\{`ruleCard\$\{enabled \? "" : " ruleCardOff"\}`\}/);
   assert.match(app, /aria-expanded=\{expanded\}/);
@@ -631,4 +631,14 @@ test("draft template hides behind friendly chat display text", () => {
   assert.match(app, /<p>\{chatDisplayText\(entry\)\}<\/p>/);
   assert.match(app, /<summary>Details sent to the agent<\/summary>/);
   assert.doesNotMatch(app, /<p>\{entry\.text\}<\/p>/);
+});
+
+// Proof step 3: rule checks pass the pure TS/Vue executor (Rules tab,
+// agent check_rules via checkRulesAction, and recheck after apply).
+test("pure block executor wiring in rule checks", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /createPureBlockExecutor/);
+  const client = readFileSync(new URL("./pureBlocks.ts", import.meta.url), "utf8");
+  assert.match(client, /\/api\/agent\/pure-blocks/);
+  assert.equal((app.match(/pureExecutor: createPureBlockExecutor/g) ?? []).length, 2);
 });

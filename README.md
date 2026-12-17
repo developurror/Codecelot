@@ -58,7 +58,9 @@ Early. This repo has:
   invariants over number, text, list, object, and operation-sequence
   domains, with one-click templates (range, conservation,
   idempotence, sorted, no duplicates, never deletes, and more);
-  generated cases are never called a proof
+  generated cases are never called a proof. Pure TypeScript/Vue
+  functions run for contract rules in the agent container; blocks
+  using imports or side effects report not checked, with the reason
 - performance numbers from runs, slowest block marked, with a baseline;
   network response times per route (average, p95, max, error rate)
 - Debugger: run a graph chain (one selected block, or Shift-click

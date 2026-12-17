@@ -20,6 +20,7 @@ COPY agent/sidecar.mjs ./sidecar.mjs
 COPY agent/mcp-server.mjs ./mcp-server.mjs
 COPY agent/lsp.mjs ./lsp.mjs
 COPY agent/eslint.mjs ./eslint.mjs
+COPY agent/pure-blocks.mjs ./pure-blocks.mjs
 
 # Harness home on the private volume, owned by the runtime user so a fresh
 # named volume is writable. HOME/XDG point there too, so a plain

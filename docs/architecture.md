@@ -135,7 +135,13 @@ block on generated cases, so a stale model fails even when Z3 proves
 it, and proof with no drift comparison is not a pass. One-click rule
 templates live in the Rules tab and the agent `rule_templates` tool.
 Only a solver `unsat` earns "proof checked (model)"; generated cases
-are never a proof. See `docs/proof-system.md`. Graph and test runs record per-block timings (last 50 runs);
+are never a proof. Pure TypeScript/Vue functions run for contract
+generated/bounded/drift cases through the agent container adapter
+(`agent/pure-blocks.mjs`, `POST /api/agent/pure-blocks`): same-file
+pure slice only, transpiled and batch-run on JSON inputs; imports
+and side effects are not checked, with the reason named. Project
+contract rules aggregate only blocks whose inputs match the domain.
+See `docs/proof-system.md`. Graph and test runs record per-block timings (last 50 runs);
 the Performance panel marks the slowest block and compares against a
 saved baseline. Debugger runs the Todo blocks as a small app when a
 project has them, with the toast hook when present. Its graph chain

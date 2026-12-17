@@ -85,6 +85,13 @@ func (config serverConfig) handleAgentEslint(response http.ResponseWriter, reque
 	config.proxyAgent(response, request, "/eslint")
 }
 
+// handleAgentPureBlocks forwards one pure TS/Vue block batch to the
+// sidecar, where the function is purity-checked, transpiled, and run
+// on JSON inputs inside the agent container boundary.
+func (config serverConfig) handleAgentPureBlocks(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/pure-blocks")
+}
+
 func (config serverConfig) handleAgentPrompt(response http.ResponseWriter, request *http.Request) {
 	config.proxyAgent(response, request, "/acp/prompt")
 }
