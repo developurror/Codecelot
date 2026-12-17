@@ -314,6 +314,9 @@ test("agent write/run tools are wired in the UI", () => {
   assert.match(app, /job\.tool === "run_tests" \? await runAgentTestJob\(args\)/);
   assert.match(app, /job\.tool === "check_rules" \? await runAgentRuleJob\(args\)/);
   assert.match(app, /job\.tool === "run_chain" \? await runAgentChainJob\(args\)/);
+  assert.match(app, /job\.tool === "proof_obligation" \? await runAgentProofJob\(args\)/);
+  assert.match(app, /contract-proof/);
+  assert.match(app, /Proof obligation \(SMT-LIB\)/);
   assert.match(app, /\/result`, \{\n\s+method: "POST",/);
   assert.match(app, /runTestsAction\(tests, block \|\| file \|\| "all", files, \{ fromAgent: true \}\)/);
   assert.match(app, /checkRulesAction\(\{ file, block, files, meta, fromAgent: true \}\)/);
@@ -321,7 +324,7 @@ test("agent write/run tools are wired in the UI", () => {
   assert.match(app, /Agent chain run/);
   // Agent runs never trigger auto-fix.
   assert.match(app, /if \(!options\.fromAgent && passed < results\.length\) maybeAutoFix/);
-  assert.match(app, /if \(!options\.fromAgent && held < results\.length\) maybeAutoFix/);
+  assert.match(app, /if \(!options\.fromAgent && results\.some\(\(result\) => result\.ok === false\)\) maybeAutoFix/);
   // Tool events: baseline cursor, seen ids shared with direct chat,
   // dirty open file keeps user text with a note.
   assert.match(app, /\/api\/agent\/tool-events\?project=\$\{encodeURIComponent\(pollProject\)\}&since=\$\{since\}/);
@@ -509,16 +512,16 @@ test("eslint and skills tab wiring, duplicates removed", () => {
   // Bundled editor skill: virtual CODECELOT.md, badge just
   // "bundled", harness prompt carries its text, Write a copy makes
   // an editable duplicate that loads instead of it.
-  assert.match(app, /bundledSkillNeedsEmbed\(skillList\)/);
+  assert.match(app, /bundledSkillsToEmbed\(skillList\)/);
   assert.match(app, /<span className="skillBadge">bundled<\/span>/);
   assert.doesNotMatch(app, /bundled · not written yet/);
   assert.match(app, /Write a copy/);
-  assert.match(app, /path: "CODECELOT\.md", content: skillDraft\.text, createOnly: true/);
+  assert.match(app, /path: skillDraft\.path, content: skillDraft\.text, createOnly: true/);
   assert.doesNotMatch(app, /No agent skill files in this project yet/);
   assert.doesNotMatch(app, /already loads with chat when its switch is on/);
   assert.match(styles, /\.skillList \{/);
-  // Moved, not duplicated: one editor-skill copy action in the modal.
-  assert.equal(app.match(/Write editor skill copy/g).length, 1);
+  // One copy action per bundled skill in the modal, from one list.
+  assert.match(app, /\["CODECELOT\.md", "RULE\.md"\]\.map/);
   // Skills UI: Add skill opens a modal form, the list refreshes itself
   // after adding (no Refresh button). Load all skills flips every
   // individual switch (bulk toggle, in-between state shown); there is

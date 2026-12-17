@@ -311,6 +311,7 @@ const codecelotToolClasses = {
   git_status: "read", git_diff: "read", git_log: "read",
   file_history: "read", list_skills: "read",
   run_tests: "runChecks", check_rules: "runChecks", run_chain: "runChecks",
+  proof_obligation: "read",
   edit_file: "write", write_file: "write", propose_change: "write",
   apply_change: "write", propose_skill_change: "write",
   git_stage: "write", git_unstage: "write", git_commit: "write",

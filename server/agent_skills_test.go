@@ -161,7 +161,7 @@ func TestProposeSkillChangeTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list_skills: %v", err)
 	}
-	if !strings.Contains(result.Summary, "2 agent skills, 2 enabled") {
+	if !strings.Contains(result.Summary, "3 agent skills, 3 enabled") {
 		t.Fatalf("list_skills summary: %s", result.Summary)
 	}
 }
@@ -200,7 +200,7 @@ func TestBundledSkillCopyAndLoadAll(t *testing.T) {
 	// Listed first, enabled, bundled, not written.
 	recorder := doProviderRequest(handler, http.MethodGet, "/api/skills?project=demo", "")
 	skills := skillListFromBody(t, recorder.Body.String())
-	if recorder.Code != http.StatusOK || len(skills) != 2 {
+	if recorder.Code != http.StatusOK || len(skills) != 3 {
 		t.Fatalf("skills list: %d %s", recorder.Code, recorder.Body.String())
 	}
 	bundled := skillByID(t, skills, bundledSkillID)
@@ -220,7 +220,7 @@ func TestBundledSkillCopyAndLoadAll(t *testing.T) {
 	chat := `{"providerId":"fake","project":"demo","loadSkills":true,"messages":[{"role":"user","content":"hi"}]}`
 	providerRequest, responseBody := chatWithSkills(t, handler, chat)
 	if !strings.Contains(providerRequest, "Working in Codecelot") ||
-		!strings.Contains(responseBody, `"skillFiles":["CODECELOT.md (bundled)","AGENTS.md"]`) {
+		!strings.Contains(responseBody, `"skillFiles":["CODECELOT.md (bundled)","RULE.md (bundled)","AGENTS.md"]`) {
 		t.Fatalf("bundled skill not loaded by default: %s / %s", providerRequest, responseBody)
 	}
 
@@ -296,7 +296,7 @@ func TestBundledSkillCopyAndLoadAll(t *testing.T) {
 	providerRequest, responseBody = chatWithSkills(t, handler, chat)
 	if !strings.Contains(providerRequest, "COPY-MARKER") ||
 		strings.Contains(providerRequest, "Working in Codecelot") ||
-		!strings.Contains(responseBody, `"skillFiles":["CODECELOT.md","AGENTS.md"]`) {
+		!strings.Contains(responseBody, `"skillFiles":["RULE.md (bundled)","CODECELOT.md","AGENTS.md"]`) {
 		t.Fatalf("copy should load instead of bundled: %s / %s", providerRequest, responseBody)
 	}
 
@@ -367,7 +367,7 @@ func TestLegacyExactSkillsCopyDoesNotDoubleLoad(t *testing.T) {
 	chat := `{"providerId":"fake","project":"demo","loadSkills":true,"messages":[{"role":"user","content":"hi"}]}`
 	providerRequest, responseBody := chatWithSkills(t, handler, chat)
 	if strings.Count(providerRequest, "Working in Codecelot") != 1 ||
-		!strings.Contains(responseBody, `"skillFiles":["SKILLS.md"]`) {
+		!strings.Contains(responseBody, `"skillFiles":["RULE.md (bundled)","SKILLS.md"]`) {
 		t.Fatalf("legacy copy should load once: %s / %s", providerRequest, responseBody)
 	}
 }

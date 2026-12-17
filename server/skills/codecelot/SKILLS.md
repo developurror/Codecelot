@@ -56,7 +56,8 @@ Use these instead of asking the user to paste context:
 - Project and recovery state: `project_status`, `list_checkpoints`,
   `file_history`.
 - Git, local only: `git_status`, `git_diff`, `git_log`.
-- Agent instructions: `list_skills`, then `read_file` for a written skill file (the bundled `CODECELOT.md` skill is already in your instructions when enabled).
+- Agent instructions: `list_skills`, then `read_file` for a written skill file (the bundled `CODECELOT.md` and `RULE.md` skills are already in your instructions when enabled).
+- Proof obligations: `proof_obligation` exports SMT-LIB for contract-proof rules; exporting is not proving.
 
 Secret files (`.env`, keys, credential stores) are always refused.
 Report a refusal; never work around it. Search and listing skip
@@ -67,7 +68,7 @@ dependency, build, `.git`, and `.codecelot` folders.
 - `run_tests` runs the same runner as the Unit tests tab, for the whole
   project or one file or block. Results light the graph.
 - `check_rules` runs the same checker as the Rules tab, for the whole
-  project or one file or block.
+  project or one file or block, and returns evidence per rule.
 - `run_chain` runs blocks in the visual debugger in the order given.
   Each output feeds the next block's input. One block is a chain of
   one. It can use the editor's guessed mocks or captured real inputs
@@ -87,9 +88,14 @@ dependency, build, `.git`, and `.codecelot` folders.
 - Unit tests live in `.test.js` files next to the code they test.
   Spec-card tests and `test(...)` calls are both listed by `list_tests`.
 - Rules say what a block, or the whole project, must never break. Each
-  rule result is labelled by how it was checked: static check, runtime
-  check, generated cases, or not checked yet. No rule is ever "proven";
-  there is no proof checker. Never claim a rule is proven.
+  result is labelled by strength: static check, runtime check,
+  generated cases, bounded exhaustive, proof checked (model), or not
+  checked yet. Contract rules state preconditions, postconditions,
+  and invariants over a domain; failures return a shrunk
+  counterexample. Generated cases are never a proof. Only a Z3
+  `unsat` on the stated result model earns the proof label, and it
+  proves the model, not yet the code body. The bundled `RULE.md`
+  skill explains how to write these rules well.
 - Performance numbers come from real runs: last time, average, run
   count, slowest block marked, and change against a saved baseline.
   Network performance is per route: average, p95, max, calls, and
@@ -301,15 +307,15 @@ A project can carry its own instructions for agents: `SKILLS.md`,
 `.github/muse-instructions.md`, and `skills/*.md` files. The Skills
 tab lists them all with a switch beside each one, plus a Load all
 skills switch that flips them all; a skill that is on is loaded. This
-bundled editor skill is always listed as `CODECELOT.md` (bundled) and
-enabled by default; it loads as-is, with no project file. Writing a
-copy creates an editable `CODECELOT.md` file beside it, and only one
-of the two loads at a time. In direct API chat the enabled skills are
+bundled skills are always listed as `CODECELOT.md` and `RULE.md`
+(bundled) and enabled by default; they load as-is, with no project
+file. Writing a copy creates an editable file beside its bundled
+entry, and only one version of each loads at a time. In direct API chat the enabled skills are
 added to your instructions, including this text when the bundled
 entry is on. In harness mode this text rides in your prompt when the
 bundled entry is on, and you are told exactly which enabled written
 files to read first. `list_skills` shows each skill, its enabled
-state, and `bundled`/`copy`/`written` flags; there is no agent tool
+state, and `bundled`/`copy`/`written`/`group` flags; there is no agent tool
 to toggle, add, or delete a skill file. To
 improve a skill, use `propose_skill_change`: it writes nothing until
 the user accepts the proposal in chat (accepting checkpoints first).

@@ -98,7 +98,7 @@ func readToolDefinitions() []readToolDef {
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional file scope")})},
 		{Name: "list_tests", Description: "Unit tests in the project (spec cards and test() calls), optionally for one file or block.",
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional source or test file"), "block": stringArg("Optional block name")})},
-		{Name: "list_rules", Description: "Rules blocks must obey, with honest check labels (none is a proof). Project rules plus per-block rules.",
+		{Name: "list_rules", Description: "Rules blocks must obey, with honest check labels and contract clauses (pre/post/invariant/domain/model). Project rules plus per-block rules.",
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional file scope"), "block": stringArg("Optional block name")})},
 		{Name: "network_errors", Description: "Failed requests from the running app preview (Debugger Network errors): method, path, status, timing. No bodies or headers.",
 			InputSchema: toolSchema(map[string]any{"limit": intArg("Max errors, default 20")})},
@@ -804,7 +804,7 @@ func (config serverConfig) executeReadTool(ctx context.Context, project, name st
 
 	case "list_rules":
 		rules := collectToolRules(projectMetadata(projectRoot), argString(args, "file"), argString(args, "block"))
-		result.Summary = fmt.Sprintf("%d rules (labelled by check strength; none is a proof)", len(rules))
+		result.Summary = fmt.Sprintf("%d rules (labelled by check strength; generated cases are not a proof)", len(rules))
 		result.Data = map[string]any{"rules": rules}
 
 	case "network_errors", "runtime_errors", "live_events":
@@ -1033,6 +1033,8 @@ func collectToolTests(projectRoot, onlyFile, onlyBlock string) []map[string]any 
 var ruleLabelsTool = map[string]string{
 	"static-contains": "static check", "static-forbids": "static check",
 	"runtime-no-throw": "runtime check", "generated-no-throw": "generated cases",
+	"contract-generated": "generated cases", "contract-bounded": "bounded exhaustive",
+	"contract-proof": "proof obligation",
 }
 
 // collectToolRules flattens project and per-block rules from metadata.
@@ -1050,6 +1052,9 @@ func collectToolRules(metadata map[string]any, onlyFile, onlyBlock string) []map
 			rules = append(rules, map[string]any{
 				"scope": scope, "file": file, "block": block,
 				"text": rule["text"], "kind": kind, "pattern": rule["pattern"],
+				"pre": rule["pre"], "post": rule["post"], "invariant": rule["invariant"],
+				"domain": rule["domain"], "model": rule["model"],
+				"seed": rule["seed"], "cases": rule["cases"],
 				"label": label,
 			})
 		}

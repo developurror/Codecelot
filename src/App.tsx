@@ -108,6 +108,7 @@ import {
 } from "./layoutSlots.ts";
 import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, captureStatusLabel, capturedBodyBytes, codeErrorForEvent, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, isRuntimeEvent, liveEventLabel, matchLiveEvent, mergeCapturedEvents, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type CaptureStatus, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
 import { displayValue, truncateDisplayText } from "./displayValue.ts";
+import { proofObligation } from "./proof.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 import {
   applyFileBasics,
@@ -132,7 +133,7 @@ import {
   normalizeEslintResult, type EslintResult,
 } from "./eslint.ts";
 import {
-  allSkillsLoaded, bundledSkillNeedsEmbed, enabledSkillPaths, newSkillPath,
+  allSkillsLoaded, bundledSkillsToEmbed, enabledSkillPaths, newSkillPath,
   normalizeSkillFiles, skillKindIcons, skillTemplate, skillsSummaryLine,
   someSkillsLoaded, type AgentSkillFile,
 } from "./skills.ts";
@@ -424,13 +425,13 @@ const tabColors: Record<InspectorTab, string> = {
 const tabHelp: Record<InspectorTab, string> = {
   Project: "Project tree. Click a file to open it, manage files and folders, edit the selected block's description and ports.",
   "Unit tests": "Unit tests for the open file or selected block. Write test(\"block\", \"what it should do\", { input, expected }) or test(\"name\", () => { assertEqual(a, b); assertTrue(x); assertThrows(fn); }) in a .test.js file.",
-  Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Results say how they were checked; none is a proof.",
+  Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Contract rules state preconditions, postconditions, and invariants over a domain; results are labelled by strength: static, runtime, generated cases, bounded exhaustive, or proof checked (model) when Z3 proves the stated result model. Generated cases are never a proof.",
   Performance: "Speed numbers from graph and test runs, plus network response times per route. Slowest block is marked; save a baseline to see changes.",
   Preview: "Run and Debug: visual debugger. Run a graph chain (one selected block, or Shift-click connected blocks to add steps) and watch inputs, outputs, errors, mocks, and live capture from the running app.",
   "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
   History: "Timeline snapshots of the open file (automatic on edit pauses, save, and around agent writes; restore or diff any of them) and Git: branch, stage, discard, commit, push, pull, log, diff. No credentials are stored; a remote that needs a login fails plainly.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API and Harness (OpenCode) share the same tools over MCP: read, write, and run checks, each allowed, asked, or denied in Settings ▸ Agent ▸ Tool permissions. Edits take a checkpoint first; proposals wait for your Accept.",
-  Skills: "The bundled Codecelot editor skill (CODECELOT.md, always listed and on by default; it loads as-is, no file needed) plus every agent skill file here: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. Load all skills switches every skill on or off; each skill also has its own switch, and a skill that is on is loaded. Writing a copy of the bundled skill creates an editable CODECELOT.md file you can use instead — only one of the two loads. Ask the agent to improve a written skill and it proposes a change for your Accept; nothing is written without it.",
+  Skills: "Two bundled skills, always listed and on by default, loading as-is with no file needed: CODECELOT.md (working in the editor) and RULE.md (clean, safe, fast code and effective rules). Plus every agent skill file here: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. Load all skills switches every skill on or off; each skill also has its own switch. Writing a copy of a bundled skill creates an editable file you can use instead — only one version of each loads. Ask the agent to improve a written skill and it proposes a change for your Accept.",
   Console: "Output from runs, tests, rules, and Debugger. Terminal runs one command in the agent container, no shell.",
   About: "What this version does, and where its settings and metadata live.",
 };
@@ -2878,11 +2879,22 @@ export function App() {
         meta.projectRules,
         input,
         consoleSink,
+        async (obligation) => {
+          try {
+            return await apiJson<{ status: "sat" | "unsat" | "unknown" | "unavailable"; model?: string; detail?: string }>(
+              "/api/proof/check",
+              { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ obligation }) },
+            );
+          } catch (error) {
+            return { status: "unavailable" as const, detail: error instanceof Error ? error.message : "solver unreachable" };
+          }
+        },
       );
       setRuleResults(results);
       const held = results.filter((result) => result.ok === true).length;
-      log(`Rules: ${held} held, ${results.length - held} broken. None is a proof.`);
-      if (!options.fromAgent && held < results.length) maybeAutoFix(`Rules broken: ${results.filter((result) => !result.ok).map((result) => `${result.rule.text}: ${result.detail}`).join("; ")}`);
+      const unchecked = results.filter((result) => result.ok === null).length;
+      log(`Rules: ${held} held, ${results.length - held - unchecked} broken${unchecked ? `, ${unchecked} not checked` : ""}. Labels say how strong each check is.`);
+      if (!options.fromAgent && results.some((result) => result.ok === false)) maybeAutoFix(`Rules broken: ${results.filter((result) => result.ok === false).map((result) => `${result.rule.text}: ${result.detail}`).join("; ")}`);
       return results;
     } catch (error) {
       log(error instanceof Error ? error.message : "rule check failed");
@@ -5287,21 +5299,21 @@ export function App() {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            project, path: "CODECELOT.md", content: skillDraft.text, createOnly: true,
+            project, path: skillDraft.path, content: skillDraft.text, createOnly: true,
           }),
         });
         const body = await apiJson<{ skills: unknown }>("/api/skills/toggle", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ project, path: "CODECELOT.md", id: "CODECELOT.md", enabled: true }),
+          body: JSON.stringify({ project, path: skillDraft.path, id: skillDraft.path, enabled: true }),
         });
         setSkillFiles(normalizeSkillFiles(body.skills));
         setSkillDraft({
-          ...skillDraft, id: "CODECELOT.md", saved: skillDraft.text,
+          ...skillDraft, id: skillDraft.path, saved: skillDraft.text,
           bundled: false, copy: true, written: true,
         });
         setSkillsNote("");
-        log("Wrote a copy to CODECELOT.md in the project. The copy now loads instead of the bundled skill.");
+        log(`Wrote a copy to ${skillDraft.path} in the project. The copy now loads instead of the bundled skill.`);
         await loadProjectFiles(project);
         return;
       }
@@ -5328,7 +5340,7 @@ export function App() {
         body: JSON.stringify({ project, path: file.path, id: file.id, enabled: !file.enabled }),
       });
       setSkillFiles(normalizeSkillFiles(body.skills));
-      log(`${file.bundled ? "Bundled editor skill" : file.path} ${file.enabled ? "will no longer load" : "will load"} with chat.`);
+      log(`${file.bundled ? `Bundled ${file.path}` : file.path} ${file.enabled ? "will no longer load" : "will load"} with chat.`);
     } catch (error) {
       setSkillsNote(error instanceof Error ? error.message : "could not change skill loading");
     }
@@ -5750,6 +5762,36 @@ export function App() {
     return result;
   }
 
+  // runAgentProofJob exports SMT-LIB obligations for contract-proof
+  // rules. Exporting is not proving: check_rules runs Z3 on them.
+  async function runAgentProofJob(args: Record<string, unknown>): Promise<JobResult> {
+    const file = stringArg(args, "file");
+    const block = stringArg(args, "block");
+    const obligations: { scope: string; rule: string; obligation?: string; error?: string }[] = [];
+    const add = (scope: string, rule: Rule) => {
+      if (rule.kind !== "contract-proof") return;
+      try {
+        obligations.push({ scope, rule: rule.text, obligation: proofObligation(rule) });
+      } catch (error) {
+        obligations.push({ scope, rule: rule.text, error: error instanceof Error ? error.message : "no obligation" });
+      }
+    };
+    if (!block) for (const rule of metadata.projectRules) add("project", rule);
+    for (const [key, rules] of Object.entries(metadata.blockRules)) {
+      const [ruleFile, ruleBlock] = key.split("::");
+      if (file && ruleFile !== file) continue;
+      if (block && ruleBlock !== block) continue;
+      for (const rule of rules) add(ruleBlock, rule);
+    }
+    return {
+      summary: obligations.length
+        ? `${obligations.filter((entry) => entry.obligation).length}/${obligations.length} proof obligations exported (not yet checked; check_rules runs Z3)`
+        : "No contract-proof rules matched; nothing to export",
+      data: { obligations },
+      blocks: [], files: file ? [file] : [],
+    };
+  }
+
   // runAgentChainJob runs the named blocks through the same preview
   // registry and chain runner as the Debugger Graph chain panel, so
   // mocks, Vue handling, step results, and graph boxes all match.
@@ -5914,6 +5956,7 @@ export function App() {
     try {
       const result = job.tool === "run_tests" ? await runAgentTestJob(args)
         : job.tool === "check_rules" ? await runAgentRuleJob(args)
+          : job.tool === "proof_obligation" ? await runAgentProofJob(args)
           : job.tool === "run_chain" ? await runAgentChainJob(args)
             : null;
       if (!result) throw new Error(`Unknown browser tool: ${job.tool}`);
@@ -6016,20 +6059,21 @@ export function App() {
     const startedAt = Date.now();
     const skillList = await refreshSkills();
     const enabledSkills = enabledSkillPaths(skillList);
-    // The bundled skill has no project file to read, so its text
-    // rides in the prompt; written skills are read from disk as usual.
+    // Bundled skills have no project file to read, so their text
+    // rides in the prompt; written skills are read from disk.
     let bundledSkillText = "";
-    if (bundledSkillNeedsEmbed(skillList)) {
+    for (const bundled of bundledSkillsToEmbed(skillList)) {
       try {
-        const response = await fetch("/api/skills/codecelot");
-        if (!response.ok) throw new Error(`status ${response.status}`);
-        bundledSkillText = await response.text();
+        const body = await apiJson<{ content: string }>(
+          `/api/skills/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(bundled.path)}&id=${encodeURIComponent(bundled.id)}`,
+        );
+        bundledSkillText += `Bundled skill ${bundled.path} (enabled in the Skills tab; follow this text directly):\n\n${body.content}\n\n`;
       } catch {
-        log("Could not fetch the bundled editor skill for this harness turn; it was not included.");
+        log(`Could not fetch bundled ${bundled.path} for this harness turn; it was not included.`);
       }
     }
-    const skillPrompt = `${bundledSkillText ? `Bundled Codecelot editor skill CODECELOT.md (enabled in the Skills tab; follow this text directly):\n\n${bundledSkillText}\n\n` : ""}${enabledSkills.length ? `Before starting, read these agent skill files and follow them: ${enabledSkills.join(", ")}.\n\n` : ""}`;
-    const promptText = `${skillPrompt}Codecelot tools are available over MCP (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, network_errors, runtime_errors, live_events, performance_report, network_performance, list_skills; plus write/run tools such as propose_change, propose_skill_change, run_tests, check_rules, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
+    const skillPrompt = `${bundledSkillText}${enabledSkills.length ? `Before starting, read these agent skill files and follow them: ${enabledSkills.join(", ")}.\n\n` : ""}`;
+    const promptText = `${skillPrompt}Codecelot tools are available over MCP (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, network_errors, runtime_errors, live_events, performance_report, network_performance, list_skills; plus write/run tools such as propose_change, propose_skill_change, run_tests, check_rules, proof_obligation, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
     let harnessOk = false;
     let quotaBlockedHarness = false;
     try {
@@ -7279,39 +7323,40 @@ export function App() {
     }
   };
 
-  // addEditorSkill writes an editable copy of the bundled Codecelot
-  // skill as CODECELOT.md in the project. The bundled entry stays
-  // listed beside it; the copy takes over loading, so only one of
-  // the two is ever sent to chat. An existing copy is just opened.
-  const addEditorSkill = async () => {
+  // addBundledSkillCopy writes an editable copy of one bundled
+  // skill (CODECELOT.md or RULE.md) into the project. The bundled
+  // entry stays listed beside it; the copy takes over loading, so
+  // only one version of that skill is ever sent to chat.
+  const addBundledSkillCopy = async (path: string) => {
     if (!project) return;
-    const copy = skillFiles.find((file) => file.copy && file.path === "CODECELOT.md");
+    const copy = skillFiles.find((file) => file.copy && file.path === path);
     if (copy) {
       setSkillAddOpen(false);
       await openSkillDraft(copy);
       return;
     }
     try {
-      const response = await fetch("/api/skills/codecelot");
-      if (!response.ok) throw new Error(`could not fetch the editor skill (${response.status})`);
-      const text = await response.text();
+      const bundled = skillFiles.find((file) => file.bundled && file.path === path);
+      const body = await apiJson<{ content: string }>(
+        `/api/skills/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}&id=${encodeURIComponent(bundled?.id ?? `bundled:${path}`)}`,
+      );
       await apiJson<{ skills: unknown }>("/api/skills/file", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project, path: "CODECELOT.md", content: text, createOnly: true }),
+        body: JSON.stringify({ project, path, content: body.content, createOnly: true }),
       });
       const enabledBody = await apiJson<{ skills: unknown }>("/api/skills/toggle", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project, path: "CODECELOT.md", id: "CODECELOT.md", enabled: true }),
+        body: JSON.stringify({ project, path, id: path, enabled: true }),
       });
       setSkillFiles(normalizeSkillFiles(enabledBody.skills));
       setSkillAddOpen(false);
       await loadProjectFiles(project);
-      await openSkillDraft({ id: "CODECELOT.md", path: "CODECELOT.md" });
-      log("Wrote a copy to CODECELOT.md in the project. The copy now loads instead of the bundled skill.");
+      await openSkillDraft({ id: path, path });
+      log(`Wrote a copy to ${path} in the project. The copy now loads instead of the bundled skill.`);
     } catch (error) {
-      log(error instanceof Error ? error.message : "could not write the editor skill copy");
+      log(error instanceof Error ? error.message : "could not write the bundled skill copy");
     }
   };
 
@@ -7878,7 +7923,7 @@ export function App() {
                   <span>{scopeName ? `Rules · ${scopeName}` : "Project rules"}</span>
                   <span className="lightbulb" title={tabHelp.Rules}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
-                <p className="panelText">Labelled by how each was checked. None is a proof.</p>
+                <p className="panelText">Labelled by how each was checked. Generated cases are not a proof; only a Z3-checked model earns the proof label, and it proves the model, not yet the code body.</p>
                 {ruleDraft.map((rule, index) => (
                   <div key={index} className="ruleRow">
                     <input
@@ -7896,14 +7941,54 @@ export function App() {
                         <option value="static-forbids">code must not contain</option>
                         <option value="runtime-no-throw">runs without throwing</option>
                         <option value="generated-no-throw">generated inputs, no throw</option>
+                        <option value="contract-generated">contract, generated cases</option>
+                        <option value="contract-bounded">contract, bounded exhaustive</option>
+                        <option value="contract-proof">contract, proof (Z3 model)</option>
                       </select>
-                      <input
-                        value={rule.pattern}
-                        placeholder={rule.kind.startsWith("static") ? "text" : "output key (optional)"}
-                        onChange={(event) => setRuleDraft(ruleDraft.map((entry, at) => (at === index ? { ...entry, pattern: event.target.value } : entry)))}
-                      />
+                      {!rule.kind.startsWith("contract-") ? (
+                        <input
+                          value={rule.pattern}
+                          placeholder={rule.kind.startsWith("static") ? "text" : "output key (optional)"}
+                          onChange={(event) => setRuleDraft(ruleDraft.map((entry, at) => (at === index ? { ...entry, pattern: event.target.value } : entry)))}
+                        />
+                      ) : null}
                       <button type="button" title="Delete this rule" onClick={() => setRuleDraft(ruleDraft.filter((_, at) => at !== index))}>×</button>
                     </div>
+                    {rule.kind.startsWith("contract-") ? (
+                      <div className="contractFields">
+                        {([
+                          ["pre", "precondition (caller must make true)", "score >= 0"],
+                          ["post", "postcondition (result must satisfy)", "result >= 0 && result <= 100"],
+                          ["invariant", "invariant (before and after)", "balance >= 0"],
+                          ["domain", "domain JSON", '{"score":{"min":-50,"max":150}}'],
+                          ...(rule.kind === "contract-proof"
+                            ? [["model", "result model (what Z3 proves)", "result == min(100, max(0, score))"] as const]
+                            : []),
+                        ] as const).map(([field, label, placeholder]) => (
+                          <label key={field} className="contractField">
+                            <span>{label}</span>
+                            <input
+                              value={rule[field] ?? ""}
+                              placeholder={placeholder}
+                              spellCheck={false}
+                              onChange={(event) => setRuleDraft(ruleDraft.map((entry, at) => (at === index ? { ...entry, [field]: event.target.value } : entry)))}
+                            />
+                          </label>
+                        ))}
+                        {rule.kind === "contract-generated" ? (
+                          <div className="contractNumbers">
+                            <label>cases
+                              <input type="number" min={1} max={1000} value={rule.cases ?? 100}
+                                onChange={(event) => setRuleDraft(ruleDraft.map((entry, at) => (at === index ? { ...entry, cases: Number(event.target.value) } : entry)))} />
+                            </label>
+                            <label>seed
+                              <input type="number" value={rule.seed ?? 1}
+                                onChange={(event) => setRuleDraft(ruleDraft.map((entry, at) => (at === index ? { ...entry, seed: Number(event.target.value) } : entry)))} />
+                            </label>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
                     <span className="ruleLabel">{ruleLabels[rule.kind]}</span>
                   </div>
                 ))}
@@ -7920,8 +8005,17 @@ export function App() {
                 </div>
                 <ul className="resultList">
                   {ruleResults.map((result, index) => (
-                    <li key={index} className={result.ok ? "resultOk" : "resultBad"}>
-                      {result.ok ? "Held" : "Broken"} [{result.scope}] {result.rule.text} ({result.label}) — {result.detail}
+                    <li key={index} className={result.ok === null ? "resultUnchecked" : result.ok ? "resultOk" : "resultBad"}>
+                      {result.ok === null ? "Not checked" : result.ok ? "Held" : "Broken"} [{result.scope}] {result.rule.text} ({result.label}) — {result.detail}
+                      {result.evidence?.counterexample !== undefined ? (
+                        <div className="ruleEvidence">counterexample: {displayValue(result.evidence.counterexample)}</div>
+                      ) : null}
+                      {result.evidence?.obligation ? (
+                        <details className="ruleEvidence">
+                          <summary>Proof obligation (SMT-LIB)</summary>
+                          <pre className="stackTrace">{result.evidence.obligation}</pre>
+                        </details>
+                      ) : null}
                     </li>
                   ))}
                 </ul>
@@ -8197,12 +8291,12 @@ export function App() {
                         <button
                           type="button"
                           disabled={skillDraft.bundled
-                            ? skillFiles.some((file) => file.copy && file.path === "CODECELOT.md")
+                            ? skillFiles.some((file) => file.copy && file.path === skillDraft.path)
                             : skillDraft.text === skillDraft.saved}
                           title={skillDraft.bundled
-                            ? skillFiles.some((file) => file.copy && file.path === "CODECELOT.md")
+                            ? skillFiles.some((file) => file.copy && file.path === skillDraft.path)
                               ? "A written copy already exists. Open the copy row to edit it."
-                              : "Write this text as an editable CODECELOT.md copy in the project. The copy loads instead of the bundled skill."
+                              : `Write this text as an editable ${skillDraft.path} copy in the project. The copy loads instead of the bundled skill.`
                             : undefined}
                           onClick={() => void saveSkillDraft()}
                         >
@@ -8238,7 +8332,7 @@ export function App() {
                     <div className="modal skillAddModal" role="dialog" aria-modal="true" aria-label="Add a skill" onClick={(event) => event.stopPropagation()}>
                       <h2>Add a skill</h2>
                       <p className="panelText skillModalText">
-                        Create a skill file by name or path. The bundled editor skill (CODECELOT.md) already loads as-is; write a copy only to customize it.
+                        Create a skill file by name or path. The bundled skills (CODECELOT.md and RULE.md) already load as-is; write a copy only to customize one.
                       </p>
                       <label className="skillAddField">
                         Skill name or path
@@ -8256,18 +8350,21 @@ export function App() {
                       </label>
                       {skillsNote ? <p className="skillsNote skillModalNote">{skillsNote}</p> : null}
                       <div className="skillModalActions">
-                        <button
-                          type="button"
-                          disabled={!project}
-                          title={skillFiles.some((file) => file.copy && file.path === "CODECELOT.md")
-                            ? "Open the written CODECELOT.md copy to customize it."
-                            : "Write an editable CODECELOT.md copy into this project and load it instead of the bundled skill."}
-                          onClick={() => void addEditorSkill()}
-                        >
-                          {skillFiles.some((file) => file.copy && file.path === "CODECELOT.md")
-                            ? "Open editor skill copy"
-                            : "Write editor skill copy"}
-                        </button>
+                        {["CODECELOT.md", "RULE.md"].map((path) => (
+                          <button
+                            key={path}
+                            type="button"
+                            disabled={!project}
+                            title={skillFiles.some((file) => file.copy && file.path === path)
+                              ? `Open the written ${path} copy to customize it.`
+                              : `Write an editable ${path} copy into this project and load it instead of the bundled skill.`}
+                            onClick={() => void addBundledSkillCopy(path)}
+                          >
+                            {skillFiles.some((file) => file.copy && file.path === path)
+                              ? `Open ${path} copy`
+                              : `Write ${path} copy`}
+                          </button>
+                        ))}
                         <span className="skillModalSpacer" />
                         <button type="button" onClick={() => setSkillAddOpen(false)}>Cancel</button>
                         <button type="button" disabled={!project || !newSkillName.trim()} onClick={() => void addSkillFile()}>
@@ -8846,7 +8943,7 @@ export function App() {
                   project (hidden from the tree). Settings and last session live in this browser for now.
                 </p>
                 <p className="panelText">Icons: Font Awesome Free solid, by Fonticons, Inc. (CC BY 4.0 icons, SIL OFL 1.1 font).</p>
-                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Debugger, Run project, and Console work. Agent chat uses direct model APIs (proposals) or the OpenCode harness in its own container (checkpoint first, then direct edits). Keys and harness logins live outside the workspace. Rules are labelled by check strength; none is a proof.</p>
+                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Debugger, Run project, and Console work. Agent chat uses direct model APIs (proposals) or the OpenCode harness in its own container (checkpoint first, then direct edits). Keys and harness logins live outside the workspace. Rules are labelled by check strength; generated cases are not a proof, and only a Z3-checked model earns the proof label.</p>
               </>
             ) : (
               <>

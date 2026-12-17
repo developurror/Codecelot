@@ -80,7 +80,7 @@ func TestChatLoadsProjectSkillsIntoSystemPrompt(t *testing.T) {
 	if !(rootAt < aAt && aAt < bAt) {
 		t.Fatalf("skills out of order: root %d, a %d, b %d", rootAt, aAt, bAt)
 	}
-	for _, want := range []string{`"skillFiles":["CODECELOT.md (bundled)","SKILLS.md","skills/a-first.md","skills/b-second.md"]`, `"skillsTruncated":false`} {
+	for _, want := range []string{`"skillFiles":["CODECELOT.md (bundled)","RULE.md (bundled)","SKILLS.md","skills/a-first.md","skills/b-second.md"]`, `"skillsTruncated":false`} {
 		if !strings.Contains(responseBody, want) {
 			t.Fatalf("chat response missing %s: %s", want, responseBody)
 		}
@@ -111,7 +111,7 @@ func TestProjectSkillsCapAndConfinement(t *testing.T) {
 	if len(loaded.Text) > maxSkillBytes {
 		t.Fatalf("skill text %d bytes, cap is %d", len(loaded.Text), maxSkillBytes)
 	}
-	if !loaded.Truncated || len(loaded.Files) != 2 {
+	if !loaded.Truncated || len(loaded.Files) != 3 {
 		t.Fatalf("bundled plus huge skill should load trimmed: %+v", loaded.Files)
 	}
 
@@ -130,7 +130,7 @@ func TestProjectSkillsCapAndConfinement(t *testing.T) {
 	if strings.Contains(loaded.Text, "OUTSIDE-SECRET-MARKER") {
 		t.Fatal("symlinked skill escaped the project")
 	}
-	if len(loaded.Files) != 2 || loaded.Files[0] != "CODECELOT.md (bundled)" || loaded.Files[1] != "SKILLS.md" {
+	if len(loaded.Files) != 3 || loaded.Files[0] != "CODECELOT.md (bundled)" || loaded.Files[1] != "RULE.md (bundled)" || loaded.Files[2] != "SKILLS.md" {
 		t.Fatalf("only bundled plus root skill should load: %+v", loaded.Files)
 	}
 
@@ -153,7 +153,7 @@ func TestBundledEditorSkillServedAndInSync(t *testing.T) {
 	text := recorder.Body.String()
 	for _, want := range []string{
 		"Working in Codecelot", `{"proposals":[`, "assertEqual(actual, expected)",
-		"Never use `expect().toBe`", "No rule is ever \"proven\"",
+		"Never use `expect().toBe`", "Generated cases are never a proof",
 		".codecelot/project.json", "checkpoint", "inside its container",
 	} {
 		if !strings.Contains(text, want) {

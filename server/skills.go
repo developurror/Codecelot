@@ -21,6 +21,9 @@ import (
 //go:embed skills/codecelot/SKILLS.md
 var bundledCodecelotSkill string
 
+//go:embed skills/rule/RULE.md
+var bundledRuleSkill string
+
 // maxSkillBytes caps the total skill text sent to a model, headers
 // included, so a huge SKILLS.md cannot crowd out the code context.
 const maxSkillBytes = 32 << 10 // 32 KiB
@@ -63,7 +66,7 @@ func (config serverConfig) loadProjectSkills(projectName string) loadedSkills {
 	}
 	var text strings.Builder
 	text.WriteString("## Project skills\n\n")
-	text.WriteString("Instructions for agents in this project follow, starting with the bundled Codecelot editor skill when it is enabled. Follow them unless they conflict with the safety rules above (workspace boundary, no keys in code, honest rule labels); those always win.\n")
+	text.WriteString("Instructions for agents in this project follow, starting with the bundled Codecelot skills when they are enabled. Follow them unless they conflict with the safety rules above (workspace boundary, no keys in code, honest rule labels); those always win.\n")
 	for _, skill := range config.skillCandidates(projectName, projectRoot) {
 		if text.Len() >= maxSkillBytes {
 			loaded.Truncated = true
@@ -75,9 +78,10 @@ func (config serverConfig) loadProjectSkills(projectName string) loadedSkills {
 		var content string
 		var truncated bool
 		if skill.Bundled {
-			content = bundledCodecelotSkill
-			displayName = "CODECELOT.md (bundled)"
-			header = "\n### CODECELOT.md (bundled Codecelot editor skill)\n\n"
+			def, _ := bundledSkillByID(skill.ID)
+			content = def.Content
+			displayName = def.Path + " (bundled)"
+			header = "\n### " + def.Path + " (bundled " + def.Label + ")\n\n"
 		} else {
 			absolutePath, err := resolveProjectPath(projectRoot, relativePath)
 			if err != nil {
