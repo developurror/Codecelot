@@ -266,8 +266,16 @@ Draft turns ask for exactly one proposal for a known target:
   call appended to the test file.
 - Draft a rule: `file` is `.codecelot/rules`, `"mode":"append"`,
   `blockName` is the block the rule scopes to (omit it for a
-  project-wide rule), `newCode` is the rule in plain language, one
-  sentence.
+  project-wide rule), `newCode` is the plain-language rule text, and
+  `rule` is the structured check: `{"text":"...","kind":"...","pattern":"...","pre":"...","post":"result >= 1","invariant":"...","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score))","cases":100,"seed":1}`.
+  Kinds: `static-forbids`/`static-contains` (pattern),
+  `runtime-no-throw`, `generated-no-throw`,
+  `contract-generated`/`contract-bounded` (pre/post/invariant/domain),
+  `contract-proof` (post, domain, and model). Fill every field the
+  request implies; never send only plain language when a checkable
+  kind fits. Accepting stores the rule object in
+  `.codecelot/project.json`, shows it in the Rules list, and checks
+  it at once. The same shape works with `propose_change`.
 
 Structured output: on draft and fix turns, Codecelot may force your
 reply into the shape `{"reply":"...","proposals":[...]}` with the same

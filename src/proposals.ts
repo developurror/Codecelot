@@ -3,6 +3,7 @@
 // block; file proposals replace (or create) the whole file.
 import { parseBlocks } from "./blocks.ts";
 import { appendCodeToFile } from "./editor.ts";
+import type { Rule, RuleKind } from "./runner.ts";
 
 export type ProposalMode = "append" | "replace" | "file";
 
@@ -15,12 +16,235 @@ export interface ProposalChange {
   newCode?: string;
   code?: string;
   diff?: string;
+  // Rule proposals carry the structured rule itself. The file name
+  // ".codecelot/rules" is only the proposal target; accepting stores
+  // this object in .codecelot/project.json, never as a text file.
+  rule?: Rule;
 }
 
 export interface NormalizedProposal extends ProposalChange {
   title: string;
   description?: string;
   newCode: string;
+}
+
+
+const ruleKinds: RuleKind[] = [
+  "static-contains", "static-forbids", "runtime-no-throw", "generated-no-throw",
+  "contract-generated", "contract-bounded", "contract-proof",
+];
+
+const ruleKindAliases: Record<string, RuleKind> = {
+  contains: "static-contains",
+  forbids: "static-forbids",
+  "must-contain": "static-contains",
+  "must-not-contain": "static-forbids",
+  runtime: "runtime-no-throw",
+  generated: "contract-generated",
+  bounded: "contract-bounded",
+  exhaustive: "contract-bounded",
+  proof: "contract-proof",
+  "contract generated": "contract-generated",
+  "contract bounded": "contract-bounded",
+  "contract proof": "contract-proof",
+};
+
+function ruleTextValue(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function ruleNumberValue(value: unknown, fallback: number, min: number, max: number): number {
+  const number = typeof value === "number" ? value
+    : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  if (!Number.isFinite(number)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(number)));
+}
+
+function parsedRuleObject(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const entry = value as Record<string, unknown>;
+    if (entry.rule && typeof entry.rule === "object" && !Array.isArray(entry.rule)) {
+      return entry.rule as Record<string, unknown>;
+    }
+    return entry;
+  }
+  if (typeof value !== "string") return null;
+  const text = value.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  if (!text.startsWith("{")) return null;
+  try {
+    return parsedRuleObject(JSON.parse(text) as unknown);
+  } catch {
+    return null;
+  }
+}
+
+// inferRuleFromText is the fallback for a model that ignored the
+// structured rule shape. It only fills fields the words state plainly
+// (a forbidden token, a page/result bound, a clamp proof); anything
+// else stays an editable static rule with no pattern, which checks as
+// not checked rather than pretending to pass.
+function inferRuleFromText(text: string): Rule {
+  const clean = text.trim().replace(/\s+/g, " ");
+  const lower = clean.toLowerCase();
+  const base: Rule = { text: clean, kind: "static-forbids", pattern: "", enabled: true };
+
+  const keyed: Record<string, string> = {};
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.match(/^\s*(kind|pattern|pre|precondition|post|postcondition|invariant|domain|model|seed|cases|template)\s*[:=]\s*(.+)$/i);
+    if (match) keyed[match[1].toLowerCase()] = match[2].trim();
+  }
+  if (Object.keys(keyed).length > 0) {
+    return normalizeRule({
+      text: clean,
+      kind: keyed.kind ?? (keyed.model ? "contract-proof" : keyed.post || keyed.postcondition ? "contract-generated" : "static-forbids"),
+      pattern: keyed.pattern,
+      pre: keyed.pre ?? keyed.precondition,
+      post: keyed.post ?? keyed.postcondition,
+      invariant: keyed.invariant,
+      domain: keyed.domain,
+      model: keyed.model,
+      seed: keyed.seed,
+      cases: keyed.cases,
+      template: keyed.template,
+    }, clean) ?? base;
+  }
+
+  if (/\bclamp(?:ed|ing|s)?\b/.test(lower) && /\b(proof|prove|model|bound|between|range)\b/.test(lower)) {
+    const bounds = lower.match(/between\s+(-?\d+(?:\.\d+)?)\s+and\s+(-?\d+(?:\.\d+)?)/);
+    const low = bounds ? Number(bounds[1]) : 0;
+    const high = bounds ? Number(bounds[2]) : 100;
+    return {
+      ...base,
+      kind: "contract-proof",
+      post: `result >= ${low} && result <= ${high}`,
+      domain: JSON.stringify({ score: { min: low - 200, max: high + 200 } }),
+      model: `result == min(${high}, max(${low}, score))`,
+      cases: 100,
+      seed: 1,
+    };
+  }
+
+  const pageBound = lower.match(/\bpage\b[^.]*\b(?:never below|at least|minimum(?: of)?|>=)\s*(-?\d+(?:\.\d+)?)/)
+    ?? lower.match(/\bresult\b[^.]*\b(?:never below|at least|minimum(?: of)?|>=)\s*(-?\d+(?:\.\d+)?)/);
+  if (pageBound && /\b(page|result)\b/.test(lower)) {
+    const bound = Number(pageBound[1]);
+    const input = /\bpage\b/.test(lower) ? "page" : "score";
+    return {
+      ...base,
+      kind: "contract-generated",
+      post: `result >= ${bound}`,
+      domain: JSON.stringify({ [input]: { min: 0, max: 200 } }),
+      cases: 100,
+      seed: 1,
+    };
+  }
+
+  const range = lower.match(/\bresult\b[^.]*\bbetween\s+(-?\d+(?:\.\d+)?)\s+and\s+(-?\d+(?:\.\d+)?)/);
+  if (range) {
+    const low = Number(range[1]);
+    const high = Number(range[2]);
+    return {
+      ...base,
+      kind: lower.includes("proof") ? "contract-proof" : "contract-generated",
+      post: `result >= ${low} && result <= ${high}`,
+      domain: JSON.stringify({ score: { min: low - 100, max: high + 100 } }),
+      ...(lower.includes("proof") ? { model: `result == min(${high}, max(${low}, score))` } : {}),
+      cases: 100,
+      seed: 1,
+    };
+  }
+
+  const lengthBound = lower.match(/\blength\(result\)\s*<=\s*(\d+)/)
+    ?? lower.match(/\bresult\b[^.]*\bnever longer than\s+(\d+)\s+characters?\b/);
+  if (lengthBound) {
+    return {
+      ...base,
+      kind: "contract-generated",
+      post: `length(result) <= ${lengthBound[1]}`,
+      domain: JSON.stringify({ name: { type: "string", alphabet: "abc XYZ-_", minLength: 0, maxLength: 80 } }),
+      cases: 100,
+      seed: 1,
+    };
+  }
+  if (/\bsorted\(result\)/.test(lower) || /\bresult\b[^.]*\balways sorted\b/.test(lower)) {
+    return {
+      ...base,
+      kind: "contract-generated",
+      post: "sorted(result)",
+      domain: JSON.stringify({ items: { type: "array", items: { min: -5, max: 20 }, minLength: 0, maxLength: 6 } }),
+      cases: 100,
+      seed: 1,
+    };
+  }
+
+  const forbidden = clean.match(/\b(?:must not contain|never (?:use|call|contain)|no)\s+[`'"]?([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)/i);
+  if (forbidden && !["rule", "operation", "result", "text"].includes(forbidden[1].toLowerCase())) {
+    return { ...base, pattern: forbidden[1] };
+  }
+  const quoted = clean.match(/[`'"]([^`'"]{1,80})[`'"]/);
+  if (quoted && /\b(no|never|forbid|must not)\b/i.test(clean)) {
+    return { ...base, pattern: quoted[1] };
+  }
+  return base;
+}
+
+// normalizeRule validates one structured rule from an agent proposal.
+// Unknown kinds and fields are dropped; contract fields stay strings,
+// domain may arrive as a JSON object, and counts are clamped to the
+// same limits the Rules tab offers.
+export function normalizeRule(raw: unknown, fallbackText = ""): Rule | null {
+  const entry = parsedRuleObject(raw) ?? parsedRuleObject(fallbackText);
+  if (!entry) {
+    const text = ruleTextValue(raw) || fallbackText.trim();
+    return text ? inferRuleFromText(text) : null;
+  }
+  const text = ruleTextValue(entry.text) || ruleTextValue(entry.title)
+    || ruleTextValue(entry.description) || fallbackText.trim();
+  if (!text) return null;
+  const rawKind = ruleTextValue(entry.kind).toLowerCase();
+  const kind = ruleKinds.includes(rawKind as RuleKind)
+    ? rawKind as RuleKind
+    : ruleKindAliases[rawKind];
+  if (!kind) {
+    // A plain-language object with no usable kind gets the same
+    // plain-words inference as a text-only draft.
+    if (!ruleTextValue(entry.pattern) && !ruleTextValue(entry.post) && !ruleTextValue(entry.model)) {
+      return inferRuleFromText(text);
+    }
+    return null;
+  }
+  const domain = typeof entry.domain === "string" ? entry.domain.trim()
+    : entry.domain && typeof entry.domain === "object" ? JSON.stringify(entry.domain) : "";
+  const rule: Rule = {
+    text,
+    kind,
+    pattern: ruleTextValue(entry.pattern),
+    enabled: entry.enabled !== false,
+  };
+  const pre = ruleTextValue(entry.pre) || ruleTextValue(entry.precondition);
+  const post = ruleTextValue(entry.post) || ruleTextValue(entry.postcondition);
+  const invariant = ruleTextValue(entry.invariant);
+  const model = ruleTextValue(entry.model);
+  const template = ruleTextValue(entry.template);
+  if (pre) rule.pre = pre;
+  if (post) rule.post = post;
+  if (invariant) rule.invariant = invariant;
+  if (domain) rule.domain = domain;
+  if (model) rule.model = model;
+  if (template) rule.template = template;
+  if (kind === "contract-generated" || kind === "contract-proof") {
+    rule.cases = ruleNumberValue(entry.cases, 100, 1, 1000);
+    rule.seed = ruleNumberValue(entry.seed, 1, -2147483648, 2147483647);
+  }
+  return rule;
+}
+
+// ruleFromProposal is the structured rule a ".codecelot/rules"
+// proposal adds, from its rule object, a JSON newCode, or plain words.
+export function ruleFromProposal(proposal: ProposalChange): Rule | null {
+  if (proposal.file !== ".codecelot/rules") return null;
+  return normalizeRule(proposal.rule, proposalCode(proposal))
+    ?? normalizeRule(proposalCode(proposal));
 }
 
 // proposalCode is the proposed text, whichever field carried it.
@@ -37,8 +261,12 @@ export function normalizeProposal(raw: unknown): NormalizedProposal | null {
   if (!raw || typeof raw !== "object") return null;
   const entry = raw as Record<string, unknown>;
   const file = typeof entry.file === "string" ? entry.file.trim() : "";
-  const code = typeof entry.code === "string" ? entry.code
+  const rawCode = typeof entry.code === "string" ? entry.code
     : typeof entry.newCode === "string" ? entry.newCode : null;
+  const rule = file === ".codecelot/rules"
+    ? normalizeRule(entry.rule, rawCode ?? "") ?? normalizeRule(rawCode ?? "")
+    : undefined;
+  const code = rawCode ?? rule?.text ?? null;
   if (!file || code === null) return null;
   const mode = proposalModes.includes(entry.mode as ProposalMode)
     ? entry.mode as ProposalMode
@@ -57,6 +285,7 @@ export function normalizeProposal(raw: unknown): NormalizedProposal | null {
     description: typeof entry.description === "string" && entry.description
       ? entry.description : undefined,
     diff: typeof entry.diff === "string" && entry.diff ? entry.diff : undefined,
+    ...(rule ? { rule } : {}),
   };
 }
 

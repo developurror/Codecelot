@@ -586,3 +586,23 @@ test("rule templates, saved counterexamples, and drift guard are wired", () => {
   assert.match(styles, /\.ruleTemplatePicker \{/);
   assert.match(styles, /\.savedCounterexamples \{/);
 });
+
+
+// Regression: agent rule drafts were plain text stored as an empty
+// static rule, and the card list never refreshed (ruleDraft only
+// followed selection), so accepted rules were invisible. Drafts now
+// carry a structured rule, Accept persists it to project.json,
+// refreshes the list, and checks it at once.
+test("agent rule draft persists structured rule, refreshes list, checks", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /structured "rule" object/);
+  assert.match(app, /contract-proof with post, domain, and model/);
+  assert.match(app, /const rule = ruleFromProposal\(proposal\);/);
+  assert.match(app, /await saveMetadata\(nextMeta\);/);
+  assert.match(app, /setRuleDraft\(rules\);/);
+  assert.match(app, /setExpandedRules\(new Set\(\[rules\.length - 1\]\)\);/);
+  assert.match(app, /checkRulesAction\(\{ meta: nextMeta, fromAgent: true \}\)/);
+  assert.match(app, /Rule added to \.codecelot\/project\.json and checked/);
+  assert.doesNotMatch(app, /put the rule in plain language as newCode/);
+  assert.doesNotMatch(app, /Rule added\. Set how it is checked/);
+});

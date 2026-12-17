@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseBlocks, type CodeBlock } from "./blocks";
 import { OcelotMark } from "./OcelotMark.tsx";
-import { applyProposalToText, normalizeProposal, proposalActionLabel, type ProposalMode } from "./proposals.ts";
+import { applyProposalToText, normalizeProposal, proposalActionLabel, ruleFromProposal, type ProposalMode } from "./proposals.ts";
 import {
   chainJobResult, diffLines, firstChainValues, permissionRows, ruleJobResult,
   testJobResult, testMatchesJob, withPermission,
@@ -236,6 +236,7 @@ interface ProviderForm extends Provider { apiKey: string; clearKey?: boolean; te
 interface Proposal {
   title: string; file: string; blockName?: string; mode?: ProposalMode;
   newCode: string; code?: string; description?: string; diff?: string;
+  rule?: Rule;
   state: "pending" | "applied" | "rejected";
 }
 interface ExpectedProposal {
@@ -592,6 +593,9 @@ export function App() {
   const [highlightBlockId, setHighlightBlockId] = useState("");
   const [activeTab, setActiveTab] = useState<InspectorTab>("Project");
   const [metadata, setMetadata] = useState<ProjectMeta>(emptyMeta);
+  // Latest persisted metadata for async proposal applies, which can
+  // run several times inside one chat closure.
+  const metadataRef = useRef<ProjectMeta>(emptyMeta());
   const [positions, setPositions] = useState<Record<string, { x: number; y: number }>>({});
   const [notice, setNotice] = useState("");
   const [consoleLines, setConsoleLines] = useState<string[]>([]);
@@ -1289,17 +1293,19 @@ export function App() {
     return runnable;
   }, [fetchProjectFiles]);
 
-  const loadMetadata = useCallback(async (projectName: string) => {
+  const loadMetadata = useCallback(async (projectName: string): Promise<ProjectMeta> => {
     try {
       const response = await fetch(
         `/api/file?project=${encodeURIComponent(projectName)}&path=${encodeURIComponent(".codecelot/project.json")}`,
       );
       if (!response.ok) {
-        setMetadata(emptyMeta());
-        return;
+        const empty = emptyMeta();
+        metadataRef.current = empty;
+        setMetadata(empty);
+        return empty;
       }
       const parsed = JSON.parse(await response.text()) as Partial<ProjectMeta>;
-      setMetadata({
+      const loaded: ProjectMeta = {
         blocks: parsed.blocks ?? {},
         blockRules: parsed.blockRules ?? {},
         projectRules: parsed.projectRules ?? [],
@@ -1308,15 +1314,22 @@ export function App() {
           baseline: parsed.performance?.baseline ?? {},
         },
         groups: parsed.groups ?? [],
-      });
+      };
+      metadataRef.current = loaded;
+      setMetadata(loaded);
+      return loaded;
     } catch {
-      setMetadata(emptyMeta());
+      const empty = emptyMeta();
+      metadataRef.current = empty;
+      setMetadata(empty);
       log("Metadata file .codecelot/project.json could not be read; treating it as empty.");
+      return empty;
     }
   }, [log]);
 
   const saveMetadata = useCallback(
     async (next: ProjectMeta) => {
+      metadataRef.current = next;
       setMetadata(next);
       if (!project) return;
       try {
@@ -2814,6 +2827,16 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedBlockId, selectedMember, currentFile]);
 
+  // refreshRuleDraftFromMeta shows persisted rules in the card list.
+  // Unsaved card edits win unless force is set (an accepted agent rule
+  // must appear at once, which was the reported invisible-rule bug).
+  function refreshRuleDraftFromMeta(meta: ProjectMeta, force = false) {
+    if (!force && JSON.stringify(ruleDraft) !== JSON.stringify(savedScopeRules())) return;
+    setRuleDraft(scopeName
+      ? (meta.blockRules[metaKey(currentFile, scopeName)] ?? [])
+      : meta.projectRules);
+  }
+
   async function saveRulesAction() {
     setBusy("Saving rules");
     try {
@@ -3037,11 +3060,7 @@ export function App() {
         if (savedCounterexampleCount > 0) {
           const draftMatchesSaved = JSON.stringify(ruleDraft) === JSON.stringify(savedScopeRules());
           await saveMetadata(nextMeta);
-          if (draftMatchesSaved) {
-            setRuleDraft(scopeName
-              ? (nextMeta.blockRules[metaKey(currentFile, scopeName)] ?? [])
-              : nextMeta.projectRules);
-          }
+          if (draftMatchesSaved) refreshRuleDraftFromMeta(nextMeta, true);
         }
       }
       setRuleResults(results);
@@ -5712,6 +5731,11 @@ export function App() {
     await loadEntries(startProject);
     const loaded = await loadProjectFiles(startProject);
     if (projectRef.current !== startProject) return;
+    if (editedFiles.includes(".codecelot/project.json")) {
+      const meta = await loadMetadata(startProject);
+      if (projectRef.current !== startProject) return;
+      refreshRuleDraftFromMeta(meta);
+    }
     const editor = editorStateRef.current;
     if (editor.testPath && editedFiles.includes(editor.testPath)) {
       if (editor.testDirty) {
@@ -5903,7 +5927,9 @@ export function App() {
           performance: parsed.performance ?? { runs: [], baseline: {} },
           groups: parsed.groups ?? [],
         };
+        metadataRef.current = meta;
         setMetadata(meta);
+        refreshRuleDraftFromMeta(meta);
       }
     } catch {
       // Keep the metadata already in state.
@@ -6400,7 +6426,7 @@ export function App() {
         ? `Draft a new code block for ${currentFile || "the open file"}: ${text}. Propose it as new code appended to that file (mode "append").${selectedBlock ? ` The selected block ${selectedBlock.name} is context/example only: do not replace, remove, or rename it.` : ""} newCode is only the new block.`
         : kind === "test"
           ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${matchingTestFile}: ${text}. Append it (mode "append"); do not replace ${selectedBlock ? selectedBlock.name : "any existing block"}. Use exactly test("name", () => { ... }) with assertEqual(actual, expected), assertTrue(value), assertThrows(fn). No expect().toBe, no jest/vitest APIs. Use the real method names from the selected block code${selectedBlock ? `:\n${selectedBlock.code}` : ""}. A method that only console.log(...)s returns undefined; capture console.log in the test and assertEqual the captured text.`
-          : `Draft a new ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}. Use file ".codecelot/rules", mode "append", and put the rule in plain language as newCode.`;
+          : `Draft a new ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}. Use file ".codecelot/rules", mode "append", newCode as the plain-language rule text, and a structured "rule" object: {"text":"what must hold","kind":"static-forbids|static-contains|runtime-no-throw|generated-no-throw|contract-generated|contract-bounded|contract-proof","pattern":"for static kinds","pre":"caller obligation","post":"result promise, for example result >= 1","invariant":"before and after","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score)) for contract-proof","cases":100,"seed":1}. Fill every field the request implies: a page/result bound is contract-generated with post and domain; a clamp proof is contract-proof with post, domain, and model; no console.log is static-forbids with pattern "console.log". Never send only plain language when a checkable kind fits.`;
     const expectedProposal: ExpectedProposal =
       kind === "node"
         ? { kind, file: currentFile || "main.js", mode: "append", contextBlockName: selectedBlock?.name }
@@ -6440,15 +6466,44 @@ export function App() {
   async function applyProposal(proposal: Proposal): Promise<{ ok: boolean; summary: string }> {
     if (!project) return { ok: false, summary: "No project open." };
     if (proposal.file === ".codecelot/rules") {
-      const rule: Rule = { text: proposal.newCode.trim(), kind: "static-forbids", pattern: "" };
-      if (proposal.blockName) {
-        const key = metaKey(currentFile, proposal.blockName);
-        await saveMetadata({ ...metadata, blockRules: { ...metadata.blockRules, [key]: [...(metadata.blockRules[key] ?? []), rule] } });
-      } else {
-        await saveMetadata({ ...metadata, projectRules: [...metadata.projectRules, rule] });
+      const rule = ruleFromProposal(proposal);
+      if (!rule) throw new Error("The agent proposal did not carry a usable structured rule; nothing was added.");
+      const currentMeta = metadataRef.current;
+      const key = proposal.blockName ? metaKey(currentFile, proposal.blockName) : "project";
+      const existing = proposal.blockName
+        ? (currentMeta.blockRules[key] ?? [])
+        : currentMeta.projectRules;
+      const rules = [...existing, rule];
+      const nextMeta: ProjectMeta = proposal.blockName
+        ? { ...currentMeta, blockRules: { ...currentMeta.blockRules, [key]: rules } }
+        : { ...currentMeta, projectRules: rules };
+      await saveMetadata(nextMeta);
+      // Show the accepted rule in the card list at once. A project
+      // rule clears the block selection so Project rules is the list
+      // on screen; a block rule selects that block when it is here.
+      if (!proposal.blockName) {
+        setSelectedMember(null);
+        setSelectedBlockId("");
+      } else if (proposal.blockName !== scopeName) {
+        const target = blocks.find((block) => block.name === proposal.blockName);
+        if (target) {
+          setSelectedMember(null);
+          setSelectedBlockId(target.id);
+        }
       }
-      log("Rule added. Set how it is checked in the Rules panel, then Check rules.");
-      return { ok: true, summary: "Rule added; choose its check in the Rules panel." };
+      setRuleDraft(rules);
+      setExpandedRules(new Set([rules.length - 1]));
+      const results = await checkRulesAction({ meta: nextMeta, fromAgent: true });
+      const result = results.find((entry) => entry.ruleKey === key && entry.ruleIndex === rules.length - 1)
+        ?? results.find((entry) => entry.rule.text === rule.text && entry.rule.kind === rule.kind);
+      const verdict = !result ? "not checked"
+        : result.ok === true ? "held"
+          : result.ok === false ? "broken" : "not checked";
+      const summary = result
+        ? `Rule added to .codecelot/project.json and checked: ${verdict} (${result.label}) — ${result.detail}`
+        : "Rule added to .codecelot/project.json; check produced no result for it.";
+      log(summary);
+      return { ok: result?.ok === true, summary };
     }
     const isTestFile = /\.test\.(js|mjs|cjs)$/.test(proposal.file);
     const existing = projectFiles.find((file) => file.path === proposal.file);
@@ -8762,8 +8817,8 @@ export function App() {
                                 </details>
                               ) : null}
                               <details>
-                                <summary>Code</summary>
-                                <pre className="stackTrace">{proposal.newCode}</pre>
+                                <summary>{proposal.file === ".codecelot/rules" ? "Structured rule" : "Code"}</summary>
+                                <pre className="stackTrace">{proposal.rule ? JSON.stringify(proposal.rule, null, 2) : proposal.newCode}</pre>
                               </details>
                               {proposal.state === "pending" ? (
                                 <div className="panelActions">

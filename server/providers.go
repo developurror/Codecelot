@@ -33,19 +33,19 @@ var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // storedProvider is the on-disk shape. APIKey stays server-side only.
 type storedProvider struct {
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	Kind             string `json:"kind"`
-	BaseURL          string `json:"baseUrl"`
-	Model            string `json:"model"`
-	APIKeyRef        string `json:"apiKeyRef,omitempty"`
-	APIKey           string `json:"apiKey,omitempty"`
-	Category         string `json:"category,omitempty"` // cloud or local
-	Local            bool   `json:"local,omitempty"` // derived from Category, kept for older rows
-	Note             string `json:"note,omitempty"`
-	StructuredOutput string `json:"structuredOutput,omitempty"` // auto, on, or off
-	APIStyle         string `json:"apiStyle,omitempty"`         // chat or responses
-	DataUse          string `json:"dataUse,omitempty"`
+	ID               string     `json:"id"`
+	Name             string     `json:"name"`
+	Kind             string     `json:"kind"`
+	BaseURL          string     `json:"baseUrl"`
+	Model            string     `json:"model"`
+	APIKeyRef        string     `json:"apiKeyRef,omitempty"`
+	APIKey           string     `json:"apiKey,omitempty"`
+	Category         string     `json:"category,omitempty"` // cloud or local
+	Local            bool       `json:"local,omitempty"`    // derived from Category, kept for older rows
+	Note             string     `json:"note,omitempty"`
+	StructuredOutput string     `json:"structuredOutput,omitempty"` // auto, on, or off
+	APIStyle         string     `json:"apiStyle,omitempty"`         // chat or responses
+	DataUse          string     `json:"dataUse,omitempty"`
 	TierModels       tierModels `json:"tierModels,omitempty"`
 }
 
@@ -58,47 +58,47 @@ type tierModels struct {
 // providerInput is what the browser may send. APIKey is write-only: an empty
 // value keeps the stored key, ClearKey removes it.
 type providerInput struct {
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	Kind             string `json:"kind"`
-	BaseURL          string `json:"baseUrl"`
-	Model            string `json:"model"`
-	APIKeyRef        string `json:"apiKeyRef,omitempty"`
-	APIKey           string `json:"apiKey,omitempty"`
-	ClearKey         bool   `json:"clearKey,omitempty"`
-	Category         string `json:"category,omitempty"` // cloud or local
-	Local            bool   `json:"local,omitempty"` // older clients; category wins
-	Note             string `json:"note,omitempty"`
-	StructuredOutput string `json:"structuredOutput,omitempty"`
-	APIStyle         string `json:"apiStyle,omitempty"`
-	DataUse          string `json:"dataUse,omitempty"`
+	ID               string     `json:"id"`
+	Name             string     `json:"name"`
+	Kind             string     `json:"kind"`
+	BaseURL          string     `json:"baseUrl"`
+	Model            string     `json:"model"`
+	APIKeyRef        string     `json:"apiKeyRef,omitempty"`
+	APIKey           string     `json:"apiKey,omitempty"`
+	ClearKey         bool       `json:"clearKey,omitempty"`
+	Category         string     `json:"category,omitempty"` // cloud or local
+	Local            bool       `json:"local,omitempty"`    // older clients; category wins
+	Note             string     `json:"note,omitempty"`
+	StructuredOutput string     `json:"structuredOutput,omitempty"`
+	APIStyle         string     `json:"apiStyle,omitempty"`
+	DataUse          string     `json:"dataUse,omitempty"`
 	TierModels       tierModels `json:"tierModels,omitempty"`
 }
 
 // publicProvider is what the browser may see: key presence, never the key.
 type publicProvider struct {
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	Kind             string `json:"kind"`
-	BaseURL          string `json:"baseUrl"`
-	Model            string `json:"model"`
-	APIKeyRef        string `json:"apiKeyRef,omitempty"`
-	HasKey           bool   `json:"hasKey"`
-	KeySource        string `json:"keySource"` // stored, env, or none
-	Category         string `json:"category"` // cloud or local
-	Local            bool   `json:"local,omitempty"` // derived from Category
-	Note             string `json:"note,omitempty"`
-	StructuredOutput string `json:"structuredOutput"`
-	APIStyle         string `json:"apiStyle"`
-	DataUse          string `json:"dataUse"`
-	TierModels       tierModels `json:"tierModels"`
-	Models           []string `json:"models,omitempty"`
+	ID               string               `json:"id"`
+	Name             string               `json:"name"`
+	Kind             string               `json:"kind"`
+	BaseURL          string               `json:"baseUrl"`
+	Model            string               `json:"model"`
+	APIKeyRef        string               `json:"apiKeyRef,omitempty"`
+	HasKey           bool                 `json:"hasKey"`
+	KeySource        string               `json:"keySource"`       // stored, env, or none
+	Category         string               `json:"category"`        // cloud or local
+	Local            bool                 `json:"local,omitempty"` // derived from Category
+	Note             string               `json:"note,omitempty"`
+	StructuredOutput string               `json:"structuredOutput"`
+	APIStyle         string               `json:"apiStyle"`
+	DataUse          string               `json:"dataUse"`
+	TierModels       tierModels           `json:"tierModels"`
+	Models           []string             `json:"models,omitempty"`
 	ModelEntries     []providerModelEntry `json:"modelEntries,omitempty"`
-	ModelCount       int `json:"modelCount,omitempty"`
-	ModelsFetchedAt  string `json:"modelsFetchedAt,omitempty"`
-	LastTestAt       string `json:"lastTestAt,omitempty"`
-	LastTestOk       *bool `json:"lastTestOk,omitempty"`
-	LastTestMessage  string `json:"lastTestMessage,omitempty"`
+	ModelCount       int                  `json:"modelCount,omitempty"`
+	ModelsFetchedAt  string               `json:"modelsFetchedAt,omitempty"`
+	LastTestAt       string               `json:"lastTestAt,omitempty"`
+	LastTestOk       *bool                `json:"lastTestOk,omitempty"`
+	LastTestMessage  string               `json:"lastTestMessage,omitempty"`
 }
 
 type providerModelEntry struct {
@@ -504,9 +504,9 @@ func (config serverConfig) handleSaveProviders(response http.ResponseWriter, req
 			ID: id, Name: strings.TrimSpace(input.Name), Kind: "direct-api",
 			BaseURL: strings.TrimRight(strings.TrimSpace(input.BaseURL), "/"),
 			Model:   strings.TrimSpace(input.Model), APIKeyRef: strings.TrimSpace(input.APIKeyRef),
-			Category: normalizeProviderCategory(input.Category, input.Local),
-			Local:    providerIsLocal(input.Category, input.Local),
-			Note:     strings.TrimSpace(input.Note),
+			Category:         normalizeProviderCategory(input.Category, input.Local),
+			Local:            providerIsLocal(input.Category, input.Local),
+			Note:             strings.TrimSpace(input.Note),
 			StructuredOutput: normalizeStructuredOutput(input.StructuredOutput),
 			APIStyle:         strings.ToLower(strings.TrimSpace(input.APIStyle)),
 			DataUse:          normalizeDataUse(input.DataUse, providerIsLocal(input.Category, input.Local)),
@@ -543,10 +543,10 @@ func (config serverConfig) resolveProviderInput(input providerInput) (storedProv
 		ID: input.ID, Name: strings.TrimSpace(input.Name), Kind: "direct-api",
 		BaseURL: strings.TrimRight(strings.TrimSpace(input.BaseURL), "/"),
 		Model:   strings.TrimSpace(input.Model), APIKeyRef: strings.TrimSpace(input.APIKeyRef),
-		APIKey:   input.APIKey,
-		Category: normalizeProviderCategory(input.Category, input.Local),
-		Local:    providerIsLocal(input.Category, input.Local),
-		Note:     strings.TrimSpace(input.Note),
+		APIKey:           input.APIKey,
+		Category:         normalizeProviderCategory(input.Category, input.Local),
+		Local:            providerIsLocal(input.Category, input.Local),
+		Note:             strings.TrimSpace(input.Note),
 		StructuredOutput: normalizeStructuredOutput(input.StructuredOutput),
 		APIStyle:         strings.ToLower(strings.TrimSpace(input.APIStyle)),
 		DataUse:          normalizeDataUse(input.DataUse, providerIsLocal(input.Category, input.Local)),
@@ -796,11 +796,11 @@ const maxProviderModels = 200
 func parseProviderModelEntries(data []byte) ([]providerModelEntry, int) {
 	var models struct {
 		Data []struct {
-			ID string `json:"id"`
-			ContextLength int `json:"context_length"`
-			ContextTokens int `json:"contextTokens"`
-			Pricing *struct {
-				Prompt string `json:"prompt"`
+			ID            string `json:"id"`
+			ContextLength int    `json:"context_length"`
+			ContextTokens int    `json:"contextTokens"`
+			Pricing       *struct {
+				Prompt     string `json:"prompt"`
 				Completion string `json:"completion"`
 			} `json:"pricing"`
 		} `json:"data"`
@@ -889,13 +889,14 @@ func (config serverConfig) handleProviderModels(response http.ResponseWriter, re
 // mode "file" replaces the whole file with newCode. Diff, when present,
 // is the unified diff the card shows.
 type proposal struct {
-	Title       string `json:"title"`
-	File        string `json:"file"`
-	BlockName   string `json:"blockName,omitempty"`
-	Mode        string `json:"mode,omitempty"`
-	NewCode     string `json:"newCode"`
-	Description string `json:"description,omitempty"`
-	Diff        string `json:"diff,omitempty"`
+	Title       string        `json:"title"`
+	File        string        `json:"file"`
+	BlockName   string        `json:"blockName,omitempty"`
+	Mode        string        `json:"mode,omitempty"`
+	NewCode     string        `json:"newCode"`
+	Description string        `json:"description,omitempty"`
+	Diff        string        `json:"diff,omitempty"`
+	Rule        *ruleProposal `json:"rule,omitempty"`
 }
 
 type chatMessage struct {
@@ -925,7 +926,7 @@ Reply in plain language first. Then, only if you propose changes, end with one f
 ` + "```" + `
 Test harness contract: a unit test is exactly test("name", () => { ... }) using only assertEqual(actual, expected), assertTrue(value), and assertThrows(fn). Never use expect().toBe or any jest/vitest API; they do not exist here. Use the real method and property names from the context code. A method that only console.log(...)s returns undefined; to assert its output, capture console.log inside the test and assertEqual the captured text.
 Return only that shape: no bare array, no single object, no "kind" field. Inside newCode use real newlines, escaped as JSON requires (\n in the JSON text), never double-escaped.
-Rules: file is a project-relative path. mode "replace": blockName names the existing block newCode replaces. mode "append": newCode is new code added at the end of the file (or creates it) and never replaces anything; blockName is the name of the new block declared in newCode (for a unit test, the block under test). Always send mode. newCode is complete code, never a diff, never placeholders. For a new unit test, file is the .test.js file, mode is "append", and newCode is one test(...) call. For a new rule, file is ".codecelot/rules", mode is "append", and newCode is the rule in plain language. Propose at most 5 changes. If no change is needed, send no json block.`
+Rules: file is a project-relative path. mode "replace": blockName names the existing block newCode replaces. mode "append": newCode is new code added at the end of the file (or creates it) and never replaces anything; blockName is the name of the new block declared in newCode (for a unit test, the block under test). Always send mode. newCode is complete code, never a diff, never placeholders. For a new unit test, file is the .test.js file, mode is "append", and newCode is one test(...) call. For a new rule, file is ".codecelot/rules", mode is "append", newCode is the plain-language rule text, and a structured "rule" object carries how it is checked: {"text":"what must hold","kind":"static-forbids|static-contains|runtime-no-throw|generated-no-throw|contract-generated|contract-bounded|contract-proof","pattern":"for static kinds","pre":"caller obligation","post":"result promise","invariant":"before and after","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score)) for contract-proof","cases":100,"seed":1}. Fill every field the request implies; never send only plain language when a checkable kind fits. Propose at most 5 changes. If no change is needed, send no json block.`
 
 // normalizeExpectedProposal forces draft turns to append mode. A selected
 // block on a node/test draft is context/example only, so any blockName an
@@ -968,8 +969,8 @@ func draftProposalPrompt(expected *expectedProposal) string {
 		example = fmt.Sprintf(`{"proposals":[{"title":"...","file":%q,"blockName":%q,"mode":"append","description":"...","newCode":"..."}]}`, normalized.File, normalized.ContextBlockName)
 		meaning = "blockName names the block under test; the test itself is appended and replaces nothing."
 	default: // rule
-		example = fmt.Sprintf(`{"proposals":[{"title":"...","file":%q,"blockName":%q,"mode":"append","description":"...","newCode":"..."}]}`, normalized.File, normalized.BlockName)
-		meaning = "blockName is the rule's scope (empty means project-wide); newCode is the rule in plain language."
+		example = fmt.Sprintf(`{"proposals":[{"title":"...","file":%q,"blockName":%q,"mode":"append","description":"...","newCode":"The page result is never below 1.","rule":{"text":"The page result is never below 1.","kind":"contract-generated","pattern":"","post":"result >= 1","domain":{"page":{"min":0,"max":200}},"cases":100,"seed":1}}]}`, normalized.File, normalized.BlockName)
+		meaning = "blockName is the rule's scope (empty means project-wide); newCode is the plain-language rule text and rule is the structured check: kind is static-forbids/static-contains (with pattern), runtime-no-throw, generated-no-throw, contract-generated/contract-bounded (pre/post/invariant/domain), or contract-proof (post, domain, and model like result == min(100, max(0, score))). Fill every field the request implies: a page/result bound needs post and domain, a clamp proof needs post, domain, and model, no console.log needs pattern console.log. Accepting stores the rule object in .codecelot/project.json and checks it at once."
 	}
 	prompt := fmt.Sprintf(`This is a draft turn. Return exactly one proposal in the fenced json block, kind %q, file %q, mode "append".%s
 Expected return format, exactly this shape and nothing else:
@@ -1051,6 +1052,7 @@ func structuredReplySchema() map[string]any {
 						"title": stringField, "file": stringField,
 						"blockName": stringField, "mode": stringField,
 						"description": stringField, "newCode": stringField,
+						"rule": ruleProposalSchema(),
 					},
 					"required":             []string{"title", "file", "newCode"},
 					"additionalProperties": false,
@@ -1374,7 +1376,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		Context            string            `json:"context"`
 		ExpectedProposal   *expectedProposal `json:"expectedProposal,omitempty"`
 		Structured         bool              `json:"structured,omitempty"`
-		Tools              *bool             `json:"tools,omitempty"` // absent means tools on
+		Tools              *bool             `json:"tools,omitempty"`  // absent means tools on
 		Stream             bool              `json:"stream,omitempty"` // NDJSON events as they arrive
 	}
 	if err := decodeJSONBody(request, &body); err != nil {
@@ -2273,11 +2275,32 @@ func cleanProposal(item proposal) (proposal, bool) {
 	}
 	item.Description = strings.TrimSpace(item.Description)
 	item.NewCode = unescapeLiteralCode(item.NewCode)
+	if item.File == ".codecelot/rules" {
+		if item.Rule != nil {
+			item.Rule = normalizeRuleProposal(item.Rule, item.NewCode)
+		} else {
+			item.Rule = ruleProposalFromText(item.NewCode)
+		}
+		if item.Rule == nil {
+			return proposal{}, false
+		}
+		if strings.TrimSpace(item.NewCode) == "" {
+			item.NewCode = item.Rule.Text
+		}
+		if item.Mode == "" {
+			item.Mode = "append"
+		}
+	} else {
+		item.Rule = nil
+	}
 	if item.File == "" || strings.TrimSpace(item.NewCode) == "" {
 		return proposal{}, false
 	}
 	if strings.HasPrefix(item.File, "/") || strings.Contains(item.File, "../") || item.File == ".." {
 		return proposal{}, false
+	}
+	if item.Title == "" && item.Rule != nil {
+		item.Title = item.Rule.Text
 	}
 	if item.Title == "" {
 		item.Title = "Proposed change to " + item.File
