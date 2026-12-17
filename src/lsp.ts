@@ -99,6 +99,60 @@ export function filterCompletionItems(
   return scored.slice(0, cap).map((entry) => entry.item);
 }
 
+// clampLspDelay keeps a user delay setting inside sane bounds.
+// Args: value (ms, maybe from old settings), fallback, min, max.
+export function clampLspDelay(value: unknown, fallback: number, min: number, max: number): number {
+  const number = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(number) ? Math.min(max, Math.max(min, Math.round(number))) : fallback;
+}
+
+// diagnosticsSyncDelay decides when diagnostics may refresh. Clean
+// text (open/save) syncs promptly; dirty text waits for the idle
+// delay, or never until save in save mode. Returns ms, or -1 for save.
+export function diagnosticsSyncDelay(
+  mode: "idle" | "save",
+  dirty: boolean,
+  idleDelayMs: number,
+): number {
+  if (!dirty) return 250;
+  return mode === "save" ? -1 : clampLspDelay(idleDelayMs, 2500, 500, 10000);
+}
+
+// completionPopupPosition anchors the popup above the caret line.
+// Args: text/caret in display coords, scroll, stack size, and how
+// many annotation spacer lines sit above the caret. Returns CSS
+// left/top plus whether the popup flips below near the top edge.
+export function completionPopupPosition(options: {
+  text: string;
+  caret: number;
+  scrollTop: number;
+  scrollLeft: number;
+  width: number;
+  height: number;
+  spacerLines?: number;
+}): { left: number; top: number; below: boolean } {
+  const lineHeight = 13 * 1.55;
+  const paddingTop = 12;
+  const paddingLeft = 14;
+  const charWidth = 7.83; // 13px ui-monospace advance, close enough
+  const before = options.text.slice(0, Math.max(0, options.caret));
+  const line = before.split("\n").length - 1 + (options.spacerLines ?? 0);
+  const lineText = before.slice(before.lastIndexOf("\n") + 1);
+  let column = 0;
+  for (const character of lineText) {
+    column = character === "\t" ? column + (4 - (column % 4)) : column + 1;
+  }
+  const caretTop = paddingTop + line * lineHeight - options.scrollTop;
+  const caretLeft = paddingLeft + column * charWidth - options.scrollLeft;
+  const popupWidth = Math.min(480, Math.max(280, options.width - 16));
+  const left = Math.max(8, Math.min(caretLeft, Math.max(8, options.width - popupWidth - 8)));
+  const below = caretTop < 270;
+  const top = below
+    ? Math.min(options.height - 48, caretTop + lineHeight + 6)
+    : caretTop - 6;
+  return { left, top: Math.max(8, top), below };
+}
+
 // applyCompletion inserts one item at the caret. The server's edit
 // range wins when it gave one; otherwise the typed fragment is
 // replaced. Returns the new text and caret offset.
@@ -112,8 +166,13 @@ export function applyCompletion(
   if (item.editRange) {
     start = positionToOffset(text, item.editRange.startLine, item.editRange.startCharacter);
     end = positionToOffset(text, item.editRange.endLine, item.editRange.endCharacter);
-    if (end < start || start > text.length) {
+    if (end < start || start > text.length || start > caretOffset) {
       start = caretOffset - wordBeforeCaret(text, caretOffset).length;
+      end = caretOffset;
+    } else if (end < caretOffset && /^[\w$]*$/.test(text.slice(end, caretOffset))) {
+      // The user kept typing after the request: the range is stale, so
+      // replace through the caret instead of leaving the typed suffix
+      // behind the inserted label (value + va -> valueva).
       end = caretOffset;
     }
   } else {

@@ -400,9 +400,15 @@ test("language support wiring: detection, effective lint, connections", () => {
   // Language server slice: sync + poll, completion popup keyboard,
   // hover, definition, diagnostics on graph blocks, honest note.
   assert.match(app, /\/api\/agent\/lsp/);
-  assert.match(app, /action: "document", project, path: currentFile, text: lspWholeText/);
+  assert.match(app, /action: "document", project, path: currentFile, text: syncedText/);
   assert.match(app, /action: "diagnostics", project, path: currentFile/);
-  assert.match(app, /requestCompletion\("\.", \{ displayText: area\.value, caret: area\.selectionStart \}\)/);
+  assert.match(app, /scheduleCompletion\(\{ displayText: nextReal, caret \}\)/);
+  assert.match(app, /diagnosticsSyncDelay\(/);
+  assert.match(app, /languageDiagnosticsMode/);
+  assert.match(app, /languageCompletionDelayMs/);
+  assert.match(app, /completionPopupPosition|completionAnchorAt/);
+  assert.match(app, /completionPopupRef\.current\?\.contains/);
+  assert.match(app, /tokensByLineWithMatches\(/);
   assert.match(app, /matchesBinding\(event, shortcuts\.completion\)/);
   assert.match(app, /matchesBinding\(event, shortcuts\.definition\)/);
   assert.match(app, /diagnosticsByBlock\(lspDiagnostics, blocks\)/);

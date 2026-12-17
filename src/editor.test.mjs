@@ -305,3 +305,39 @@ test("import-shaped template and comment text is not a stray import", async () =
   assert.equal(repairStrayImports(feed), feed);
   assert.equal(lintCode(feed, defaultLint), feed);
 });
+
+test("find matches keep syntax token classes", async () => {
+  const { findMatches, tokensByLineWithMatches } = await import("./editor.ts");
+  const text = 'const label = "fun";\nfunction run() {}';
+  const matches = findMatches(text, "fun", { caseSensitive: false, wholeWord: false, regex: false });
+  const lines = tokensByLineWithMatches(text, matches, 0);
+  const flat = lines.flat();
+  // Reassembled text is unchanged and matched pieces keep their class.
+  assert.equal(lines.map((line) => line.map((token) => token.text).join("")).join("\n"), text);
+  const matched = flat.filter((token) => token.match);
+  assert.ok(matched.some((token) => token.className === "tok-string" && token.currentMatch));
+  assert.ok(matched.some((token) => token.className === "tok-keyword"));
+});
+
+test("lint leaves alignment, template literals, and <pre> whitespace alone", async () => {
+  const { defaultLint, lintCode } = await import("./editor.ts");
+  const spaces = { ...defaultLint, indentStyle: "spaces", indentWidth: 2, importsFirst: false };
+  const source = [
+    "<template>",
+    "  <v-text-field",
+    "       label=\"aligned\"",
+    "  />",
+    "  <pre>",
+    "   keep   ",
+    "  </pre>",
+    "</template>",
+    "<script setup>",
+    "const text = `first",
+    "   keep   ",
+    "`;",
+    "  const ok = true;",
+    "</script>",
+    "",
+  ].join("\n");
+  assert.equal(lintCode(source, spaces), source);
+});

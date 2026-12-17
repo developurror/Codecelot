@@ -3,7 +3,7 @@
 
 import { parseBlocks } from "./blocks.ts";
 
-export interface Token { text: string; className: string }
+export interface Token { text: string; className: string; match?: boolean; currentMatch?: boolean }
 
 const keywords = new Set([
   "async", "await", "break", "case", "catch", "class", "const", "continue",
@@ -50,12 +50,48 @@ export function highlightCode(source: string): Token[] {
 
 // tokensByLine splits tokens into per-line token lists for the overlay.
 export function tokensByLine(source: string): Token[][] {
+  return tokensByLineWithMatches(source, [], -1);
+}
+
+// tokensByLineWithMatches is tokensByLine plus find-match flags: tokens
+// split at match boundaries so syntax colours survive searching, with
+// the matched pieces flagged for the find background. Matches are
+// {start, end} offsets into source; currentIndex picks the active one.
+export function tokensByLineWithMatches(
+  source: string,
+  matches: { start: number; end: number }[],
+  currentIndex: number,
+): Token[][] {
   const lines: Token[][] = [[]];
+  let offset = 0;
   for (const token of highlightCode(source)) {
-    token.text.split("\n").forEach((part, partIndex) => {
-      if (partIndex > 0) lines.push([]);
-      if (part) lines[lines.length - 1].push({ text: part, className: token.className });
+    const tokenStart = offset;
+    offset += token.text.length;
+    // Cut points inside this token: match starts/ends and newlines.
+    const cuts = new Set<number>([0, token.text.length]);
+    matches.forEach((match) => {
+      if (match.start > tokenStart && match.start < offset) cuts.add(match.start - tokenStart);
+      if (match.end > tokenStart && match.end < offset) cuts.add(match.end - tokenStart);
     });
+    token.text.split("").forEach((character, index) => {
+      if (character === "\n") { cuts.add(index); cuts.add(index + 1); }
+    });
+    const sorted = [...cuts].sort((left, right) => left - right);
+    for (let index = 0; index + 1 < sorted.length; index += 1) {
+      const part = token.text.slice(sorted[index], sorted[index + 1]);
+      if (!part) continue;
+      if (part === "\n") { lines.push([]); continue; }
+      const partStart = tokenStart + sorted[index];
+      const matchIndex = matches.findIndex(
+        (match) => partStart >= match.start && partStart < match.end,
+      );
+      lines[lines.length - 1].push({
+        text: part,
+        className: token.className,
+        match: matchIndex >= 0,
+        currentMatch: matchIndex === currentIndex,
+      });
+    }
   }
   return lines;
 }
@@ -265,7 +301,6 @@ function moveSectionImportsFirst(
   const movedSection = scriptSections(text)[sectionIndex];
   const rest = text.slice(movedSection.contentStart, movedSection.contentEnd)
     .replace(/^\n+/, "")
-    .replace(/\n{3,}/g, "\n\n")
     .replace(/\n+$/, "\n");
   const importLines = importCodes.join("\n");
   const content = rest.trim() === "" ? `\n${importLines}\n` : `\n${importLines}\n${rest}`;
@@ -294,7 +329,7 @@ function moveImportsFirst(source: string, moveExisting = true): string {
     for (const entry of [...ranges].reverse()) {
       text = text.slice(0, entry.startOffset) + text.slice(entry.endOffset);
     }
-    const rest = text.replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n");
+    const rest = text.replace(/^\n+/, "").replace(/\n+$/, "\n");
     return `${importCodes.join("\n")}\n\n${rest}`;
   }
   const strays = strayImports(source, sections);
@@ -355,16 +390,35 @@ export function appendCodeToFile(source: string, code: string): string {
 }
 
 // lintCode applies the save-time rules. Blocks keep their written position;
-// only indentation, trailing space, and import placement change.
+// only indentation, trailing space, and import placement change. Lines
+// inside a template literal or <pre> keep their whitespace (it is
+// content), and alignment whitespace that is not a whole number of
+// indent levels is left as written instead of rounded.
 export function lintCode(source: string, lint: LintSettings): string {
+  let inTemplate = false;
+  let preDepth = 0;
   let lines = source.split("\n").map((line) => {
+    const startsInTemplate = inTemplate;
+    const startsInPre = preDepth > 0;
+    // Track template literals and <pre> for the following lines.
+    for (let index = 0; index < line.length; index += 1) {
+      if (line[index] === "\\") { index += 1; continue; }
+      if (line[index] === "`") inTemplate = !inTemplate;
+    }
+    preDepth = Math.max(0, preDepth
+      + (line.match(/<pre\b[^>]*>/gi)?.length ?? 0)
+      - (line.match(/<\/pre>/gi)?.length ?? 0));
+    if (startsInTemplate || startsInPre) return line;
     let next = lint.trimTrailing ? line.replace(/[ \t]+$/, "") : line;
     const leading = next.match(/^[ \t]*/)?.[0] ?? "";
-    if (leading) {
+    if (leading && !next.slice(leading.length).startsWith("`")) {
       const columns = [...leading].reduce((sum, ch) => sum + (ch === "\t" ? lint.indentWidth : 1), 0);
-      const levels = Math.round(columns / Math.max(1, lint.indentWidth));
-      const rest = next.slice(leading.length);
-      next = (lint.indentStyle === "tabs" ? "\t".repeat(levels) : " ".repeat(levels * lint.indentWidth)) + rest;
+      const width = Math.max(1, lint.indentWidth);
+      if (columns % width === 0) {
+        const levels = columns / width;
+        const rest = next.slice(leading.length);
+        next = (lint.indentStyle === "tabs" ? "\t".repeat(levels) : " ".repeat(levels * width)) + rest;
+      }
     }
     return next;
   });

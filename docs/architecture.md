@@ -313,10 +313,15 @@ a TypeScript server running the Vue plugin, and that bridge produced
 no diagnostics or completion in testing, so a project 3.x copy is
 named in the status note and the bundled standalone server runs
 instead. The editor syncs the whole file (block/member slices spliced
-back, unsaved edits included), polls diagnostics, and shows them in
+back, unsaved edits included) after typing pauses for the configured
+delay (default 2.5s; Settings ▸ Linting can switch to on-save only),
+polls diagnostics while the text is unchanged, and shows them in
 a strip above the editor, sandwiched under the first error line, and
-as badges on the graph blocks they fall in. Completion (Ctrl+Space
-or typing a dot, arrow keys, Enter/Tab, Esc), hover, and go to
+as badges on the graph blocks they fall in. Displayed diagnostics
+freeze while typing, so unfinished code gets no new highlights.
+Completion (Ctrl+Space, or typing a dot after a short configurable
+pause; popup above the caret line, arrow keys, Enter/Tab, Esc or
+clicking outside closes), hover, and go to
 definition use the same session; shortcuts are remappable. Without
 the agent container, or for other languages, the strip says so
 plainly and the built-in save-time checks still run. Secret files
