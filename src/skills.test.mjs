@@ -33,7 +33,28 @@ test("enabled paths and summary respect toggles and the master switch", () => {
   ]);
   assert.equal(files.length, 2);
   assert.deepEqual(skills.enabledSkillPaths(files), ["SKILLS.md"]);
-  assert.match(skills.skillsSummaryLine(files, true), /2 skill files, 1 loaded/);
+  assert.match(skills.skillsSummaryLine(files, true), /2 skills, 1 loaded/);
   assert.match(skills.skillsSummaryLine(files, false), /loading is off/);
-  assert.match(skills.skillsSummaryLine([], true), /No agent skill files/);
+  assert.match(skills.skillsSummaryLine([], true), /No skills listed/);
+});
+
+test("unwritten bundled skill is listed, embedded for harness, not read from disk", () => {
+  const files = skills.normalizeSkillFiles([
+    { path: "SKILLS.md", label: "Codecelot editor skill", kind: "skills",
+      enabled: true, bytes: 15951, bundled: true, written: false },
+    { path: "AGENTS.md", label: "Agents", kind: "agents", enabled: true, bytes: 5,
+      bundled: false, written: true },
+  ]);
+  assert.equal(files[0].bundled, true);
+  assert.equal(files[0].written, false);
+  // Harness reads written files only; the bundled text rides along.
+  assert.deepEqual(skills.enabledSkillPaths(files), ["AGENTS.md"]);
+  assert.equal(skills.bundledSkillNeedsEmbed(files), true);
+  assert.match(skills.skillsSummaryLine(files, true), /2 skills, 2 loaded/);
+  // Switched off: no embed. Written: read from disk, no embed.
+  const off = files.map((file) => file.bundled ? { ...file, enabled: false } : file);
+  assert.equal(skills.bundledSkillNeedsEmbed(off), false);
+  const written = files.map((file) => file.bundled ? { ...file, written: true } : file);
+  assert.equal(skills.bundledSkillNeedsEmbed(written), false);
+  assert.deepEqual(skills.enabledSkillPaths(written), ["SKILLS.md", "AGENTS.md"]);
 });

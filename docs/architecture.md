@@ -350,13 +350,21 @@ The Skills tab (same slice) is the one home for agent markdown:
 `server/agent_skills.go` discovers `SKILLS.md`, `AGENTS.md`,
 `CLAUDE.md` (nested copies included), `.cursor/rules/*.md|mdc`,
 `.github/muse-instructions.md`, and `skills/*.md`, skipping
-dependency/output folders and symlinks that escape the project.
-Per-file enable/disable lives in the config folder
-(`agent-skills.json`), never in the project. Enabled files are what
-direct chat loads (32 KiB cap, root instruction files first) and
-what harness chat is told to read; the master load toggle, Add
-editor skill, and the skill list moved here from Settings, the
-Project panel, and Chat, with no duplicates left behind. Edits and
+dependency/output folders and symlinks that escape the project. The
+bundled editor skill always occupies the `SKILLS.md` slot: listed
+(`bundled: true, written: false`) and enabled by default before that
+file is written, viewable in the tab, and replaced by the written
+file (marked bundled only when its text matches) so it never appears
+twice; a custom root `SKILLS.md` takes the slot instead. Per-skill
+enable/disable lives in the config folder (`agent-skills.json`),
+never in the project, and persists for the unwritten bundled entry
+too. Enabled skills are what direct chat loads (32 KiB cap, root
+instruction files first, bundled text included while unwritten);
+harness chat reads the enabled written files and carries the
+unwritten bundled text in its prompt. The master load toggle, the
+editor-skill write button, and the skill list moved here from
+Settings, the Project panel, and Chat, with no duplicates left
+behind. Edits and
 adds snapshot the old version into the timeline first. Agents get
 `list_skills` (read) and `propose_skill_change` (write class, skill
 paths only): a proposal writes nothing until the user accepts it in

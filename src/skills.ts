@@ -7,6 +7,10 @@ export interface AgentSkillFile {
   kind: string;
   enabled: boolean;
   bytes: number;
+  // bundled: the Codecelot editor skill. written: false while it is
+  // listed from the server and SKILLS.md is not in the project yet.
+  bundled: boolean;
+  written: boolean;
 }
 
 // skillKindIcons picks one Font Awesome icon per skill kind.
@@ -32,12 +36,23 @@ export function normalizeSkillFiles(raw: unknown): AgentSkillFile[] {
       kind: typeof entry.kind === "string" ? entry.kind : "skill",
       enabled: entry.enabled !== false,
       bytes: typeof entry.bytes === "number" ? entry.bytes : 0,
+      bundled: entry.bundled === true,
+      written: entry.written !== false,
     }));
 }
 
-// enabledSkillPaths is the load list, in server order.
+// enabledSkillPaths is the harness read list, in server order: only
+// written files can be read from disk. The unwritten bundled skill
+// travels as text instead (bundledSkillNeedsEmbed).
 export function enabledSkillPaths(files: AgentSkillFile[]): string[] {
-  return files.filter((file) => file.enabled).map((file) => file.path);
+  return files.filter((file) => file.enabled && file.written).map((file) => file.path);
+}
+
+// bundledSkillNeedsEmbed reports whether the enabled bundled editor
+// skill is still unwritten, so harness chat must carry its text in
+// the prompt rather than tell the agent to read SKILLS.md.
+export function bundledSkillNeedsEmbed(files: AgentSkillFile[]): boolean {
+  return files.some((file) => file.bundled && !file.written && file.enabled);
 }
 
 // newSkillPath validates the Add form: a plain name becomes
@@ -76,8 +91,8 @@ export function skillTemplate(path: string): string {
 
 // skillsSummaryLine words the tab header count.
 export function skillsSummaryLine(files: AgentSkillFile[], loadingEnabled: boolean): string {
-  if (files.length === 0) return "No agent skill files in this project yet";
+  if (files.length === 0) return "No skills listed yet";
   const enabled = files.filter((file) => file.enabled).length;
-  if (!loadingEnabled) return `${files.length} skill file${files.length === 1 ? "" : "s"}; loading is off`;
-  return `${files.length} skill file${files.length === 1 ? "" : "s"}, ${enabled} loaded with chat`;
+  if (!loadingEnabled) return `${files.length} skill${files.length === 1 ? "" : "s"}; loading is off`;
+  return `${files.length} skill${files.length === 1 ? "" : "s"}, ${enabled} loaded with chat`;
 }

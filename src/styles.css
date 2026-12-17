@@ -1261,6 +1261,11 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   font-family: ui-monospace, monospace; font-size: 12px;
 }
 .skillLabel { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.skillBadge {
+  flex: 0 0 auto; padding: 1px 7px; border: 1px solid var(--tabColor, var(--accent));
+  border-radius: 999px; color: var(--tabColor, var(--accent));
+  font-size: 10px; white-space: nowrap;
+}
 .skillRow .iconButton { flex: 0 0 auto; }
 .skillSwitch { margin-left: 2px; }
 .skillEditor { margin-top: 16px; }

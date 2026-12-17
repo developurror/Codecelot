@@ -132,7 +132,7 @@ import {
   normalizeEslintResult, type EslintResult,
 } from "./eslint.ts";
 import {
-  enabledSkillPaths, newSkillPath, normalizeSkillFiles, skillKindIcons,
+  bundledSkillNeedsEmbed, enabledSkillPaths, newSkillPath, normalizeSkillFiles, skillKindIcons,
   skillTemplate, skillsSummaryLine, type AgentSkillFile,
 } from "./skills.ts";
 import {
@@ -430,7 +430,7 @@ const tabHelp: Record<InspectorTab, string> = {
   "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
   History: "Timeline snapshots of the open file (automatic on edit pauses, save, and around agent writes; restore or diff any of them) and Git: branch, stage, discard, commit, push, pull, log, diff. No credentials are stored; a remote that needs a login fails plainly.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API and Harness (OpenCode) share the same tools over MCP: read, write, and run checks, each allowed, asked, or denied in Settings ▸ Agent ▸ Tool permissions. Edits take a checkpoint first; proposals wait for your Accept.",
-  Skills: "Every agent skill file in this project: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. View, edit, add, and choose which ones load with chat. Ask the agent to improve one and it proposes a change for your Accept; nothing is written without it.",
+  Skills: "The bundled Codecelot editor skill (always listed, on by default, even before SKILLS.md is written into the project) plus every agent skill file here: AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. View, edit, add, and choose which ones load with chat. Ask the agent to improve a written one and it proposes a change for your Accept; nothing is written without it.",
   Console: "Output from runs, tests, rules, and Debugger. Terminal runs one command in the agent container, no shell.",
   About: "What this version does, and where its settings and metadata live.",
 };
@@ -775,7 +775,7 @@ export function App() {
   // Skills tab: agent-markdown files, editor draft, add form.
   const [skillFiles, setSkillFiles] = useState<AgentSkillFile[]>([]);
   const [skillsNote, setSkillsNote] = useState("");
-  const [skillDraft, setSkillDraft] = useState<{ path: string; text: string; saved: string } | null>(null);
+  const [skillDraft, setSkillDraft] = useState<{ path: string; text: string; saved: string; bundled: boolean; written: boolean } | null>(null);
   const [newSkillName, setNewSkillName] = useState("");
   const [skillAddOpen, setSkillAddOpen] = useState(false);
   const [completion, setCompletion] = useState<{
@@ -5255,10 +5255,13 @@ export function App() {
     if (skillDraft && skillDraft.text !== skillDraft.saved
       && !window.confirm(`${skillDraft.path} has unsaved edits. Discard them?`)) return;
     try {
-      const body = await apiJson<{ path: string; content: string }>(
+      const body = await apiJson<{ path: string; content: string; bundled?: boolean; written?: boolean }>(
         `/api/skills/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}`,
       );
-      setSkillDraft({ path: body.path, text: body.content, saved: body.content });
+      setSkillDraft({
+        path: body.path, text: body.content, saved: body.content,
+        bundled: body.bundled === true, written: body.written !== false,
+      });
       setSkillsNote("");
     } catch (error) {
       setSkillsNote(error instanceof Error ? error.message : "could not open the skill file");
@@ -5274,9 +5277,11 @@ export function App() {
         body: JSON.stringify({ project, path: skillDraft.path, content: skillDraft.text }),
       });
       setSkillFiles(normalizeSkillFiles(body.skills));
-      setSkillDraft({ ...skillDraft, saved: skillDraft.text });
+      setSkillDraft({ ...skillDraft, saved: skillDraft.text, written: true });
       setSkillsNote("");
-      log(`Saved ${skillDraft.path}. The old version is in History (timeline).`);
+      log(skillDraft.written
+        ? `Saved ${skillDraft.path}. The old version is in History (timeline).`
+        : `Written to ${skillDraft.path} in the project. It is the same single Skills entry, now on disk.`);
       await loadProjectFiles(project);
     } catch (error) {
       setSkillsNote(error instanceof Error ? error.message : "could not save the skill file");
@@ -5291,7 +5296,7 @@ export function App() {
         body: JSON.stringify({ project, path: file.path, enabled: !file.enabled }),
       });
       setSkillFiles(normalizeSkillFiles(body.skills));
-      log(`${file.path} ${file.enabled ? "will no longer load" : "will load"} with chat.`);
+      log(`${file.bundled && !file.written ? "Bundled editor skill" : file.path} ${file.enabled ? "will no longer load" : "will load"} with chat.`);
     } catch (error) {
       setSkillsNote(error instanceof Error ? error.message : "could not change skill loading");
     }
@@ -5960,9 +5965,22 @@ export function App() {
     };
     const appendLine = (line: string) => updateParts((parts) => appendLineToParts(parts, line));
     const startedAt = Date.now();
-    const enabledSkills = settings.loadProjectSkills
-      ? enabledSkillPaths(await refreshSkills()) : [];
-    const promptText = `${enabledSkills.length ? `Before starting, read these agent skill files and follow them: ${enabledSkills.join(", ")}.\n\n` : ""}Codecelot tools are available over MCP (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, network_errors, runtime_errors, live_events, performance_report, network_performance, list_skills; plus write/run tools such as propose_change, propose_skill_change, run_tests, check_rules, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
+    const skillList = settings.loadProjectSkills ? await refreshSkills() : [];
+    const enabledSkills = enabledSkillPaths(skillList);
+    // The unwritten bundled skill has no file to read, so its text
+    // rides in the prompt; written skills are read from disk as usual.
+    let bundledSkillText = "";
+    if (bundledSkillNeedsEmbed(skillList)) {
+      try {
+        const response = await fetch("/api/skills/codecelot");
+        if (!response.ok) throw new Error(`status ${response.status}`);
+        bundledSkillText = await response.text();
+      } catch {
+        log("Could not fetch the bundled editor skill for this harness turn; it was not included.");
+      }
+    }
+    const skillPrompt = `${bundledSkillText ? `Bundled Codecelot editor skill (enabled in the Skills tab; SKILLS.md is not written into the project yet, so follow this text directly):\n\n${bundledSkillText}\n\n` : ""}${enabledSkills.length ? `Before starting, read these agent skill files and follow them: ${enabledSkills.join(", ")}.\n\n` : ""}`;
+    const promptText = `${skillPrompt}Codecelot tools are available over MCP (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, network_errors, runtime_errors, live_events, performance_report, network_performance, list_skills; plus write/run tools such as propose_change, propose_skill_change, run_tests, check_rules, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
     let harnessOk = false;
     let quotaBlockedHarness = false;
     try {
@@ -7213,7 +7231,8 @@ export function App() {
   };
 
   // addEditorSkill writes the bundled Codecelot skill into the project as
-  // SKILLS.md, so any agent working here knows what the editor can do.
+  // SKILLS.md. It is already listed and loaded from the server; writing
+  // it replaces that entry with the on-disk file, never a second copy.
   const addEditorSkill = async () => {
     if (!project) return;
     const exists = entries.some((entry) => entry.path === "SKILLS.md" && entry.kind === "file");
@@ -7239,7 +7258,7 @@ export function App() {
       setSkillAddOpen(false);
       await loadProjectFiles(project);
       await openSkillDraft("SKILLS.md");
-      log("Editor skill written to SKILLS.md and enabled. It loads with chat; switch it off in the Skills tab if you do not want that.");
+      log("Editor skill written to SKILLS.md and enabled. The Skills tab still shows one entry, now on disk.");
     } catch (error) {
       log(error instanceof Error ? error.message : "could not add the editor skill");
     }
@@ -8051,34 +8070,36 @@ export function App() {
                       </span>
                       <span>Load skills</span>
                     </label>
-                    <span className="lightbulb" title="Direct chat adds the enabled files to the system prompt (capped at 32 KiB); harness chat is told to read exactly the enabled files first. Disabled files stay on disk and are never sent."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                    <span className="lightbulb" title="Direct chat adds the enabled skills to the system prompt (capped at 32 KiB), including the bundled editor skill before SKILLS.md is written. Harness chat is told to read exactly the enabled written files first and gets the unwritten bundled text in its prompt. Disabled skills are never sent."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                   </div>
                   {skillsNote ? <p className="skillsNote">{skillsNote}</p> : null}
-                  {!project ? <p className="skillsEmpty">Open a project to see its agent skill files.</p> : null}
-                  {project && skillFiles.length === 0 ? (
-                    <p className="skillsEmpty">No agent skill files in this project yet. Use Add skill to create one or write the bundled editor skill.</p>
-                  ) : null}
+                  {!project ? <p className="skillsEmpty">Open a project to see its skills. The bundled editor skill is listed for every project.</p> : null}
                   <ul className="skillList">
                     {skillFiles.map((file) => (
                       <li key={file.path} className={`skillRow${file.enabled ? "" : " skillDisabled"}${skillDraft?.path === file.path ? " skillSelected" : ""}`}>
                         <i className={`fa-solid ${skillKindIcons[file.kind] ?? "fa-book-open"} skillIcon`} aria-hidden="true" />
-                        <span className="skillPath" title={`${file.label} · ${file.bytes} bytes`}>{file.path}</span>
+                        <span className="skillPath" title={`${file.label} · ${file.bytes} bytes${file.bundled && !file.written ? " · bundled with Codecelot, not written into this project yet" : ""}`}>{file.path}</span>
+                        {file.bundled && !file.written ? <span className="skillBadge">bundled · not written yet</span> : null}
                         <span className="skillLabel">{file.label}</span>
-                        <button type="button" className="iconButton" title="View and edit here" onClick={() => void openSkillDraft(file.path)}>
+                        <button type="button" className="iconButton" title={file.bundled && !file.written ? "View the bundled editor skill here. Saving writes it as SKILLS.md." : "View and edit here"} onClick={() => void openSkillDraft(file.path)}>
                           <i className="fa-solid fa-pen" aria-hidden="true" />
                         </button>
                         <button
                           type="button"
                           className="iconButton"
-                          title="Ask the agent to improve this skill. It proposes a change in chat; nothing is written until you Accept (accepting checkpoints first)."
-                          disabled={chatBusy}
+                          title={file.written
+                            ? "Ask the agent to improve this skill. It proposes a change in chat; nothing is written until you Accept (accepting checkpoints first)."
+                            : "Write the bundled skill into the project first (open it and save, or use Add skill), then the agent can propose improvements to the file."}
+                          disabled={chatBusy || !file.written}
                           onClick={() => askAgentToImproveSkill(file.path)}
                         >
                           <i className="fa-solid fa-wand-magic-sparkles" aria-hidden="true" />
                         </button>
                         <label
                           className="switchControl skillSwitch"
-                          title={file.enabled ? "Loaded with chat. Switch off to stop loading it (the file stays)." : "Not loaded with chat. Switch on to load it."}
+                          title={file.enabled
+                            ? `Loaded with chat. Switch off to stop loading it${file.written ? " (the file stays)" : " (it stays listed here)"}.`
+                            : "Not loaded with chat. Switch on to load it."}
                         >
                           <input
                             type="checkbox"
@@ -8096,6 +8117,7 @@ export function App() {
                     <div className="skillEditor">
                       <div className="panelHeading skillEditorHeading">
                         <span>{skillDraft.path}</span>
+                        {skillDraft.bundled && !skillDraft.written ? <span className="skillBadge">bundled · not written yet</span> : null}
                         {skillDraft.text !== skillDraft.saved ? <span className="skillDirty">unsaved</span> : null}
                       </div>
                       <textarea
@@ -8105,8 +8127,13 @@ export function App() {
                         onChange={(event) => setSkillDraft({ ...skillDraft, text: event.target.value })}
                       />
                       <div className="skillEditorActions">
-                        <button type="button" disabled={skillDraft.text === skillDraft.saved} onClick={() => void saveSkillDraft()}>
-                          Save skill
+                        <button
+                          type="button"
+                          disabled={skillDraft.written && skillDraft.text === skillDraft.saved}
+                          title={skillDraft.written ? undefined : "Write this text into the project as SKILLS.md. The list keeps one entry for it."}
+                          onClick={() => void saveSkillDraft()}
+                        >
+                          {skillDraft.written ? "Save skill" : "Write SKILLS.md"}
                         </button>
                         <button
                           type="button"
@@ -8115,11 +8142,18 @@ export function App() {
                         >
                           Revert
                         </button>
-                        <button type="button" onClick={() => void openFile(project, skillDraft.path)}>
+                        <button
+                          type="button"
+                          disabled={!skillDraft.written}
+                          title={skillDraft.written ? undefined : "Not in the project yet. Write SKILLS.md first, then it opens in the editor."}
+                          onClick={() => void openFile(project, skillDraft.path)}
+                        >
                           Open in editor
                         </button>
                       </div>
-                      <p className="skillsEditorNote">Saving snapshots the old version in History (timeline) first.</p>
+                      <p className="skillsEditorNote">{skillDraft.written
+                        ? "Saving snapshots the old version in History (timeline) first."
+                        : "This is the bundled editor skill. It already loads with chat when its switch is on; writing it puts SKILLS.md in the project (for other tools and Git) without adding a second entry."}</p>
                     </div>
                   ) : null}
                 </div>
@@ -8128,7 +8162,7 @@ export function App() {
                     <div className="modal skillAddModal" role="dialog" aria-modal="true" aria-label="Add a skill" onClick={(event) => event.stopPropagation()}>
                       <h2>Add a skill</h2>
                       <p className="panelText skillModalText">
-                        Create a skill file by name or path, or write the bundled editor skill into this project.
+                        Create a skill file by name or path. The bundled editor skill is already listed and loaded; writing it into this project puts SKILLS.md on disk without a second entry.
                       </p>
                       <label className="skillAddField">
                         Skill name or path
@@ -8148,8 +8182,10 @@ export function App() {
                       <div className="skillModalActions">
                         <button
                           type="button"
-                          disabled={!project}
-                          title="Write SKILLS.md into this project: what Codecelot is, the proposal format, the test harness, and the rules any agent should follow here."
+                          disabled={!project || skillFiles.some((file) => file.bundled && file.written)}
+                          title={skillFiles.some((file) => file.bundled && file.written)
+                            ? "The bundled editor skill is already written as SKILLS.md in this project."
+                            : "Write SKILLS.md into this project: what Codecelot is, the proposal format, the test harness, and the rules any agent should follow here."}
                           onClick={() => void addEditorSkill()}
                         >
                           Add editor skill

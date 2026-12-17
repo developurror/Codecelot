@@ -236,7 +236,7 @@ func agentToolDefinitions() []readToolDef {
 				"switch": boolArgSchema("Switch to it after creating"),
 			}, "name")},
 		readToolDef{Name: "list_skills", Annotations: checkAnnotations,
-			Description: "List the project's agent skill files (SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md) with whether each is enabled for loading. The user toggles loading in the Skills tab; read a file with read_file.",
+			Description: "List the project's agent skills with whether each is enabled for loading. The bundled Codecelot editor skill always appears in the SKILLS.md slot (bundled true; written false until SKILLS.md is in the project, so read_file cannot open it yet — its text is already in your instructions when enabled). Written files (AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md, and SKILLS.md once written) can be read with read_file. The user toggles loading in the Skills tab.",
 			InputSchema: toolSchema(map[string]any{})},
 		readToolDef{Name: "propose_skill_change", Annotations: writeAnnotations,
 			Description: "Propose an improvement to one agent skill file for the user to Accept or Reject in chat, with a diff. Path must be a skill file (SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules/*.md, .github/muse-instructions.md, skills/*.md). Nothing is written until the user accepts; accepting takes a checkpoint first. Use path+content or path+oldText+newText.",

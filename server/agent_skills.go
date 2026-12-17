@@ -3,8 +3,12 @@ package main
 // Agent skills tab backend: every agent-markdown file a project
 // carries (SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot
 // instructions, skills/*.md), with per-file enable/disable kept in
-// the config folder so the project itself is not polluted. Enabled
-// files are what direct chat loads and harness chat is told to read.
+// the config folder so the project itself is not polluted. The
+// bundled Codecelot editor skill always occupies the SKILLS.md slot:
+// listed and enabled by default before that file is written, then
+// replaced by the written file so it never appears twice. Enabled
+// skills are what direct chat loads; harness chat reads the written
+// files and gets the bundled text in its prompt while unwritten.
 
 import (
 	"encoding/json"
@@ -28,6 +32,10 @@ type agentSkillFile struct {
 	Kind    string `json:"kind"`
 	Enabled bool   `json:"enabled"`
 	Bytes   int64  `json:"bytes"`
+	// Bundled marks the Codecelot editor skill. Written is false while
+	// it exists only in the server and SKILLS.md is not in the project.
+	Bundled bool `json:"bundled"`
+	Written bool `json:"written"`
 }
 
 // classifyAgentSkillPath names one agent-markdown file, ok=false for
@@ -107,6 +115,7 @@ func discoverAgentSkills(projectRoot string) []agentSkillFile {
 		}
 		files = append(files, agentSkillFile{
 			Path: relativePath, Label: label, Kind: kind, Enabled: true, Bytes: size,
+			Written: true,
 		})
 		if len(files) >= maxAgentSkillFiles {
 			return fs.SkipAll
@@ -186,30 +195,62 @@ func (config serverConfig) saveSkillToggles(toggles map[string]map[string]bool) 
 	return os.Rename(tempPath, path)
 }
 
-// agentSkillsFor lists one project's skill files with toggle state.
+// agentSkillsFor lists one project's skills with toggle state. The
+// bundled editor skill is always present in the SKILLS.md slot: as a
+// not-yet-written entry when the project has no root SKILLS.md, and
+// marked bundled when the written file is exactly that skill. A
+// custom root SKILLS.md takes the slot instead, so the list never
+// carries the editor skill twice.
 func (config serverConfig) agentSkillsFor(project, projectRoot string) []agentSkillFile {
 	files := discoverAgentSkills(projectRoot)
 	agentSkillsMu.Lock()
 	toggles := config.loadSkillToggles()[project]
 	agentSkillsMu.Unlock()
+	rootIndex := -1
 	for index := range files {
 		if enabled, known := toggles[files[index].Path]; known {
 			files[index].Enabled = enabled
+		}
+		if files[index].Path == "SKILLS.md" {
+			rootIndex = index
+		}
+	}
+	if rootIndex < 0 {
+		enabled := true
+		if toggled, known := toggles["SKILLS.md"]; known {
+			enabled = toggled
+		}
+		bundled := agentSkillFile{
+			Path: "SKILLS.md", Label: "Codecelot editor skill", Kind: "skills",
+			Enabled: enabled, Bytes: int64(len(bundledCodecelotSkill)),
+			Bundled: true, Written: false,
+		}
+		return append([]agentSkillFile{bundled}, files...)
+	}
+	root := &files[rootIndex]
+	if root.Bytes == int64(len(bundledCodecelotSkill)) {
+		if absolutePath, err := resolveProjectPath(projectRoot, root.Path); err == nil {
+			if content, err := os.ReadFile(absolutePath); err == nil &&
+				string(content) == bundledCodecelotSkill {
+				root.Bundled = true
+				root.Label = "Codecelot editor skill"
+			}
 		}
 	}
 	return files
 }
 
-// enabledSkillPaths is the load list for chat: enabled files only,
-// in load order.
-func (config serverConfig) enabledSkillPaths(project, projectRoot string) []string {
-	paths := []string{}
+// enabledSkills is the load list for chat: enabled skills only, in
+// load order. The unwritten bundled skill is included; callers use
+// its Written flag to decide where the text comes from.
+func (config serverConfig) enabledSkills(project, projectRoot string) []agentSkillFile {
+	enabled := []agentSkillFile{}
 	for _, file := range config.agentSkillsFor(project, projectRoot) {
 		if file.Enabled {
-			paths = append(paths, file.Path)
+			enabled = append(enabled, file)
 		}
 	}
-	return paths
+	return enabled
 }
 
 // --- HTTP handlers ----------------------------------------------------------
@@ -266,14 +307,26 @@ func (config serverConfig) handleAgentSkillRead(response http.ResponseWriter, re
 	if !ok {
 		return
 	}
+	path := cleanHistoryPath(request.URL.Query().Get("path"))
 	content, err := readLimitedFile(absolutePath)
 	if err != nil {
+		// The bundled editor skill can be viewed before SKILLS.md is
+		// written into the project.
+		if path == "SKILLS.md" && errors.Is(err, fs.ErrNotExist) {
+			writeJSON(response, http.StatusOK, map[string]any{
+				"path": path, "content": bundledCodecelotSkill,
+				"bundled": true, "written": false,
+			})
+			return
+		}
 		writeError(response, statusForFileError(err), err)
 		return
 	}
 	writeJSON(response, http.StatusOK, map[string]any{
-		"path":    cleanHistoryPath(request.URL.Query().Get("path")),
+		"path":    path,
 		"content": string(content),
+		"bundled": path == "SKILLS.md" && string(content) == bundledCodecelotSkill,
+		"written": true,
 	})
 }
 

@@ -505,7 +505,13 @@ test("eslint and skills tab wiring, duplicates removed", () => {
   assert.match(app, /\/api\/skills\?project=/);
   assert.match(app, /\/api\/skills\/toggle/);
   assert.match(app, /propose_skill_change/);
-  assert.match(app, /enabledSkillPaths\(await refreshSkills\(\)\)/);
+  assert.match(app, /enabledSkillPaths\(skillList\)/);
+  // Bundled editor skill: always listed (badge while unwritten),
+  // viewable, harness prompt carries its text, writing keeps one entry.
+  assert.match(app, /bundledSkillNeedsEmbed\(skillList\)/);
+  assert.match(app, /bundled · not written yet/);
+  assert.match(app, /Write SKILLS\.md/);
+  assert.doesNotMatch(app, /No agent skill files in this project yet/);
   assert.match(styles, /\.skillList \{/);
   // Moved, not duplicated: one Add editor skill, one load toggle.
   assert.equal(app.match(/Add editor skill/g).length, 1);

@@ -82,9 +82,11 @@ Early. This repo has:
 - project ESLint diagnostics in the editor and on the graph (the
   project's own ESLint and config, run in the agent container), with
   a Fix with ESLint button and opt-in fix on save
-- Skills tab: every agent instruction file (`SKILLS.md`, `AGENTS.md`,
-  `CLAUDE.md`, Cursor rules, Copilot instructions, `skills/*.md`) in
-  one place — view, edit, add, and switch which ones load with chat
+- Skills tab: the bundled Codecelot editor skill (always listed, on
+  by default, even before `SKILLS.md` is written into the project)
+  plus every agent instruction file (`AGENTS.md`, `CLAUDE.md`, Cursor
+  rules, Copilot instructions, `skills/*.md`) in one place — view,
+  edit, add, and switch which ones load with chat
 - optional agent container with the OpenCode harness: it edits inside
   its container after a checkpoint you can restore; a Terminal
   (commands) box runs one command there, no shell
@@ -196,12 +198,16 @@ A project can carry instructions for agents: `SKILLS.md`, `AGENTS.md`,
 `CLAUDE.md`, `.cursor/rules/*.md`, `.github/muse-instructions.md`,
 and any `skills/*.md` files. The **Skills** tab lists them all: view,
 edit, add new ones from the Add skill button, and switch which ones
-load with chat (direct chat adds them to the system prompt, capped at
-32 KiB; harness chat is told to read exactly the enabled files).
-**Add editor skill** there writes a ready-made `SKILLS.md` that
-explains Codecelot itself; it is enabled by default when added. The
-wand button asks your agent to improve a skill; it proposes a change
-in chat and nothing is written until you accept it.
+load with chat (direct chat adds the enabled skills to the system
+prompt, capped at 32 KiB; harness chat is told to read exactly the
+enabled written files). The bundled editor skill, which explains
+Codecelot itself, is always listed in the `SKILLS.md` slot and enabled
+by default, even before that file exists in the project — direct chat
+includes its text, and harness chat carries it in the prompt. Writing
+it from the Add skill button puts `SKILLS.md` on disk for other tools
+and Git, replacing the bundled entry instead of adding a second one.
+The wand button asks your agent to improve a written skill; it
+proposes a change in chat and nothing is written until you accept it.
 
 ## Run without Docker
 
