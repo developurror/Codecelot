@@ -8,9 +8,10 @@ idea is, why it came up, and what to check first when it is unshelved.
 
 Shelved 2026-12-16, after the live error-catching tests. Unshelved
 2026-12-17 by Semy; slice 1 (detection + EditorConfig/tsconfig basics
-+ import/export connections) is built. Running project lint tools,
-language servers, and loading the other agent markdown files are
-still to come, in that order.
++ import/export connections) and slice 2 (LSP language servers for
+TypeScript/JavaScript/Vue, completion first) are built. Running
+project lint tools (ESLint next) and loading the other agent
+markdown files are still to come.
 
 ### What is it?
 
@@ -113,6 +114,20 @@ weakest first: Codecelot settings, tsconfig `newLine`, VS Code
 workspace settings, EditorConfig. A Settings toggle turns honouring
 project configs off. tsconfig `paths`/`baseUrl` aliases also resolve
 the Project panel's import/export connections, which now cover TS/Vue
-files, default and namespace imports, and re-exports. Next slices:
-run the project's own lint/format tools in the agent container, load
-the other agent markdown conventions, then one language server.
+files, default and namespace imports, and re-exports.
+
+Slice 2 as built (2026-12-17): language servers in the agent
+container (`agent/lsp.mjs`). typescript-language-server for
+TypeScript/JavaScript, Volar for Vue; project copies and the
+project's TypeScript win when they can run standalone, bundled
+servers otherwise. Volar is pinned to 2.2.10 standalone
+(hybridMode: false) because 3.x hybrid mode needs a tsserver
+bridge that produced no diagnostics or completion in testing; a
+project 3.x copy is named in the status note instead of silently
+used. Diagnostics land in the editor strip, sandwiched under the
+first error line, and as badges on graph blocks; completion
+(Ctrl+Space or a dot), hover, and go to definition share the
+session. Unavailable states (agent container down, other
+languages, secret files) are stated plainly. Next slices: run the
+project's own lint/format tools in the agent container (ESLint
+first), then load the other agent markdown conventions.

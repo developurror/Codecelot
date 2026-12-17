@@ -397,4 +397,17 @@ test("language support wiring: detection, effective lint, connections", () => {
   assert.match(styles, /@container \(max-width: 329px\) \{\s*\.treeWires \{ display: none; \}/);
   assert.match(styles, /\.projectTreeWrap\[data-wires="shown"\] \{ padding-right: 76px; \}/);
   assert.match(app, /connectionsByFile=\{connections\.byFile\}/);
+  // Language server slice: sync + poll, completion popup keyboard,
+  // hover, definition, diagnostics on graph blocks, honest note.
+  assert.match(app, /\/api\/agent\/lsp/);
+  assert.match(app, /action: "document", project, path: currentFile, text: lspWholeText/);
+  assert.match(app, /action: "diagnostics", project, path: currentFile/);
+  assert.match(app, /requestCompletion\("\.", \{ displayText: area\.value, caret: area\.selectionStart \}\)/);
+  assert.match(app, /matchesBinding\(event, shortcuts\.completion\)/);
+  assert.match(app, /matchesBinding\(event, shortcuts\.definition\)/);
+  assert.match(app, /diagnosticsByBlock\(lspDiagnostics, blocks\)/);
+  assert.match(app, /Language server unavailable:/);
+  assert.match(app, /Language server in the agent container \(diagnostics, completion, hover, go to definition/);
+  assert.match(styles, /\.completionPopup \{/);
+  assert.match(styles, /\.block\.hasDiagnostics \{/);
 });

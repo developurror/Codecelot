@@ -36,3 +36,24 @@ func TestAgentProxyDownMessage(t *testing.T) {
 		t.Fatalf("down reply = %d %s", recorder.Code, recorder.Body.String())
 	}
 }
+
+// The language-server route forwards its JSON action to the sidecar.
+func TestAgentLspProxyForwards(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/lsp" || request.Method != http.MethodPost {
+			t.Errorf("upstream got %s %s", request.Method, request.URL.Path)
+		}
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"available":true,"diagnostics":[]}`))
+	}))
+	defer upstream.Close()
+	t.Setenv("CODECELOT_AGENT_URL", upstream.URL)
+	config := serverConfig{workspaceRoot: t.TempDir(), webRoot: t.TempDir(), configDir: t.TempDir()}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest("POST", "/api/agent/lsp",
+		strings.NewReader(`{"action":"diagnostics","project":"demo","path":"main.ts"}`))
+	config.handleAgentLsp(recorder, request)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"available":true`) {
+		t.Fatalf("lsp proxy reply = %d %s", recorder.Code, recorder.Body.String())
+	}
+}

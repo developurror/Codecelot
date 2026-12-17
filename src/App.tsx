@@ -120,6 +120,12 @@ import {
   type DetectedConfig,
   type FileConnections,
 } from "./languageSupport.ts";
+import {
+  applyCompletion, completionKindLabel, diagnosticSeverityLabel, diagnosticsByBlock,
+  filterCompletionItems, hoverPlainText, lspFileSupported, offsetToPosition,
+  wordBeforeCaret, worstSeverity,
+  type LspCompletionItem, type LspStatus,
+} from "./lsp.ts";
 
 interface AgentProcess {
   id: number;
@@ -293,6 +299,7 @@ interface Settings {
   fallbackCrossProvider: boolean;
   loadProjectSkills: boolean;
   honourProjectConfigs: boolean;
+  languageServer: boolean;
   shortcuts: Record<ShortcutAction, string>;
   lint: LintSettings;
 }
@@ -396,6 +403,7 @@ const defaultSettings: Settings = {
   fallbackCrossProvider: false,
   loadProjectSkills: true,
   honourProjectConfigs: true,
+  languageServer: true,
   shortcuts: defaultShortcuts,
   lint: defaultLint,
 };
@@ -465,6 +473,7 @@ export function App() {
       fallbackEnabled: loaded.fallbackEnabled !== false,
       fallbackCrossProvider: loaded.fallbackCrossProvider === true,
       honourProjectConfigs: loaded.honourProjectConfigs !== false,
+      languageServer: loaded.languageServer !== false,
       shortcuts: { ...defaultShortcuts, ...(loaded.shortcuts ?? {}) },
       lint: { ...defaultLint, ...(loaded.lint ?? {}) },
     };
@@ -661,6 +670,13 @@ export function App() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [goToLineText, setGoToLineText] = useState("");
   const [errorAnnotation, setErrorAnnotation] = useState<{ file: string; blockName: string; message: string; line?: number; source?: "live" | "type" | "run" } | null>(null);
+  // Language server (agent container): status + diagnostics for the
+  // open file, completion popup, hover text. Unavailable is a plain
+  // note, never a silent gap.
+  const [lspStatus, setLspStatus] = useState<LspStatus | null>(null);
+  const [completion, setCompletion] = useState<{ items: LspCompletionItem[]; index: number; fragment: string } | null>(null);
+  const [hoverText, setHoverText] = useState("");
+  const lspRequestRef = useRef(0);
   const [newBlockForm, setNewBlockForm] = useState<null | { name: string; kind: "function" | "data" | "class"; description: string; inputs: string; outputs: string }>(null);
   const [classInside, setClassInside] = useState("");
   const [selectedGroupId, setSelectedGroupId] = useState("");
@@ -771,22 +787,39 @@ export function App() {
   const showingTests = activeTab === "Unit tests" && testEditor !== null;
   const displayText = showingTests ? testEditor.text : editorText;
   const displayDirty = showingTests ? testEditor.text !== testEditor.saved : isDirty;
+  // Language-server diagnostics for the open file, mapped onto blocks
+  // for the graph. The first error also sandwiches in the editor when
+  // no run/live/type annotation is already showing.
+  const lspDiagnostics = lspStatus?.diagnostics ?? [];
+  const lspByBlock = diagnosticsByBlock(lspDiagnostics, blocks);
+  const firstLspError = lspDiagnostics.find((entry) => entry.severity === 1);
+  const lspAnnotation = firstLspError && currentFile
+    ? {
+        file: currentFile,
+        blockName: blocks
+          .filter((block) => firstLspError.line + 1 >= block.startLine && firstLspError.line + 1 <= block.endLine)
+          .sort((left, right) => (left.endLine - left.startLine) - (right.endLine - right.startLine))[0]?.name ?? currentFile,
+        message: `${firstLspError.message}${firstLspError.source ? ` (${firstLspError.source}${firstLspError.code ? ` ${firstLspError.code}` : ""})` : ""}`,
+        line: firstLspError.line + 1,
+      }
+    : null;
+  const shownAnnotation = errorAnnotation ?? lspAnnotation;
   // Error annotation position in the text currently shown. Block and member
   // views show a slice of the file, so the file line becomes relative.
-  const annotationBlock = errorAnnotation
-    ? blocks.find((block) => block.name === errorAnnotation.blockName || errorAnnotation.blockName.startsWith(`${block.name}.`))
+  const annotationBlock = shownAnnotation
+    ? blocks.find((block) => block.name === shownAnnotation.blockName || shownAnnotation.blockName.startsWith(`${block.name}.`))
     : undefined;
-  const annotationMember = annotationBlock && errorAnnotation?.blockName.includes(".")
-    ? annotationBlock.memberBlocks.find((member) => member.name === errorAnnotation.blockName.split(".").slice(1).join("."))
+  const annotationMember = annotationBlock && shownAnnotation?.blockName.includes(".")
+    ? annotationBlock.memberBlocks.find((member) => member.name === shownAnnotation.blockName.split(".").slice(1).join("."))
     : undefined;
-  const annotationFileLine = errorAnnotation
-    ? errorAnnotation.line ?? annotationMember?.startLine ?? annotationBlock?.startLine ?? -1
+  const annotationFileLine = shownAnnotation
+    ? shownAnnotation.line ?? annotationMember?.startLine ?? annotationBlock?.startLine ?? -1
     : -1;
   const selectedMemberBlock = selectedMember
     ? selectedBlock?.memberBlocks.find((member) => member.name === selectedMember.memberName)
     : undefined;
   const annotationDisplayLine = (() => {
-    if (!errorAnnotation || errorAnnotation.file !== currentFile || showingTests) return -1;
+    if (!shownAnnotation || shownAnnotation.file !== currentFile || showingTests) return -1;
     // Range, not name: an error in loadFeed shows inside the Feed
     // component block that wraps the whole script. The component
     // block starts at its <script> tag line, which the helper accounts
@@ -1153,6 +1186,200 @@ export function App() {
     ),
     [languageConfigs, settings.lint, settings.honourProjectConfigs],
   );
+
+  // --- Language server (LSP in the agent container) ---
+  // The server always sees the whole file: block/member views splice
+  // their slice back into the file text, unsaved edits included.
+  const lspSlice = editorMode === "member" && selectedMemberBlock
+    ? selectedMemberBlock
+    : editorMode === "block" && selectedBlock ? selectedBlock : null;
+  const lspWholeText = lspSlice
+    ? fileText.slice(0, lspSlice.startOffset) + editorText + fileText.slice(lspSlice.endOffset)
+    : editorText;
+  const lspEnabled = settings.languageServer && Boolean(project) && Boolean(currentFile)
+    && lspFileSupported(currentFile) && !showingTests;
+
+  const lspCall = useCallback(async (body: Record<string, unknown>): Promise<LspStatus | null> => {
+    try {
+      return await apiJson<LspStatus>("/api/agent/lsp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    } catch (error) {
+      // Agent container down is the common case; say so plainly in the
+      // editor strip instead of failing silently.
+      return {
+        available: false, kind: "", diagnostics: [],
+        note: error instanceof Error ? error.message : "language server unavailable",
+      };
+    }
+  }, []);
+
+  // Sync the open file (debounced) and poll diagnostics: servers
+  // publish them asynchronously after each change.
+  useEffect(() => {
+    if (!lspEnabled) {
+      setLspStatus(null);
+      setCompletion(null);
+      setHoverText("");
+      return;
+    }
+    const requestId = ++lspRequestRef.current;
+    const timer = window.setTimeout(() => {
+      void lspCall({ action: "document", project, path: currentFile, text: lspWholeText })
+        .then((status) => { if (lspRequestRef.current === requestId) setLspStatus(status); });
+    }, 700);
+    const poll = window.setInterval(() => {
+      void lspCall({ action: "diagnostics", project, path: currentFile })
+        .then((status) => {
+          if (status && lspRequestRef.current === requestId) {
+            setLspStatus((previous) => previous && status.available === previous.available
+              && JSON.stringify(status.diagnostics) === JSON.stringify(previous.diagnostics)
+              ? previous : status);
+          }
+        });
+    }, 3000);
+    return () => { window.clearTimeout(timer); window.clearInterval(poll); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lspEnabled, project, currentFile, lspWholeText, lspCall]);
+
+  // lspPositionAtCaret maps the editor caret (display slice) to a
+  // whole-file LSP position.
+  function lspPositionAtCaret() {
+    const area = editorRef.current;
+    const caret = annotationSpacer && area
+      ? paddedOffsetToReal(area.selectionStart, annotationSpacer)
+      : area?.selectionStart ?? 0;
+    const wholeOffset = (lspSlice?.startOffset ?? 0) + caret;
+    return { caret, wholeOffset, ...offsetToPosition(lspWholeText, wholeOffset) };
+  }
+
+  async function requestCompletion(triggerCharacter = "", typed?: { displayText: string; caret: number }) {
+    if (!lspEnabled) {
+      log(lspStatus?.note || "Language server is off or unavailable for this file. Settings ▸ Linting has the toggle; the agent container must be running.");
+      return;
+    }
+    const display = typed?.displayText ?? editorText;
+    const caret = typed?.caret ?? lspPositionAtCaret().caret;
+    const wholeText = lspSlice
+      ? fileText.slice(0, lspSlice.startOffset) + display + fileText.slice(lspSlice.endOffset)
+      : display;
+    const { line, character } = offsetToPosition(wholeText, (lspSlice?.startOffset ?? 0) + caret);
+    const status = await lspCall({
+      action: "completion", project, path: currentFile, text: wholeText,
+      line, character, triggerCharacter,
+    });
+    if (!status) return;
+    setLspStatus(status);
+    const fragment = wordBeforeCaret(display, caret);
+    const items = status.items ?? [];
+    setCompletion(items.length ? { items, index: 0, fragment } : null);
+    if (!filterCompletionItems(items, fragment).length) {
+      log(status.available ? "No completions here." : status.note || "Language server unavailable.");
+    }
+  }
+
+  function acceptCompletion(item: LspCompletionItem) {
+    const { caret, wholeOffset } = lspPositionAtCaret();
+    const applied = applyCompletion(lspWholeText, wholeOffset, item);
+    const sliceStart = lspSlice?.startOffset ?? 0;
+    const nextDisplay = lspSlice
+      ? applied.text.slice(sliceStart, sliceStart + editorText.length + (applied.text.length - lspWholeText.length))
+      : applied.text;
+    setCompletion(null);
+    setEditorText(nextDisplay);
+    requestAnimationFrame(() => {
+      const area = editorRef.current;
+      if (!area) return;
+      area.focus();
+      const nextCaret = applied.caret - sliceStart;
+      const spacer = annotationDisplayLine > 0
+        ? spacerForLine(nextDisplay, annotationDisplayLine, ANNOTATION_SPACER_LINES)
+        : null;
+      area.selectionStart = spacer ? realOffsetToPadded(nextCaret, spacer) : nextCaret;
+      area.selectionEnd = area.selectionStart;
+      prevCaretRef.current = area.selectionStart;
+    });
+    void caret;
+  }
+
+  async function requestHover() {
+    if (!lspEnabled) {
+      log(lspStatus?.note || "Language server is off or unavailable for this file.");
+      return;
+    }
+    const { line, character } = lspPositionAtCaret();
+    const status = await lspCall({
+      action: "hover", project, path: currentFile, text: lspWholeText, line, character,
+    });
+    if (!status) return;
+    setLspStatus(status);
+    setHoverText(hoverPlainText(status.hover ?? ""));
+    if (!status.hover) log(status.available ? "No hover information here." : status.note || "Language server unavailable.");
+  }
+
+  async function requestDefinition() {
+    if (!lspEnabled) {
+      log(lspStatus?.note || "Language server is off or unavailable for this file.");
+      return;
+    }
+    const { line, character } = lspPositionAtCaret();
+    const status = await lspCall({
+      action: "definition", project, path: currentFile, text: lspWholeText, line, character,
+    });
+    if (!status) return;
+    setLspStatus(status);
+    const target = (status.definitions ?? [])[0];
+    if (!target) {
+      log(status.available ? "No definition found here." : status.note || "Language server unavailable.");
+      return;
+    }
+    if (!target.path) {
+      log(`Definition is in ${target.name} line ${target.line + 1}, outside this project.`);
+      return;
+    }
+    if (target.path !== currentFile) {
+      await openFile(project, target.path, "pin").catch((error) => log(String(error)));
+    } else {
+      showWholeFile();
+    }
+    requestAnimationFrame(() => {
+      const area = editorRef.current;
+      if (!area) return;
+      const lines = area.value.split("\n");
+      const wanted = Math.min(target.line + 1, lines.length);
+      const offset = lines.slice(0, wanted - 1).reduce((sum, entry) => sum + entry.length + 1, 0)
+        + target.character;
+      area.focus();
+      area.selectionStart = offset;
+      area.selectionEnd = offset;
+      area.scrollTop = Math.max(0, (wanted - 3) * 20);
+      setCaretLine(wanted);
+    });
+  }
+
+  // jumpToFileLine moves the caret to a whole-file line (1-based),
+  // switching to whole-file view when the line is outside the slice.
+  function jumpToFileLine(line: number, character = 0) {
+    if (lspSlice && (line < lspSlice.startLine || line > lspSlice.endLine)) showWholeFile();
+    requestAnimationFrame(() => {
+      const area = editorRef.current;
+      if (!area) return;
+      const lines = area.value.split("\n");
+      const displayLine = lspSlice && line >= lspSlice.startLine && line <= lspSlice.endLine
+        ? line - lspSlice.startLine + 1
+        : line;
+      const wanted = Math.max(1, Math.min(displayLine, lines.length));
+      const offset = lines.slice(0, wanted - 1).reduce((sum, entry) => sum + entry.length + 1, 0)
+        + Math.min(character, lines[wanted - 1]?.length ?? 0);
+      area.focus();
+      area.selectionStart = offset;
+      area.selectionEnd = offset;
+      area.scrollTop = Math.max(0, (wanted - 3) * 20);
+      setCaretLine(wanted);
+    });
+  }
 
   // tabMode: "preview" (tree click, replaced by next preview), "pin"
   // (double-click, new file), "activate" (tab click, keep as-is).
@@ -4651,14 +4878,14 @@ export function App() {
   // askAgentAboutError sends the editor annotation to Chat, through the
   // selected provider or harness, with the faulty lines as context.
   function askAgentAboutError() {
-    if (!errorAnnotation || chatBusy) return;
+    if (!shownAnnotation || chatBusy) return;
     const lines = displayText.split("\n");
     const from = Math.max(0, annotationDisplayLine - 4);
     const snippet = lines.slice(from, annotationDisplayLine + 3).join("\n").slice(0, 2000);
     setActiveTab("Chat with your agent");
     void sendChat(
-      `Explain this bug to me: ${errorAnnotation.blockName} failed in ${errorAnnotation.file}` +
-      `${annotationFileLine > 0 ? ` at line ${annotationFileLine}` : ""}: ${errorAnnotation.message}` +
+      `Explain this bug to me: ${shownAnnotation.blockName} failed in ${shownAnnotation.file}` +
+      `${annotationFileLine > 0 ? ` at line ${annotationFileLine}` : ""}: ${shownAnnotation.message}` +
       (snippet ? `\n\nThe code around the error${displayDirty ? " (with my unsaved edits)" : ""}:\n\`\`\`\n${snippet}\n\`\`\`` : ""),
       undefined, false, "standard", { task: "ask-agent" },
     );
@@ -7615,6 +7842,8 @@ export function App() {
                 const position = positions[block.id] ?? { x: 40, y: 40 };
                 const saved = metadata.blocks[metaKey(currentFile, block.name)];
                 const liveHit = liveHits[`${currentFile}::${block.id}`];
+                const blockDiagnostics = lspByBlock.get(block.id) ?? [];
+                const blockWorst = worstSeverity(blockDiagnostics);
                 return (
                   <article
                     key={block.id}
@@ -7625,14 +7854,17 @@ export function App() {
                       chainCandidateIds.includes(block.id) ? "chainCandidate" : "",
                       block.id === highlightBlockId ? "highlighted" : "",
                       block.id === failedBlockId ? "failed" : "",
+                      blockWorst === 1 ? "hasDiagnostics" : blockWorst === 2 ? "hasWarnings" : "",
                       liveHit ? "liveHit" : "",
                       liveHit && !liveHit.ok ? "liveHitError" : "",
                       stepState?.currentId === block.id ? "stepping" : "",
                     ].filter(Boolean).join(" ")}
                     style={{ left: position.x, top: position.y }}
-                    title={chainCandidateIds.includes(block.id)
-                      ? `Shift-click to add ${block.name} to the chain`
-                      : "Click to select and start a chain. Hold Shift to see connected next blocks."}
+                    title={blockDiagnostics.length
+                      ? `${block.name}: ${blockDiagnostics.map((entry) => `line ${entry.line + 1} ${entry.message}`).join(" · ").slice(0, 300)}`
+                      : chainCandidateIds.includes(block.id)
+                        ? `Shift-click to add ${block.name} to the chain`
+                        : "Click to select and start a chain. Hold Shift to see connected next blocks."}
                     onPointerDown={(event) => {
                       if (event.button !== 0) return;
                       event.stopPropagation();
@@ -7683,6 +7915,11 @@ export function App() {
                         {block.name}
                       </span>
                       <span className="blockKind">
+                        {blockDiagnostics.length ? (
+                          <span className={`diagnosticBadge severity${blockWorst}`} aria-label={`${blockDiagnostics.length} language diagnostics`}>
+                            {blockWorst === 1 ? "✕" : "⚠"} {blockDiagnostics.length}
+                          </span>
+                        ) : null}
                         {block.kind}
                         {block.exported ? " · exported" : ""}
                         {block.kind === "import" && block.source ? ` · ${block.source}` : ""}
@@ -7827,6 +8064,9 @@ export function App() {
                 <input value={goToLineText} placeholder="line" title={`Go to line (${formatBinding(settings.shortcuts.goToLine)})`} onChange={(event) => setGoToLineText(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") goToLine(); }} />
                 <button type="button" className="iconButton" title="Go to line" onClick={goToLine}><i className="fa-solid fa-arrow-turn-down" aria-hidden="true" /></button>
               </span>
+              <button type="button" className="iconButton" title={`Code completion (${formatBinding(settings.shortcuts.completion)}). Language server in the agent container.`} onClick={() => void requestCompletion()}><i className="fa-solid fa-list-check" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Hover information (${formatBinding(settings.shortcuts.hover)})`} onClick={() => void requestHover()}><i className="fa-solid fa-circle-info" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Go to definition (${formatBinding(settings.shortcuts.definition)})`} onClick={() => void requestDefinition()}><i className="fa-solid fa-arrow-right-to-bracket" aria-hidden="true" /></button>
               <button type="button" className="iconButton" title="Editor shortcuts" onClick={() => setHelpOpen(!helpOpen)}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></button>
             </div>
             {helpOpen ? (
@@ -7855,6 +8095,30 @@ export function App() {
                   </>
                 ) : null}
                 <button type="button" className="iconButton" title="Close find" onClick={() => setFindOpen(false)}><i className="fa-solid fa-xmark" aria-hidden="true" /></button>
+              </div>
+            ) : null}
+            {settings.languageServer && currentFile && lspFileSupported(currentFile) && !showingTests ? (
+              <div className="lspStrip" role="status">
+                <span className="lspStripLabel" title={lspStatus?.note || "Language server in the agent container: diagnostics, completion, hover, go to definition."}>
+                  <i className="fa-solid fa-language" aria-hidden="true" />{" "}
+                  {lspStatus
+                    ? lspStatus.available
+                      ? `${lspStatus.server ?? "Language server"} · ${lspDiagnostics.length} diagnostic${lspDiagnostics.length === 1 ? "" : "s"}`
+                      : `Language server unavailable: ${lspStatus.note ?? "not running"}`
+                    : "Language server starting…"}
+                </span>
+                {lspDiagnostics.slice(0, 6).map((diagnostic, index) => (
+                  <button
+                    key={index}
+                    type="button"
+                    className={`lspDiagnostic severity${diagnostic.severity}`}
+                    title={`${diagnosticSeverityLabel(diagnostic.severity)}${diagnostic.source ? ` · ${diagnostic.source}` : ""}${diagnostic.code ? ` ${diagnostic.code}` : ""} — click to jump`}
+                    onClick={() => jumpToFileLine(diagnostic.line + 1, diagnostic.character)}
+                  >
+                    {diagnostic.severity === 1 ? "✕" : diagnostic.severity === 2 ? "⚠" : "ℹ"} {diagnostic.line + 1}:{diagnostic.character + 1} {diagnostic.message}
+                  </button>
+                ))}
+                {lspDiagnostics.length > 6 ? <span className="lspStripMore">+{lspDiagnostics.length - 6} more</span> : null}
               </div>
             ) : null}
             <div className="editorBody">
@@ -7906,8 +8170,14 @@ export function App() {
                   placeholder={currentFile ? "" : "Open a file from the Project tree."}
                   onChange={(event) => {
                     const area = event.currentTarget;
+                    const typedChar = area.value[area.selectionStart - 1] ?? "";
                     if (!annotationSpacer) {
                       setDisplayText(area.value);
+                      if (!showingTests && lspEnabled && typedChar === ".") {
+                        void requestCompletion(".", { displayText: area.value, caret: area.selectionStart });
+                      } else if (completion) {
+                        setCompletion({ ...completion, index: 0, fragment: wordBeforeCaret(area.value, area.selectionStart) });
+                      }
                       return;
                     }
                     const nextReal = stripLineSpacer(paddedDisplayText, area.value, annotationSpacer);
@@ -7951,6 +8221,24 @@ export function App() {
                       : { start: area.selectionStart, end: area.selectionEnd };
                     const shortcuts = settings.shortcuts;
                     const run = (edit: TextEdit) => { event.preventDefault(); applyTextEdit(edit); };
+                    if (completion) {
+                      const visible = filterCompletionItems(completion.items, completion.fragment);
+                      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                        event.preventDefault();
+                        const step = event.key === "ArrowDown" ? 1 : -1;
+                        setCompletion({ ...completion, index: (completion.index + step + visible.length) % Math.max(1, visible.length) });
+                        return;
+                      }
+                      if ((event.key === "Enter" || event.key === "Tab") && visible.length) {
+                        event.preventDefault();
+                        acceptCompletion(visible[Math.min(completion.index, visible.length - 1)]);
+                        return;
+                      }
+                      if (event.key === "Escape") { event.preventDefault(); setCompletion(null); return; }
+                    }
+                    if (matchesBinding(event, shortcuts.completion)) { event.preventDefault(); void requestCompletion(); return; }
+                    if (matchesBinding(event, shortcuts.hover)) { event.preventDefault(); void requestHover(); return; }
+                    if (matchesBinding(event, shortcuts.definition)) { event.preventDefault(); void requestDefinition(); return; }
                     if (matchesBinding(event, shortcuts.find)) { event.preventDefault(); setFindOpen(true); setReplaceOpen(false); return; }
                     if (matchesBinding(event, shortcuts.replace)) { event.preventDefault(); setFindOpen(true); setReplaceOpen(true); return; }
                     if (matchesBinding(event, shortcuts.comment)) return run(toggleComment(displayText, start, end));
@@ -7995,7 +8283,7 @@ export function App() {
                     }
                   }}
                 />
-                {errorAnnotation && annotationDisplayLine > 0 ? (
+                {shownAnnotation && annotationDisplayLine > 0 ? (
                   <div
                     ref={annotationPanelRef}
                     className="errorAnnotationPanel"
@@ -8003,12 +8291,43 @@ export function App() {
                     style={{ top: `calc(12px + ${annotationDisplayLine} * 1.55em - ${editorRef.current?.scrollTop ?? 0}px)` }}
                   >
                     <div className="errorAnnotationText">
-                      ✕ <strong>Line {annotationFileLine > 0 ? annotationFileLine : annotationDisplayLine} {errorAnnotation.blockName}:</strong>{" "}
-                      {errorAnnotation.message}
+                      ✕ <strong>Line {annotationFileLine > 0 ? annotationFileLine : annotationDisplayLine} {shownAnnotation.blockName}:</strong>{" "}
+                      {shownAnnotation.message}
                     </div>
                     <button type="button" disabled={chatBusy} onClick={askAgentAboutError}>
                       {chatBusy ? <span className="spinner" /> : null} Ask your agent for help
                     </button>
+                  </div>
+                ) : null}
+                {completion ? (() => {
+                  const visible = filterCompletionItems(completion.items, completion.fragment);
+                  if (!visible.length) return null;
+                  const selected = Math.min(completion.index, visible.length - 1);
+                  return (
+                    <div className="completionPopup" role="listbox" aria-label="Code completion">
+                      {visible.map((item, index) => (
+                        <button
+                          key={`${item.label}-${index}`}
+                          type="button"
+                          role="option"
+                          aria-selected={index === selected}
+                          className={index === selected ? "completionItem selected" : "completionItem"}
+                          title={item.documentation || item.detail}
+                          onMouseDown={(event) => { event.preventDefault(); acceptCompletion(item); }}
+                        >
+                          <span className="completionLabel">{item.label}</span>
+                          <span className="completionKind">{completionKindLabel(item.kind)}</span>
+                          <span className="completionDetail">{item.detail}</span>
+                        </button>
+                      ))}
+                      <div className="completionHint">↑↓ pick · Enter or Tab inserts · Esc closes</div>
+                    </div>
+                  );
+                })() : null}
+                {hoverText ? (
+                  <div className="hoverPopup" role="tooltip">
+                    <pre>{hoverText}</pre>
+                    <button type="button" className="iconButton" title="Close hover" onClick={() => setHoverText("")}><i className="fa-solid fa-xmark" aria-hidden="true" /></button>
                   </div>
                 ) : null}
               </div>
@@ -8738,11 +9057,24 @@ export function App() {
             ) : null}
             {settingsTab === "Linting" ? (
               <div className="settingsSection">
-            <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save; ESLint, Prettier, Biome, and Stylelint are detected but not run yet."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Language servers (TypeScript, Vue) run in the agent container for diagnostics and completion. ESLint, Prettier, Biome, and Stylelint are detected but not run yet."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <label className="checkRow">
               <input type="checkbox" checked={settings.honourProjectConfigs} onChange={(event) => setSettings((previous) => ({ ...previous, honourProjectConfigs: event.target.checked }))} />
               Honour project configs (EditorConfig, tsconfig, VS Code settings)
             </label>
+            <label className="checkRow">
+              <input type="checkbox" checked={settings.languageServer} onChange={(event) => setSettings((previous) => ({ ...previous, languageServer: event.target.checked }))} />
+              Language server in the agent container (diagnostics, completion, hover, go to definition for TypeScript, JavaScript, and Vue)
+            </label>
+            <p className="panelText">
+              {settings.languageServer
+                ? lspStatus
+                  ? lspStatus.available
+                    ? `Running: ${lspStatus.server ?? "language server"}${lspStatus.note ? `. ${lspStatus.note}` : ""}`
+                    : `Unavailable: ${lspStatus.note ?? "agent container not running"}`
+                  : "Open a TypeScript, JavaScript, or Vue file; the server starts in the agent container (docker compose --profile agent up). Project servers and TypeScript win over the bundled ones."
+                : "Off. The built-in save-time type check still runs."}
+            </p>
             {project ? (
               languageConfigs.length > 0 ? (
                 <div className="languageConfigs">

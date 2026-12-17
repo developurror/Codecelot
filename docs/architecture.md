@@ -298,8 +298,30 @@ layers them over Codecelot's lint settings with a named source per
 rule, shown in Settings ▸ Linting. Indent, trim, end-of-line, and
 final-newline rules apply on save; config files are never rewritten.
 tsconfig aliases resolve the Project panel's import/export
-connections across TS/Vue sources. Running project lint tools and
-LSP language servers are later slices; see `docs/design-notes.md`.
+connections across TS/Vue sources.
+
+Slice 2 (2026-12-17) runs language servers in the agent container
+(`agent/lsp.mjs`, proxied as `POST /api/agent/lsp`): TypeScript and
+JavaScript through typescript-language-server, Vue through Volar
+(@vue/language-server). Both are openly licensed (Apache-2.0, MIT);
+no VS Code extensions are bundled. Project copies win when they can
+run standalone, and the project's own TypeScript SDK and Vue types
+are always preferred; otherwise the servers bundled in the agent
+image run. Volar is pinned to 2.2.10, the last line with a standalone
+mode: 3.x only works in hybrid mode, forwarding tsserver requests to
+a TypeScript server running the Vue plugin, and that bridge produced
+no diagnostics or completion in testing, so a project 3.x copy is
+named in the status note and the bundled standalone server runs
+instead. The editor syncs the whole file (block/member slices spliced
+back, unsaved edits included), polls diagnostics, and shows them in
+a strip above the editor, sandwiched under the first error line, and
+as badges on the graph blocks they fall in. Completion (Ctrl+Space
+or typing a dot, arrow keys, Enter/Tab, Esc), hover, and go to
+definition use the same session; shortcuts are remappable. Without
+the agent container, or for other languages, the strip says so
+plainly and the built-in save-time checks still run. Secret files
+are never sent to a server. Running project lint tools is the next
+slice; see `docs/design-notes.md`.
 
 ## Shelved ideas
 

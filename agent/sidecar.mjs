@@ -9,6 +9,7 @@ import { cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "nod
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { LspManager } from "./lsp.mjs";
 
 const workspaceRoot = process.env.CODECELOT_WORKSPACE_ROOT || "/workspace";
 const agentHome = process.env.AGENT_HOME || "/agent-home";
@@ -1424,12 +1425,12 @@ async function proxyPreviewUpgrade(request, socket, head, target, search) {
 
 // --- HTTP surface (internal network only, no published port) ---------------
 
-function readBody(request) {
+function readBody(request, maxBytes = 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let body = "";
     request.on("data", (chunk) => {
       body += chunk;
-      if (body.length > 1024 * 1024) reject(new Error("body too large"));
+      if (body.length > maxBytes) reject(new Error("body too large"));
     });
     request.on("end", () => {
       try { resolve(body ? JSON.parse(body) : {}); } catch { reject(new Error("expected JSON")); }
@@ -1437,6 +1438,14 @@ function readBody(request) {
     request.on("error", reject);
   });
 }
+
+// Language servers run here, inside the container boundary, because
+// they execute project tooling and read project dependencies.
+const lspManager = new LspManager({
+  workspaceRoot,
+  projectDirFor: projectDir,
+  childEnv,
+});
 
 function sendJson(response, status, value) {
   response.writeHead(status, { "Content-Type": "application/json" });
@@ -1462,6 +1471,12 @@ const server = createServer(async (request, response) => {
         permissionPolicy,
         defaultModel,
       });
+    } else if (request.method === "POST" && url.pathname === "/lsp") {
+      // One language action: document, diagnostics, completion,
+      // hover, definition, status. File text rides along so unsaved
+      // edits are what the server sees; cap matches the editor's.
+      const body = await readBody(request, 3 * 1024 * 1024);
+      sendJson(response, 200, await lspManager.handle(body));
     } else if (request.method === "POST" && url.pathname === "/acp/prompt") {
       const body = await readBody(request);
       if (!body.project || !body.prompt) throw new Error("project and prompt are required");
