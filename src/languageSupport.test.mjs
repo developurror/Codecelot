@@ -11,6 +11,8 @@ import {
   parseEditorConfig,
   parseJsonc,
   resolveImportPath,
+  treeWireMinWidth,
+  treeWirePaths,
   tsConfigInfo,
 } from "./languageSupport.ts";
 
@@ -228,4 +230,30 @@ test("connections wire TS and Vue imports, aliases, defaults, re-exports", () =>
   ]);
   assert.ok(byFile.get("client/src/api.ts").exportedNames.includes("api"));
   assert.ok(byFile.get("client/src/components/PostCard.vue").exportedNames.includes("default"));
+});
+
+test("tree wires run in the tree gutter and hide on a slim panel", () => {
+  const rows = [
+    { key: "a", kind: "import", label: "main.js imports crudConfirmation from toast.js", fromFile: "src/main.js", toFile: "src/toast.js", blockName: "crudConfirmation" },
+    // Same pair again (another import statement) must not double-draw.
+    { key: "a2", kind: "import", label: "main.js imports showCrudToast from toast.js", fromFile: "src/main.js", toFile: "src/toast.js", blockName: "showCrudToast" },
+    { key: "b", kind: "test", label: "main.test.js tests validateTitle", fromFile: "src/main.test.js", toFile: "src/main.js", blockName: "validateTitle" },
+    // Endpoint not visible in the tree (collapsed/filtered): no wire.
+    { key: "c", kind: "import", label: "main.js imports x from hidden.js", fromFile: "src/main.js", toFile: "src/hidden.js", blockName: "x" },
+  ];
+  const centers = new Map([["src/main.js", 20], ["src/toast.js", 200], ["src/main.test.js", 260]]);
+  const wires = treeWirePaths(rows, centers, 420, "src/main.js");
+  assert.equal(wires.length, 2);
+  const importWire = wires.find((wire) => wire.kind === "import");
+  assert.equal(importWire.sourceY, 200);
+  assert.equal(importWire.targetY, 20);
+  assert.ok(importWire.focused);
+  // Angular path: out of the source row, lane run, into the importer.
+  assert.match(importWire.path, /^M 344 200 H \d+ V 20 H 353$/);
+  // Overlapping spans take different lanes.
+  const testWire = wires.find((wire) => wire.kind === "test");
+  assert.notEqual(testWire.laneX, importWire.laneX);
+  // Slim panel: no wires at all (badges remain in the rows).
+  assert.deepEqual(treeWirePaths(rows, centers, treeWireMinWidth - 1, "src/main.js"), []);
+  assert.ok(treeWirePaths(rows, centers, treeWireMinWidth, "src/main.js").length > 0);
 });

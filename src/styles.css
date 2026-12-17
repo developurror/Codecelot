@@ -495,9 +495,6 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .classInside .panelHeading { background: var(--surface); }
 .classMember { position: absolute; }
 .relationships, .blockRows { border-top: 1px solid var(--border); padding-bottom: 10px; }
-.relationshipRow { display: flex; gap: 8px; align-items: flex-start; padding: 3px 14px; font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
-.relationshipRow.test { color: var(--testMagenta); }
-.angularWire { flex-shrink: 0; width: 14px; height: 14px; border-left: 2px solid currentColor; border-bottom: 2px solid currentColor; margin-top: 2px; }
 .blockRowFile { padding: 6px 14px 2px; margin: 0; font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
 .blockRow { display: flex; align-items: center; gap: 4px; padding: 1px 14px; }
 .blockRowName { flex: 1; text-align: left; background: transparent; border: none; font-family: ui-monospace, monospace; font-size: 12px; padding: 3px 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -614,7 +611,24 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .legendExport { color: #e0a83e; } .legendImport { color: #4fc3c7; } .legendTest { color: var(--testMagenta); }
 .treeActionsTop { padding: 6px 14px; align-items: center; }
 .treeActionsSpacer { flex: 1; }
-.projectTreeWrap { position: relative; }
+.projectTreeWrap { position: relative; container-type: inline-size; }
+/* In-tree connection wires: gutter reserved only while they show.
+   Slim panel: wires hide, count badges stay. */
+.projectTreeWrap[data-wires="shown"] { padding-right: 76px; }
+.treeWires { position: absolute; top: 0; right: 0; pointer-events: none; overflow: visible; }
+.treeWire { pointer-events: stroke; cursor: pointer; opacity: 0.38; }
+.treeWire.focused { opacity: 1; }
+.treeWire:hover, .treeWire:focus-visible { opacity: 1; outline: none; }
+.treeWire * { pointer-events: stroke; }
+.treeWire path { stroke-width: 2; }
+.treeWire.import { color: #4fc3c7; }
+.treeWire.export { color: #e0a83e; }
+.treeWire.test { color: var(--testMagenta); }
+.treeWire path { stroke: currentColor; }
+.treeWire circle, .treeWire polygon { fill: currentColor; }
+@container (max-width: 329px) {
+  .treeWires { display: none; }
+}
 .treeRow { display: flex; align-items: center; gap: 2px; width: auto; }
 .treeMain, .blockTreeMain {
   flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; text-align: left;
@@ -645,13 +659,6 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 }
 .exportArrow.exported { background: rgba(224, 168, 62, 0.28); color: #f2c14e; border-color: #e0a83e; }
 .exportArrow.importArrow { background: rgba(79, 195, 199, 0.14); border-color: rgba(79, 195, 199, 0.45); color: #4fc3c7; }
-.relationshipWires { border-top: 1px solid var(--border); margin-top: 8px; padding: 6px 0 4px; }
-.relationshipHeading { display: flex; align-items: center; gap: 7px; padding: 2px 14px 5px; font-size: 12px; font-weight: 600; }
-.relationshipRow.export { color: #e0a83e; }
-.relationshipRow.import { color: #4fc3c7; }
-button.relationshipRow { width: 100%; background: transparent; border: none; text-align: left; cursor: pointer; }
-button.relationshipRow:hover { background: var(--surfaceRaised); }
-.relationshipRow .angularWire { border-left-width: 2px; border-bottom-width: 2px; }
 .relationshipEmpty { padding: 0 14px; }
 .connectionBadge {
   flex-shrink: 0; padding: 1px 6px; border-radius: 4px; font-size: 10px;

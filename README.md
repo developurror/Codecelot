@@ -26,8 +26,9 @@ Early. This repo has:
   line endings, trim, final newline) on save
 - visual groups, classes you can open, and export/import between files
   from the Project panel: file badges count imports and exports, and
-  the Import / export connections list wires each import to its source
-  file (TypeScript and Vue files included, tsconfig aliases followed)
+  angular wires in the tree connect each importing file to its source
+  file (TypeScript and Vue files included, tsconfig aliases followed;
+  wires hide when the panel is slim, badges stay)
 - pop-out windows for the graph, editor, and side panel, kept in sync.
   Unsaved drafts and chat history are kept in this browser
 - block descriptions and ports, saved in `.codecelot/project.json`
