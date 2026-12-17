@@ -646,8 +646,30 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .exportArrow.exported { background: rgba(224, 168, 62, 0.28); color: #f2c14e; border-color: #e0a83e; }
 .exportArrow.importArrow { background: rgba(79, 195, 199, 0.14); border-color: rgba(79, 195, 199, 0.45); color: #4fc3c7; }
 .relationshipWires { border-top: 1px solid var(--border); margin-top: 8px; padding: 6px 0 4px; }
+.relationshipHeading { display: flex; align-items: center; gap: 7px; padding: 2px 14px 5px; font-size: 12px; font-weight: 600; }
 .relationshipRow.export { color: #e0a83e; }
+.relationshipRow.import { color: #4fc3c7; }
+button.relationshipRow { width: 100%; background: transparent; border: none; text-align: left; cursor: pointer; }
+button.relationshipRow:hover { background: var(--surfaceRaised); }
 .relationshipRow .angularWire { border-left-width: 2px; border-bottom-width: 2px; }
+.relationshipEmpty { padding: 0 14px; }
+.connectionBadge {
+  flex-shrink: 0; padding: 1px 6px; border-radius: 4px; font-size: 10px;
+  font-family: ui-monospace, monospace; white-space: nowrap;
+}
+.connectionBadge.importBadge { background: rgba(79, 195, 199, 0.16); color: #4fc3c7; }
+.connectionBadge.exportBadge { background: rgba(224, 168, 62, 0.18); color: #f2c14e; }
+.blockConnection { font-size: 10px; overflow: hidden; text-overflow: ellipsis; }
+.blockConnection.importConnection { color: #4fc3c7; }
+.blockConnection.exportConnection { color: #e0a83e; }
+.languageConfigs, .effectiveSettings { margin: 8px 0 4px; }
+.languageConfigGroup { margin-bottom: 8px; }
+.languageConfigKind { font-size: 11px; font-weight: 700; letter-spacing: 0.03em; color: var(--muted); margin: 6px 0 3px; }
+.languageConfigRow {
+  display: flex; justify-content: space-between; gap: 14px; padding: 2px 0;
+  font-family: ui-monospace, monospace; font-size: 12px;
+}
+.languageConfigDetail { color: var(--muted); text-align: right; flex-shrink: 0; }
 
 .graphAction {
   display: inline-flex;

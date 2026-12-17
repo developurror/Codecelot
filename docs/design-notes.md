@@ -6,7 +6,11 @@ idea is, why it came up, and what to check first when it is unshelved.
 
 ## Use existing language, lint, and agent conventions
 
-Shelved 2026-12-16, after the live error-catching tests.
+Shelved 2026-12-16, after the live error-catching tests. Unshelved
+2026-12-17 by Semy; slice 1 (detection + EditorConfig/tsconfig basics
++ import/export connections) is built. Running project lint tools,
+language servers, and loading the other agent markdown files are
+still to come, in that order.
 
 ### What is it?
 
@@ -99,3 +103,16 @@ project has (`.editorconfig`, `tsconfig.json`, ESLint, Prettier,
 agent markdown) in Settings, then honour `.editorconfig` and
 `tsconfig.json` basics, then one language server (TypeScript or Vue)
 behind the existing diagnostics display.
+
+Slice 1 as built (2026-12-17): `GET /api/language` detects configs
+read-only (nested included, dependency folders skipped; code configs
+and agent markdown are named, not shipped or run). Settings ▸ Linting
+lists them grouped, with the effective indent/trim/line-ending/final-
+newline rules for the open file and the source of each. Precedence,
+weakest first: Codecelot settings, tsconfig `newLine`, VS Code
+workspace settings, EditorConfig. A Settings toggle turns honouring
+project configs off. tsconfig `paths`/`baseUrl` aliases also resolve
+the Project panel's import/export connections, which now cover TS/Vue
+files, default and namespace imports, and re-exports. Next slices:
+run the project's own lint/format tools in the agent container, load
+the other agent markdown conventions, then one language server.

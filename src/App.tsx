@@ -109,6 +109,15 @@ import {
 import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, captureStatusLabel, capturedBodyBytes, codeErrorForEvent, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, isRuntimeEvent, liveEventLabel, matchLiveEvent, mergeCapturedEvents, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type CaptureStatus, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
 import { displayValue, truncateDisplayText } from "./displayValue.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
+import {
+  applyFileBasics,
+  buildConnections,
+  configKindLabels,
+  effectiveEditorSettings,
+  type ConfigKind,
+  type DetectedConfig,
+  type FileConnections,
+} from "./languageSupport.ts";
 
 interface AgentProcess {
   id: number;
@@ -281,6 +290,7 @@ interface Settings {
   fallbackEnabled: boolean;
   fallbackCrossProvider: boolean;
   loadProjectSkills: boolean;
+  honourProjectConfigs: boolean;
   shortcuts: Record<ShortcutAction, string>;
   lint: LintSettings;
 }
@@ -383,6 +393,7 @@ const defaultSettings: Settings = {
   fallbackEnabled: true,
   fallbackCrossProvider: false,
   loadProjectSkills: true,
+  honourProjectConfigs: true,
   shortcuts: defaultShortcuts,
   lint: defaultLint,
 };
@@ -451,6 +462,7 @@ export function App() {
       harnessTierModels: sanitizeHarnessTierModels(loaded.harnessTierModels),
       fallbackEnabled: loaded.fallbackEnabled !== false,
       fallbackCrossProvider: loaded.fallbackCrossProvider === true,
+      honourProjectConfigs: loaded.honourProjectConfigs !== false,
       shortcuts: { ...defaultShortcuts, ...(loaded.shortcuts ?? {}) },
       lint: { ...defaultLint, ...(loaded.lint ?? {}) },
     };
@@ -534,6 +546,9 @@ export function App() {
   // projectFiles stays runnable JS only, which is what the runner wants;
   // matching against that alone gave Vue/TS projects zero candidates.
   const [liveSourceFiles, setLiveSourceFiles] = useState<ProjectFile[]>([]);
+  // Configs the project already has (EditorConfig, tsconfig, ESLint…),
+  // detected read-only by the server. Settings shows them with sources.
+  const [languageConfigs, setLanguageConfigs] = useState<DetectedConfig[]>([]);
   const [busy, setBusy] = useState("");
   const [runInputText, setRunInputText] = useState('{ "title": "Buy milk", "todos": [], "id": 1 }');
   const [blockResults, setBlockResults] = useState<Record<string, RunResult>>({});
@@ -1055,7 +1070,19 @@ export function App() {
   // loadProjectFiles reads every source file: runnable JS for the
   // runner (projectFiles, returned), plus Vue/TS/etc. kept separately
   // for live-traffic matching (liveSourceFiles).
+  const loadLanguageConfigs = useCallback(async (projectName: string) => {
+    try {
+      const result = await apiJson<{ configs: DetectedConfig[] }>(
+        `/api/language?project=${encodeURIComponent(projectName)}`,
+      );
+      setLanguageConfigs(result.configs ?? []);
+    } catch {
+      setLanguageConfigs([]);
+    }
+  }, []);
+
   const loadProjectFiles = useCallback(async (projectName: string, knownEntries?: FileEntry[]) => {
+    void loadLanguageConfigs(projectName);
     const entriesToUse = knownEntries ?? (await loadEntries(projectName));
     const sources = entriesToUse.filter(
       (entry) => entry.kind === "file" && isLiveSourcePath(entry.path),
@@ -1071,7 +1098,7 @@ export function App() {
     const loaded = allSources.filter((file) => /\.(js|mjs|cjs)$/.test(file.path));
     setProjectFiles(loaded);
     return loaded;
-  }, [loadEntries]);
+  }, [loadEntries, loadLanguageConfigs]);
 
   const loadMetadata = useCallback(async (projectName: string) => {
     try {
@@ -1113,6 +1140,16 @@ export function App() {
       }
     },
     [project, log],
+  );
+
+  // Effective editor rules for one file: project configs (EditorConfig,
+  // tsconfig, VS Code settings) layered over Codecelot's own lint
+  // settings, unless the user turned honouring them off.
+  const effectiveForFile = useCallback(
+    (filePath: string) => effectiveEditorSettings(
+      languageConfigs, filePath, settings.lint, settings.honourProjectConfigs,
+    ),
+    [languageConfigs, settings.lint, settings.honourProjectConfigs],
   );
 
   // tabMode: "preview" (tree click, replaced by next preview), "pin"
@@ -1437,7 +1474,8 @@ export function App() {
         ? paddedOffsetToReal(rawCaret, spacerForLine(editorText, annotationDisplayLine, ANNOTATION_SPACER_LINES))
         : rawCaret;
       const caretLineText = editorText.slice(0, caret).split("\n").pop() ?? "";
-      let lintedEditor = lintCode(editorText, settings.lint);
+      const effective = effectiveForFile(currentFile);
+      let lintedEditor = lintCode(editorText, effective.lint);
       let nextFileText = lintedEditor;
       if (editorMode === "member" && selectedBlock && selectedMember) {
         const member = selectedBlock.memberBlocks.find((entry) => entry.name === selectedMember.memberName);
@@ -1448,7 +1486,9 @@ export function App() {
       }
       // A block/member save still repairs stray imports elsewhere in the
       // file; the editor slice then re-reads its block from repaired text.
-      const repairedFileText = repairStrayImports(nextFileText);
+      // End-of-line and final-newline rules apply to the whole file.
+      nextFileText = applyFileBasics(repairStrayImports(nextFileText), effective);
+      const repairedFileText = nextFileText;
       if (repairedFileText !== nextFileText) {
         nextFileText = repairedFileText;
         if (editorMode === "block" && selectedBlock) {
@@ -1499,7 +1539,7 @@ export function App() {
     } finally {
       setBusy("");
     }
-  }, [project, currentFile, isDirty, editorMode, selectedBlock, selectedMember, editorText, fileText, loadProjectFiles, log, settings.lint, caretLine, annotationDisplayLine]);
+  }, [project, currentFile, isDirty, editorMode, selectedBlock, selectedMember, editorText, fileText, loadProjectFiles, log, effectiveForFile, caretLine, annotationDisplayLine]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -2304,7 +2344,8 @@ export function App() {
     if (!project || !testEditor) return;
     setBusy("Saving tests");
     try {
-      const linted = lintCode(testEditor.text, settings.lint);
+      const effective = effectiveForFile(testEditor.path);
+      const linted = applyFileBasics(lintCode(testEditor.text, effective.lint), effective);
       await apiJson(
         `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(testEditor.path)}`,
         { method: "PUT", body: linted },
@@ -6005,17 +6046,25 @@ export function App() {
   useEffect(() => {
     if (!settings.lint.applyWhileTyping || !displayDirty || showingTests) return;
     const timer = window.setTimeout(() => {
-      const linted = lintCode(editorText, settings.lint);
+      const linted = lintCode(editorText, effectiveForFile(currentFile).lint);
       if (linted !== editorText) setEditorText(linted);
     }, 900);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editorText, settings.lint.applyWhileTyping]);
+  }, [editorText, settings.lint.applyWhileTyping, effectiveForFile, currentFile]);
 
   // --- Side view parity: relationships, export/import, blocks, groups ---
+  // Tree blocks and import/export wires consider every source file
+  // (TS/Vue included); projectFiles alone is runnable JS only, which
+  // left TS/Vue projects with no blocks or connections in the tree.
+  const treeSourceFiles = useMemo(() => {
+    const sources = liveSourceFiles.length ? liveSourceFiles : projectFiles;
+    return sources.map((file) =>
+      file.path === currentFile && fileText ? { ...file, text: fileText } : file);
+  }, [liveSourceFiles, projectFiles, currentFile, fileText]);
   const allBlocksByFile = useMemo(
-    () => projectFiles.map((file) => ({ file: file.path, blocks: parseBlocks(file.text, file.path) })),
-    [projectFiles],
+    () => treeSourceFiles.map((file) => ({ file: file.path, blocks: parseBlocks(file.text, file.path) })),
+    [treeSourceFiles],
   );
   const testCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -6209,27 +6258,25 @@ export function App() {
     if (fresh.length > 0 && seenLogEventsRef.current.size > fresh.length) applyLiveEvents(fresh);
   }, [agentProcesses, applyLiveEvents]);
 
-  const relationships = useMemo(() => {
-    const rows: { key: string; label: string; kind: "export" | "test" }[] = [];
-    for (const { file, blocks: fileBlocks } of allBlocksByFile) {
-      if (isTestFile(file)) {
-        const tested = [...new Set(collectedTests.filter((test) => test.file === file).map((test) => test.blockName).filter(Boolean))];
-        for (const name of tested) rows.push({ key: `test-${file}-${name}`, label: `${file} → tests ${name}`, kind: "test" });
-        continue;
-      }
-      for (const block of fileBlocks) {
-        if (!block.exported) continue;
-        for (const other of projectFiles) {
-          if (other.path === file || isTestFile(other.path)) continue;
-          const imports = parseBlocks(other.text, other.path).filter((entry) => entry.kind === "import");
-          if (imports.some((entry) => entry.members.includes(block.name))) {
-            rows.push({ key: `exp-${file}-${block.name}-${other.path}`, label: `${block.name} (${file}) → imported by ${other.path}`, kind: "export" });
-          }
-        }
+  const connections = useMemo(() => {
+    const testRows = [];
+    for (const { file } of allBlocksByFile) {
+      if (!isTestFile(file)) continue;
+      const tested = [...new Set(collectedTests.filter((test) => test.file === file).map((test) => test.blockName).filter(Boolean))];
+      for (const name of tested) {
+        testRows.push({
+          key: `test-${file}-${name}`,
+          kind: "test" as const,
+          label: `${file} → tests ${name}`,
+          fromFile: file,
+          toFile: "",
+          blockName: name,
+        });
       }
     }
-    return rows;
-  }, [allBlocksByFile, projectFiles, collectedTests]);
+    return buildConnections(treeSourceFiles, languageConfigs, testRows);
+  }, [allBlocksByFile, treeSourceFiles, languageConfigs, collectedTests]);
+  const relationships = connections.rows;
 
   const writeProjectFile = async (path: string, text: string) => {
     await apiJson(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}`, { method: "PUT", body: text });
@@ -6259,7 +6306,7 @@ export function App() {
   };
 
   const toggleExport = async (filePath: string, block: CodeBlock) => {
-    const file = projectFiles.find((entry) => entry.path === filePath);
+    const file = treeSourceFiles.find((entry) => entry.path === filePath);
     if (!file) return;
     let next = file.text;
     if (block.exported) {
@@ -6293,7 +6340,7 @@ export function App() {
 
   const importBlock = async (sourceFile: string, block: CodeBlock) => {
     if (!currentFile || currentFile === sourceFile) return;
-    const file = projectFiles.find((entry) => entry.path === currentFile);
+    const file = treeSourceFiles.find((entry) => entry.path === currentFile);
     if (!file) return;
     if (parseBlocks(file.text, file.path).some((entry) => entry.kind === "import" && entry.members.includes(block.name))) {
       log(`${block.name} is already imported in ${currentFile}.`);
@@ -6490,9 +6537,9 @@ export function App() {
                   <span className="lightbulb" title={tabHelp.Project}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                   <span className="projectName">{project || "—"}</span>
                 </div>
-                <div className="relationshipLegend" title="Gold: exported. Cyan: imported into another file. Magenta: tests.">
+                <div className="relationshipLegend" title="Gold arrow: exported from this file. Cyan arrow: import into the open file. File badges count imports and exports. Magenta: tests.">
                   <span className="legendExport">● exported</span>
-                  <span className="legendImport">● imported into</span>
+                  <span className="legendImport">● imports</span>
                   <span className="legendTest">● tests</span>
                 </div>
                 <div className="treeActions treeActionsTop">
@@ -6542,6 +6589,7 @@ export function App() {
                         currentFile={currentFile}
                         search={treeSearch.trim().toLowerCase()}
                         blocksByFile={allBlocksByFile}
+                        connectionsByFile={connections.byFile}
                         testCounts={testCounts}
                         treeExpansion={treeExpansion}
                         onTogglePath={(path, fallback) => setTreeExpansion((previous) => toggleTreePath(previous, path, fallback))}
@@ -6550,7 +6598,7 @@ export function App() {
                         onOpenBlock={(file, block) => {
                           setSelectedTreePath(file);
                           void openFile(project, file, "preview").then(() => {
-                            const opened = parseBlocks(projectFiles.find((entry) => entry.path === file)?.text ?? "", file).find((entry) => entry.name === block.name);
+                            const opened = parseBlocks(treeSourceFiles.find((entry) => entry.path === file)?.text ?? "", file).find((entry) => entry.name === block.name);
                             if (opened) selectBlock(opened);
                           }).catch((error) => log(String(error)));
                         }}
@@ -6565,16 +6613,30 @@ export function App() {
                       />
                     ))}
                   </ul>
-                  {relationships.length > 0 ? (
-                    <div className="relationshipWires" aria-label="Relationships">
-                      {relationships.map((row) => (
-                        <div key={row.key} className={`relationshipRow ${row.kind}`} title={row.label}>
-                          <span className="angularWire" aria-hidden="true" />
-                          <span>{row.label}</span>
-                        </div>
-                      ))}
+                  <div className="relationshipWires" aria-label="Import and export connections">
+                    <div className="relationshipHeading">
+                      <span>Import / export connections</span>
+                      <span className="lightbulb" title="Each row is one import or re-export wired to the file it takes from, resolved through relative paths and tsconfig aliases. Click a row to open the source file."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                     </div>
-                  ) : null}
+                    {relationships.length > 0 ? relationships.map((row) => (
+                      <button
+                        key={row.key}
+                        type="button"
+                        className={`relationshipRow ${row.kind}`}
+                        title={`${row.label} — click to open ${row.toFile || row.fromFile}`}
+                        onClick={() => {
+                          const target = row.toFile || row.fromFile;
+                          setSelectedTreePath(target);
+                          void openFile(project, target, "preview").catch((error) => log(String(error)));
+                        }}
+                      >
+                        <span className="angularWire" aria-hidden="true" />
+                        <span>{row.label}</span>
+                      </button>
+                    )) : (
+                      <p className="panelText relationshipEmpty">No import or export connections found in this project's source files yet.</p>
+                    )}
+                  </div>
                 </div>
                 <div className="treeActions">
                   <button
@@ -7766,8 +7828,8 @@ export function App() {
               <button type="button" className="iconButton" title={`Move line down (${formatBinding(settings.shortcuts.moveLineDown)})`} onClick={() => lineOp((text, start, end) => moveLine(text, start, end, 1))}><i className="fa-solid fa-arrow-down" aria-hidden="true" /></button>
               <button type="button" className="iconButton" title={`Delete line (${formatBinding(settings.shortcuts.deleteLine)})`} onClick={() => lineOp(deleteLine)}><i className="fa-solid fa-trash" aria-hidden="true" /></button>
               <button type="button" className="iconButton" title={`Toggle comment (${formatBinding(settings.shortcuts.comment)})`} onClick={() => lineOp(toggleComment)}><i className="fa-solid fa-comment" aria-hidden="true" /></button>
-              <button type="button" className="iconButton" title={`Indent (${formatBinding(settings.shortcuts.indent)})`} onClick={() => lineOp((text, start, end) => indentLines(text, start, end, 1, settings.lint))}><i className="fa-solid fa-indent" aria-hidden="true" /></button>
-              <button type="button" className="iconButton" title={`Outdent (${formatBinding(settings.shortcuts.outdent)})`} onClick={() => lineOp((text, start, end) => indentLines(text, start, end, -1, settings.lint))}><i className="fa-solid fa-outdent" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Indent (${formatBinding(settings.shortcuts.indent)})`} onClick={() => lineOp((text, start, end) => indentLines(text, start, end, 1, effectiveForFile(showingTests ? testEditor.path : currentFile).lint))}><i className="fa-solid fa-indent" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Outdent (${formatBinding(settings.shortcuts.outdent)})`} onClick={() => lineOp((text, start, end) => indentLines(text, start, end, -1, effectiveForFile(showingTests ? testEditor.path : currentFile).lint))}><i className="fa-solid fa-outdent" aria-hidden="true" /></button>
               <span className="goToLine">
                 <input value={goToLineText} placeholder="line" title={`Go to line (${formatBinding(settings.shortcuts.goToLine)})`} onChange={(event) => setGoToLineText(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") goToLine(); }} />
                 <button type="button" className="iconButton" title="Go to line" onClick={goToLine}><i className="fa-solid fa-arrow-turn-down" aria-hidden="true" /></button>
@@ -7906,17 +7968,19 @@ export function App() {
                     if (matchesBinding(event, shortcuts.goToLine)) { event.preventDefault(); setGoToLineText(String(caretLine)); return; }
                     if (event.key === "Tab") {
                       if (start === end && !event.shiftKey) {
-                        const unit = settings.lint.indentStyle === "tabs" ? "\t" : " ".repeat(settings.lint.indentWidth);
+                        const displayLint = effectiveForFile(showingTests ? testEditor.path : currentFile).lint;
+                        const unit = displayLint.indentStyle === "tabs" ? "\t" : " ".repeat(displayLint.indentWidth);
                         return run({ text: displayText.slice(0, start) + unit + displayText.slice(end), selectionStart: start + unit.length, selectionEnd: start + unit.length });
                       }
-                      return run(indentLines(displayText, start, end, event.shiftKey ? -1 : 1, settings.lint));
+                      return run(indentLines(displayText, start, end, event.shiftKey ? -1 : 1, effectiveForFile(showingTests ? testEditor.path : currentFile).lint));
                     }
                     if (event.key === "Enter") {
                       const before = displayText.slice(0, start);
                       const lineStart = before.lastIndexOf("\n") + 1;
                       const indent = before.slice(lineStart).match(/^[ \t]*/)?.[0] ?? "";
                       const opens = /[{[(]\s*$/.test(before);
-                      const unit = settings.lint.indentStyle === "tabs" ? "\t" : " ".repeat(settings.lint.indentWidth);
+                      const displayLint = effectiveForFile(showingTests ? testEditor.path : currentFile).lint;
+                      const unit = displayLint.indentStyle === "tabs" ? "\t" : " ".repeat(displayLint.indentWidth);
                       const insert = `\n${indent}${opens ? unit : ""}`;
                       return run({ text: displayText.slice(0, start) + insert + displayText.slice(end), selectionStart: start + insert.length, selectionEnd: start + insert.length });
                     }
@@ -8681,6 +8745,63 @@ export function App() {
             ) : null}
             {settingsTab === "Linting" ? (
               <div className="settingsSection">
+            <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save; ESLint, Prettier, Biome, and Stylelint are detected but not run yet."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            <label className="checkRow">
+              <input type="checkbox" checked={settings.honourProjectConfigs} onChange={(event) => setSettings((previous) => ({ ...previous, honourProjectConfigs: event.target.checked }))} />
+              Honour project configs (EditorConfig, tsconfig, VS Code settings)
+            </label>
+            {project ? (
+              languageConfigs.length > 0 ? (
+                <div className="languageConfigs">
+                  {(Object.keys(configKindLabels) as ConfigKind[]).map((kind) => {
+                    const group = languageConfigs.filter((config) => config.kind === kind);
+                    if (group.length === 0) return null;
+                    return (
+                      <div key={kind} className="languageConfigGroup">
+                        <div className="languageConfigKind">{configKindLabels[kind]}</div>
+                        {group.map((config) => (
+                          <div key={config.path} className="languageConfigRow" title={config.detail || config.label}>
+                            <span>{config.path}</span>
+                            <span className="languageConfigDetail">
+                              {config.detail || (kind === "agent-markdown"
+                                ? (config.path === "SKILLS.md" || config.path.includes("skills/") ? "loaded with project skills" : "detected, not loaded yet")
+                                : kind === "eslint" || kind === "prettier" || kind === "biome" || kind === "stylelint"
+                                  ? "detected, not run yet"
+                                  : config.label)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="panelText">No project configs detected in {project}. Codecelot's built-in lint rules below apply.</p>
+              )
+            ) : (
+              <p className="panelText">Open a project to see its detected configs.</p>
+            )}
+            {currentFile ? (
+              <div className="effectiveSettings">
+                <div className="languageConfigKind">Effective for {currentFile}</div>
+                {(() => {
+                  const effective = effectiveForFile(currentFile);
+                  const rows: [string, string, string][] = [
+                    ["Indentation", effective.lint.indentStyle, effective.sources.indentStyle],
+                    ["Indent width", String(effective.lint.indentWidth), effective.sources.indentWidth],
+                    ["Trim trailing whitespace", effective.lint.trimTrailing ? "yes" : "no", effective.sources.trimTrailing],
+                    ["End of line", effective.endOfLine ? effective.endOfLine.toUpperCase() : "as written", effective.sources.endOfLine],
+                    ["Final newline", effective.insertFinalNewline === null ? "as written" : effective.insertFinalNewline ? "yes" : "no", effective.sources.insertFinalNewline],
+                  ];
+                  return rows.map(([name, value, source]) => (
+                    <div key={name} className="languageConfigRow">
+                      <span>{name}: {value}</span>
+                      <span className="languageConfigDetail">from {source}</span>
+                    </div>
+                  ));
+                })()}
+              </div>
+            ) : null}
             <h3>Linting <span className="lightbulb" title="Applied when you Save file, never while you type unless you opt in. Blocks keep the position they were written in."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <label className="settingsRow">
               <span>Indentation</span>
@@ -8917,6 +9038,7 @@ function TreeRow({
   currentFile,
   search,
   blocksByFile,
+  connectionsByFile,
   testCounts,
   treeExpansion,
   onTogglePath,
@@ -8938,6 +9060,7 @@ function TreeRow({
   currentFile: string;
   search: string;
   blocksByFile: { file: string; blocks: CodeBlock[] }[];
+  connectionsByFile: Map<string, FileConnections>;
   testCounts: Map<string, number>;
   treeExpansion: TreeExpansion;
   onTogglePath: (path: string, fallback: boolean) => void;
@@ -8967,6 +9090,7 @@ function TreeRow({
   const language = /\.(ts|tsx)$/.test(node.path) ? "TYPESCRIPT" : /\.(js|jsx|mjs|cjs)$/.test(node.path) ? "JAVASCRIPT" : "";
   const companionTest = node.path.replace(/\.(js|mjs|cjs|ts|tsx)$/, ".test.$1");
   const hasCompanionTest = blocksByFile.some((entry) => entry.file === companionTest);
+  const fileConnections = node.kind === "file" ? connectionsByFile.get(node.path) : undefined;
   return (
     <li>
       <div
@@ -9033,6 +9157,16 @@ function TreeRow({
               <span className="treeFileName">{node.name}</span>
               {language ? <span className="treeLanguage">{language}</span> : null}
               {hasCompanionTest ? <span className="treeTestLink">tests: {companionTest.split("/").pop()}</span> : null}
+              {fileConnections && fileConnections.imports.length > 0 ? (
+                <span className="connectionBadge importBadge" title={`Imports from: ${fileConnections.imports.map((entry) => entry.resolved).join(", ")}`}>
+                  <i className="fa-solid fa-arrow-down" aria-hidden="true" /> {fileConnections.imports.length}
+                </span>
+              ) : null}
+              {fileConnections && fileConnections.exportedNames.length > 0 ? (
+                <span className="connectionBadge exportBadge" title={`Exports: ${fileConnections.exportedNames.join(", ")}${fileConnections.importedBy.length ? ` — imported by ${fileConnections.importedBy.join(", ")}` : ""}`}>
+                  <i className="fa-solid fa-arrow-up" aria-hidden="true" /> {fileConnections.exportedNames.length}
+                </span>
+              ) : null}
               {isTestFile(node.path) ? <span className="testBadge">TEST</span> : null}
             </button>
           </>
@@ -9049,6 +9183,7 @@ function TreeRow({
               currentFile={currentFile}
               search={search}
               blocksByFile={blocksByFile}
+              connectionsByFile={connectionsByFile}
               testCounts={testCounts}
               treeExpansion={treeExpansion}
               onTogglePath={onTogglePath}
@@ -9080,6 +9215,16 @@ function TreeRow({
                   />
                   <span className="blockTreeName">{block.name}</span>
                   <span className="blockKind">{block.kind.toUpperCase()}</span>
+                  {block.kind === "import" && block.source ? (
+                    <span className="blockConnection importConnection">
+                      from {fileConnections?.imports.find((entry) => entry.source === block.source)?.resolved ?? block.source}
+                    </span>
+                  ) : null}
+                  {block.exported && fileConnections && fileConnections.importedBy.length > 0 ? (
+                    <span className="blockConnection exportConnection">
+                      imported by {fileConnections.importedBy.length}
+                    </span>
+                  ) : null}
                 </button>
                 {count > 0 ? <span className="testCountBadge">{count} {count === 1 ? "test" : "tests"}</span> : null}
                 {block.kind !== "import" ? (

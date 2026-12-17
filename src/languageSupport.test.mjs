@@ -1,0 +1,231 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  applyFileBasics,
+  buildConnections,
+  classifyConfigPath,
+  editorConfigGlobMatch,
+  editorConfigProperties,
+  effectiveEditorSettings,
+  importSpecifiers,
+  parseEditorConfig,
+  parseJsonc,
+  resolveImportPath,
+  tsConfigInfo,
+} from "./languageSupport.ts";
+
+const fallbackLint = {
+  indentStyle: "tabs",
+  indentWidth: 2,
+  importsFirst: true,
+  trimTrailing: true,
+  applyWhileTyping: false,
+};
+
+function config(kind, path, content = "") {
+  return { kind, label: kind, path, detail: "", content };
+}
+
+test("classifyConfigPath recognises the existing conventions", () => {
+  assert.equal(classifyConfigPath(".editorconfig").kind, "editorconfig");
+  assert.equal(classifyConfigPath("client/tsconfig.json").kind, "tsconfig");
+  assert.equal(classifyConfigPath("jsconfig.json").label, "JavaScript config");
+  assert.equal(classifyConfigPath(".vscode/settings.json").kind, "vscode");
+  assert.equal(classifyConfigPath("eslint.config.mjs").label, "ESLint flat config");
+  assert.equal(classifyConfigPath(".eslintrc.json").label, "ESLint legacy config");
+  assert.equal(classifyConfigPath(".prettierrc").kind, "prettier");
+  assert.equal(classifyConfigPath("prettier.config.js").kind, "prettier");
+  assert.equal(classifyConfigPath("biome.jsonc").kind, "biome");
+  assert.equal(classifyConfigPath(".stylelintrc.yml").kind, "stylelint");
+  assert.equal(classifyConfigPath("AGENTS.md").kind, "agent-markdown");
+  assert.equal(classifyConfigPath("CLAUDE.md").kind, "agent-markdown");
+  assert.equal(classifyConfigPath(".cursor/rules/style.mdc").kind, "agent-markdown");
+  assert.equal(classifyConfigPath(".github/muse-instructions.md").kind, "agent-markdown");
+  assert.equal(classifyConfigPath("skills/testing.md").kind, "agent-markdown");
+  assert.equal(classifyConfigPath("src/main.ts"), null);
+  assert.equal(classifyConfigPath("README.md"), null);
+});
+
+test("parseJsonc handles comments and trailing commas", () => {
+  const parsed = parseJsonc(`{
+    // a comment
+    "compilerOptions": { "strict": true, /* block */ "target": "ES2022", },
+  }`);
+  assert.equal(parsed.compilerOptions.strict, true);
+  assert.equal(parsed.compilerOptions.target, "ES2022");
+  assert.equal(parseJsonc("{nope"), null);
+});
+
+test("editorconfig globs match the documented shapes", () => {
+  assert.ok(editorConfigGlobMatch("*", "src/main.ts"));
+  assert.ok(editorConfigGlobMatch("*.{ts,vue}", "src/views/Feed.vue"));
+  assert.ok(!editorConfigGlobMatch("*.{ts,vue}", "src/main.js"));
+  assert.ok(editorConfigGlobMatch("src/**", "src/a/b.ts"));
+  assert.ok(!editorConfigGlobMatch("src/**", "server/a.ts"));
+  assert.ok(editorConfigGlobMatch("Makefile", "tools/Makefile"));
+  assert.ok(editorConfigGlobMatch("*.{1..3}.txt", "a.2.txt"));
+  assert.ok(!editorConfigGlobMatch("*.{1..3}.txt", "a.9.txt"));
+  assert.ok(editorConfigGlobMatch("[!a]*.ts", "b.ts"));
+  assert.ok(!editorConfigGlobMatch("[!a]*.ts", "a.ts"));
+});
+
+test("editorconfig merges nearest folder, later section, root stops upward", () => {
+  const configs = [
+    config("editorconfig", ".editorconfig", [
+      "root = true",
+      "[*]",
+      "indent_style = space",
+      "indent_size = 2",
+      "[*.md]",
+      "trim_trailing_whitespace = false",
+    ].join("\n")),
+    config("editorconfig", "client/.editorconfig", [
+      "[*.{ts,vue}]",
+      "indent_size = 4",
+      "end_of_line = crlf",
+    ].join("\n")),
+  ];
+  const properties = editorConfigProperties(configs, "client/src/main.ts");
+  assert.equal(properties.indent_style.value, "space");
+  assert.equal(properties.indent_style.source, ".editorconfig");
+  assert.equal(properties.indent_size.value, "4");
+  assert.equal(properties.indent_size.source, "client/.editorconfig");
+  assert.equal(properties.end_of_line.value, "crlf");
+  const markdown = editorConfigProperties(configs, "README.md");
+  assert.equal(markdown.trim_trailing_whitespace.value, "false");
+
+  const rooted = [
+    config("editorconfig", ".editorconfig", "[*]\nindent_size = 8\n"),
+    config("editorconfig", "client/.editorconfig", "root = true\n[*]\nindent_style = tab\n"),
+  ];
+  const inside = editorConfigProperties(rooted, "client/src/main.ts");
+  assert.equal(inside.indent_style.value, "tab");
+  assert.equal(inside.indent_size, undefined);
+});
+
+test("parseEditorConfig reads root and sections", () => {
+  const file = parseEditorConfig(".editorconfig", "# hi\nroot = true\n\n[*]\nindent_style = tab ; comment\n");
+  assert.equal(file.root, true);
+  assert.equal(file.sections[0].properties.indent_style, "tab");
+});
+
+test("effective settings layer tsconfig, vscode, then editorconfig with sources", () => {
+  const configs = [
+    config("tsconfig", "tsconfig.json", JSON.stringify({
+      compilerOptions: { newLine: "crlf", strict: true },
+    })),
+    config("vscode", ".vscode/settings.json", JSON.stringify({
+      "editor.tabSize": 4,
+      "editor.insertSpaces": true,
+      "files.insertFinalNewline": true,
+      "[typescript]": { "editor.tabSize": 3 },
+    })),
+    config("editorconfig", ".editorconfig", "[*]\nindent_size = 2\ntrim_trailing_whitespace = false\n"),
+  ];
+  const effective = effectiveEditorSettings(configs, "src/main.ts", fallbackLint, true);
+  assert.equal(effective.lint.indentStyle, "spaces");
+  assert.equal(effective.sources.indentStyle, ".vscode/settings.json");
+  // EditorConfig indent_size wins over the VS Code tab size.
+  assert.equal(effective.lint.indentWidth, 2);
+  assert.equal(effective.sources.indentWidth, ".editorconfig");
+  assert.equal(effective.lint.trimTrailing, false);
+  assert.equal(effective.endOfLine, "crlf");
+  assert.equal(effective.sources.endOfLine, "tsconfig.json");
+  assert.equal(effective.insertFinalNewline, true);
+
+  const off = effectiveEditorSettings(configs, "src/main.ts", fallbackLint, false);
+  assert.equal(off.lint.indentStyle, "tabs");
+  assert.equal(off.endOfLine, "");
+});
+
+test("applyFileBasics honours eol and final newline", () => {
+  const crlf = { lint: fallbackLint, endOfLine: "crlf", insertFinalNewline: true, sources: {} };
+  assert.equal(applyFileBasics("a\nb", crlf), "a\r\nb\r\n");
+  const bare = { lint: fallbackLint, endOfLine: "lf", insertFinalNewline: false, sources: {} };
+  assert.equal(applyFileBasics("a\r\nb\r\n\r\n", bare), "a\nb");
+  const untouched = { lint: fallbackLint, endOfLine: "", insertFinalNewline: null, sources: {} };
+  assert.equal(applyFileBasics("a\r\nb", untouched), "a\nb");
+});
+
+test("tsconfig aliases and baseUrl resolve imports", () => {
+  const info = tsConfigInfo(config("tsconfig", "client/tsconfig.json", JSON.stringify({
+    compilerOptions: {
+      baseUrl: ".",
+      paths: { "@/*": ["src/*"], "@lib": ["src/lib/index.ts"] },
+    },
+  })));
+  const paths = new Set([
+    "client/src/api.ts",
+    "client/src/lib/index.ts",
+    "client/src/views/Feed.vue",
+    "client/src/stores/auth.ts",
+  ]);
+  assert.equal(resolveImportPath("client/src/views/Feed.vue", "@/api", paths, info), "client/src/api.ts");
+  assert.equal(resolveImportPath("client/src/views/Feed.vue", "@lib", paths, info), "client/src/lib/index.ts");
+  assert.equal(resolveImportPath("client/src/views/Feed.vue", "../stores/auth", paths, info), "client/src/stores/auth.ts");
+  assert.equal(resolveImportPath("client/src/views/Feed.vue", "../stores/auth.js", paths, info), "client/src/stores/auth.ts");
+  assert.equal(resolveImportPath("client/src/views/Feed.vue", "vue", paths, info), "");
+  assert.equal(resolveImportPath("client/src/views/Feed.vue", "./Missing", paths, info), "");
+});
+
+test("importSpecifiers keeps imported and local names apart", () => {
+  assert.deepEqual(
+    importSpecifiers('import Feed, { loadFeed as load, type Post } from "./Feed.vue";'),
+    [
+      { imported: "loadFeed", local: "load" },
+      { imported: "Post", local: "Post" },
+      { imported: "default", local: "Feed" },
+    ],
+  );
+  assert.deepEqual(importSpecifiers('import * as api from "./api";'), [{ imported: "*", local: "api" }]);
+  assert.deepEqual(importSpecifiers('import "./styles.css";'), []);
+});
+
+test("connections wire TS and Vue imports, aliases, defaults, re-exports", () => {
+  const files = [
+    {
+      path: "client/src/api.ts",
+      text: "export const api = { feed() { return []; } };\nexport interface Post { id: number }\n",
+    },
+    {
+      path: "client/src/views/Feed.vue",
+      text: [
+        "<template><div /></template>",
+        "<script setup>",
+        'import { api } from "@/api";',
+        'import PostCard from "../components/PostCard.vue";',
+        "function loadFeed() { return api.feed(); }",
+        "</script>",
+      ].join("\n"),
+    },
+    {
+      path: "client/src/components/PostCard.vue",
+      text: "<template><article /></template>\n<script setup>\nconst props = defineProps({ post: Object });\n</script>\n",
+    },
+    {
+      path: "client/src/index.ts",
+      text: 'export { api } from "./api";\nexport * from "./stores/auth";\n',
+    },
+    {
+      path: "client/src/stores/auth.ts",
+      text: "export const useAuth = () => ({});\n",
+    },
+  ];
+  const configs = [
+    config("tsconfig", "client/tsconfig.json", JSON.stringify({
+      compilerOptions: { baseUrl: ".", paths: { "@/*": ["src/*"] } },
+    })),
+  ];
+  const { rows, byFile } = buildConnections(files, configs);
+  const labels = rows.map((row) => row.label);
+  assert.ok(labels.some((label) => label.includes("Feed.vue → imports api from client/src/api.ts")), labels.join("\n"));
+  assert.ok(labels.some((label) => label.includes("PostCard (default) from client/src/components/PostCard.vue")), labels.join("\n"));
+  assert.ok(labels.some((label) => label.includes("index.ts → re-exports api from client/src/api.ts")), labels.join("\n"));
+  assert.ok(labels.some((label) => label.includes("re-exports * from client/src/stores/auth.ts")), labels.join("\n"));
+  assert.deepEqual(byFile.get("client/src/api.ts").importedBy.sort(), [
+    "client/src/index.ts",
+    "client/src/views/Feed.vue",
+  ]);
+  assert.ok(byFile.get("client/src/api.ts").exportedNames.includes("api"));
+  assert.ok(byFile.get("client/src/components/PostCard.vue").exportedNames.includes("default"));
+});

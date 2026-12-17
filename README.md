@@ -18,9 +18,16 @@ Early. This repo has:
 - an editor for the whole file, or one block at a time, with syntax
   colours, find and replace, line tools, and remappable shortcuts
   (Settings). Linting applies on save: tabs by default, imports first.
-  Nothing is rewritten while you type unless you opt in
+  Nothing is rewritten while you type unless you opt in. Project
+  configs are read, never rewritten: Settings ▸ Linting lists the
+  EditorConfig, tsconfig, VS Code, ESLint, Prettier, Biome, Stylelint,
+  and agent instruction files a project has, shows where each editor
+  rule came from, and applies EditorConfig/tsconfig basics (indent,
+  line endings, trim, final newline) on save
 - visual groups, classes you can open, and export/import between files
-  from the Project panel, with relationship wires
+  from the Project panel: file badges count imports and exports, and
+  the Import / export connections list wires each import to its source
+  file (TypeScript and Vue files included, tsconfig aliases followed)
 - pop-out windows for the graph, editor, and side panel, kept in sync.
   Unsaved drafts and chat history are kept in this browser
 - block descriptions and ports, saved in `.codecelot/project.json`
@@ -63,7 +70,7 @@ Early. This repo has:
 - a small server, and a Docker setup that shares only the workspace folder
 - a small example project in `examples/todo-crud`
 
-Not here yet: a real terminal (PTY), Git panel, language support,
+Not here yet: a real terminal (PTY), Git panel, language servers (LSP),
 other harnesses (Claude Code, Codex).
 
 ## Run with Docker

@@ -367,3 +367,21 @@ test("chat streaming and stop are wired in the UI", () => {
   assert.match(app, /const stopped = controller\.signal\.aborted/);
   assert.match(app, /appendLine\(stopped \? "Stopped\."/);
 });
+
+// Language support slice 1: configs detected read-only, effective
+// editor rules layered from project configs, and import/export
+// connections built from every source file (TS/Vue included).
+test("language support wiring: detection, effective lint, connections", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /\/api\/language\?project=/);
+  assert.match(app, /effectiveEditorSettings\(\s*languageConfigs, filePath, settings\.lint, settings\.honourProjectConfigs,/s);
+  assert.match(app, /lintCode\(editorText, effective\.lint\)/);
+  assert.match(app, /applyFileBasics\(repairStrayImports\(nextFileText\), effective\)/);
+  assert.match(app, /Honour project configs \(EditorConfig, tsconfig, VS Code settings\)/);
+  assert.match(app, /Effective for \{currentFile\}/);
+  // Tree blocks/connections use all sources, not runnable JS only.
+  assert.match(app, /const treeSourceFiles = useMemo/);
+  assert.match(app, /buildConnections\(treeSourceFiles, languageConfigs, testRows\)/);
+  assert.match(app, /Import \/ export connections/);
+  assert.match(app, /connectionsByFile=\{connections\.byFile\}/);
+});
