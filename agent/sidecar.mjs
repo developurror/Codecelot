@@ -304,7 +304,7 @@ async function diffCheckpoint(project, id) {
 const codecelotToolClasses = {
   list_files: "read", read_file: "read", search_code: "read",
   list_blocks: "read", read_block: "read", block_wires: "read",
-  relationships: "read", list_tests: "read", list_rules: "read",
+  relationships: "read", list_tests: "read", list_rules: "read", rule_templates: "read",
   network_errors: "read", runtime_errors: "read", live_events: "read",
   performance_report: "read", network_performance: "read",
   project_status: "read", list_checkpoints: "read", monitor_health: "read",

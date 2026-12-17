@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  boundedInputs, contractHolds, domainSize, generatedInputs,
-  parseDomain, proofObligation, shrinkCounterexample,
+  boundedInputs, contractHolds, domainCount, domainSize, generatedInputs,
+  parseDomain, proofObligation, ruleFromTemplate, ruleTemplates,
+  shrinkCounterexample,
 } from "./proof.ts";
 import { checkRules } from "./runner.ts";
 
@@ -70,19 +71,157 @@ test("proof obligation needs a model and exports SMT-LIB", () => {
   assert.match(obligation, /\(check-sat\)/);
 });
 
-test("proof rule only earns the proof label on unsat", async () => {
+test("proof rule earns the combined label only when Z3 and drift guard hold", async () => {
+  const matchingFiles = [{ path: "score.js", text: "export function clampScore(score) { return Math.min(100, score); }\n" }];
   const rule = {
     text: "clamped", kind: "contract-proof", pattern: "",
     post: "result <= 100", domain: '{"score":{"min":0,"max":500}}',
-    model: "result == min(100, score)",
+    model: "result == min(100, score)", cases: 20,
   };
-  const [unchecked] = await checkRules(files, blocks,
+  const [unchecked] = await checkRules(matchingFiles, blocks,
     { "score.js::clampScore": [rule] }, [], {}, () => {});
   assert.equal(unchecked.ok, null);
   assert.equal(unchecked.label, "not checked yet");
-  const [checked] = await checkRules(files, blocks,
+  assert.equal(unchecked.evidence.drift.status, "held");
+  const [checked] = await checkRules(matchingFiles, blocks,
     { "score.js::clampScore": [rule] }, [], {}, () => {},
     async () => ({ status: "unsat" }));
   assert.equal(checked.ok, true);
-  assert.equal(checked.label, "proof checked (model)");
+  assert.equal(checked.label, "proof checked (model) + generated drift guard");
+  assert.equal(checked.evidence.drift.status, "held");
+  assert.ok(checked.evidence.casesRun > 0);
+});
+
+test("model drift is a stale-model failure even when Z3 proves the model", async () => {
+  const rule = {
+    text: "clamped", kind: "contract-proof", pattern: "",
+    post: "result <= 100", domain: '{"score":{"min":0,"max":500}}',
+    model: "result == min(100, score)", cases: 20,
+  };
+  // The fixture block returns 101 above 100: the model is stale.
+  const [result] = await checkRules(files, blocks,
+    { "score.js::clampScore": [rule] }, [], {}, () => {},
+    async () => ({ status: "unsat" }));
+  assert.equal(result.ok, false);
+  assert.equal(result.label, "model drift (generated cases)");
+  assert.match(result.detail, /stale model warning/);
+  assert.equal(result.evidence.drift.status, "broken");
+  assert.equal(result.evidence.savedCounterexample.score, 101);
+  assert.match(result.evidence.warning, /stale model/);
+});
+
+test("proof without a runnable block is not a pass for the code", async () => {
+  const [result] = await checkRules(files, blocks, {}, [{
+    text: "clamped", kind: "contract-proof", pattern: "",
+    post: "result <= 100", domain: '{"score":{"min":0,"max":500}}',
+    model: "result == min(100, score)",
+  }], {}, () => {}, async () => ({ status: "unsat" }));
+  assert.equal(result.ok, null);
+  assert.equal(result.label, "proof checked (model)");
+  assert.match(result.detail, /not a pass for the code/);
+  assert.match(result.evidence.warning, /stale-model warning/);
+});
+
+test("saved counterexamples replay first and exactly", async () => {
+  const rule = {
+    text: "score stays in range", kind: "contract-generated", pattern: "",
+    post: "result >= 0 && result <= 100",
+    domain: '{"score":{"min":0,"max":10}}', seed: 3, cases: 5,
+    savedCounterexamples: [{ score: 101 }],
+  };
+  const [broken] = await checkRules(files, blocks,
+    { "score.js::clampScore": [rule] }, [], {}, () => {});
+  assert.equal(broken.ok, false);
+  assert.match(broken.detail, /replayed saved counterexample/);
+  assert.deepEqual(broken.evidence.counterexample, { score: 101 });
+  assert.equal(broken.evidence.replayedSavedCounterexamples, 1);
+  assert.equal(broken.evidence.casesRun, 1);
+  assert.equal(broken.ruleKey, "score.js::clampScore");
+  assert.equal(broken.ruleIndex, 0);
+
+  const matchingFiles = [{ path: "score.js", text: "export function clampScore(score) { return Math.min(100, Math.max(0, score)); }\n" }];
+  const [held] = await checkRules(matchingFiles, blocks,
+    { "score.js::clampScore": [rule] }, [], {}, () => {});
+  assert.equal(held.ok, true);
+  assert.equal(held.evidence.replayedSavedCounterexamples, 1);
+  assert.match(held.detail, /replayed saved counterexample/);
+});
+
+test("richer domains cover strings, arrays, objects, and sequences", () => {
+  const domain = parseDomain(JSON.stringify({
+    name: { type: "string", alphabet: "ab", minLength: 0, maxLength: 2 },
+    items: { type: "array", items: { min: 0, max: 1 }, minLength: 0, maxLength: 2 },
+    account: { type: "object", fields: { balance: { min: 0, max: 2 }, open: { type: "boolean" } } },
+    operations: { type: "sequence", operations: { values: ["add", "remove"] }, minLength: 0, maxLength: 2 },
+  }));
+  assert.equal(domainCount(domain.name), 7);
+  assert.equal(domainCount(domain.items), 7);
+  assert.equal(domainCount(domain.account), 6);
+  assert.equal(domainCount(domain.operations), 7);
+  assert.equal(domainSize(domain), 7 * 7 * 6 * 7);
+  const bounded = boundedInputs(domain);
+  assert.equal(bounded.length, domainSize(domain));
+  assert.deepEqual(bounded[0], { name: "", items: [], account: { balance: 0, open: false }, operations: [] });
+  assert.deepEqual(generatedInputs(domain, [], 5, 9), generatedInputs(domain, [], 5, 9));
+  assert.equal(generatedInputs(domain, [], 2, 9)[1].name, "bb");
+  assert.throws(() => parseDomain('{"x":{"type":"wat"}}'), /unknown domain type/);
+  assert.throws(() => parseDomain('{"x":{"type":"array"}}'), /items spec/);
+});
+
+test("contract helpers cover sorted, unique, sum, and text checks", () => {
+  assert.equal(contractHolds("sorted(result) == true && unique(result) == true && sum(result) == 6", { result: [1, 2, 3] }), true);
+  assert.equal(contractHolds("contains(items, 2) && startsWith(name, \"a\") && endsWith(name, \"z\")", { items: [2], name: "az" }), true);
+  assert.equal(contractHolds("sorted(result) == true", { result: [2, 1] }), false);
+});
+
+test("rule templates build editable rules and check", async () => {
+  assert.deepEqual(ruleTemplates.map((template) => template.id), [
+    "range", "conservation", "idempotence", "sorted",
+    "no-duplicates", "never-deletes", "sequence-state", "string-boundary",
+  ]);
+  for (const template of ruleTemplates) {
+    const rule = ruleFromTemplate(template.id, "values");
+    assert.equal(rule.template, template.id);
+    assert.equal(rule.kind, "contract-generated");
+    parseDomain(rule.domain);
+  }
+  const sortFiles = [{ path: "sort.js", text: "export function sortItems(items) { return [...items].sort((a, b) => a - b); }\n" }];
+  const sortBlocks = [{ file: "sort.js", blocks: [{
+    id: "sortItems", name: "sortItems", kind: "function", startLine: 1, endLine: 1,
+    startOffset: 0, endOffset: 10, code: "", inputs: ["items"], outputs: ["result"],
+    exported: true, members: [], memberBlocks: [], source: "", calls: [],
+  }] }];
+  const [sorted] = await checkRules(sortFiles, sortBlocks,
+    { "sort.js::sortItems": [ruleFromTemplate("sorted", "items")] }, [], {}, () => {});
+  assert.equal(sorted.ok, true);
+  const [idempotent] = await checkRules(sortFiles, sortBlocks,
+    { "sort.js::sortItems": [ruleFromTemplate("idempotence", "items")] }, [], {}, () => {});
+  assert.equal(idempotent.ok, true);
+});
+
+test("SMT export covers strings, object fields, and array lengths honestly", () => {
+  const obligation = proofObligation({
+    text: "bounded", post: "result >= 0 && result <= 17",
+    domain: JSON.stringify({
+      name: { type: "string", alphabet: "ab", minLength: 0, maxLength: 3 },
+      items: { type: "array", items: { min: 0, max: 9 }, minLength: 0, maxLength: 4 },
+      account: { type: "object", fields: { balance: { min: 0, max: 10 } } },
+    }),
+    model: "result == length(name) + length(items) + account.balance",
+  });
+  assert.match(obligation, /\(declare-const name String\)/);
+  assert.match(obligation, /str\.in_re/);
+  assert.match(obligation, /\|items\.length\|/);
+  assert.match(obligation, /\|account\.balance\|/);
+  assert.throws(() => proofObligation({
+    text: "x", post: "sum(result) >= 0", model: "result == items",
+    domain: '{"items":{"type":"array","items":{"min":0,"max":2},"minLength":0,"maxLength":2}}',
+  }), /does not cover|whole array/);
+  // An invariant over result is proved, never assumed.
+  const invariantObligation = proofObligation({
+    text: "x", invariant: "result >= 0", post: "result <= 100",
+    domain: '{"score":{"min":0,"max":10}}', model: "result == score - 1",
+  });
+  assert.doesNotMatch(invariantObligation, /\(assert \(>= result 0\)\)\n\(assert \(= result/);
+  assert.match(invariantObligation, /\(assert \(not \(and/);
 });

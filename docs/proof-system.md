@@ -32,7 +32,12 @@ From weakest to strongest:
    domain can break the postcondition *for the stated result model*.
    A *model* here is the result written as an expression, for example
    `result == min(100, max(0, score))`. It proves the model, not yet
-   the code body — the label says so.
+   the code body — the label says so. When the model also matches the
+   actual block on generated cases, the label becomes **proof checked
+   (model) + generated drift guard**. A model that disagrees with the
+   block is **model drift (generated cases)**: a stale-model failure,
+   even when Z3 proved the model. Proof with no drift comparison is
+   not a pass for the code.
 
 **Not checked yet** is also a label. A rule that could not be checked
 (missing domain, bad expression, no solver, every case discarded by
@@ -67,11 +72,29 @@ checked. Contract rules add three clauses and a domain:
 
 Expressions use a small safe language (`src/proof.ts`): arithmetic,
 comparisons, `&&`, `||`, `!`, field access, and `length()`, `abs()`,
-`min()`, `max()`. There is no `eval` and no other calls, so a rule
-can never run arbitrary code, and the same expression can be
-translated to SMT-LIB for the solver. SMT-LIB is the standard text
-format solvers read; a *solver* is a program that decides whether a
-set of logical constraints can all be true at once.
+`min()`, `max()`, `sum()`, `sorted()`, `unique()`, `contains()`,
+`startsWith()`, and `endsWith()`. There is no `eval` and no other
+calls, so a rule can never run arbitrary code. The subset SMT-LIB
+can state is translated for the solver; the rest is refused plainly
+for proof and stays with generated/bounded cases. SMT-LIB is the
+standard text format solvers read; a *solver* is a program that
+decides whether a set of logical constraints can all be true at once.
+
+Domains can name more than numbers:
+
+```json
+{
+  "name": { "type": "string", "alphabet": "abc XYZ", "minLength": 0, "maxLength": 12 },
+  "items": { "type": "array", "items": { "min": -5, "max": 20 }, "minLength": 0, "maxLength": 6 },
+  "account": { "type": "object", "fields": { "balance": { "min": 0, "max": 100 }, "open": { "type": "boolean" } } },
+  "operations": { "type": "sequence", "operations": { "values": ["add", "remove", "reset"] }, "minLength": 0, "maxLength": 8 }
+}
+```
+
+A *sequence* domain generates ordered operation lists for state
+machines. Generated cases sample typed domains by structure (huge
+domains are never listed value by value); bounded checking
+enumerates them under the same combination cap.
 
 ### Why this way and not another?
 
@@ -121,6 +144,13 @@ level, cases run, discards, seed, and the shrunk counterexample plus
 the original. This is the property-based testing shape from
 QuickCheck and Hypothesis: state a property, generate inputs, shrink
 failures.
+
+A failing input is saved on the rule (`savedCounterexamples`, newest
+20) and **replayed first** on every re-check, exactly as saved, so a
+fixed bug stays fixed and a returning bug is caught before sampling
+starts. Saved cases that pass are counted in the result detail. The
+Rules tab shows the saved inputs and can clear them; `list_rules`
+returns them to the agent.
 
 ### Why this way and not another?
 
@@ -177,7 +207,8 @@ ranges), not wide numeric spaces.
 
 Wide numeric domains belong to generated cases or a model proof.
 State machines with long operation sequences belong to generated
-sequences with an invariant, which is a later step.
+sequences with an invariant: use a sequence domain plus a state
+input, and state the standing promise as the postcondition.
 
 ---
 
@@ -198,8 +229,12 @@ as SMT-LIB text the user and agent can read. Z3 answers:
 ### How is it made?
 
 `proofObligation` in `src/proof.ts` translates the contract
-expression to SMT-LIB (numbers and booleans; field access and
-`length()` are refused plainly for now). The server endpoint
+expression to SMT-LIB for numbers, booleans, strings (length,
+alphabet, contains/prefix/suffix), object fields, and array/sequence
+lengths. Whole arrays/objects/sequences, `sum()`, `sorted()`,
+`unique()`, and `result2` are refused plainly for proof; those rules
+stay with generated/bounded cases. An invariant over `result` is
+part of the goal, never an assumption. The server endpoint
 `POST /api/proof/check` (`server/proof.go`) runs the bundled Z3
 (MIT-licensed, installed in the server image) with no shell, a size
 cap, and a timeout. The Rules tab shows the obligation text under
@@ -225,8 +260,10 @@ discharged by Z3.
 Pros: covers the whole stated domain at once; counterexamples come
 back as concrete values; the obligation is readable and portable to
 any SMT solver. Cons: the model can drift from the code, so the
-proof can protect the wrong thing; only number/boolean expressions
-translate today; solver answers can be `unknown` on hard questions.
+proof can protect the wrong thing (the drift guard below samples
+that gap; it does not close it); only part of the expression
+language translates; solver answers can be `unknown` on hard
+questions.
 
 ### When another way would make more sense
 
@@ -235,6 +272,69 @@ it in a proof language (Lean/Bend-style laws) and check the proof
 against the code's semantics. When the block's behaviour is mostly
 side effects, generated cases plus static forbids say more than a
 model of the return value.
+
+---
+
+## Model drift guard, saved counterexamples, and templates
+
+### What is it?
+
+The *drift guard* compares the stated model with the actual block:
+saved counterexamples replay first, then generated cases from the
+domain run the block and the model side by side. If they disagree,
+the result is a stale-model warning and a failure — the proof
+protects the model, not this code — even when Z3 proved the model.
+If they agree on the sampled cases, the proof label gains
+"+ generated drift guard". If no comparison was possible (project
+rule, non-runnable file, every case discarded), the proof result is
+not a pass and says the model was not compared with code. The same
+guard runs inside generated/bounded contract rules that state a
+model.
+
+*Rule templates* are one-click contract shapes in the Rules tab and
+through the agent `rule_templates` tool: range, conservation,
+idempotence (the checker applies the block twice and compares
+`result` with `result2`), sorted, no-duplicates, never-deletes,
+sequence-state, and string-boundary. A template names the selected
+block's first input and is an editable starting point, not a claim:
+bounds and domains must be adjusted to the block.
+
+### How is it made?
+
+`runDriftGuard` and `driftCase` in `src/runner.ts` reuse the domain
+generator, precondition discards, shrinking, and saved-counterexample
+replay. Evidence carries the drift status, cases run, replayed
+count, model result, actual result, and the warning text. The Rules
+tab persists new input counterexamples into rule metadata (capped at
+20) after each check, including agent `check_rules` runs, and shows
+drift status and warnings under each result. Templates live in
+`src/proof.ts` (`ruleTemplates`, `ruleFromTemplate`) with a mirrored
+read tool in `server/ruletemplates.go`.
+
+### Why this way and not another?
+
+Proving the model alone was the known weak point: a correct proof of
+a stale model is false comfort. Requiring code-level proof for every
+block is not practical yet, so the guard samples the model/code gap
+with the same generated cases and labels exactly that strength.
+Saved counterexamples turn each found failure into a permanent
+regression case instead of seed luck. Templates make the common
+boundary shapes cheap enough that rules actually get written.
+
+### Pros and cons
+
+Pros: stale models fail loudly; proof passes now mean model proved
+*and* model matched sampled code; failures accumulate as replayable
+evidence. Cons: drift sampling can miss a rare mismatch; saved cases
+can go stale when a rule's meaning changes (clear them in the card);
+templates can be added thoughtlessly with wrong bounds.
+
+### When another way would make more sense
+
+For a pure core that must not break, code-level proof adapters (next
+step) replace sampling the gap. For a block with heavy side effects,
+skip the model and use static forbids plus generated contract cases
+over its value boundaries.
 
 ---
 
@@ -288,21 +388,20 @@ it, or switch it off and rely on project skills alone.
    checking with honest labels, Rules tab fields and evidence,
    `check_rules` evidence and `proof_obligation` agent tools, and
    the bundled `RULE.md` skill.
-2. **Model drift guard:** check the stated model against the code on
-   generated cases (model result must equal block result), so a
-   proof of the model also covers the code on sampled inputs, and
-   label that combination explicitly.
-3. **Richer domains and expressions:** strings/lists in SMT export
-   where the theory allows, generated operation sequences for state
-   machines, and saved counterexamples replayed first on re-check.
-4. **Code-level proof adapters:** for pure cores, export laws to a
+2. **Done (step 2):** model drift guard (model vs actual block on
+   generated cases, stale-model warning, combined label), richer
+   domains (strings, arrays, objects, operation sequences) for
+   generated/bounded checks and SMT export where the theory allows,
+   saved counterexamples persisted and replayed first, and rule
+   templates in the Rules tab and the agent `rule_templates` tool.
+3. **Code-level proof adapters:** for pure cores, export laws to a
    proof checker (Lean/Bend-style) or a Dafny-style verifier, so the
    top label can become proof over the code, not only the model.
    The rule record does not change; only the checker behind the
    label gets stronger.
-5. **Rule templates:** one-click contracts for common shapes (range,
-   conservation, idempotence, sorted, no-duplicates, never deletes)
-   so good rules are cheap to write.
+4. **Richer proof export:** whole-array/sequence reasoning and
+   `sum()`/`sorted()`/`unique()` in SMT where a theory can state
+   them honestly, without weakening the label.
 
 ## Sources
 

@@ -109,7 +109,7 @@ import {
 } from "./layoutSlots.ts";
 import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, captureStatusLabel, capturedBodyBytes, codeErrorForEvent, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, isRuntimeEvent, liveEventLabel, matchLiveEvent, mergeCapturedEvents, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type CaptureStatus, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
 import { displayValue, truncateDisplayText } from "./displayValue.ts";
-import { proofObligation } from "./proof.ts";
+import { proofObligation, ruleFromTemplate, ruleTemplates } from "./proof.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 import {
   applyFileBasics,
@@ -426,7 +426,7 @@ const tabColors: Record<InspectorTab, string> = {
 const tabHelp: Record<InspectorTab, string> = {
   Project: "Project tree. Click a file to open it, manage files and folders, edit the selected block's description and ports.",
   "Unit tests": "Unit tests for the open file or selected block. Write test(\"block\", \"what it should do\", { input, expected }) or test(\"name\", () => { assertEqual(a, b); assertTrue(x); assertThrows(fn); }) in a .test.js file.",
-  Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Contract rules state preconditions, postconditions, and invariants over a domain; results are labelled by strength: static, runtime, generated cases, bounded exhaustive, or proof checked (model) when Z3 proves the stated result model. Generated cases are never a proof.",
+  Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Contract rules state preconditions, postconditions, and invariants over a domain (numbers, text, lists, objects, operation sequences); results are labelled by strength: static, runtime, generated cases, bounded exhaustive, or proof checked (model) when Z3 proves the stated result model. A model is also compared with the actual block on generated cases (drift guard); a mismatch is a stale-model warning. Counterexamples are saved on the rule and replayed first. Generated cases are never a proof.",
   Performance: "Speed numbers from graph and test runs, plus network response times per route. Slowest block is marked; save a baseline to see changes.",
   Preview: "Run and Debug: visual debugger. Run a graph chain (one selected block, or Shift-click connected blocks to add steps) and watch inputs, outputs, errors, mocks, and live capture from the running app.",
   "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
@@ -640,6 +640,7 @@ export function App() {
   // Saved rules list as title-only cards; expanding one shows its
   // full edit fields. Indexes into ruleDraft for the current scope.
   const [expandedRules, setExpandedRules] = useState<Set<number>>(new Set());
+  const [ruleTemplateId, setRuleTemplateId] = useState(ruleTemplates[0].id);
   const [testEditor, setTestEditor] = useState<{ path: string; text: string; saved: string } | null>(null);
   const [specDrafts, setSpecDrafts] = useState<Record<string, SpecCardDraft>>({});
   const [previewTodos, setPreviewTodos] = useState<{ id: number; title: string; done: boolean }[]>([]);
@@ -2872,6 +2873,21 @@ export function App() {
     log(`Rule removed: ${removed?.text || "untitled rule"}.`);
   }
 
+  // clearSavedCounterexamples empties one rule's replay list in the
+  // draft and, when saved, in the persisted list at once.
+  async function clearSavedCounterexamples(index: number) {
+    setRuleDraft(ruleDraft.map((entry, at) => (
+      at === index ? { ...entry, savedCounterexamples: [] } : entry
+    )));
+    const saved = savedScopeRules();
+    if (index < saved.length) {
+      await persistScopeRules(saved.map((entry, at) => (
+        at === index ? { ...entry, savedCounterexamples: [] } : entry
+      )));
+    }
+    log("Saved counterexamples cleared for this rule.");
+  }
+
   // checkRulesAction is the one rule checker: Rules tab and the agent
   // check_rules job both land results here. Agent runs may filter to
   // one file/block, pass fresh files/metadata, and get results back.
@@ -2988,11 +3004,51 @@ export function App() {
         },
         { sourceFiles: scopedSources },
       );
+      // Persist new counterexamples on their rules so the next check
+      // replays them first. Only input counterexamples are saved;
+      // a solver model string is evidence, not a replayable input.
+      let savedCounterexampleCount = 0;
+      {
+        let nextMeta = meta;
+        const withCounterexample = (rules: Rule[], index: number, input: Record<string, unknown>) => {
+          const rule = rules[index];
+          if (!rule) return rules;
+          const existing = rule.savedCounterexamples ?? [];
+          if (existing.some((entry) => JSON.stringify(entry) === JSON.stringify(input))) return rules;
+          savedCounterexampleCount += 1;
+          return rules.map((entry, at) => at === index
+            ? { ...entry, savedCounterexamples: [...existing, input].slice(-20) }
+            : entry);
+        };
+        for (const result of results) {
+          const input = result.evidence?.savedCounterexample;
+          if (!input || result.ruleIndex === undefined || !result.ruleKey) continue;
+          if (result.ruleKey === "project") {
+            const rules = withCounterexample(nextMeta.projectRules, result.ruleIndex, input);
+            if (rules !== nextMeta.projectRules) nextMeta = { ...nextMeta, projectRules: rules };
+          } else {
+            const current = nextMeta.blockRules[result.ruleKey] ?? [];
+            const rules = withCounterexample(current, result.ruleIndex, input);
+            if (rules !== current) {
+              nextMeta = { ...nextMeta, blockRules: { ...nextMeta.blockRules, [result.ruleKey]: rules } };
+            }
+          }
+        }
+        if (savedCounterexampleCount > 0) {
+          const draftMatchesSaved = JSON.stringify(ruleDraft) === JSON.stringify(savedScopeRules());
+          await saveMetadata(nextMeta);
+          if (draftMatchesSaved) {
+            setRuleDraft(scopeName
+              ? (nextMeta.blockRules[metaKey(currentFile, scopeName)] ?? [])
+              : nextMeta.projectRules);
+          }
+        }
+      }
       setRuleResults(results);
       const held = results.filter((result) => result.ok === true).length;
       const disabled = results.filter((result) => result.label === "disabled").length;
       const unchecked = results.filter((result) => result.ok === null && result.label !== "disabled").length;
-      log(`Rules: ${held} held, ${results.length - held - unchecked - disabled} broken${unchecked ? `, ${unchecked} not checked` : ""}${disabled ? `, ${disabled} skipped (disabled)` : ""}. Labels say how strong each check is.`);
+      log(`Rules: ${held} held, ${results.length - held - unchecked - disabled} broken${unchecked ? `, ${unchecked} not checked` : ""}${disabled ? `, ${disabled} skipped (disabled)` : ""}${savedCounterexampleCount ? `; ${savedCounterexampleCount} counterexample${savedCounterexampleCount === 1 ? "" : "s"} saved for replay` : ""}. Labels say how strong each check is.`);
       if (!options.fromAgent && results.some((result) => result.ok === false)) maybeAutoFix(`Rules broken: ${results.filter((result) => result.ok === false).map((result) => `${result.rule.text}: ${result.detail}`).join("; ")}`);
       return results;
     } catch (error) {
@@ -6172,7 +6228,7 @@ export function App() {
       }
     }
     const skillPrompt = `${bundledSkillText}${enabledSkills.length ? `Before starting, read these agent skill files and follow them: ${enabledSkills.join(", ")}.\n\n` : ""}`;
-    const promptText = `${skillPrompt}Codecelot tools are available over MCP (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, network_errors, runtime_errors, live_events, performance_report, network_performance, list_skills; plus write/run tools such as propose_change, propose_skill_change, run_tests, check_rules, proof_obligation, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
+    const promptText = `${skillPrompt}Codecelot tools are available over MCP (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, rule_templates, network_errors, runtime_errors, live_events, performance_report, network_performance, list_skills; plus write/run tools such as propose_change, propose_skill_change, run_tests, check_rules, proof_obligation, rule_templates, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
     let harnessOk = false;
     let quotaBlockedHarness = false;
     try {
@@ -8026,7 +8082,7 @@ export function App() {
                   <span>{scopeName ? `Rules · ${scopeName}` : "Project rules"}</span>
                   <span className="lightbulb" title={tabHelp.Rules}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
-                <p className="panelText">Labelled by how each was checked. Generated cases are not a proof; only a Z3-checked model earns the proof label, and it proves the model, not yet the code body.</p>
+                <p className="panelText">Labelled by how each was checked. Generated cases are not a proof. A Z3 proof covers the stated model; the drift guard also compares that model with the actual block on generated cases, and a mismatch is a stale-model warning. Counterexamples are saved and replayed first.</p>
                 {ruleDraft.map((rule, index) => {
                   const expanded = expandedRules.has(index);
                   const enabled = rule.enabled !== false;
@@ -8099,10 +8155,11 @@ export function App() {
                           ["pre", "precondition (caller must make true)", "score >= 0"],
                           ["post", "postcondition (result must satisfy)", "result >= 0 && result <= 100"],
                           ["invariant", "invariant (before and after)", "balance >= 0"],
-                          ["domain", "domain JSON", '{"score":{"min":-50,"max":150}}'],
-                          ...(rule.kind === "contract-proof"
-                            ? [["model", "result model (what Z3 proves)", "result == min(100, max(0, score))"] as const]
-                            : []),
+                          ["domain", "domain JSON (numbers, text, lists, objects, sequences)", '{"items":{"type":"array","items":{"min":-5,"max":20},"minLength":0,"maxLength":6}}'],
+                          ["model", rule.kind === "contract-proof"
+                            ? "result model (Z3 proves it; drift guard compares it with the block)"
+                            : "result model (optional; drift guard compares it with the block)",
+                            "result == min(100, max(0, score))"],
                         ] as const).map(([field, label, placeholder]) => (
                           <label key={field} className="contractField">
                             <span>{label}</span>
@@ -8114,7 +8171,7 @@ export function App() {
                             />
                           </label>
                         ))}
-                        {rule.kind === "contract-generated" ? (
+                        {rule.kind === "contract-generated" || rule.kind === "contract-proof" ? (
                           <div className="contractNumbers">
                             <label>cases
                               <input type="number" min={1} max={1000} value={rule.cases ?? 100}
@@ -8128,6 +8185,21 @@ export function App() {
                         ) : null}
                       </div>
                     ) : null}
+                    {(rule.savedCounterexamples?.length ?? 0) > 0 ? (
+                      <div className="savedCounterexamples">
+                        <span>
+                          <i className="fa-solid fa-rotate-left" aria-hidden="true" />{" "}
+                          {rule.savedCounterexamples!.length} saved counterexample{rule.savedCounterexamples!.length === 1 ? "" : "s"} (replayed first)
+                        </span>
+                        <button type="button" title="Forget saved counterexamples for this rule" onClick={() => void clearSavedCounterexamples(index)}>
+                          <i className="fa-solid fa-eraser" aria-hidden="true" /> Clear
+                        </button>
+                        <details>
+                          <summary>Saved inputs</summary>
+                          <pre className="stackTrace">{JSON.stringify(rule.savedCounterexamples, null, 2)}</pre>
+                        </details>
+                      </div>
+                    ) : null}
                     <div className="ruleCardFooter">
                       <span className="ruleLabel">{enabled ? ruleLabels[rule.kind] : "disabled"}</span>
                       <button type="button" className="ruleRemoveButton" title="Remove this rule" onClick={() => void removeRule(index)}>
@@ -8139,6 +8211,34 @@ export function App() {
                   </div>
                   );
                 })}
+                <div className="ruleTemplatePicker">
+                  <label>
+                    <span>Rule template</span>
+                    <select
+                      value={ruleTemplateId}
+                      title="Common contract shapes. The added rule is editable; adjust bounds and domain to this block."
+                      onChange={(event) => setRuleTemplateId(event.target.value)}
+                    >
+                      {ruleTemplates.map((template) => (
+                        <option key={template.id} value={template.id} title={template.description}>
+                          {template.title}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    title={ruleTemplates.find((template) => template.id === ruleTemplateId)?.description}
+                    onClick={() => {
+                      const rule = ruleFromTemplate(ruleTemplateId, selectedBlock?.inputs[0]);
+                      setRuleDraft([...ruleDraft, rule]);
+                      setExpandedRules(new Set([...expandedRules, ruleDraft.length]));
+                      log(`Template rule added: ${rule.text} Edit it, Save rules, then Check rules.`);
+                    }}
+                  >
+                    <i className="fa-solid fa-wand-magic-sparkles ruleTemplateIcon" aria-hidden="true" /> Add template
+                  </button>
+                </div>
                 <div className="panelActions">
                   <button type="button" onClick={() => {
                     setRuleDraft([...ruleDraft, { text: "", kind: "static-forbids", pattern: "", enabled: true }]);
@@ -8159,6 +8259,24 @@ export function App() {
                       {result.label === "disabled" ? "Skipped" : result.ok === null ? "Not checked" : result.ok ? "Held" : "Broken"} [{result.scope}] {result.rule.text} ({result.label}) — {result.detail}
                       {result.evidence?.counterexample !== undefined ? (
                         <div className="ruleEvidence">counterexample: {displayValue(result.evidence.counterexample)}</div>
+                      ) : null}
+                      {result.evidence?.warning ? (
+                        <div className="ruleEvidence ruleWarning">
+                          <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" /> {result.evidence.warning}
+                        </div>
+                      ) : null}
+                      {result.evidence?.drift ? (
+                        <div className="ruleEvidence">
+                          drift guard: {result.evidence.drift.status}
+                          {result.evidence.drift.casesRun ? ` on ${result.evidence.drift.casesRun} cases` : ""}
+                          {result.evidence.replayedSavedCounterexamples
+                            ? ` · ${result.evidence.replayedSavedCounterexamples} saved replayed`
+                            : ""}
+                        </div>
+                      ) : result.evidence?.replayedSavedCounterexamples ? (
+                        <div className="ruleEvidence">
+                          {result.evidence.replayedSavedCounterexamples} saved counterexample{result.evidence.replayedSavedCounterexamples === 1 ? "" : "s"} replayed first
+                        </div>
                       ) : null}
                       {result.evidence?.obligation ? (
                         <details className="ruleEvidence">

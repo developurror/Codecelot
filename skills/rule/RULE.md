@@ -28,9 +28,12 @@ Never upgrade a label. From weakest to strongest:
    Say the domain when you claim it.
 5. **Proof checked (model)** — Z3 found no counterexample to the
    stated result model and contract. This proves the model you wrote,
-   not yet the code body. If the model and the code disagree, the
-   proof protects the wrong thing, so keep the model beside the code
-   and re-check both together.
+   not yet the code body. The drift guard also compares the model
+   with the actual block on generated cases (saved counterexamples
+   first): agreement earns "proof checked (model) + generated drift
+   guard", disagreement is **model drift**, a stale-model failure
+   even when Z3 proved the model, and proof with no drift comparison
+   is not a pass. Update the model or the code, then re-check both.
 
 "Not checked yet" is a real answer. Say it plainly instead of
 implying safety you did not measure.
@@ -50,8 +53,16 @@ A contract has three clauses and a domain:
   a list always sorted. It is checked on the input and on the result.
 - **Domain** — JSON naming each input's values or range, for example
   `{"score":{"min":-50,"max":150},"name":{"values":["","a","long"]}}`.
+  Typed specs cover text, lists, records, and operation sequences:
+  `{"type":"string","alphabet":"abc","minLength":0,"maxLength":12}`,
+  `{"type":"array","items":{"min":-5,"max":20},"minLength":0,"maxLength":6}`,
+  `{"type":"object","fields":{"balance":{"min":0,"max":100}}}`,
+  `{"type":"sequence","operations":{"values":["add","remove"]},"minLength":0,"maxLength":8}`.
   Generated cases draw from it; bounded checking enumerates it.
   Include the edges: empty, zero, negative, maximum, one past maximum.
+  Counterexamples are saved on the rule and replayed first, so a
+  found failure becomes a permanent regression case; clear them in
+  the rule card only when the rule's meaning changed.
 - **Model** (proof only) — the result as an expression, for example
   `result == min(100, max(0, score))`. The obligation assumes the
   domain, precondition, and invariant, and asks Z3 whether the
@@ -59,8 +70,14 @@ A contract has three clauses and a domain:
 
 Expressions are small and safe on purpose: arithmetic, comparisons,
 `&&`, `||`, `!`, field access, and `length()`, `abs()`, `min()`,
-`max()`. No other calls, no assignment. If a rule needs more, split
-the block or state the rule at the level the expression can say.
+`max()`, `sum()`, `sorted()`, `unique()`, `contains()`,
+`startsWith()`, `endsWith()`. No other calls, no assignment. Start
+from a template (`rule_templates`: range, conservation, idempotence,
+sorted, no-duplicates, never-deletes, sequence-state,
+string-boundary) and adjust its bounds and domain to the block; a
+template is a starting point, not a claim. If a rule needs more,
+split the block or state the rule at the level the expression can
+say.
 
 Good rules are falsifiable: a concrete input could break them. "Be
 careful with money" is not a rule. "result >= 0 && result <= 100" is.
@@ -165,7 +182,7 @@ the safeguard the user asked for. Propose rule changes visibly.
 
 ## Working loop
 
-1. Inspect: `list_blocks`, `read_block`, `list_rules`, `list_tests`,
+1. Inspect: `list_blocks`, `read_block`, `list_rules`, `rule_templates`, `list_tests`,
    `performance_report` for the area you will touch.
 2. State the boundary as a rule before or with the code, at the
    strongest level the block allows.

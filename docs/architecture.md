@@ -125,12 +125,17 @@ static (code must contain / must not contain; project static rules
 scan every source file's whole text, Vue/TS and code outside blocks
 included, and report file:line locations), runtime, generated
 inputs, and contract rules (`src/proof.ts`) stating preconditions,
-postconditions, and invariants over a domain — checked by generated
-cases with shrinking, bounded exhaustive enumeration of small
-domains, or a Z3 proof obligation over a stated result model
-(`server/proof.go`, `POST /api/proof/check`). Only a solver `unsat`
-earns "proof checked (model)"; generated cases are never a proof.
-See `docs/proof-system.md`. Graph and test runs record per-block timings (last 50 runs);
+postconditions, and invariants over number, string, array, object,
+and operation-sequence domains — checked by generated cases with
+shrinking, bounded exhaustive enumeration of small domains, or a Z3
+proof obligation over a stated result model (`server/proof.go`,
+`POST /api/proof/check`). Counterexamples are saved on the rule and
+replayed first; a drift guard compares the model with the actual
+block on generated cases, so a stale model fails even when Z3 proves
+it, and proof with no drift comparison is not a pass. One-click rule
+templates live in the Rules tab and the agent `rule_templates` tool.
+Only a solver `unsat` earns "proof checked (model)"; generated cases
+are never a proof. See `docs/proof-system.md`. Graph and test runs record per-block timings (last 50 runs);
 the Performance panel marks the slowest block and compares against a
 saved baseline. Debugger runs the Todo blocks as a small app when a
 project has them, with the toast hook when present. Its graph chain

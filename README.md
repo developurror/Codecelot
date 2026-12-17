@@ -50,10 +50,15 @@ Early. This repo has:
 - unit tests in `.test.js` files, run from the Unit tests panel
 - rules per block and for the whole project, labelled by how they
   were checked: static, runtime, generated cases (with shrunk
-  counterexamples), bounded exhaustive over a small domain, or
-  proof checked (model) when Z3 proves the stated result model.
+  counterexamples, saved on the rule and replayed first), bounded
+  exhaustive over a small domain, or proof checked (model) when Z3
+  proves the stated result model — plus a drift guard comparing the
+  model with the actual block, so a stale model fails loudly.
   Contract rules state preconditions, postconditions, and
-  invariants; generated cases are never called a proof
+  invariants over number, text, list, object, and operation-sequence
+  domains, with one-click templates (range, conservation,
+  idempotence, sorted, no duplicates, never deletes, and more);
+  generated cases are never called a proof
 - performance numbers from runs, slowest block marked, with a baseline;
   network response times per route (average, p95, max, error rate)
 - Debugger: run a graph chain (one selected block, or Shift-click
