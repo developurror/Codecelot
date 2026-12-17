@@ -725,8 +725,8 @@ export const treeWireGutter = 76;
 export interface TreeWireAnchor {
   y: number;
   // Right edge of the row's visible content (name, type, badges),
-  // including its depth indent. Wires hug this edge instead of
-  // running to the panel's far right.
+  // including its depth indent. The dot and arrowhead hug this edge;
+  // the vertical bend lane runs near the panel's right edge instead.
   contentRight: number;
 }
 
@@ -745,19 +745,21 @@ export interface TreeWire {
   focused: boolean;
 }
 
-// Space between a row's content and its wire lane / arrowhead.
+// Space between the widest row content and the leftmost bend lane.
 const treeWireClearance = 14;
-// Minimum horizontal distance between overlapping vertical lanes.
-const treeWireLaneSpacing = 7;
+// Distance from the panel's right edge to the rightmost bend lane.
+const treeWireEdgeMargin = 12;
+// Widest gap between neighbouring bend lanes; lanes compress toward
+// each other only when many overlapping spans must fit the panel.
+const treeWireLaneSpacing = 14;
 
 // treeWirePaths turns connections between visible file rows into
 // angular wire paths, Space style: dot beside the source (exporter)
-// row, straight run in its own lane, arrowhead into the importing
-// row. Each lane sits just right of the wider endpoint row's actual
-// content (name and badges, depth included), so arrows land beside
-// the files they connect even in a wide panel. Overlapping spans
-// step outward only as far as needed to stay readable. Slim panels
-// get no wires at all.
+// row's content, straight run in its own bend lane, arrowhead beside
+// the importing row's content. The bend lanes sit near the panel's
+// right edge, spread leftward from it, so the vertical runs clear
+// the rows instead of overlapping their names and badges. Slim
+// panels get no wires at all.
 export function treeWirePaths(
   rows: ConnectionRow[],
   rowAnchors: Map<string, TreeWireAnchor | number>,
@@ -793,27 +795,39 @@ export function treeWirePaths(
   // Longest spans first, so short wires fill the lanes they leave free.
   candidates.sort((left, right) =>
     Math.abs(right.source.y - right.target.y) - Math.abs(left.source.y - left.target.y));
-  const placed: { laneX: number; low: number; high: number }[] = [];
-  const wires: TreeWire[] = [];
-  for (const { row, source, target } of candidates) {
-    const low = Math.min(source.y, target.y) - 3;
-    const high = Math.max(source.y, target.y) + 3;
-    const widestEndpoint = Math.max(source.contentRight, target.contentRight);
-    // Start beside the wider endpoint, then step right until this
-    // vertical run clears every overlapping lane already placed.
-    let laneX = widestEndpoint + treeWireClearance;
-    for (;;) {
-      const clash = placed.find((other) =>
-        high >= other.low && low <= other.high &&
-        Math.abs(other.laneX - laneX) < treeWireLaneSpacing);
-      if (!clash) break;
-      laneX = clash.laneX + treeWireLaneSpacing;
+  // First pass: give each wire a lane number, reusing a lane only
+  // when its span clears every span already in that lane.
+  const placed: { lane: number; low: number; high: number }[] = [];
+  const laneOf = new Map<(typeof candidates)[number], number>();
+  for (const candidate of candidates) {
+    const low = Math.min(candidate.source.y, candidate.target.y) - 3;
+    const high = Math.max(candidate.source.y, candidate.target.y) + 3;
+    let lane = 0;
+    while (placed.some((other) =>
+      other.lane === lane && high >= other.low && low <= other.high)) {
+      lane += 1;
     }
-    // Keep the lane inside the panel; only a row whose content fills
-    // the whole width can push it this far, and the reserved gutter
-    // normally leaves room for several lanes.
-    laneX = Math.min(laneX, width - 10);
-    placed.push({ laneX, low, high });
+    placed.push({ lane, low, high });
+    laneOf.set(candidate, lane);
+  }
+  // Second pass: map lane numbers onto x positions anchored at the
+  // panel's right edge, stepping left. The leftmost lane stays clear
+  // of the widest row content; spacing compresses only when many
+  // overlapping spans must fit between that content and the edge.
+  const laneCount = placed.reduce((most, entry) => Math.max(most, entry.lane + 1), 0);
+  const rightmostLaneX = width - treeWireEdgeMargin;
+  const widestContent = candidates.reduce(
+    (most, { source, target }) => Math.max(most, source.contentRight, target.contentRight),
+    0,
+  );
+  const laneZoneWidth = rightmostLaneX - (widestContent + treeWireClearance);
+  const laneSpacing = laneCount <= 1
+    ? 0
+    : Math.min(treeWireLaneSpacing, Math.max(0, laneZoneWidth) / (laneCount - 1));
+  const wires: TreeWire[] = [];
+  for (const candidate of candidates) {
+    const { row, source, target } = candidate;
+    const laneX = rightmostLaneX - (laneOf.get(candidate) ?? 0) * laneSpacing;
     const sourceRight = Math.round(source.contentRight);
     const targetRight = Math.round(target.contentRight);
     const roundedLaneX = Math.round(laneX);

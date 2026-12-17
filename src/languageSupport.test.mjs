@@ -248,18 +248,20 @@ test("tree wires run in the tree gutter and hide on a slim panel", () => {
   assert.equal(importWire.sourceY, 200);
   assert.equal(importWire.targetY, 20);
   assert.ok(importWire.focused);
-  // Angular path: out of the source row, lane run, into the importer.
-  assert.match(importWire.path, /^M 348 200 H \d+ V 20 H 355$/);
-  // Overlapping spans take different lanes.
+  // Angular path: dot beside the source row, bend lane near the
+  // panel's right edge, arrowhead beside the importer.
+  assert.match(importWire.path, /^M 348 200 H 394 V 20 H 355$/);
+  // Overlapping spans take different lanes, spread left from the edge.
   const testWire = wires.find((wire) => wire.kind === "test");
   assert.notEqual(testWire.laneX, importWire.laneX);
   assert.ok(Math.abs(testWire.laneX - importWire.laneX) >= 7);
+  assert.ok(Math.min(testWire.laneX, importWire.laneX) >= 420 - 12 - 14);
   // Slim panel: no wires at all (badges remain in the rows).
   assert.deepEqual(treeWirePaths(rows, centers, treeWireMinWidth - 1, "src/main.js"), []);
   assert.ok(treeWirePaths(rows, centers, treeWireMinWidth, "src/main.js").length > 0);
 });
 
-test("tree wire lanes hug row content in a wide panel, not the far edge", () => {
+test("tree wire endpoints hug row content, bend lanes spread from the panel edge", () => {
   const rows = [
     { key: "a", kind: "import", label: "Feed.vue imports api", fromFile: "views/Feed.vue", toFile: "api.ts", blockName: "api" },
     { key: "b", kind: "import", label: "router.ts imports Feed", fromFile: "router.ts", toFile: "views/Feed.vue", blockName: "default" },
@@ -276,21 +278,56 @@ test("tree wire lanes hug row content in a wide panel, not the far edge", () => 
   const wires = treeWirePaths(rows, anchors, 770, "views/Feed.vue");
   assert.equal(wires.length, 3);
   for (const wire of wires) {
-    // Every lane sits beside its wider endpoint, nowhere near 770.
-    assert.ok(wire.laneX <= 390 + 14 + 7, `${wire.key} lane ${wire.laneX}`);
-    assert.ok(wire.laneX < 770 - 300, `${wire.key} lane ${wire.laneX}`);
+    // Bend lanes run near the panel's right edge, clear of the rows.
+    assert.ok(wire.laneX >= 770 - 12 - 2 * 14, `${wire.key} lane ${wire.laneX}`);
+    assert.ok(wire.laneX <= 770 - 12, `${wire.key} lane ${wire.laneX}`);
   }
+  // The longest span takes the edge lane itself.
+  assert.equal(Math.max(...wires.map((wire) => wire.laneX)), 770 - 12);
   const feedWire = wires.find((wire) => wire.key === "a");
+  // Dot and arrowhead stay beside the row content, not the edge.
   assert.equal(feedWire.sourceRight, 250);
   assert.equal(feedWire.targetRight, 390);
   assert.match(feedWire.path, /^M 254 520 H \d+ V 300 H 401$/);
-  // A wire between two short rows stays beside those rows.
-  const mainWire = wires.find((wire) => wire.key === "c");
-  assert.ok(mainWire.laneX <= 300 + 14 + 7, `main lane ${mainWire.laneX}`);
-  // Overlapping lanes still keep readable separation.
-  const overlapping = wires.filter((wire) =>
-    Math.min(wire.sourceY, wire.targetY) <= 550 && Math.max(wire.sourceY, wire.targetY) >= 550);
+  // Overlapping lanes keep readable separation, spread from the edge.
+  const overlapping = wires
+    .filter((wire) =>
+      Math.min(wire.sourceY, wire.targetY) <= 550 && Math.max(wire.sourceY, wire.targetY) >= 550)
+    .sort((left, right) => left.laneX - right.laneX);
   for (let index = 1; index < overlapping.length; index += 1) {
-    assert.ok(Math.abs(overlapping[index].laneX - overlapping[index - 1].laneX) >= 7);
+    assert.ok(overlapping[index].laneX - overlapping[index - 1].laneX >= 7);
   }
+});
+
+test("many overlapping tree wires spread lanes left from the edge without crossing content", () => {
+  // Screenshot shape: a dozen views all importing one api file.
+  const rows = [];
+  const anchors = new Map([["api.ts", { y: 600, contentRight: 250 }]]);
+  for (let index = 0; index < 12; index += 1) {
+    rows.push({
+      key: `v${index}`, kind: "import", label: `view${index} imports api`,
+      fromFile: `views/view${index}.vue`, toFile: "api.ts", blockName: "api",
+    });
+    anchors.set(`views/view${index}.vue`, { y: 100 + index * 30, contentRight: 390 });
+  }
+  const wires = treeWirePaths(rows, anchors, 770, "");
+  assert.equal(wires.length, 12);
+  const lanes = wires.map((wire) => wire.laneX).sort((left, right) => left - right);
+  // Every lane distinct, anchored at the edge, stepping left evenly.
+  assert.equal(new Set(lanes).size, 12);
+  assert.equal(lanes[11], 770 - 12);
+  for (let index = 1; index < lanes.length; index += 1) {
+    assert.equal(lanes[index] - lanes[index - 1], 14);
+  }
+  // Endpoints still hug the rows: dot by api.ts, arrows by the views.
+  for (const wire of wires) {
+    assert.equal(wire.sourceRight, 250);
+    assert.equal(wire.targetRight, 390);
+  }
+  // In a narrower panel the lanes compress but stay right of content.
+  const narrow = treeWirePaths(rows, anchors, 500, "");
+  const narrowLanes = narrow.map((wire) => wire.laneX);
+  assert.equal(Math.max(...narrowLanes), 500 - 12);
+  assert.ok(Math.min(...narrowLanes) >= 390 + 14, `leftmost lane ${Math.min(...narrowLanes)}`);
+  assert.equal(new Set(narrowLanes).size, 12);
 });
