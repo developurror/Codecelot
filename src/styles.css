@@ -406,6 +406,13 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .ruleControls { display: flex; gap: 6px; margin-top: 6px; }
 .ruleControls select, .ruleControls input { flex: 1; min-width: 0; }
 .ruleLabel { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+.contractFields { display: grid; gap: 6px; margin: 8px 0; }
+.contractField { display: grid; gap: 2px; color: var(--muted); font-size: 11px; }
+.contractField input { width: 100%; font-family: ui-monospace, monospace; }
+.contractNumbers { display: flex; gap: 12px; color: var(--muted); font-size: 11px; }
+.contractNumbers input { width: 72px; margin-left: 6px; }
+.ruleEvidence { margin-top: 4px; color: var(--muted); font-size: 12px; word-break: break-word; }
+.resultUnchecked { color: var(--muted); }
 .perfTable { width: calc(100% - 28px); margin: 0 14px; border-collapse: collapse; font-size: 12px; font-family: ui-monospace, monospace; }
 .perfTable th, .perfTable td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border); }
 .perfTable th { color: var(--muted); font-weight: 600; }

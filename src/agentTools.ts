@@ -203,8 +203,10 @@ export function testJobResult(
 export interface RuleJobEntry {
   ok: boolean | null;
   scope: string;
-  rule: { text: string };
+  rule: { text: string; kind?: string };
+  label?: string;
   detail: string;
+  evidence?: unknown;
 }
 
 // ruleJobResult shapes check_rules output. ok null means unchecked:
@@ -225,7 +227,14 @@ export function ruleJobResult(
     summary: `${passed}/${results.length} rules held`
       + (failures.length ? `, ${failures.length} broken` : "")
       + (unchecked ? `, ${unchecked} unchecked` : ""),
-    data: { total: results.length, passed, failed: failures.length, unchecked, failures },
+    data: {
+      total: results.length, passed, failed: failures.length, unchecked, failures,
+      results: results.map((result) => ({
+        scope: result.scope, rule: result.rule.text, kind: result.rule.kind,
+        ok: result.ok, label: result.label, detail: result.detail,
+        evidence: result.evidence,
+      })),
+    },
     blocks: uniqueRefs(results
       .filter((result) => result.scope !== "project")
       .map((result) => ({ file: scopeFile(result.scope) ?? "", name: result.scope }))),

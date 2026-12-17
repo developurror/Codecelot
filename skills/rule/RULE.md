@@ -1,0 +1,177 @@
+---
+name: rule
+description: How to write clean, safe, fast code in Codecelot and turn its boundaries into rules the checker can actually check. Read this before writing or changing code, tests, or rules.
+---
+
+# Rules for clean, safe, fast code
+
+Tests answer "does it do what I want in these cases?" Rules answer
+"can it ever do something I do not want?" Write both. A change is not
+done when it merely works once: it is done when its boundaries are
+stated, checked at the strongest honest level available, and measured
+when speed matters.
+
+## The honest ladder of checks
+
+Never upgrade a label. From weakest to strongest:
+
+1. **Static check** — the code text contains or avoids something. It
+   catches direct calls only; an indirect call through another block
+   can slip past.
+2. **Runtime check** — held on the inputs actually run.
+3. **Generated cases** — held on many generated inputs from a stated
+   domain, with a seed so failures replay. Stronger than examples,
+   still not a proof. A failure comes back shrunk to a small
+   counterexample: fix that case, then re-run the whole rule.
+4. **Bounded exhaustive** — held on *every* combination in a small
+   stated domain. Complete inside that domain, silent outside it.
+   Say the domain when you claim it.
+5. **Proof checked (model)** — Z3 found no counterexample to the
+   stated result model and contract. This proves the model you wrote,
+   not yet the code body. If the model and the code disagree, the
+   proof protects the wrong thing, so keep the model beside the code
+   and re-check both together.
+
+"Not checked yet" is a real answer. Say it plainly instead of
+implying safety you did not measure.
+
+## Writing a contract rule
+
+A contract has three clauses and a domain:
+
+- **Precondition (`pre`)** — what the caller must make true. Cases
+  that break it are discarded, not counted against the block. Put
+  input validity here: ranges, non-empty, sorted, known enum values.
+- **Postcondition (`post`)** — what the block guarantees on return,
+  assuming the precondition held. Write it over `result` (also
+  `output`), the input names, and `old` (the input before the call).
+- **Invariant** — what must hold before and after every call: the
+  standing promise of a data shape, like a balance never negative or
+  a list always sorted. It is checked on the input and on the result.
+- **Domain** — JSON naming each input's values or range, for example
+  `{"score":{"min":-50,"max":150},"name":{"values":["","a","long"]}}`.
+  Generated cases draw from it; bounded checking enumerates it.
+  Include the edges: empty, zero, negative, maximum, one past maximum.
+- **Model** (proof only) — the result as an expression, for example
+  `result == min(100, max(0, score))`. The obligation assumes the
+  domain, precondition, and invariant, and asks Z3 whether the
+  postcondition can fail for that model.
+
+Expressions are small and safe on purpose: arithmetic, comparisons,
+`&&`, `||`, `!`, field access, and `length()`, `abs()`, `min()`,
+`max()`. No other calls, no assignment. If a rule needs more, split
+the block or state the rule at the level the expression can say.
+
+Good rules are falsifiable: a concrete input could break them. "Be
+careful with money" is not a rule. "result >= 0 && result <= 100" is.
+Prefer rules about boundaries that must never break (ranges, totals
+conserved, nothing deleted, order kept, no duplicate ids) over rules
+that restate the implementation line by line; the second kind breaks
+on every refactor and teaches nothing.
+
+One rule, one promise. When a counterexample appears, decide which of
+three things is wrong before editing: the code, the rule, or the
+domain. Never weaken a rule just to make a run green; that deletes
+the safeguard the user asked for. Propose rule changes visibly.
+
+## Choosing the check level
+
+- Pure calculation with a small domain: bounded exhaustive.
+- Pure calculation with a large domain: generated cases with a wide
+  domain and enough cases, then a model proof when the result has a
+  closed form.
+- Code with side effects (files, network, clock, randomness): static
+  forbids for the forbidden call, runtime/generated checks for the
+  value boundaries, and tests with fakes for behaviour. Do not claim
+  proof over effects the model does not mention.
+- Parsing and validation: generated cases over malformed inputs;
+  the postcondition is "rejects or returns a valid shape", never
+  "does not throw on the happy path".
+- State machines: invariant plus generated sequences of operations;
+  idempotence rules (`f(f(x)) == f(x)`) catch double-apply bugs.
+
+## Performance: measure, then change
+
+- Read `performance_report` before optimizing: last, average, run
+  count, slowest block, change against the baseline. Read
+  `network_performance` for per-route average, p95, max, calls, and
+  errors. A block can be a problem because each call is slow or
+  because it is called far more often; the numbers say which.
+- Change one thing, re-run, compare against the baseline. Claim
+  "faster" only with numbers from the same kind of run. Small
+  differences are noise; say so.
+- Watch call counts after a change: accidental repeated work (a
+  lookup inside a loop, re-rendering a whole list, fetching in a
+  getter) is the most common regression and the easiest to see.
+- Prefer the boring fast shape: one pass instead of nested scans,
+  a map/set lookup instead of searching a list in a loop, computing
+  once outside the loop, avoiding copies of large data per call,
+  and not allocating inside hot paths. State the cost in plain words
+  ("this scans the list for every item, so doubling items quadruples
+  the work") when you flag it.
+- Never trade correctness for speed silently. If a faster shape
+  weakens a rule, say which rule and let the user decide.
+- Performance rules are rules too: when a budget matters, state it
+  ("this block stays under 5 ms in this scene") and check it against
+  the audit after changes.
+
+## Common bug practices to avoid
+
+- **Mutating inputs.** Changing the caller's data surprises every
+  other holder. Copy before sorting or editing, or state the mutation
+  in the description and a rule. An invariant over `old` catches it:
+  the input after the call still equals `old`.
+- **Off-by-one and boundary slips.** Empty, one element, first, last,
+  maximum, and one past maximum are where code breaks. Put them in
+  the domain, not just in one example test.
+- **Silent failure.** Catching an error and returning a plausible
+  default hides bugs. Fail loudly or return an explicit error shape;
+  never let a fallback look like success.
+- **Trusting outside data.** Network, file, and user input are
+  untrusted until validated at the boundary. Validate once, at the
+  edge, then let inner blocks assume the precondition.
+- **Floating point for money and counts.** Use integer minor units
+  (cents) and compare with a tolerance only where approximation is
+  truly intended.
+- **Time and randomness inside logic.** Pass the clock and the seed
+  in as inputs so tests and generated cases can replay exactly.
+- **Shared mutable state.** Module-level caches and globals make
+  order matter. Keep state in one named place with an invariant, or
+  pass it explicitly.
+- **Duplicated logic.** Two copies of one rule drift apart. One
+  block, called from both places, with the rule on that block.
+- **Vague names and giant blocks.** A name should say what the value
+  is; a block should do one thing. If you cannot state its
+  postcondition in one line, it probably does two things.
+- **Changing the test to fit the code.** When a test or rule fails,
+  first decide whether the code or the expectation is wrong. Editing
+  the expectation is a requirements change; surface it as one.
+- **Unbounded work on user-sized input.** Loops, recursion, and
+  retries need a stated limit and a rule or test at that limit.
+- **Secrets in code or logs.** Keys live outside the project; never
+  write one into a file, a rule, a test fixture, or a log line.
+
+## Consistency
+
+- Match the project's existing names, shapes, and error style before
+  inventing new ones. Read neighbouring blocks first.
+- One shape per concept: if errors are `{ ok: false, error }` in one
+  block, they are that everywhere, so callers and rules can rely on it.
+- Keep descriptions, tests, and rules beside the block they describe;
+  when behaviour changes, update all three in the same change.
+- Prefer plain data crossing block boundaries (objects, lists,
+  numbers, strings) over class instances and callbacks, so the graph,
+  generated cases, and contracts can see the values.
+
+## Working loop
+
+1. Inspect: `list_blocks`, `read_block`, `list_rules`, `list_tests`,
+   `performance_report` for the area you will touch.
+2. State the boundary as a rule before or with the code, at the
+   strongest level the block allows.
+3. Write the smallest change that satisfies it.
+4. Check: `run_tests`, `check_rules`, and `run_chain` when blocks
+   feed each other. Read counterexamples; shrink already happened.
+5. Measure when speed could move: compare against the baseline.
+6. Report honestly: what held, at what level, on what domain or seed,
+   and what is still not checked.

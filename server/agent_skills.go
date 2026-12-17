@@ -1,16 +1,17 @@
 package main
 
 // Agent skills tab backend: every agent-markdown file a project
-// carries (CODECELOT.md, SKILLS.md, AGENTS.md, CLAUDE.md, Cursor
-// rules, Copilot instructions, skills/*.md), with per-skill
+// carries (CODECELOT.md, RULE.md, SKILLS.md, AGENTS.md, CLAUDE.md,
+// Cursor rules, Copilot instructions, skills/*.md), with per-skill
 // enable/disable kept in the config folder so the project itself is
-// not polluted. The bundled Codecelot editor skill is a virtual
-// CODECELOT.md entry: listed and enabled by default, usable without
-// writing anything. Writing a copy creates a real CODECELOT.md file
-// beside it; bundled and copy form one group, so only one version
-// loads with chat. Enabled skills are what direct chat loads;
-// harness chat reads the written files and gets the bundled text in
-// its prompt when the bundled entry is the enabled one.
+// not polluted. Two bundled skills are virtual entries, listed and
+// enabled by default, usable without writing anything: CODECELOT.md
+// (how to work in the editor) and RULE.md (clean, safe, fast code
+// and effective rules). Writing a copy creates a real file beside
+// its bundled entry; bundled and copy form one group per skill, so
+// only one version of each loads with chat. Enabled skills are what
+// direct chat loads; harness chat reads the written files and gets
+// bundled text in its prompt for enabled bundled entries.
 
 import (
 	"encoding/json"
@@ -33,6 +34,39 @@ const maxAgentSkillBytes = 256 << 10 // one skill file edit cap
 // list, the toggle store, and read requests.
 const bundledSkillPath = "CODECELOT.md"
 const bundledSkillID = "bundled:CODECELOT.md"
+const bundledRulePath = "RULE.md"
+const bundledRuleID = "bundled:RULE.md"
+
+// bundledSkillDef is one virtual bundled skill. Group ties the
+// bundled entry to its written copy: one member loads at a time.
+type bundledSkillDef struct {
+	Path, ID, Label, Kind, Group, Content string
+}
+
+func bundledSkillDefs() []bundledSkillDef {
+	return []bundledSkillDef{
+		{bundledSkillPath, bundledSkillID, "Codecelot editor skill", "codecelot", "codecelot", bundledCodecelotSkill},
+		{bundledRulePath, bundledRuleID, "Rules skill", "rule", "rule", bundledRuleSkill},
+	}
+}
+
+func bundledSkillByID(id string) (bundledSkillDef, bool) {
+	for _, def := range bundledSkillDefs() {
+		if def.ID == id {
+			return def, true
+		}
+	}
+	return bundledSkillDef{}, false
+}
+
+func bundledSkillByPath(path string) (bundledSkillDef, bool) {
+	for _, def := range bundledSkillDefs() {
+		if def.Path == path {
+			return def, true
+		}
+	}
+	return bundledSkillDef{}, false
+}
 
 type agentSkillFile struct {
 	// ID is the path for written files, bundledSkillID for the
@@ -50,6 +84,9 @@ type agentSkillFile struct {
 	Bundled bool `json:"bundled"`
 	Copy    bool `json:"copy"`
 	Written bool `json:"written"`
+	// Group is "codecelot" or "rule" for a bundled entry or its
+	// copy, "" for ordinary written skills.
+	Group string `json:"group"`
 }
 
 // classifyAgentSkillPath names one agent-markdown file, ok=false for
@@ -65,6 +102,11 @@ func classifyAgentSkillPath(path string) (label string, kind string, ok bool) {
 			return "Codecelot editor skill copy", "codecelot", true
 		}
 		return "Codecelot skill", "codecelot", true
+	case name == bundledRulePath:
+		if clean == bundledRulePath {
+			return "Rules skill copy", "rule", true
+		}
+		return "Rules skill", "rule", true
 	case name == "SKILLS.md":
 		return "Skills", "skills", true
 	case name == "AGENTS.md":
@@ -97,8 +139,8 @@ func skillLoadRank(path string) int {
 	depth := strings.Count(clean, "/")
 	_, kind, _ := classifyAgentSkillPath(clean)
 	base := map[string]int{
-		"codecelot": 0, "skills": 1, "agents": 2, "claude": 3,
-		"copilot": 4, "cursor": 5, "skill": 6,
+		"codecelot": 0, "rule": 1, "skills": 2, "agents": 3, "claude": 4,
+		"copilot": 5, "cursor": 6, "skill": 7,
 	}[kind]
 	return base*100 + depth
 }
@@ -215,21 +257,20 @@ func (config serverConfig) saveSkillToggles(toggles map[string]map[string]bool) 
 	return os.Rename(tempPath, path)
 }
 
-// isEditorSkillGroup reports whether one entry is the bundled editor
-// skill or a written copy of it. The group loads as one: enabling a
-// member switches the others off, so the same instructions never
-// reach chat twice.
-func isEditorSkillGroup(file agentSkillFile) bool {
-	return file.Bundled || file.Copy
+// isBundledGroup reports whether one entry is a bundled skill or a
+// written copy of one. Each group loads as one version: enabling a
+// member switches the others in its group off, so the same
+// instructions never reach chat twice.
+func isBundledGroup(file agentSkillFile) bool {
+	return file.Group != ""
 }
 
-// editorSkillPriority ranks group members when stored toggles somehow
-// enable several (an older version, a hand-edited store): the written
-// CODECELOT.md copy wins, then a legacy exact SKILLS.md copy, then
-// the bundled entry.
-func editorSkillPriority(file agentSkillFile) int {
+// bundledGroupPriority ranks group members when stored toggles
+// somehow enable several: the written copy wins, then a legacy exact
+// SKILLS.md copy, then the bundled entry.
+func bundledGroupPriority(file agentSkillFile) int {
 	switch {
-	case file.Copy && file.Path == bundledSkillPath:
+	case file.Copy && file.Path != "SKILLS.md":
 		return 3
 	case file.Copy:
 		return 2
@@ -239,30 +280,31 @@ func editorSkillPriority(file agentSkillFile) int {
 	return 0
 }
 
-// normalizeEditorSkillGroup leaves at most one group member enabled.
-func normalizeEditorSkillGroup(files []agentSkillFile) {
-	winner := -1
+// normalizeBundledGroups leaves at most one enabled member per group.
+func normalizeBundledGroups(files []agentSkillFile) {
+	winners := map[string]int{}
 	for index, file := range files {
-		if isEditorSkillGroup(file) && file.Enabled &&
-			(winner < 0 || editorSkillPriority(file) > editorSkillPriority(files[winner])) {
-			winner = index
+		if !isBundledGroup(file) || !file.Enabled {
+			continue
+		}
+		if winner, known := winners[file.Group]; !known ||
+			bundledGroupPriority(file) > bundledGroupPriority(files[winner]) {
+			winners[file.Group] = index
 		}
 	}
-	if winner < 0 {
-		return
-	}
 	for index := range files {
-		if index != winner && isEditorSkillGroup(files[index]) {
+		if isBundledGroup(files[index]) && files[index].Enabled &&
+			winners[files[index].Group] != index {
 			files[index].Enabled = false
 		}
 	}
 }
 
 // agentSkillsFor lists one project's skills with toggle state. The
-// bundled editor skill always leads the list as a virtual
-// CODECELOT.md entry, enabled by default; a written CODECELOT.md (or
-// a legacy SKILLS.md holding exactly the bundled text) is its copy,
-// listed beside it. Only one group member is enabled at a time.
+// bundled skills always lead the list as virtual entries, enabled
+// by default; a written copy (or a legacy SKILLS.md holding exactly
+// the editor skill text) is listed beside its bundled entry. Only
+// one member of each group is enabled at a time.
 func (config serverConfig) agentSkillsFor(project, projectRoot string) []agentSkillFile {
 	files := discoverAgentSkills(projectRoot)
 	agentSkillsMu.Lock()
@@ -274,8 +316,9 @@ func (config serverConfig) agentSkillsFor(project, projectRoot string) []agentSk
 		if enabled, known := toggles[files[index].Path]; known {
 			files[index].Enabled = enabled
 		}
-		if files[index].Path == bundledSkillPath {
+		if def, isBundled := bundledSkillByPath(files[index].Path); isBundled {
 			files[index].Copy = true
+			files[index].Group = def.Group
 		}
 		if files[index].Path == "SKILLS.md" {
 			rootSkills = true
@@ -287,6 +330,7 @@ func (config serverConfig) agentSkillsFor(project, projectRoot string) []agentSk
 					if content, err := os.ReadFile(absolutePath); err == nil &&
 						string(content) == bundledCodecelotSkill {
 						files[index].Copy = true
+						files[index].Group = "codecelot"
 						files[index].Label = "Codecelot editor skill copy"
 						legacyCopy = index
 					}
@@ -294,28 +338,30 @@ func (config serverConfig) agentSkillsFor(project, projectRoot string) []agentSk
 			}
 		}
 	}
-	bundledEnabled := true
-	if toggled, known := toggles[bundledSkillID]; known {
-		bundledEnabled = toggled
-	} else if legacyCopy >= 0 {
-		// The legacy copy was the bundled entry in older versions, so
-		// its switch was the editor skill's switch.
-		bundledEnabled = files[legacyCopy].Enabled
-	} else if !rootSkills {
-		// Older versions keyed the unwritten bundled toggle by
-		// SKILLS.md; keep honouring it until the new key is written.
-		if toggled, known := toggles["SKILLS.md"]; known {
-			bundledEnabled = toggled
+	bundledEntries := []agentSkillFile{}
+	for _, def := range bundledSkillDefs() {
+		enabled := true
+		if toggled, known := toggles[def.ID]; known {
+			enabled = toggled
+		} else if def.Group == "codecelot" && legacyCopy >= 0 {
+			// The legacy copy was the bundled entry in older
+			// versions, so its switch was the editor skill's.
+			enabled = files[legacyCopy].Enabled
+		} else if def.Group == "codecelot" && !rootSkills {
+			// Older versions keyed the unwritten bundled toggle
+			// by SKILLS.md; keep honouring it until rewritten.
+			if toggled, known := toggles["SKILLS.md"]; known {
+				enabled = toggled
+			}
 		}
+		bundledEntries = append(bundledEntries, agentSkillFile{
+			ID: def.ID, Path: def.Path, Label: def.Label, Kind: def.Kind,
+			Enabled: enabled, Bytes: int64(len(def.Content)),
+			Bundled: true, Written: false, Group: def.Group,
+		})
 	}
-	bundled := agentSkillFile{
-		ID: bundledSkillID, Path: bundledSkillPath,
-		Label: "Codecelot editor skill", Kind: "codecelot",
-		Enabled: bundledEnabled, Bytes: int64(len(bundledCodecelotSkill)),
-		Bundled: true, Written: false,
-	}
-	files = append([]agentSkillFile{bundled}, files...)
-	normalizeEditorSkillGroup(files)
+	files = append(bundledEntries, files...)
+	normalizeBundledGroups(files)
 	return files
 }
 
@@ -370,7 +416,7 @@ func (config serverConfig) skillFileFromQuery(response http.ResponseWriter, requ
 	}
 	if _, _, ok := classifyAgentSkillPath(path); !ok {
 		writeError(response, http.StatusBadRequest,
-			fmt.Errorf("%s is not an agent skill file (CODECELOT.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules, Copilot instructions, skills/*.md)", path))
+			fmt.Errorf("%s is not an agent skill file (CODECELOT.md, RULE.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules, Copilot instructions, skills/*.md)", path))
 		return "", "", "", false
 	}
 	absolutePath, err := resolveProjectPath(projectRoot, path)
@@ -387,38 +433,42 @@ func (config serverConfig) handleAgentSkillRead(response http.ResponseWriter, re
 		return
 	}
 	path := cleanHistoryPath(request.URL.Query().Get("path"))
-	// The bundled entry is virtual: id tells it apart from a written
-	// CODECELOT.md copy with the same display name. A bare path with
-	// no copy on disk still resolves to the bundled text.
-	if request.URL.Query().Get("id") == bundledSkillID {
+	// A bundled entry is virtual: its id tells it apart from a
+	// written copy with the same display name. A bare path with no
+	// copy on disk still resolves to the bundled text.
+	if def, isBundled := bundledSkillByID(request.URL.Query().Get("id")); isBundled {
 		writeJSON(response, http.StatusOK, map[string]any{
-			"id": bundledSkillID, "path": bundledSkillPath,
-			"content": bundledCodecelotSkill,
-			"bundled": true, "copy": false, "written": false,
+			"id": def.ID, "path": def.Path, "content": def.Content,
+			"bundled": true, "copy": false, "written": false, "group": def.Group,
 		})
 		return
 	}
 	content, err := readLimitedFile(absolutePath)
 	if err != nil {
-		if path == bundledSkillPath && errors.Is(err, fs.ErrNotExist) {
+		if def, isBundled := bundledSkillByPath(path); isBundled && errors.Is(err, fs.ErrNotExist) {
 			writeJSON(response, http.StatusOK, map[string]any{
-				"id": bundledSkillID, "path": path, "content": bundledCodecelotSkill,
-				"bundled": true, "copy": false, "written": false,
+				"id": def.ID, "path": path, "content": def.Content,
+				"bundled": true, "copy": false, "written": false, "group": def.Group,
 			})
 			return
 		}
 		writeError(response, statusForFileError(err), err)
 		return
 	}
-	copy := path == bundledSkillPath ||
-		(path == "SKILLS.md" && string(content) == bundledCodecelotSkill)
+	group := ""
+	if def, isBundled := bundledSkillByPath(path); isBundled {
+		group = def.Group
+	} else if path == "SKILLS.md" && string(content) == bundledCodecelotSkill {
+		group = "codecelot"
+	}
 	writeJSON(response, http.StatusOK, map[string]any{
 		"id":      path,
 		"path":    path,
 		"content": string(content),
 		"bundled": false,
-		"copy":    copy,
+		"copy":    group != "",
 		"written": true,
+		"group":   group,
 	})
 }
 
@@ -448,7 +498,7 @@ func (config serverConfig) handleAgentSkillWrite(response http.ResponseWriter, r
 	}
 	if _, _, ok := classifyAgentSkillPath(path); !ok {
 		writeError(response, http.StatusBadRequest,
-			fmt.Errorf("%s is not an agent skill file (CODECELOT.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules, Copilot instructions, skills/*.md)", path))
+			fmt.Errorf("%s is not an agent skill file (CODECELOT.md, RULE.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules, Copilot instructions, skills/*.md)", path))
 		return
 	}
 	if len(body.Content) > maxAgentSkillBytes {
@@ -546,24 +596,29 @@ func (config serverConfig) handleAgentSkillToggle(response http.ResponseWriter, 
 	}
 	projectToggles := toggles[body.Project]
 	if body.All {
-		groupChoice := ""
+		groupChoices := map[string]string{}
 		for _, file := range current {
-			if isEditorSkillGroup(file) && file.Enabled {
-				groupChoice = file.ID
+			if isBundledGroup(file) && file.Enabled {
+				groupChoices[file.Group] = file.ID
 			}
 		}
-		if groupChoice == "" {
-			best := -1
-			for _, file := range current {
-				if isEditorSkillGroup(file) && editorSkillPriority(file) > best {
-					best = editorSkillPriority(file)
-					groupChoice = file.ID
+		for _, file := range current {
+			if !isBundledGroup(file) {
+				continue
+			}
+			if _, known := groupChoices[file.Group]; !known {
+				best := -1
+				for _, candidate := range current {
+					if candidate.Group == file.Group && bundledGroupPriority(candidate) > best {
+						best = bundledGroupPriority(candidate)
+						groupChoices[file.Group] = candidate.ID
+					}
 				}
 			}
 		}
 		for _, file := range current {
-			if isEditorSkillGroup(file) {
-				projectToggles[file.ID] = body.Enabled && file.ID == groupChoice
+			if isBundledGroup(file) {
+				projectToggles[file.ID] = body.Enabled && file.ID == groupChoices[file.Group]
 			} else {
 				projectToggles[file.ID] = body.Enabled
 			}
@@ -576,9 +631,9 @@ func (config serverConfig) handleAgentSkillToggle(response http.ResponseWriter, 
 		}
 		path := cleanHistoryPath(body.Path)
 		targetID := path
-		if body.ID == bundledSkillID {
-			targetID = bundledSkillID
-			path = bundledSkillPath
+		if def, isBundled := bundledSkillByID(body.ID); isBundled {
+			targetID = def.ID
+			path = def.Path
 		}
 		if _, _, ok := classifyAgentSkillPath(path); !ok {
 			agentSkillsMu.Unlock()
@@ -587,16 +642,16 @@ func (config serverConfig) handleAgentSkillToggle(response http.ResponseWriter, 
 		}
 		projectToggles[targetID] = body.Enabled
 		if body.Enabled {
-			// One group member loads at a time.
-			targetInGroup := targetID == bundledSkillID
+			// One member of the target's group loads at a time.
+			targetGroup := ""
 			for _, file := range current {
-				if file.ID == targetID && isEditorSkillGroup(file) {
-					targetInGroup = true
+				if file.ID == targetID {
+					targetGroup = file.Group
 				}
 			}
-			if targetInGroup {
+			if targetGroup != "" {
 				for _, file := range current {
-					if file.ID != targetID && isEditorSkillGroup(file) {
+					if file.ID != targetID && file.Group == targetGroup {
 						projectToggles[file.ID] = false
 					}
 				}

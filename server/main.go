@@ -119,6 +119,7 @@ func newHandler(config serverConfig) http.Handler {
 	mux.HandleFunc("GET /api/agent/quotas", config.handleQuotas)
 	mux.HandleFunc("PUT /api/agent/quotas", config.handleSaveQuotas)
 	mux.HandleFunc("POST /api/agent/quota-check", config.handleQuotaCheck)
+	mux.HandleFunc("POST /api/proof/check", config.handleProofCheck)
 	mux.HandleFunc("GET /api/skills/codecelot", config.handleBundledSkill)
 	mux.HandleFunc("GET /api/skills", config.handleAgentSkills)
 	mux.HandleFunc("GET /api/skills/file", config.handleAgentSkillRead)

@@ -6,6 +6,10 @@ import { parseBlocks, type CodeBlock } from "./blocks.ts";
 import { chainInputValues } from "./chain.ts";
 import { displayValue } from "./displayValue.ts";
 import {
+  boundedInputs, contractHolds, domainSize, generatedInputs as contractInputs,
+  parseDomain, proofObligation, shrinkCounterexample, type ProofEvidence,
+} from "./proof.ts";
+import {
   buildMockEnvironment,
   collectMockNames,
   mocksUsedBy,
@@ -51,20 +55,45 @@ export interface TestResult {
   durationMs: number;
 }
 
-export type RuleKind = "static-contains" | "static-forbids" | "runtime-no-throw" | "generated-no-throw";
+export type RuleKind =
+  | "static-contains" | "static-forbids" | "runtime-no-throw" | "generated-no-throw"
+  | "contract-generated" | "contract-bounded" | "contract-proof";
 
+// Rule is one plain-language promise plus how it is checked. Contract
+// kinds add pre/post/invariant expressions over input names, result,
+// output, and old (the input before the call); domain is JSON naming
+// each input's values or range; model is the result expression the
+// SMT proof obligation proves the postcondition for.
 export interface Rule {
   text: string;
   kind: RuleKind;
   pattern: string;
+  pre?: string;
+  post?: string;
+  invariant?: string;
+  domain?: string;
+  model?: string;
+  seed?: number;
+  cases?: number;
 }
+
+export type { ProofEvidence } from "./proof.ts";
+
+// ProofChecker sends one SMT-LIB obligation to a solver (the server's
+// Z3 endpoint). Absent or failing means unchecked, never proven.
+export type ProofChecker = (obligation: string) => Promise<{
+  status: "sat" | "unsat" | "unknown" | "unavailable";
+  model?: string;
+  detail?: string;
+}>;
 
 export interface RuleResult {
   rule: Rule;
   scope: string; // block name, or "project"
   ok: boolean | null; // null = not checked yet
-  label: string; // honest check-strength label, never "proven"
+  label: string; // honest check-strength label
   detail: string;
+  evidence?: ProofEvidence;
 }
 
 export const ruleLabels: Record<RuleKind, string> = {
@@ -72,6 +101,9 @@ export const ruleLabels: Record<RuleKind, string> = {
   "static-forbids": "static check",
   "runtime-no-throw": "runtime check",
   "generated-no-throw": "generated cases",
+  "contract-generated": "generated cases",
+  "contract-bounded": "bounded exhaustive",
+  "contract-proof": "proof obligation",
 };
 
 type Registry = Record<string, unknown>;
@@ -1499,13 +1531,166 @@ function generatedInputs(): unknown[] {
   ];
 }
 
+// contractCase runs one input and reports which clause failed, or
+// "discard" when the precondition does not hold (the caller's
+// obligation, not a counterexample against this block).
+async function contractCase(
+  rule: Rule,
+  block: CodeBlock,
+  registry: Registry,
+  input: Record<string, unknown>,
+): Promise<{ state: "held" | "discard" | "broken"; detail: string }> {
+  const before = { ...input, old: structuredClone(input) };
+  if (!contractHolds(rule.pre, before)) return { state: "discard", detail: "precondition did not hold" };
+  if (!contractHolds(rule.invariant, before)) {
+    return { state: "broken", detail: `invariant failed before the call on ${displayValue(input)}` };
+  }
+  const result = await callBlock(registry, block.name, adaptInput(block, structuredClone(input)));
+  if (!result.ok) return { state: "broken", detail: `threw on ${displayValue(input)}: ${result.error}` };
+  const after: Record<string, unknown> = {
+    ...input,
+    ...(result.output && typeof result.output === "object" && !Array.isArray(result.output)
+      ? result.output as Record<string, unknown> : {}),
+    result: result.output, output: result.output, old: structuredClone(input),
+  };
+  if (!contractHolds(rule.post, after)) {
+    return { state: "broken", detail: `postcondition failed on ${displayValue(input)} -> ${displayValue(result.output)}` };
+  }
+  if (!contractHolds(rule.invariant, after)) {
+    return { state: "broken", detail: `invariant failed after the call on ${displayValue(input)} -> ${displayValue(result.output)}` };
+  }
+  return { state: "held", detail: "held" };
+}
+
+// checkContractRule runs generated or bounded contract cases. A
+// failure is shrunk to a smaller counterexample before reporting.
+async function checkContractRule(
+  rule: Rule,
+  block: CodeBlock,
+  registry: Registry,
+): Promise<{ ok: boolean | null; detail: string; evidence: ProofEvidence }> {
+  const bounded = rule.kind === "contract-bounded";
+  const level = bounded ? "bounded exhaustive" as const : "generated cases" as const;
+  let domain;
+  try {
+    domain = parseDomain(rule.domain);
+    // Parse every clause once up front so a typo is "not checked",
+    // not a stream of fake counterexamples.
+    contractHolds(rule.pre, {}); contractHolds(rule.post, {}); contractHolds(rule.invariant, {});
+  } catch (error) {
+    return {
+      ok: null,
+      detail: `not checked: ${error instanceof Error ? error.message : "bad contract"}`,
+      evidence: { level: "not checked yet", casesRun: 0, discarded: 0 },
+    };
+  }
+  const size = domainSize(domain);
+  if (bounded && (Object.keys(domain).length === 0 || size > 10000)) {
+    return {
+      ok: null,
+      detail: Object.keys(domain).length === 0
+        ? "not checked: bounded checking needs a domain naming every input's values or range"
+        : `not checked: domain has ${size} combinations, over the 10000 cap; narrow it or use generated cases`,
+      evidence: { level: "not checked yet", casesRun: 0, discarded: 0, domainSize: size },
+    };
+  }
+  const seed = rule.seed ?? 1;
+  const inputs = bounded
+    ? boundedInputs(domain)
+    : contractInputs(domain, block.inputs, Math.min(1000, Math.max(1, rule.cases ?? 100)), seed);
+  let run = 0;
+  let discarded = 0;
+  for (const input of inputs) {
+    const outcome = await contractCase(rule, block, registry, input);
+    if (outcome.state === "discard") { discarded += 1; continue; }
+    run += 1;
+    if (outcome.state === "broken") {
+      const shrunk = await shrinkCounterexample(input, async (candidate) =>
+        (await contractCase(rule, block, registry, candidate)).state === "broken");
+      const shrunkOutcome = await contractCase(rule, block, registry, shrunk);
+      return {
+        ok: false,
+        detail: `${shrunkOutcome.detail} (shrunk counterexample; seed ${seed})`,
+        evidence: {
+          level, casesRun: run, discarded, seed, domainSize: bounded ? size : undefined,
+          counterexample: shrunk, originalCounterexample: input,
+        },
+      };
+    }
+  }
+  if (run === 0) {
+    return {
+      ok: null,
+      detail: `not checked: every case was discarded by the precondition (${discarded} discarded)`,
+      evidence: { level: "not checked yet", casesRun: 0, discarded, seed, domainSize: bounded ? size : undefined },
+    };
+  }
+  return {
+    ok: true,
+    detail: bounded
+      ? `held on all ${run} domain combinations${discarded ? ` (${discarded} discarded by precondition)` : ""}`
+      : `held on ${run} generated cases (seed ${seed}${discarded ? `, ${discarded} discarded by precondition` : ""}); not a proof`,
+    evidence: { level, casesRun: run, discarded, seed, domainSize: bounded ? size : undefined },
+  };
+}
+
+// checkProofRule exports the SMT obligation and asks the solver.
+// Only "unsat" earns the proof label, and only for the stated model.
+async function checkProofRule(
+  rule: Rule,
+  proofChecker?: ProofChecker,
+): Promise<{ ok: boolean | null; detail: string; evidence: ProofEvidence }> {
+  let obligation: string;
+  try {
+    obligation = proofObligation(rule);
+  } catch (error) {
+    return {
+      ok: null,
+      detail: `not checked: ${error instanceof Error ? error.message : "no obligation"}`,
+      evidence: { level: "not checked yet", casesRun: 0, discarded: 0 },
+    };
+  }
+  if (!proofChecker) {
+    return {
+      ok: null,
+      detail: "not checked: proof obligation exported, but no solver is connected",
+      evidence: { level: "not checked yet", casesRun: 0, discarded: 0, obligation },
+    };
+  }
+  const answer = await proofChecker(obligation);
+  if (answer.status === "unsat") {
+    return {
+      ok: true,
+      detail: "Z3 found no counterexample to the stated result model (unsat). This proves the model, not yet the code body.",
+      evidence: { level: "proof checked (model)", casesRun: 0, discarded: 0, obligation, checker: "Z3" },
+    };
+  }
+  if (answer.status === "sat") {
+    return {
+      ok: false,
+      detail: `Z3 found a counterexample to the stated model${answer.model ? `: ${answer.model}` : ""}`,
+      evidence: {
+        level: "proof checked (model)", casesRun: 0, discarded: 0, obligation,
+        checker: "Z3", counterexample: answer.model,
+      },
+    };
+  }
+  return {
+    ok: null,
+    detail: `not checked: solver answered ${answer.status}${answer.detail ? ` (${answer.detail})` : ""}`,
+    evidence: { level: "not checked yet", casesRun: 0, discarded: 0, obligation, checker: "Z3" },
+  };
+}
+
 // checkOneRule checks one rule against one block.
 async function checkOneRule(
   rule: Rule,
   block: CodeBlock,
   registry: Registry,
   runInput: unknown,
-): Promise<{ ok: boolean; detail: string }> {
+  proofChecker?: ProofChecker,
+): Promise<{ ok: boolean | null; detail: string; evidence?: ProofEvidence }> {
+  if (rule.kind === "contract-proof") return checkProofRule(rule, proofChecker);
   if (rule.kind === "static-contains") {
     const ok = block.code.includes(rule.pattern);
     return { ok, detail: ok ? `code contains "${rule.pattern}"` : `code does not contain "${rule.pattern}"` };
@@ -1515,6 +1700,9 @@ async function checkOneRule(
     return { ok, detail: ok ? `code avoids "${rule.pattern}"` : `code contains forbidden "${rule.pattern}"` };
   }
   if (block.kind === "import") return { ok: true, detail: "import box, nothing to run" };
+  if (rule.kind === "contract-generated" || rule.kind === "contract-bounded") {
+    return checkContractRule(rule, block, registry);
+  }
   if (rule.kind === "runtime-no-throw") {
     const result = await callBlock(registry, block.name, adaptInput(block, runInput ?? {}));
     if (!result.ok) return { ok: false, detail: `threw: ${result.error}` };
@@ -1542,34 +1730,48 @@ export async function checkRules(
   projectRules: Rule[],
   runInput: unknown,
   sink: ConsoleSink,
+  proofChecker?: ProofChecker,
 ): Promise<RuleResult[]> {
   const registry = loadRegistry(files, sink);
   const results: RuleResult[] = [];
   for (const { file, blocks } of blocksByFile) {
     for (const block of blocks) {
       for (const rule of blockRules[`${file}::${block.name}`] ?? []) {
-        const checked = await checkOneRule(rule, block, registry, runInput);
-        results.push({ rule, scope: block.name, ok: checked.ok, label: ruleLabels[rule.kind], detail: checked.detail });
+        const checked = await checkOneRule(rule, block, registry, runInput, proofChecker);
+        results.push({
+          rule, scope: block.name, ok: checked.ok,
+          label: checked.evidence?.level ?? ruleLabels[rule.kind],
+          detail: checked.detail, evidence: checked.evidence,
+        });
       }
     }
   }
   const everyBlock = blocksByFile.flatMap((entry) => entry.blocks).filter((block) => block.kind !== "import");
   for (const rule of projectRules) {
     const breakers: string[] = [];
+    let unchecked = 0;
+    let evidence: ProofEvidence | undefined;
     for (const block of everyBlock) {
-      const checked = await checkOneRule(rule, block, registry, runInput);
-      if (!checked.ok) breakers.push(block.name);
+      const checked = await checkOneRule(rule, block, registry, runInput, proofChecker);
+      if (checked.ok === false) breakers.push(block.name);
+      if (checked.ok === null) unchecked += 1;
+      evidence ??= checked.evidence;
     }
     results.push({
       rule,
       scope: "project",
-      ok: breakers.length === 0,
-      label: ruleLabels[rule.kind],
-      detail: breakers.length === 0 ? `held on ${everyBlock.length} blocks` : `broken by ${breakers.join(", ")}`,
+      ok: breakers.length ? false : unchecked === everyBlock.length && everyBlock.length ? null : true,
+      label: evidence?.level ?? ruleLabels[rule.kind],
+      detail: breakers.length
+        ? `broken by ${breakers.join(", ")}`
+        : unchecked
+          ? `held where checked; ${unchecked} block(s) not checked`
+          : `held on ${everyBlock.length} blocks`,
+      evidence,
     });
   }
   for (const result of results) {
-    sink(`Rule [${result.scope}] ${result.ok ? "Held" : "Broken"} (${result.label}): ${result.rule.text} — ${result.detail}`);
+    sink(`Rule [${result.scope}] ${result.ok === null ? "Unchecked" : result.ok ? "Held" : "Broken"} (${result.label}): ${result.rule.text} — ${result.detail}`);
   }
   return results;
 }

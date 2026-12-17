@@ -1,0 +1,324 @@
+# Proof system: rules a checker can actually check
+
+This document follows the project documentation rule: each feature is
+explained as **what it is → how it is made → why this way and not
+another → pros and cons → when another way would make more sense**.
+Terms are defined in plain words where they are first used.
+
+The idea in one line: tests check the cases someone thought of; rules
+state what must never happen, and the checker hunts for a case that
+breaks them — by generating cases, by trying every case in a small
+domain, or, at the top of the ladder, by asking a solver to prove no
+breaking case exists for a stated model.
+
+---
+
+## The honest ladder
+
+### What is it?
+
+Every rule result carries a label saying how strong the check was.
+From weakest to strongest:
+
+1. **Static check** — the code text contains or avoids something,
+   without running it.
+2. **Runtime check** — the rule held on the inputs actually run.
+3. **Generated cases** — the rule held on many generated inputs from
+   a stated domain. A *domain* is the set of inputs the rule claims
+   to cover, written as values or ranges per input.
+4. **Bounded exhaustive** — the rule held on *every* combination in
+   a small domain. Complete inside that domain, silent outside it.
+5. **Proof checked (model)** — a solver (Z3) proved no input in the
+   domain can break the postcondition *for the stated result model*.
+   A *model* here is the result written as an expression, for example
+   `result == min(100, max(0, score))`. It proves the model, not yet
+   the code body — the label says so.
+
+**Not checked yet** is also a label. A rule that could not be checked
+(missing domain, bad expression, no solver, every case discarded by
+the precondition) says so instead of passing quietly.
+
+### How is it made?
+
+One rule record holds the plain-language promise plus how it is
+checked. Contract rules add three clauses and a domain:
+
+```json
+{
+  "text": "The final score is always between 0 and 100.",
+  "kind": "contract-generated",
+  "pre": "score >= 0",
+  "post": "result >= 0 && result <= 100",
+  "invariant": "",
+  "domain": "{\"score\":{\"min\":-50,\"max\":150}}",
+  "seed": 1,
+  "cases": 100
+}
+```
+
+- A *precondition* (`pre`) is what the caller must make true. Cases
+  that break it are discarded, not counted against the block: a
+  precondition failure is the caller's bug.
+- A *postcondition* (`post`) is what the block guarantees on return,
+  assuming the precondition held. It is written over the input names,
+  `result` (also `output`), and `old` (the input before the call).
+- An *invariant* must hold before and after every call: the standing
+  promise of a data shape, checked on the input and on the result.
+
+Expressions use a small safe language (`src/proof.ts`): arithmetic,
+comparisons, `&&`, `||`, `!`, field access, and `length()`, `abs()`,
+`min()`, `max()`. There is no `eval` and no other calls, so a rule
+can never run arbitrary code, and the same expression can be
+translated to SMT-LIB for the solver. SMT-LIB is the standard text
+format solvers read; a *solver* is a program that decides whether a
+set of logical constraints can all be true at once.
+
+### Why this way and not another?
+
+Requiring full proof for every rule was rejected: most code touches
+files, networks, clocks, and user interfaces, where proof is not
+practical today, and an unusable safeguard protects nothing. Tests
+alone were also rejected: they sample the cases someone imagined,
+while the dangerous failure is the case nobody imagined. The ladder
+keeps one rule format and lets each rule be checked as strongly as
+its block allows, with the strength printed on the result.
+
+### Pros and cons
+
+Pros: one format from quick check to proof; labels never overclaim;
+a rule can climb the ladder later without being rewritten. Cons: a
+weak label can still be misread as safety by a hurried reader, and
+writing a good domain takes thought.
+
+### When another way would make more sense
+
+For a safety-critical calculation core, require the top rung (proof,
+ideally over the code itself, see the plan below) and treat weaker
+labels as failures. For a throwaway script, a static check or no rule
+at all is honest enough.
+
+---
+
+## Generated cases with shrinking
+
+### What is it?
+
+The checker generates inputs from the domain — boundaries first
+(first, last, neighbours, middle), then seeded random draws — runs
+the block on each, and checks the clauses. The *seed* makes the run
+repeatable: same seed, same cases. When a case breaks the rule, it is
+a *counterexample*, and the checker *shrinks* it: it keeps replacing
+parts with simpler values (numbers toward 0, strings shorter, lists
+with pieces removed) while the failure survives, so the report shows
+the smallest failing case it found instead of a large random one.
+
+### How is it made?
+
+`generatedInputs`, `shrinkCandidates`, and `shrinkCounterexample` in
+`src/proof.ts`; the runner (`checkContractRule` in `src/runner.ts`)
+runs each case, counts discards, and attaches evidence to the result:
+level, cases run, discards, seed, and the shrunk counterexample plus
+the original. This is the property-based testing shape from
+QuickCheck and Hypothesis: state a property, generate inputs, shrink
+failures.
+
+### Why this way and not another?
+
+Hand-written examples only cover imagined cases. Pure random inputs
+without boundaries miss the edges where bugs live. A failure reported
+as one huge input is hard to act on; the shrunk case usually names
+the bug directly (for example `score: 101` for a clamp that returns
+101 above 100).
+
+### Pros and cons
+
+Pros: finds unimagined cases, replays exactly, reports small
+failures. Cons: still sampling — a rare breaking case can be missed,
+and the domain is only as honest as whoever wrote it.
+
+### When another way would make more sense
+
+When the domain is small enough to enumerate, bounded exhaustive is
+strictly stronger. When the result has a closed form, a model proof
+covers the whole domain at once.
+
+---
+
+## Bounded exhaustive checking
+
+### What is it?
+
+Every combination in the domain is tried, up to a cap of 10,000
+combinations. Inside that domain the result is complete: if it held,
+no input in the domain breaks it.
+
+### How is it made?
+
+`domainSize` counts the space without building it; over-cap domains
+are refused plainly with the size, never silently sampled.
+`boundedInputs` enumerates the combinations and the same contract
+case runner checks each one.
+
+### Why this way and not another?
+
+Sampling a small domain wastes the chance to be certain. Enumerating
+a large domain would hang the editor, so the cap is explicit and the
+refusal names the two honest options: narrow the domain or use
+generated cases.
+
+### Pros and cons
+
+Pros: certainty inside the domain, no seed luck. Cons: domains grow
+multiplicatively — three inputs of 100 values each is a million
+combinations — so it fits small, sharp domains (enums, flags, small
+ranges), not wide numeric spaces.
+
+### When another way would make more sense
+
+Wide numeric domains belong to generated cases or a model proof.
+State machines with long operation sequences belong to generated
+sequences with an invariant, which is a later step.
+
+---
+
+## Proof obligations and Z3
+
+### What is it?
+
+A *proof obligation* is the exact question a solver must answer:
+assuming the domain, the precondition, the invariant, and the stated
+result model, can the postcondition fail? The obligation is exported
+as SMT-LIB text the user and agent can read. Z3 answers:
+
+- `unsat` — no counterexample exists for the model. Only this earns
+  the **proof checked (model)** label.
+- `sat` — a counterexample exists; the model values are reported.
+- `unknown` or unavailable — not checked, said plainly.
+
+### How is it made?
+
+`proofObligation` in `src/proof.ts` translates the contract
+expression to SMT-LIB (numbers and booleans; field access and
+`length()` are refused plainly for now). The server endpoint
+`POST /api/proof/check` (`server/proof.go`) runs the bundled Z3
+(MIT-licensed, installed in the server image) with no shell, a size
+cap, and a timeout. The Rules tab shows the obligation text under
+the result. Agents get the same evidence through `check_rules`, and
+`proof_obligation` exports obligations without checking them.
+
+### Why this way and not another?
+
+The alternative at the top of the ladder is a proof assistant such
+as Lean, where a human or agent writes a proof term and a small
+kernel checks it — the Bend model, where laws are stated once and
+the compiler demands a proof. That proves the actual code, which is
+stronger, but it needs the code modelled in the proof language,
+which Codecelot cannot do for arbitrary project code yet. Z3 over a
+stated model is the honest intermediate rung: automatic, fast, and
+clearly labelled as proving the model. Dafny shows the mature form
+of this idea: preconditions, postconditions, and invariants written
+beside the code, translated to verification conditions, and
+discharged by Z3.
+
+### Pros and cons
+
+Pros: covers the whole stated domain at once; counterexamples come
+back as concrete values; the obligation is readable and portable to
+any SMT solver. Cons: the model can drift from the code, so the
+proof can protect the wrong thing; only number/boolean expressions
+translate today; solver answers can be `unknown` on hard questions.
+
+### When another way would make more sense
+
+When a block is a pure calculation core that must not break, model
+it in a proof language (Lean/Bend-style laws) and check the proof
+against the code's semantics. When the block's behaviour is mostly
+side effects, generated cases plus static forbids say more than a
+model of the return value.
+
+---
+
+## The bundled RULE.md skill
+
+### What is it?
+
+A second bundled skill beside `CODECELOT.md`, listed in the Skills
+tab and enabled by default, teaching the agent: the honest ladder,
+how to write contract rules, how to choose a check level, how to use
+the performance tools (`performance_report`, `network_performance`,
+baselines, call counts) before claiming speed changes, common bug
+practices (mutating inputs, boundary slips, silent failure, trusting
+outside data, floating-point money, hidden state, weakening tests to
+fit code), and consistency habits.
+
+### How is it made?
+
+The same bundled-skill machinery as `CODECELOT.md`, generalized:
+each bundled skill is a virtual entry with its own group; writing a
+copy creates an editable `RULE.md` in the project and only one
+version loads. The text lives at `skills/rule/RULE.md` with an
+identical embedded copy at `server/skills/rule/RULE.md`.
+
+### Why this way and not another?
+
+Rules only help if they are written well and checked at the right
+level; that judgement is exactly what an agent needs spelled out,
+and what a human user can read, switch off, or customize by writing
+a copy. Putting it in the editor skill would bury it; a separate
+skill keeps each file about one job.
+
+### Pros and cons
+
+Pros: on by default, visible, switchable, customizable. Cons: it
+spends prompt space on every turn (the 32 KiB skill cap still
+applies), and advice is not enforcement — the checker is.
+
+### When another way would make more sense
+
+A project with its own strict conventions can write a copy and trim
+it, or switch it off and rely on project skills alone.
+
+---
+
+## Plan: next steps
+
+1. **Done (this step):** contract model (pre/post/invariant/domain/
+   model), generated cases with shrinking and counterexamples,
+   bounded exhaustive small domains, SMT-LIB obligation export, Z3
+   checking with honest labels, Rules tab fields and evidence,
+   `check_rules` evidence and `proof_obligation` agent tools, and
+   the bundled `RULE.md` skill.
+2. **Model drift guard:** check the stated model against the code on
+   generated cases (model result must equal block result), so a
+   proof of the model also covers the code on sampled inputs, and
+   label that combination explicitly.
+3. **Richer domains and expressions:** strings/lists in SMT export
+   where the theory allows, generated operation sequences for state
+   machines, and saved counterexamples replayed first on re-check.
+4. **Code-level proof adapters:** for pure cores, export laws to a
+   proof checker (Lean/Bend-style) or a Dafny-style verifier, so the
+   top label can become proof over the code, not only the model.
+   The rule record does not change; only the checker behind the
+   label gets stronger.
+5. **Rule templates:** one-click contracts for common shapes (range,
+   conservation, idempotence, sorted, no-duplicates, never deletes)
+   so good rules are cheap to write.
+
+## Sources
+
+- Bend: laws stated once, proofs demanded by the compiler;
+  `LAWS.bend` / `PROOF.bend` split between human-stated laws and
+  agent-written proofs. https://github.com/bendlang/bend and
+  https://bend-lang.com/
+- Dafny: preconditions (`requires`), postconditions (`ensures`),
+  invariants, verification conditions discharged by Z3.
+  https://dafny.org/v4.3.0/OnlineTutorial/guide
+- Z3 and SMT-LIB: satisfiability modulo theories; `sat` with a
+  model, `unsat` as proof no counterexample exists.
+  https://z3prover.github.io/papers/programmingz3.html
+- Property-based testing: QuickCheck (Claessen & Hughes, ICFP 2000)
+  and Hypothesis — properties, generators, shrinking.
+  https://sqrbok.github.io/sqrbok-s26/content/verif/random/property-based.html
+- Design by contract: Meyer — precondition as the caller's
+  obligation, postcondition as the supplier's, invariant as the
+  standing promise. https://en.wikipedia.org/wiki/Design_by_Contract

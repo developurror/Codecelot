@@ -53,6 +53,7 @@ var toolClass = map[string]string{
 	"git_status": "read", "git_diff": "read", "git_log": "read",
 	"file_history": "read", "list_skills": "read",
 	"run_tests": "runChecks", "check_rules": "runChecks", "run_chain": "runChecks",
+	"proof_obligation": "read",
 	"edit_file": "write", "write_file": "write", "propose_change": "write",
 	"apply_change": "write", "propose_skill_change": "write",
 	"git_stage": "write", "git_unstage": "write", "git_commit": "write",
@@ -135,7 +136,10 @@ func agentToolDefinitions() []readToolDef {
 			Description: "Run the project's unit tests in the editor (same runner as the Unit tests tab), optionally for one file or block. Results light the graph.",
 			InputSchema: toolSchema(map[string]any{"file": fileArg, "block": blockArg})},
 		readToolDef{Name: "check_rules", Annotations: checkAnnotations,
-			Description: "Check the project's rules in the editor (same checker as the Rules tab), optionally for one file or block. No rule is labelled proven.",
+			Description: "Check the project's rules in the editor (same checker as the Rules tab), optionally for one file or block. Contract rules return evidence: cases run, seed, shrunk counterexample, or the SMT obligation. Generated cases are never a proof; only a Z3 unsat on the stated model earns proof checked (model).",
+			InputSchema: toolSchema(map[string]any{"file": fileArg, "block": blockArg})},
+		readToolDef{Name: "proof_obligation", Annotations: checkAnnotations,
+			Description: "Export SMT-LIB proof obligations for contract-proof rules in the editor, optionally for one file or block. Exporting is not proving; check_rules runs Z3 (unsat proves the stated result model, sat returns a counterexample).",
 			InputSchema: toolSchema(map[string]any{"file": fileArg, "block": blockArg})},
 		readToolDef{Name: "run_chain", Annotations: checkAnnotations,
 			Description: "Run a graph chain in the editor debugger: blocks in order, each output feeding the next input, with mocks or captured real inputs. One block is a chain of one.",
@@ -236,10 +240,10 @@ func agentToolDefinitions() []readToolDef {
 				"switch": boolArgSchema("Switch to it after creating"),
 			}, "name")},
 		readToolDef{Name: "list_skills", Annotations: checkAnnotations,
-			Description: "List the project's agent skills with whether each is enabled for loading. The bundled Codecelot editor skill always appears as virtual CODECELOT.md (bundled true, written false; read_file cannot open it — its text is already in your instructions when enabled). A written CODECELOT.md is its customized copy (copy true); bundled and copy never load together. Other written files (SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md) can be read with read_file. The user toggles loading in the Skills tab.",
+			Description: "List the project's agent skills with whether each is enabled for loading. Two bundled skills always appear as virtual entries (CODECELOT.md editor skill and RULE.md rules skill; bundled true, written false; read_file cannot open them — their text is already in your instructions when enabled). A written file with the same name is its customized copy (copy true, same group); bundled and copy never load together. Other written files (SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md) can be read with read_file. The user toggles loading in the Skills tab.",
 			InputSchema: toolSchema(map[string]any{})},
 		readToolDef{Name: "propose_skill_change", Annotations: writeAnnotations,
-			Description: "Propose an improvement to one agent skill file for the user to Accept or Reject in chat, with a diff. Path must be a skill file (CODECELOT.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules/*.md, .github/muse-instructions.md, skills/*.md). Nothing is written until the user accepts; accepting takes a checkpoint first. Use path+content or path+oldText+newText.",
+			Description: "Propose an improvement to one agent skill file for the user to Accept or Reject in chat, with a diff. Path must be a skill file (CODECELOT.md, RULE.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules/*.md, .github/muse-instructions.md, skills/*.md). Nothing is written until the user accepts; accepting takes a checkpoint first. Use path+content or path+oldText+newText.",
 			InputSchema: toolSchema(map[string]any{
 				"title":       stringArg("Short title for the improvement"),
 				"path":        pathArg,
@@ -1519,9 +1523,9 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 			},
 		}, nil
 
-	case "run_tests", "check_rules", "run_chain":
+	case "run_tests", "check_rules", "run_chain", "proof_obligation":
 		summary := map[string]string{
-			"run_tests": "Run unit tests", "check_rules": "Check rules",
+			"run_tests": "Run unit tests", "check_rules": "Check rules", "proof_obligation": "Export proof obligations",
 			"run_chain": "Run graph chain",
 		}[name]
 		if file := argString(args, "file"); file != "" {
@@ -2063,7 +2067,7 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 			skillPath := cleanHistoryPath(argString(args, "path"))
 			if _, _, ok := classifyAgentSkillPath(skillPath); !ok {
 				return finish(readToolResult{}, fmt.Errorf(
-					"refused: %s is not an agent skill file; propose_skill_change only edits CODECELOT.md, SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, or skills/*.md", skillPath))
+					"refused: %s is not an agent skill file; propose_skill_change only edits CODECELOT.md, RULE.md, SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, or skills/*.md", skillPath))
 			}
 			args["path"] = skillPath
 		}

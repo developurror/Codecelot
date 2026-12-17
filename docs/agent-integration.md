@@ -653,14 +653,14 @@ Tool list, grouped by what the user sees:
 | Graph | `list_blocks`, `read_block`, `block_wires`, `relationships` | read |
 | Editor | `propose_change` (proposal, user accepts), `apply_change` (checkpoint first) | write |
 | Tests | `list_tests`, `run_tests` (selected/file/all), `draft_test` | read/run |
-| Rules | `list_rules`, `check_rules`, `draft_rule` | read/run |
+| Rules | `list_rules` (with contract clauses), `check_rules` (evidence: cases, seed, shrunk counterexample, obligation), `proof_obligation` (export SMT-LIB; exporting is not proving) | read/run |
 | Debugger | `run_chain`, `step_block`, `network_errors`, `runtime_errors`, `live_events` | run/read |
 | Performance | `performance_report`, `network_performance` | read |
 | Run project | `project_status`, `install_project`, `run_command`, `stop_command`, `monitor_health` | run |
 | Console | `run_terminal_command` (argv, no shell, checkpoint first) | run |
 | History | `git_status`, `git_diff`, `git_log`, `file_history` (timeline snapshots, read-only for the agent) | read |
 | History | `git_stage`, `git_unstage`, `git_commit`, `git_branch`, `git_init` (agent Git is local only; push/pull are user actions in the History tab, no credentials stored, hooks not run) | write |
-| Skills | `list_skills` (agent skills with enabled-for-loading state; bundled editor skill always listed as virtual `CODECELOT.md`, `written: false`; a written copy is `copy: true` and never loads with it) | read |
+| Skills | `list_skills` (agent skills with enabled-for-loading state; bundled `CODECELOT.md` and `RULE.md` always listed as virtual entries, `written: false`; a written copy is `copy: true` in the same group and never loads with it) | read |
 | Skills | `propose_skill_change` (improve one skill file by proposal; skill paths only, nothing written until the user accepts, checkpoint first) | write |
 
 Every tool result returns the same shapes the UI shows — a test run

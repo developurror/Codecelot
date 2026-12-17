@@ -120,10 +120,15 @@ error, and time into each box's status view; a failed box turns red.
 Unit tests live in `.test.js` files, either as a spec
 (`test("block", "what it should do", { input, expected })`) or as a
 function with `assertEqual`, `assertTrue`, and `assertThrows`. Rules are
-per block plus project-wide, checked four ways (code must contain, code
-must not contain, runs without throwing, generated inputs) and labelled
-by how they were checked — never "proven", because no proof checker
-exists yet. Graph and test runs record per-block timings (last 50 runs);
+per block plus project-wide and labelled by how they were checked:
+static (code must contain / must not contain), runtime, generated
+inputs, and contract rules (`src/proof.ts`) stating preconditions,
+postconditions, and invariants over a domain — checked by generated
+cases with shrinking, bounded exhaustive enumeration of small
+domains, or a Z3 proof obligation over a stated result model
+(`server/proof.go`, `POST /api/proof/check`). Only a solver `unsat`
+earns "proof checked (model)"; generated cases are never a proof.
+See `docs/proof-system.md`. Graph and test runs record per-block timings (last 50 runs);
 the Performance panel marks the slowest block and compares against a
 saved baseline. Debugger runs the Todo blocks as a small app when a
 project has them, with the toast hook when present. Its graph chain
@@ -347,17 +352,19 @@ the strip; none of them blocks saving. Prettier, Biome, and
 Stylelint are still detected only.
 
 The Skills tab (same slice) is the one home for agent markdown:
-`server/agent_skills.go` discovers `CODECELOT.md`, `SKILLS.md`,
+`server/agent_skills.go` discovers `CODECELOT.md`, `RULE.md`, `SKILLS.md`,
 `AGENTS.md`, `CLAUDE.md` (nested copies included),
 `.cursor/rules/*.md|mdc`, `.github/muse-instructions.md`, and
 `skills/*.md`, skipping dependency/output folders and symlinks that
-escape the project. The bundled editor skill is a virtual
-`CODECELOT.md` entry (`bundled: true, written: false`, id
-`bundled:CODECELOT.md`): always listed, enabled by default, viewable
-in the tab, and loaded directly with no project file. Write a copy
-creates a real `CODECELOT.md` beside it (`copy: true`; a legacy root
-`SKILLS.md` holding exactly the bundled text counts as a copy too).
-Bundled and copy are one group — enabling one switches the others
+escape the project. Two bundled skills are virtual entries
+(`CODECELOT.md` editor skill and `RULE.md` rules skill;
+`bundled: true, written: false`, ids `bundled:CODECELOT.md` and
+`bundled:RULE.md`): always listed, enabled by default, viewable in
+the tab, and loaded directly with no project file. Write a copy
+creates a real file beside its bundled entry (`copy: true`; a legacy
+root `SKILLS.md` holding exactly the editor skill text counts as its
+copy too). Each bundled skill and its copy are one group — enabling
+one switches the others in that group
 off, and list/loading normalization keeps at most one enabled, so
 the same instructions never reach chat twice. Per-skill
 enable/disable lives in the config folder (`agent-skills.json`),
