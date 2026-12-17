@@ -1049,10 +1049,18 @@ func collectToolRules(metadata map[string]any, onlyFile, onlyBlock string) []map
 			if label == "" {
 				label = "not checked yet"
 			}
+			enabled, present := rule["enabled"].(bool)
+			if !present {
+				enabled = true // rules saved before the switch existed
+			}
+			if !enabled {
+				label = "disabled"
+			}
 			rules = append(rules, map[string]any{
 				"scope": scope, "file": file, "block": block,
 				"text": rule["text"], "kind": kind, "pattern": rule["pattern"],
-				"pre": rule["pre"], "post": rule["post"], "invariant": rule["invariant"],
+				"enabled": enabled,
+				"pre":     rule["pre"], "post": rule["post"], "invariant": rule["invariant"],
 				"domain": rule["domain"], "model": rule["model"],
 				"seed": rule["seed"], "cases": rule["cases"],
 				"label": label,

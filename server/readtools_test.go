@@ -25,7 +25,8 @@ func readToolFixture(t *testing.T) (serverConfig, http.Handler) {
 		"Feed.vue": "<template><div>{{ posts }}</div></template>\n<script setup>\n" +
 			"async function loadFeed() {\n  return api.feed();\n}\n</script>\n",
 		".codecelot/project.json": `{"blocks":{"main.js::loadFeed":{"description":"Loads one feed page"}},` +
-			`"projectRules":[{"text":"Never log secrets","kind":"static-forbids","pattern":"console.log"}],` +
+			`"projectRules":[{"text":"Never log secrets","kind":"static-forbids","pattern":"console.log"},` +
+			`{"text":"Paused rule","kind":"static-forbids","pattern":"debugger","enabled":false}],` +
 			`"blockRules":{"main.js::loadFeed":[{"text":"Always return posts","kind":"runtime-no-throw","pattern":""}]},` +
 			`"performance":{"runs":[{"at":"2026-12-16T00:00:00Z","timings":{"main.js::loadFeed":12,"main.js::fetchPage":30}}],"baseline":{"main.js::loadFeed":10}}}`,
 	}
@@ -100,6 +101,11 @@ func TestReadToolsProjectGraphTestsRulesPerformance(t *testing.T) {
 	encoded, _ = json.Marshal(result)
 	if !strings.Contains(string(encoded), "Never log secrets") || !strings.Contains(string(encoded), "static check") {
 		t.Fatalf("list_rules: %s", encoded)
+	}
+	if !strings.Contains(string(encoded), `"enabled":true`) ||
+		!strings.Contains(string(encoded), `"enabled":false`) ||
+		!strings.Contains(string(encoded), `"label":"disabled"`) {
+		t.Fatalf("list_rules enabled/label: %s", encoded)
 	}
 
 	result, err = config.executeReadTool(ctx, "demo", "performance_report", map[string]any{})

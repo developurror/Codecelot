@@ -401,8 +401,37 @@ input[type="checkbox"], input[type="radio"] { width: auto; flex: 0 0 auto; margi
   color: var(--muted);
 }
 details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
-.ruleRow { padding: 8px 14px; border-bottom: 1px solid var(--border); }
-.ruleRow > input { width: 100%; }
+.ruleCard {
+  margin: 0 14px 8px; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: rgba(94, 234, 160, 0.04);
+}
+.ruleCardOff { opacity: 0.65; }
+.ruleCardHeader { display: flex; gap: 8px; align-items: center; }
+.ruleCardTitle {
+  flex: 1; min-width: 0; display: flex; gap: 8px; align-items: center;
+  background: none; border: none; padding: 2px 0; text-align: left;
+  color: var(--text); font-weight: 600; cursor: pointer;
+}
+.ruleCardTitle > span:first-of-type {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ruleCardTitle i { color: var(--muted); font-size: 11px; flex-shrink: 0; }
+.ruleOffLabel {
+  color: var(--muted); font-size: 10px; font-weight: 600;
+  text-transform: uppercase; border: 1px solid var(--border);
+  border-radius: 999px; padding: 1px 6px; flex-shrink: 0;
+}
+.ruleCardBody { margin-top: 8px; }
+.ruleCardBody > input { width: 100%; box-sizing: border-box; }
+.ruleCardFooter {
+  display: flex; gap: 8px; align-items: center;
+  justify-content: space-between; margin-top: 8px;
+}
+.ruleRemoveButton { color: #e06c6c; border-color: rgba(224,108,108,0.45); }
+.ruleAddIcon { color: #5eeaa0; }
+.ruleSaveIcon { color: #6cb8e0; }
+.ruleCheckIcon { color: #5eeaa0; }
 .ruleControls { display: flex; gap: 6px; margin-top: 6px; }
 .ruleControls select, .ruleControls input { flex: 1; min-width: 0; }
 .ruleLabel { color: var(--muted); font-size: 11px; text-transform: uppercase; }

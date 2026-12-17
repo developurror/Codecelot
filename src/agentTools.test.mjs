@@ -87,9 +87,11 @@ test("rule job result counts unchecked apart from passed", () => {
     { ok: true, scope: "Cat", rule: { text: "meows" }, detail: "held" },
     { ok: false, scope: "Dog", rule: { text: "barks" }, detail: "broken by Dog" },
     { ok: null, scope: "project", rule: { text: "tidy" }, detail: "not checked" },
+    { ok: null, scope: "project", rule: { text: "paused" }, label: "disabled", detail: "skipped: rule is off" },
   ], (scope) => (scope === "project" ? undefined : "main.js"));
-  assert.equal(result.summary, "1/3 rules held, 1 broken, 1 unchecked");
+  assert.equal(result.summary, "1/4 rules held, 1 broken, 1 unchecked, 1 skipped (disabled)");
   assert.equal(result.data.unchecked, 1);
+  assert.equal(result.data.disabled, 1);
   assert.deepEqual(result.data.failures, [
     { file: "main.js", block: "Dog", rule: "barks", error: "broken by Dog" },
   ]);

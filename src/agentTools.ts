@@ -216,7 +216,8 @@ export function ruleJobResult(
   scopeFile: (scope: string) => string | undefined = () => undefined,
 ): JobResult {
   const passed = results.filter((result) => result.ok === true).length;
-  const unchecked = results.filter((result) => result.ok === null).length;
+  const disabled = results.filter((result) => result.label === "disabled").length;
+  const unchecked = results.filter((result) => result.ok === null && result.label !== "disabled").length;
   const failures = results.filter((result) => result.ok === false).map((result) => ({
     file: scopeFile(result.scope) ?? "",
     block: result.scope,
@@ -226,9 +227,10 @@ export function ruleJobResult(
   return {
     summary: `${passed}/${results.length} rules held`
       + (failures.length ? `, ${failures.length} broken` : "")
-      + (unchecked ? `, ${unchecked} unchecked` : ""),
+      + (unchecked ? `, ${unchecked} unchecked` : "")
+      + (disabled ? `, ${disabled} skipped (disabled)` : ""),
     data: {
-      total: results.length, passed, failed: failures.length, unchecked, failures,
+      total: results.length, passed, failed: failures.length, unchecked, disabled, failures,
       results: results.map((result) => ({
         scope: result.scope, rule: result.rule.text, kind: result.rule.kind,
         ok: result.ok, label: result.label, detail: result.detail,
