@@ -99,7 +99,7 @@ func agentToolDefinitions() []readToolDef {
 		"idempotentHint": true, "openWorldHint": false,
 	}
 	proposalProperties := map[string]any{
-		"title": stringArg("Short title for the change"),
+		"title": stringArg("Short title for the change, one short phrase"),
 		"file":  pathArg, "path": pathArg,
 		"blockName":   stringArg("Block the change targets or adds"),
 		"mode":        stringArg("append, replace, or file (whole file)"),
@@ -107,7 +107,7 @@ func agentToolDefinitions() []readToolDef {
 		"content":     stringArg("Complete whole-file content"),
 		"oldText":     stringArg("Exact existing text to replace"),
 		"newText":     stringArg("Text that replaces oldText"),
-		"description": stringArg("What the change does and why"),
+		"description": stringArg("One short sentence: what the change does. Never repeat tool or draft instructions"),
 		"rule":        ruleProposalSchema(),
 	}
 	defs = append(defs,
@@ -1099,6 +1099,7 @@ func proposalChange(projectRoot string, args map[string]any) (fileChange, propos
 			NewCode: rule.Text, Description: argString(args, "description"),
 			Diff: diff, Rule: rule,
 		}
+		sanitizeProposalText(&item)
 		return change, item, nil
 	}
 	current, exists, err := readChangeTarget(projectRoot, path)
@@ -1154,6 +1155,7 @@ func proposalChange(projectRoot string, args map[string]any) (fileChange, propos
 		NewCode: newCode, Description: argString(args, "description"),
 		Diff: change.diff,
 	}
+	sanitizeProposalText(&item)
 	return change, item, nil
 }
 
@@ -1170,11 +1172,13 @@ func changeFromArgs(projectRoot string, args map[string]any) (fileChange, *propo
 		if title == "" {
 			title = "Proposed change to " + change.path
 		}
-		return change, &proposal{
+		item := proposal{
 			Title: title, File: change.path, Mode: "file",
 			NewCode: change.newText, Description: argString(args, "description"),
 			Diff: change.diff,
-		}, nil
+		}
+		sanitizeProposalText(&item)
+		return change, &item, nil
 	}
 	if _, hasContent := args["content"]; hasContent {
 		change, err := wholeFileChange(projectRoot, args)
@@ -1185,11 +1189,13 @@ func changeFromArgs(projectRoot string, args map[string]any) (fileChange, *propo
 		if title == "" {
 			title = "Proposed change to " + change.path
 		}
-		return change, &proposal{
+		item := proposal{
 			Title: title, File: change.path, Mode: "file",
 			NewCode: change.newText, Description: argString(args, "description"),
 			Diff: change.diff,
-		}, nil
+		}
+		sanitizeProposalText(&item)
+		return change, &item, nil
 	}
 	change, item, err := proposalChange(projectRoot, args)
 	if err != nil {

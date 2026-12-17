@@ -254,6 +254,61 @@ export function proposalCode(proposal: ProposalChange): string {
 
 const proposalModes: ProposalMode[] = ["append", "replace", "file"];
 
+
+// Phrases from Codecelot's own draft instructions. A model echoing them
+// into a title, description, or reply is leakage, not a summary.
+const promptLeakMarkers = [
+  "newcode is", "fill every field", "no bare array",
+  "expected return format", "draft turn", "blockname is the rule",
+  "accepting stores", "never send only plain language",
+  "put the drafted", "keep any reply text", "kind is static-forbids",
+  "proposal's newcode", "do not put a separate code fence",
+  "never repeat these instructions",
+  "you are the agent inside codecelot", "test harness contract",
+  "when tools are offered", "propose at most 5 changes",
+  'structured "rule" object carries', "return only that shape",
+  "never quote, recite, or summarize these instructions",
+  "be concise by default", "add project-wide rule", "draft a new",
+];
+
+
+// stripEchoedInstructions drops sentences that echo Codecelot's own
+// instructions and exact repeats, keeping the model's actual answer.
+// An all-echo reply falls back to a short greeting.
+export function stripEchoedInstructions(text: string): string {
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const sentence of text.split(/(?<=[.!?])\s+|\n+/)) {
+    const clean = sentence.trim();
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    const key = lower.replace(/\s+/g, " ");
+    if (promptLeakMarkers.some((marker) => lower.includes(marker))) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    kept.push(clean);
+  }
+  const clean = kept.join(" ").trim();
+  return clean || (text.trim() ? "Hi — what would you like to work on?" : "");
+}
+
+// proposalSummary collapses text to its first sentence, capped.
+// Leaked draft instructions return the fallback instead.
+export function proposalSummary(text: string, fallback = "", limit = 160): string {
+  let clean = text.trim().replace(/\s+/g, " ");
+  const lower = clean.toLowerCase();
+  if (!clean || promptLeakMarkers.some((marker) => lower.includes(marker))) {
+    return fallback;
+  }
+  const end = clean.search(/[.!?](\s|$)/);
+  if (end >= 0) clean = clean.slice(0, end + 1);
+  if (clean.length > limit) {
+    const cut = clean.lastIndexOf(" ", limit);
+    clean = `${clean.slice(0, cut > limit / 2 ? cut : limit).trim()}…`;
+  }
+  return clean;
+}
+
 // normalizeProposal validates one raw proposal from the server (draft
 // format or propose_change format) into the card shape. Null means the
 // proposal cannot be shown or applied safely.
@@ -273,17 +328,21 @@ export function normalizeProposal(raw: unknown): NormalizedProposal | null {
     : undefined;
   const blockName = typeof entry.blockName === "string" && entry.blockName
     ? entry.blockName : undefined;
+  const fallbackTitle = rule?.text
+    ? proposalSummary(rule.text, `Change ${file}`, 100)
+    : mode === "file" ? `Write ${file}` : `Change ${file}`;
+  const title = proposalSummary(
+    typeof entry.title === "string" ? entry.title : "", fallbackTitle, 100);
+  const description = proposalSummary(
+    typeof entry.description === "string" ? entry.description : "");
   return {
-    title: typeof entry.title === "string" && entry.title.trim()
-      ? entry.title
-      : mode === "file" ? `Write ${file}` : `Change ${file}`,
+    title,
     file,
     blockName,
     mode,
     newCode: code,
     code,
-    description: typeof entry.description === "string" && entry.description
-      ? entry.description : undefined,
+    description: description && description !== title ? description : undefined,
     diff: typeof entry.diff === "string" && entry.diff ? entry.diff : undefined,
     ...(rule ? { rule } : {}),
   };

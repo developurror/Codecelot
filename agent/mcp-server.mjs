@@ -58,7 +58,7 @@ const blockNameProperty = ["string", "Block (function or component) name."];
 const limitProperty = ["integer", "Maximum number of entries to return."];
 const argvProperty = ["array", "Command words, run without a shell.", { items: { type: "string" } }];
 const proposalProperties = {
-  title: ["string", "Short title for the change."],
+  title: ["string", "Short title for the change, one short phrase."],
   file: fileProperty,
   path: fileProperty,
   blockName: blockNameProperty,
@@ -67,7 +67,7 @@ const proposalProperties = {
   content: ["string", "Complete whole-file content."],
   oldText: ["string", "Exact existing text to replace."],
   newText: ["string", "Text that replaces oldText."],
-  description: ["string", "What the change does and why."],
+  description: ["string", "One short sentence: what the change does. Never repeat tool or draft instructions."],
   rule: ["object", "Structured rule for file .codecelot/rules: text, kind, pattern, pre/post/invariant, domain object, model, cases, seed. Accept stores it in .codecelot/project.json and checks it.", {
     properties: {
       text: { type: "string" }, kind: { type: "string" }, pattern: { type: "string" },
