@@ -1200,6 +1200,93 @@ func directToolDefinitions() []map[string]any {
 	return definitions
 }
 
+// responsesToolDefinitions renders the same tools in the Responses
+// API's flat shape. Strict mode stays off: the schemas have optional
+// fields, which strict mode would force to be required-but-nullable.
+func responsesToolDefinitions() []map[string]any {
+	definitions := []map[string]any{}
+	for _, def := range agentToolDefinitions() {
+		definitions = append(definitions, map[string]any{
+			"type": "function", "name": def.Name,
+			"description": def.Description, "parameters": def.InputSchema,
+			"strict": false,
+		})
+	}
+	return definitions
+}
+
+// parseResponsesToolCalls reads output[] function_call items plus every
+// output item verbatim. Reasoning and message items replay exactly as
+// sent: dropping or editing a reasoning item breaks the next request
+// on reasoning models, the same way dropping Gemini's thought
+// signature does on the chat style.
+func parseResponsesToolCalls(data []byte) ([]any, []chatToolCall) {
+	var parsed struct {
+		Output []map[string]any `json:"output"`
+	}
+	if json.Unmarshal(data, &parsed) != nil || len(parsed.Output) == 0 {
+		return nil, nil
+	}
+	items := make([]any, 0, len(parsed.Output))
+	calls := []chatToolCall{}
+	for _, item := range parsed.Output {
+		items = append(items, item)
+		if item["type"] != "function_call" {
+			continue
+		}
+		name, _ := item["name"].(string)
+		if name == "" {
+			continue
+		}
+		id, _ := item["call_id"].(string)
+		if id == "" {
+			id, _ = item["id"].(string)
+		}
+		if id == "" {
+			id = fmt.Sprintf("call-%d", len(calls)+1)
+			item["call_id"] = id
+		}
+		arguments, _ := item["arguments"].(string)
+		if arguments == "" && item["arguments"] != nil {
+			encoded, _ := json.Marshal(item["arguments"])
+			arguments = string(encoded)
+		}
+		calls = append(calls, chatToolCall{ID: id, Name: name, Arguments: arguments})
+	}
+	if len(calls) == 0 {
+		return nil, nil
+	}
+	return items, calls
+}
+
+// responsesInputItems turns the conversation into Responses input
+// items. System text travels as instructions, so it is left out here.
+func responsesInputItems(messages []chatMessage) []any {
+	items := []any{}
+	for _, message := range messages {
+		if message.Role == "system" {
+			continue
+		}
+		items = append(items, map[string]any{
+			"role": message.Role, "content": message.Content,
+		})
+	}
+	return items
+}
+
+// reasoningIncludeRejected reports a provider refusing the stateless
+// reasoning replay fields (include/store), the one case the loop
+// retries tools without them and lets the provider keep its own copy.
+func reasoningIncludeRejected(status int, data []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+		return false
+	}
+	text := strings.ToLower(string(data))
+	return strings.Contains(text, "encrypted_content") ||
+		strings.Contains(text, "reasoning") && strings.Contains(text, "include") ||
+		strings.Contains(text, `"store"`) || strings.Contains(text, "store is")
+}
+
 // structuredRejected reports a 400/422 that blames the structured-output
 // request itself, the one case auto mode retries without it.
 func structuredRejected(status int, data []byte) bool {
@@ -1456,11 +1543,11 @@ candidateLoop:
 		// Structured output per provider setting. Auto tries it, retries
 		// plain once on a schema rejection, remembers the rejection.
 		mode := normalizeStructuredOutput(current.StructuredOutput)
-		// Tools only on the chat style for now; the Responses style
-		// keeps structured output. Tools and structured output never ride
-		// together (Gemini refuses the combination), so tools win a turn.
-		useTools := toolsEnabled && effectiveAPIStyle(current) != "responses" &&
-			!toolsKnownUnsupported(current)
+		// Tools ride both API styles. Tools and structured output never
+		// ride together (Gemini refuses the combination), so tools win
+		// a turn and structured output returns only if tools are
+		// rejected before any tool history exists.
+		useTools := toolsEnabled && !toolsKnownUnsupported(current)
 		useStructured := wantStructured && !useTools && mode != "off" &&
 			(mode == "on" || !structuredKnownUnsupported(current))
 		structuredUsed := false
@@ -1477,6 +1564,14 @@ candidateLoop:
 				"role": message.Role, "content": message.Content,
 			})
 		}
+		// Responses tool history: input items grow with the model's
+		// output items (reasoning included, verbatim) and one
+		// function_call_output per call. Once history exists the final
+		// no-tools answer still sends it, or the model never sees the
+		// tool results.
+		responsesInput := responsesInputItems(messages)
+		responsesToolHistory := false
+		includeReasoning := true
 		// send makes one provider call. Streaming calls forward text
 		// deltas to the browser as they land and fold back into the
 		// same reply shape; the returned text is what streamed, for
@@ -1491,20 +1586,35 @@ candidateLoop:
 					"model": current.Model, "instructions": instructions,
 					"input": input, "stream": streamEnabled,
 				}
+				if withTools || responsesToolHistory {
+					payload["input"] = responsesInput
+					if includeReasoning {
+						// Stateless replay: ask for the encrypted
+						// reasoning content so the reasoning items
+						// can go back verbatim next round without
+						// the provider storing the turn.
+						payload["store"] = false
+						payload["include"] = []string{"reasoning.encrypted_content"}
+					}
+				}
+				if withTools {
+					payload["tools"] = responsesToolDefinitions()
+					payload["tool_choice"] = "auto"
+				}
 				if structured {
 					payload["text"] = structuredResponsesText()
 				}
 			} else {
 				payload = map[string]any{
-				"model": current.Model, "messages": toolMessages, "temperature": 0.2,
-			}
-			if structured {
-				payload["response_format"] = structuredReplyFormat()
-			}
-			if withTools {
-				payload["tools"] = directToolDefinitions()
-				payload["tool_choice"] = "auto"
-			}
+					"model": current.Model, "messages": toolMessages, "temperature": 0.2,
+				}
+				if structured {
+					payload["response_format"] = structuredReplyFormat()
+				}
+				if withTools {
+					payload["tools"] = directToolDefinitions()
+					payload["tool_choice"] = "auto"
+				}
 				if streamEnabled {
 					payload["stream"] = true
 					payload["stream_options"] = map[string]any{"include_usage": true}
@@ -1575,6 +1685,15 @@ candidateLoop:
 				stream.emit(map[string]any{"type": "notice", "message": current.Name + " rejected streaming; retrying without it."})
 				continue
 			}
+			if callErr == nil && useTools && includeReasoning &&
+				effectiveAPIStyle(current) == "responses" &&
+				reasoningIncludeRejected(status, data) {
+				// The provider takes tools but not stateless reasoning
+				// replay; retry tools and let it keep its own copy.
+				record(status, data, "", false, started)
+				includeReasoning = false
+				continue
+			}
 			if callErr == nil && useTools && toolRounds == 0 && toolsRejected(status, data) {
 				record(status, data, "", false, started)
 				rememberToolsUnsupported(current)
@@ -1597,12 +1716,25 @@ candidateLoop:
 			if callErr != nil || status < 200 || status >= 300 || !useTools {
 				break
 			}
-			assistantMessage, calls := parseChatToolCalls(data)
+			responsesStyle := effectiveAPIStyle(current) == "responses"
+			var assistantMessage map[string]any
+			var outputItems []any
+			var calls []chatToolCall
+			if responsesStyle {
+				outputItems, calls = parseResponsesToolCalls(data)
+			} else {
+				assistantMessage, calls = parseChatToolCalls(data)
+			}
 			if len(calls) == 0 {
 				break
 			}
 			toolUsage = append(toolUsage, record(status, data, "", true, started))
-			toolMessages = append(toolMessages, assistantMessage)
+			if responsesStyle {
+				responsesInput = append(responsesInput, outputItems...)
+				responsesToolHistory = true
+			} else {
+				toolMessages = append(toolMessages, assistantMessage)
+			}
 			for _, call := range calls {
 				toolCallsMade++
 				event := map[string]any{
@@ -1655,9 +1787,16 @@ candidateLoop:
 				}
 				toolEvents = append(toolEvents, event)
 				stream.emit(map[string]any{"type": "tool", "tool": event})
-				toolMessages = append(toolMessages, map[string]any{
-					"role": "tool", "tool_call_id": call.ID, "name": call.Name, "content": content,
-				})
+				if responsesStyle {
+					responsesInput = append(responsesInput, map[string]any{
+						"type": "function_call_output", "call_id": call.ID,
+						"output": content,
+					})
+				} else {
+					toolMessages = append(toolMessages, map[string]any{
+						"role": "tool", "tool_call_id": call.ID, "name": call.Name, "content": content,
+					})
+				}
 			}
 			toolRounds++
 			if toolRounds >= maxToolRounds || toolCallsMade >= maxToolCalls {

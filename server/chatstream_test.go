@@ -201,3 +201,63 @@ func TestChatStreamingResponsesStyle(t *testing.T) {
 		}
 	}
 }
+
+// Streaming Responses tool loop: reasoning item and split function-call
+// argument deltas fold without a completed event, tool events stream
+// live, and the replay carries reasoning plus function_call_output.
+func TestChatStreamingResponsesToolLoop(t *testing.T) {
+	_, handler := readToolFixture(t)
+	bodies := []string{}
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		bodies = append(bodies, string(body))
+		response.Header().Set("Content-Type", "text/event-stream")
+		write := func(line string) {
+			_, _ = response.Write([]byte(line + "\n\n"))
+			response.(http.Flusher).Flush()
+		}
+		if len(bodies) == 1 {
+			write(`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs-1","encrypted_content":"enc-stream","summary":[]}}`)
+			write(`data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc-1","call_id":"call-1","name":"read_block","arguments":""}}`)
+			write(`data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc-1","delta":"{\"name\":\"load"}`)
+			write(`data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc-1","delta":"Feed\",\"file\":\"main.js\"}"}`)
+			write(`data: {"type":"response.function_call_arguments.done","output_index":1,"item_id":"fc-1","name":"read_block","arguments":"{\"name\":\"loadFeed\",\"file\":\"main.js\"}"}`)
+			return
+		}
+		write(`data: {"type":"response.output_text.delta","delta":"loadFeed calls fetchPage."}`)
+		write(`data: {"type":"response.completed","response":{"output_text":"loadFeed calls fetchPage.","usage":{"input_tokens":200,"output_tokens":20,"total_tokens":220}}}`)
+	}))
+	defer fake.Close()
+	save := `{"providers":[{"id":"fake","name":"Fake","kind":"direct-api","apiStyle":"responses","baseUrl":"` + fake.URL + `/v1","model":"resp-stream-tool","apiKey":"test-key-value","local":true}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusOK {
+		t.Fatalf("save provider: %s", recorder.Body.String())
+	}
+	chat := `{"providerId":"fake","model":"resp-stream-tool","tier":"standard","task":"chat","project":"demo","stream":true,` +
+		`"messages":[{"role":"user","content":"what does loadFeed call?"}]}`
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	text := recorder.Body.String()
+	if recorder.Code != http.StatusOK || len(bodies) != 2 {
+		t.Fatalf("responses stream tool chat: %d calls=%d %s", recorder.Code, len(bodies), text)
+	}
+	if !strings.Contains(bodies[0], `"stream":true`) ||
+		!strings.Contains(bodies[0], `"name":"read_block"`) {
+		t.Fatalf("first stream request: %s", bodies[0])
+	}
+	for _, want := range []string{
+		`"encrypted_content":"enc-stream"`, `"type":"function_call"`,
+		`"type":"function_call_output"`, `"call_id":"call-1"`, "fetchPage",
+	} {
+		if !strings.Contains(bodies[1], want) {
+			t.Fatalf("stream replay missing %q: %s", want, bodies[1])
+		}
+	}
+	for _, want := range []string{
+		`"status":"running"`, `"name":"read_block"`, `"status":"completed"`,
+		`"text":"loadFeed calls fetchPage."`, `"type":"done"`,
+		`"reply":"loadFeed calls fetchPage."`, `"streamed":true`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("responses stream missing %q: %s", want, text)
+		}
+	}
+}

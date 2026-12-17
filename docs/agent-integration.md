@@ -31,7 +31,12 @@ Settings ▸ Agent, destructive asks by default), checkpoint before
 every write and command, ask prompts with the exact action and diff,
 proposal and checkpoint diff views, secret files always refused, and
 the same tools on the direct loop, so Slice 8 is built for chat-style
-providers. Check tools run in the open editor through its own runner
+providers. Responses-style direct providers now get the same tools
+(2026-12-16): flat function definitions, reasoning and function-call
+items replayed verbatim (stateless encrypted reasoning when the
+provider accepts it), function-call outputs handed back, streaming
+argument deltas folded, and the same permission, checkpoint, quota,
+fallback, usage, and proposal handling as the chat style. Check tools run in the open editor through its own runner
 (browser jobs), so agent results land in the tabs and light the graph
 exactly like the user's clicks; without the project open they time
 out plainly. Chat streaming is built 2026-12-16: direct turns stream

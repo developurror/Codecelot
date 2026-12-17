@@ -265,3 +265,143 @@ func TestDirectChatToolsRejectedRetriesPlain(t *testing.T) {
 		t.Fatalf("tools fallback: %d calls=%d %s", recorder.Code, calls, recorder.Body.String())
 	}
 }
+
+// The Responses loop: flat function tools, reasoning and function_call
+// items replayed verbatim, function_call_output handed back, usage
+// summed, and a proposal fence in the final text still becomes a card.
+func TestDirectChatResponsesToolLoopReplaysReasoning(t *testing.T) {
+	_, handler := readToolFixture(t)
+	bodies := []string{}
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		bodies = append(bodies, string(body))
+		response.Header().Set("Content-Type", "application/json")
+		if len(bodies) == 1 {
+			_, _ = response.Write([]byte(`{"output":[` +
+				`{"type":"reasoning","id":"rs-1","encrypted_content":"enc-abc","summary":[]},` +
+				`{"type":"function_call","id":"fc-1","call_id":"call-1","name":"read_block",` +
+				`"arguments":"{\"name\":\"loadFeed\",\"file\":\"main.js\"}","status":"completed"}],` +
+				`"usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}}`))
+			return
+		}
+		_, _ = response.Write([]byte(`{"output":[{"type":"message","id":"msg-1","role":"assistant",` +
+			`"content":[{"type":"output_text","text":"loadFeed calls fetchPage.\n` + "```json" +
+			`\n{\"proposals\":[{\"title\":\"Add\",\"file\":\"main.js\",\"newCode\":\"const x = 1;\"}]}\n` + "```" + `"}]}],` +
+			`"usage":{"input_tokens":200,"output_tokens":20,"total_tokens":220}}`))
+	}))
+	defer fake.Close()
+	save := `{"providers":[{"id":"fake","name":"Fake","kind":"direct-api","apiStyle":"responses","baseUrl":"` + fake.URL + `/v1","model":"resp-tool-model","apiKey":"test-key-value","local":true}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusOK {
+		t.Fatalf("save provider: %s", recorder.Body.String())
+	}
+	chat := `{"providerId":"fake","model":"resp-tool-model","tier":"standard","task":"chat","project":"demo",` +
+		`"messages":[{"role":"user","content":"what does loadFeed call?"}]}`
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK || len(bodies) != 2 {
+		t.Fatalf("responses tool chat: %d calls=%d %s", recorder.Code, len(bodies), recorder.Body.String())
+	}
+	for _, want := range []string{
+		`"name":"read_block"`, `"strict":false`,
+		`"tool_choice":"auto"`, `"store":false`,
+		`"include":["reasoning.encrypted_content"]`,
+		`"content":"what does loadFeed call?","role":"user"`,
+	} {
+		if !strings.Contains(bodies[0], want) {
+			t.Fatalf("first responses request missing %q: %s", want, bodies[0])
+		}
+	}
+	if strings.Contains(bodies[0], `"text":{"format"`) {
+		t.Fatalf("tools and structured output rode together: %s", bodies[0])
+	}
+	for _, want := range []string{
+		`"type":"reasoning"`, `"encrypted_content":"enc-abc"`,
+		`"type":"function_call"`, `"call_id":"call-1"`,
+		`"type":"function_call_output"`, "fetchPage", "Loads one feed page",
+	} {
+		if !strings.Contains(bodies[1], want) {
+			t.Fatalf("second responses request missing %q: %s", want, bodies[1])
+		}
+	}
+	text := recorder.Body.String()
+	for _, want := range []string{
+		"loadFeed calls fetchPage.", `"name":"read_block"`,
+		`"const x = 1;"`, `"totalTokens":330`, `"toolsFallback":false`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("responses tool response missing %q: %s", want, text)
+		}
+	}
+}
+
+// A Responses provider that refuses stateless reasoning replay keeps
+// its tools: one retry without include/store, then the loop proceeds.
+func TestDirectChatResponsesReasoningIncludeRetry(t *testing.T) {
+	_, handler := readToolFixture(t)
+	bodies := []string{}
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		bodies = append(bodies, string(body))
+		response.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(string(body), "encrypted_content"):
+			response.WriteHeader(http.StatusBadRequest)
+			_, _ = response.Write([]byte(`{"error":{"message":"include reasoning.encrypted_content is not supported"}}`))
+		case !strings.Contains(string(body), "function_call_output"):
+			_, _ = response.Write([]byte(`{"output":[{"type":"reasoning","id":"rs-1","summary":[]},` +
+				`{"type":"function_call","call_id":"call-1","name":"list_files","arguments":"{}"}]}`))
+		default:
+			_, _ = response.Write([]byte(`{"output_text":"Files listed."}`))
+		}
+	}))
+	defer fake.Close()
+	save := `{"providers":[{"id":"fake","name":"Fake","kind":"direct-api","apiStyle":"responses","baseUrl":"` + fake.URL + `/v1","model":"resp-include-model","apiKey":"test-key-value","local":true}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusOK {
+		t.Fatalf("save provider: %s", recorder.Body.String())
+	}
+	chat := `{"providerId":"fake","model":"resp-include-model","project":"demo",` +
+		`"messages":[{"role":"user","content":"list files"}]}`
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK || len(bodies) != 3 {
+		t.Fatalf("include retry: %d calls=%d %s", recorder.Code, len(bodies), recorder.Body.String())
+	}
+	if strings.Contains(bodies[1], "encrypted_content") || !strings.Contains(bodies[1], `"tools"`) {
+		t.Fatalf("retry must keep tools without include: %s", bodies[1])
+	}
+	if !strings.Contains(bodies[2], `"type":"reasoning"`) ||
+		!strings.Contains(recorder.Body.String(), "Files listed.") {
+		t.Fatalf("reasoning replay or reply missing: %s / %s", bodies[2], recorder.Body.String())
+	}
+}
+
+// A Responses provider that rejects tools gets one structured retry,
+// the same fallback the chat style has.
+func TestDirectChatResponsesToolsRejectedRetriesStructured(t *testing.T) {
+	_, handler := readToolFixture(t)
+	bodies := []string{}
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		bodies = append(bodies, string(body))
+		response.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(body), `"tools"`) {
+			response.WriteHeader(http.StatusBadRequest)
+			_, _ = response.Write([]byte(`{"error":{"message":"tools are not supported by this model"}}`))
+			return
+		}
+		_, _ = response.Write([]byte(`{"output_text":"{\"reply\":\"Plain answer.\",\"proposals\":[]}"}`))
+	}))
+	defer fake.Close()
+	save := `{"providers":[{"id":"fake","name":"Fake","kind":"direct-api","apiStyle":"responses","baseUrl":"` + fake.URL + `/v1","model":"resp-no-tools","apiKey":"test-key-value","local":true}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusOK {
+		t.Fatalf("save provider: %s", recorder.Body.String())
+	}
+	chat := `{"providerId":"fake","model":"resp-no-tools","project":"demo","structured":true,` +
+		`"messages":[{"role":"user","content":"hello"}]}`
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK || len(bodies) != 2 ||
+		!strings.Contains(bodies[1], `"text":{"format"`) ||
+		!strings.Contains(recorder.Body.String(), `"toolsFallback":true`) ||
+		!strings.Contains(recorder.Body.String(), "Plain answer.") {
+		t.Fatalf("responses tools fallback: %d calls=%d %s / %s",
+			recorder.Code, len(bodies), bodies, recorder.Body.String())
+	}
+}
