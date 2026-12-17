@@ -482,6 +482,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 
 .checkpointList { border-top: 1px solid var(--border, #333); margin-top: 8px; padding-top: 4px; }
 .checkpointRow { display: flex; justify-content: space-between; gap: 8px; align-items: center; font-size: 12px; }
+.checkpointRow button { display: inline-flex; gap: 5px; align-items: center; }
 .terminalBox { border-top: 1px solid var(--border, #333); margin-top: 8px; padding-top: 8px; display: grid; gap: 6px; }
 .terminalBox input { flex: 1; min-width: 0; }
 
@@ -1122,12 +1123,33 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .historyRowMain { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; min-width: 0; }
 .historyReason { color: var(--muted); font-size: 11px; }
 .historyRowActions { display: flex; gap: 6px; flex-wrap: wrap; }
-.historyRowActions button { padding: 3px 8px; font-size: 12px; }
+.historyRowActions button {
+  display: inline-flex; gap: 5px; align-items: center;
+  padding: 3px 8px; font-size: 12px;
+}
+.historyExpandButton {
+  display: inline-flex; gap: 6px; align-items: center;
+  margin-top: 8px; padding: 4px 9px; font-size: 12px;
+}
+.historyExpandButton i { color: var(--accent); }
+.historyDiffButton i { color: #7cc7e0; }
+.historyRestoreButton i { color: var(--amber); }
 .historyDiff { flex-basis: 100%; min-width: 0; }
+.gitTitle { display: flex; gap: 7px; align-items: center; }
+.gitTitleIcon { color: var(--accent); }
 .gitToolbar {
   display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0 8px;
 }
-.gitToolbar button { padding: 4px 9px; font-size: 12px; white-space: nowrap; }
+.gitToolbar button {
+  display: inline-flex; gap: 5px; align-items: center;
+  padding: 4px 9px; font-size: 12px; white-space: nowrap;
+}
+.gitActionBranch i { color: var(--accent); }
+.gitActionStage i, .gitActionCommit i { color: var(--okGreen); }
+.gitActionUnstage i, .gitActionPush i { color: var(--amber); }
+.gitActionDiscard i { color: var(--errorRed); }
+.gitActionPull i { color: #7cc7e0; }
+.gitActionIgnore i { color: #c792ea; }
 .gitBranchPick { display: inline-flex; gap: 6px; align-items: center; min-width: 0; }
 .gitBranchPick select { max-width: 180px; }
 .gitBadges { display: inline-flex; gap: 4px; }

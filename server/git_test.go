@@ -275,6 +275,81 @@ func TestGitRefusals(t *testing.T) {
 	}
 }
 
+func TestGitIgnoreUntracked(t *testing.T) {
+	config, projectRoot := gitFixture(t)
+	ctx := context.Background()
+	gitActionOK(t, config, "init", nil, "", "", "", "")
+	writeProjectFile(t, projectRoot, ".gitignore", "dist/")
+	writeProjectFile(t, projectRoot, ".codecelot/project.json", "{}\n")
+	writeProjectFile(t, projectRoot, "notes[1] final.txt", "draft\n")
+	writeProjectFile(t, projectRoot, "cache/output.txt", "cached\n")
+	writeProjectFile(t, projectRoot, "main.js", "one\n")
+
+	summary := gitActionOK(t, config, "ignore",
+		[]string{".codecelot/project.json", "notes[1] final.txt", "cache"}, "", "", "", "")
+	if !strings.Contains(summary, "Added 3 files to .gitignore") {
+		t.Fatalf("ignore summary: %q", summary)
+	}
+	content, err := os.ReadFile(filepath.Join(projectRoot, ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "dist/\n/.codecelot/project.json\n/notes\\[1\\]\\ final.txt\n/cache/\n"
+	if string(content) != want {
+		t.Fatalf(".gitignore = %q, want %q", content, want)
+	}
+	status, err := config.gitStatus(ctx, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{".codecelot/project.json", "notes[1] final.txt", "cache/"} {
+		if findGitFile(status, path) != nil {
+			t.Fatalf("ignored path still in status: %s (%+v)", path, status.Files)
+		}
+	}
+	if findGitFile(status, ".gitignore") == nil || findGitFile(status, "main.js") == nil {
+		t.Fatalf("status after ignore: %+v", status.Files)
+	}
+
+	// Already ignored paths do not append duplicate patterns.
+	summary = gitActionOK(t, config, "ignore", []string{".codecelot/project.json"}, "", "", "", "")
+	if !strings.Contains(summary, "already ignored") {
+		t.Fatalf("second ignore summary: %q", summary)
+	}
+	again, err := os.ReadFile(filepath.Join(projectRoot, ".gitignore"))
+	if err != nil || string(again) != want {
+		t.Fatalf(".gitignore changed on duplicate ignore: %q, %v", again, err)
+	}
+
+	// Tracked files and .gitignore itself are refused plainly.
+	gitActionOK(t, config, "stage", []string{"main.js"}, "", "", "", "")
+	gitActionOK(t, config, "commit", nil, "init", "", "A", "a@example.com")
+	if _, err := config.gitAction(ctx, "demo", "ignore", []string{"main.js"}, "", "", "", ""); err == nil ||
+		!strings.Contains(err.Error(), "already tracked") {
+		t.Fatalf("ignore tracked error: %v", err)
+	}
+	if _, err := config.gitAction(ctx, "demo", "ignore", []string{".gitignore"}, "", "", "", ""); err == nil ||
+		!strings.Contains(err.Error(), ".gitignore itself") {
+		t.Fatalf("ignore .gitignore error: %v", err)
+	}
+
+	// A nearer negation outranks the root rule: refuse and roll back.
+	writeProjectFile(t, projectRoot, "client/.gitignore", "!keep.txt\n")
+	writeProjectFile(t, projectRoot, "client/keep.txt", "keep\n")
+	before, err := os.ReadFile(filepath.Join(projectRoot, ".gitignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.gitAction(ctx, "demo", "ignore", []string{"client/keep.txt"}, "", "", "", ""); err == nil ||
+		!strings.Contains(err.Error(), "nearer .gitignore") {
+		t.Fatalf("ignore negated path error: %v", err)
+	}
+	after, err := os.ReadFile(filepath.Join(projectRoot, ".gitignore"))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf(".gitignore not rolled back: %q, %v", after, err)
+	}
+}
+
 // A project inside a repository rooted at the workspace: paths in the view
 // are project-relative, and committing refuses staged files outside it.
 func TestGitProjectInsideWorkspaceRepo(t *testing.T) {

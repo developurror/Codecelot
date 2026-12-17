@@ -439,11 +439,20 @@ test("history tab, persistent undo, and local git wiring", () => {
   assert.match(app, /runGitAction\("init"\)/);
   assert.match(app, /No credentials are stored; a remote that needs a login fails plainly/);
   assert.match(app, /runGitAction\("discard"/);
+  assert.match(app, /runGitAction\("ignore"/);
   assert.match(app, /runGitAction\("push"\)/);
   assert.match(app, /runGitAction\("pull"\)/);
   assert.match(app, /gitCommitOpen/);
   assert.match(app, /gitBranchOpen/);
   assert.match(app, /className="gitToolbar"/);
+  assert.match(app, /timelineEntries\.slice\(0, 5\)/);
+  assert.match(app, /Show all \$\{timelineEntries\.length\} snapshots/);
+  assert.match(app, /aria-expanded=\{timelineExpanded\}/);
+  assert.match(app, /className="gitTitle"><i className="fa-solid fa-code-branch gitTitleIcon"/);
+  assert.doesNotMatch(app, /gitBranchPick">\s*<i className="fa-solid fa-code-branch"/);
+  assert.match(app, /className="historyDiffButton"[^>]*>[\s\S]*?fa-code-compare/);
+  assert.match(app, /className="historyRestoreButton"[^>]*>[\s\S]*?fa-clock-rotate-left/);
+  assert.match(app, /className="gitActionIgnore"[\s\S]*?fa-eye-slash/);
   assert.doesNotMatch(app, /Snapshot now/);
   assert.doesNotMatch(app, /Refresh timeline and Git status/);
   assert.match(app, /edit pause \(unsaved\)/);
@@ -460,4 +469,7 @@ test("history tab, persistent undo, and local git wiring", () => {
   assert.match(app, /disabled=\{!redoAvailable\} onClick=\{doRedo\}/);
   assert.match(styles, /\.historySection \{/);
   assert.match(styles, /\.gitBadge\.staged \{/);
+  assert.match(styles, /\.gitActionStage i, \.gitActionCommit i \{ color: var\(--okGreen\); \}/);
+  assert.match(styles, /\.gitActionDiscard i \{ color: var\(--errorRed\); \}/);
+  assert.match(styles, /\.historyRestoreButton i \{ color: var\(--amber\); \}/);
 });

@@ -1,8 +1,9 @@
 package main
 
-// Git work: status, diff, stage, unstage, discard, commit, branches, log,
-// init, and push/pull attempts. Codecelot stores no credentials and runs
-// git with hooks, credential helpers, terminal prompts, external diff
+// Git work: status, diff, stage, unstage, ignore, discard, commit,
+// branches, log, init, and push/pull attempts. Codecelot stores no
+// credentials and runs git with hooks, credential helpers, terminal
+// prompts, external diff
 // tools, and global/system config switched off, so a remote that needs a
 // login fails with a plain error instead of asking for a secret.
 
@@ -545,6 +546,73 @@ func fileCountText(count int) string {
 	return fmt.Sprintf("%d files", count)
 }
 
+// gitIgnorePattern returns one exact, project-root-anchored pattern for a
+// path. Gitignore glob characters in the real name are escaped, so a file
+// called "notes[1].txt" does not accidentally ignore its neighbours.
+func gitIgnorePattern(path string, isDir bool) (string, error) {
+	if strings.ContainsAny(path, "\r\n") {
+		return "", fmt.Errorf("refused: %q contains a line break, so it cannot be written safely to .gitignore", path)
+	}
+	var pattern strings.Builder
+	pattern.WriteByte('/')
+	for _, char := range path {
+		if strings.ContainsRune(`\#!*?[] `, char) {
+			pattern.WriteByte('\\')
+		}
+		pattern.WriteRune(char)
+	}
+	if isDir {
+		pattern.WriteByte('/')
+	}
+	return pattern.String(), nil
+}
+
+// gitPathIgnored asks Git itself whether the current ignore rules already
+// cover path. This catches rules in parent or nested .gitignore files and
+// avoids appending a duplicate pattern.
+func (repo gitRepo) gitPathIgnored(ctx context.Context, path string, isDir bool) (bool, error) {
+	checkPath := path
+	if isDir {
+		checkPath += "/"
+	}
+	_, stderr, _, exitCode, err := runGit(ctx, repo.projectRoot, gitOutputCap, nil,
+		"check-ignore", "-q", "--", checkPath)
+	if err != nil {
+		return false, err
+	}
+	if exitCode == 0 {
+		return true, nil
+	}
+	if exitCode == 1 {
+		return false, nil
+	}
+	return false, cleanGitError(stderr, "git check-ignore failed")
+}
+
+// writeGitIgnore atomically replaces .gitignore, preserving its mode when
+// it already exists. The temporary file stays in the project root, so the
+// rename cannot cross into another filesystem or folder.
+func writeGitIgnore(projectRoot string, content []byte, mode fs.FileMode) error {
+	temp, err := os.CreateTemp(projectRoot, ".gitignore.codecelot-*")
+	if err != nil {
+		return err
+	}
+	tempPath := temp.Name()
+	defer os.Remove(tempPath)
+	if _, err := temp.Write(content); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Chmod(mode); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, filepath.Join(projectRoot, ".gitignore"))
+}
+
 // gitIdentity picks the commit author: given values first, then the repo's
 // local config. The error names what is missing.
 func (repo gitRepo) gitIdentity(ctx context.Context, authorName, authorEmail string) (string, string, error) {
@@ -613,12 +681,13 @@ func (repo gitRepo) validateBranchName(ctx context.Context, branch string) (stri
 }
 
 // gitAction runs one Git action and returns a plain summary. Actions:
-// init, stage, unstage, discard, commit, branch-create, branch-switch,
-// branch-create-switch, push, pull. Paths are project-relative. Push and
-// pull never prompt for or store credentials (see the file header).
+// init, stage, unstage, ignore, discard, commit, branch-create,
+// branch-switch, branch-create-switch, push, pull. Paths are
+// project-relative. Push and pull never prompt for or store credentials
+// (see the file header).
 func (config serverConfig) gitAction(ctx context.Context, project, action string, paths []string, message, branch, authorName, authorEmail string) (string, error) {
 	switch action {
-	case "init", "stage", "unstage", "discard", "commit",
+	case "init", "stage", "unstage", "ignore", "discard", "commit",
 		"branch-create", "branch-switch", "branch-create-switch", "push", "pull":
 	default:
 		return "", fmt.Errorf("unsupported Git action %q", action)
@@ -675,6 +744,127 @@ func (config serverConfig) gitAction(ctx context.Context, project, action string
 			}
 		}
 		return "Unstaged " + fileCountText(len(cleaned)) + ".", nil
+
+	case "ignore":
+		cleaned, err := validateGitPaths(repo, paths, false)
+		if err != nil {
+			return "", err
+		}
+		type ignoreTarget struct {
+			path    string
+			isDir   bool
+			pattern string
+		}
+		targets := []ignoreTarget{}
+		for _, path := range cleaned {
+			if path == ".gitignore" {
+				return "", errors.New("refused: .gitignore itself is not added to .gitignore; stage it if the ignore rules should be shared")
+			}
+			for _, segment := range strings.Split(path, "/") {
+				if segment == ".git" {
+					return "", errors.New("refused: files inside .git are never added to .gitignore")
+				}
+			}
+			full, err := resolveProjectPath(repo.projectRoot, path)
+			if err != nil {
+				return "", err
+			}
+			info, err := os.Stat(full)
+			if err != nil {
+				if os.IsNotExist(err) {
+					return "", fmt.Errorf("refused: %s does not exist; only untracked files and folders can be ignored", path)
+				}
+				return "", err
+			}
+			_, _, _, exitCode, err := runGit(ctx, repo.projectRoot, gitOutputCap, nil,
+				"ls-files", "--error-unmatch", "--", path)
+			if err != nil {
+				return "", err
+			}
+			if exitCode == 0 {
+				return "", fmt.Errorf("refused: %s is already tracked by Git; adding it to .gitignore would not untrack it", path)
+			}
+			ignored, err := repo.gitPathIgnored(ctx, path, info.IsDir())
+			if err != nil {
+				return "", err
+			}
+			if ignored {
+				continue
+			}
+			pattern, err := gitIgnorePattern(path, info.IsDir())
+			if err != nil {
+				return "", err
+			}
+			targets = append(targets, ignoreTarget{path: path, isDir: info.IsDir(), pattern: pattern})
+		}
+		if len(targets) == 0 {
+			if len(cleaned) == 1 {
+				return cleaned[0] + " is already ignored by Git.", nil
+			}
+			return "Those files are already ignored by Git.", nil
+		}
+
+		gitIgnorePath, err := resolveProjectPath(repo.projectRoot, ".gitignore")
+		if err != nil {
+			return "", err
+		}
+		original := []byte{}
+		mode := fs.FileMode(0o644)
+		existed := false
+		if info, err := os.Stat(gitIgnorePath); err == nil {
+			if info.IsDir() {
+				return "", errors.New("refused: .gitignore is a folder, so ignore rules cannot be added to it")
+			}
+			if info.Size() > 1<<20 {
+				return "", errors.New("refused: .gitignore is larger than 1 MiB; add the rule in a terminal instead")
+			}
+			mode = info.Mode().Perm()
+			existed = true
+			original, err = os.ReadFile(gitIgnorePath)
+			if err != nil {
+				return "", err
+			}
+			if bytes.Contains(original, []byte{0}) {
+				return "", errors.New("refused: .gitignore contains binary data; add the rule in a terminal instead")
+			}
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		if existed {
+			config.snapshotDiskFileHistory(project, repo.projectRoot, ".gitignore", "before ignore")
+		}
+		updated := append([]byte{}, original...)
+		if len(updated) > 0 && updated[len(updated)-1] != '\n' {
+			updated = append(updated, '\n')
+		}
+		for _, target := range targets {
+			updated = append(updated, target.pattern...)
+			updated = append(updated, '\n')
+		}
+		if err := writeGitIgnore(repo.projectRoot, updated, mode); err != nil {
+			return "", err
+		}
+		// A nearer .gitignore can contain a negation that outranks the
+		// project-root rule. Verify with Git and roll back rather than
+		// claiming success while the file stays untracked.
+		for _, target := range targets {
+			ignored, err := repo.gitPathIgnored(ctx, target.path, target.isDir)
+			if err != nil || !ignored {
+				if existed {
+					_ = writeGitIgnore(repo.projectRoot, original, mode)
+				} else {
+					_ = os.Remove(gitIgnorePath)
+				}
+				if err != nil {
+					return "", err
+				}
+				return "", fmt.Errorf("refused: a nearer .gitignore rule still un-ignores %s, so the project .gitignore was left unchanged", target.path)
+			}
+		}
+		if len(targets) == 1 {
+			return "Added " + targets[0].path + " to .gitignore.", nil
+		}
+		return "Added " + fileCountText(len(targets)) + " to .gitignore.", nil
 
 	case "discard":
 		cleaned, err := validateGitPaths(repo, paths, false)

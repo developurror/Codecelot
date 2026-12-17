@@ -695,6 +695,7 @@ export function App() {
   const [terminalBusy, setTerminalBusy] = useState(false);
   // History tab: timeline snapshots for the open file + local Git.
   const [timelineEntries, setTimelineEntries] = useState<TimelineEntry[]>([]);
+  const [timelineExpanded, setTimelineExpanded] = useState(false);
   const [timelineNote, setTimelineNote] = useState("");
   const [timelineDiff, setTimelineDiff] = useState<{ id: string; diff: string } | null>(null);
   const [gitStatus, setGitStatus] = useState<GitStatusView | null>(null);
@@ -6475,6 +6476,12 @@ export function App() {
   useEffect(() => {
     if (activeTab === "History") void refreshHistoryGit();
   }, [activeTab, refreshHistoryGit, fileText]);
+  // Each file starts with the newest five snapshots; older ones are one
+  // expand click away instead of pushing Git far down the panel.
+  useEffect(() => {
+    setTimelineExpanded(false);
+    setTimelineDiff(null);
+  }, [project, currentFile]);
 
   // Major-change snapshots: after an edit burst pauses (2.5s), snapshot
   // the whole file once if it changed by a word or more since the last
@@ -6522,7 +6529,8 @@ export function App() {
       // A branch switch can change files on disk; reload the open file
       // when it has no unsaved edits, and refresh the tree either way.
       await loadProjectFiles(project).catch(() => {});
-      if ((action === "branch-switch" || action === "branch-create-switch" || action === "pull" || action === "discard") && currentFile && !isDirty) {
+      if (((action === "branch-switch" || action === "branch-create-switch" || action === "pull" || action === "discard")
+        || (action === "ignore" && currentFile === ".gitignore")) && currentFile && !isDirty) {
         await openFile(project, currentFile, "activate").catch(() => {});
       }
     } catch (error) {
@@ -7905,12 +7913,15 @@ export function App() {
                           <span style={{ display: "flex", gap: 6 }}>
                             <button
                               type="button"
+                              className="historyDiffButton"
                               title="Show what changed since this checkpoint"
                               onClick={() => void openCheckpointDiff(checkpoint)}
                             >
-                              Diff
+                              <i className="fa-solid fa-code-compare" aria-hidden="true" /> Diff
                             </button>
-                            <button type="button" onClick={() => void restoreCheckpoint(checkpoint)}>Restore</button>
+                            <button type="button" className="historyRestoreButton" title="Restore project files from this checkpoint" onClick={() => void restoreCheckpoint(checkpoint)}>
+                              <i className="fa-solid fa-clock-rotate-left" aria-hidden="true" /> Restore
+                            </button>
                           </span>
                         </p>
                       ))}
@@ -7934,18 +7945,19 @@ export function App() {
                   {currentFile && timelineEntries.length === 0 && !timelineNote ? (
                     <p className="panelText">No snapshots yet. Edit or save the file and they appear here automatically.</p>
                   ) : null}
-                  {timelineEntries.map((entry) => (
+                  {(timelineExpanded ? timelineEntries : timelineEntries.slice(0, 5)).map((entry) => (
                     <div key={entry.id} className="historyRow">
                       <span className="historyRowMain">
                         <strong>{new Date(entry.at).toLocaleString()}</strong>
                         <span className="historyReason">{entry.reason} · {entry.bytes} bytes</span>
                       </span>
                       <span className="historyRowActions">
-                        <button type="button" title="Diff the current file against this snapshot (what Restore would change)" onClick={() => void showTimelineDiff(entry)}>
+                        <button type="button" className="historyDiffButton" title="Diff the current file against this snapshot (what Restore would change)" onClick={() => void showTimelineDiff(entry)}>
+                          <i className={`fa-solid ${timelineDiff?.id === entry.id ? "fa-eye-slash" : "fa-code-compare"}`} aria-hidden="true" />
                           {timelineDiff?.id === entry.id ? "Hide diff" : "Diff"}
                         </button>
-                        <button type="button" title="Write this snapshot back to the file. The current file is snapshotted first." onClick={() => void restoreTimeline(entry)}>
-                          Restore
+                        <button type="button" className="historyRestoreButton" title="Write this snapshot back to the file. The current file is snapshotted first." onClick={() => void restoreTimeline(entry)}>
+                          <i className="fa-solid fa-clock-rotate-left" aria-hidden="true" /> Restore
                         </button>
                       </span>
                       {timelineDiff?.id === entry.id ? (
@@ -7955,15 +7967,27 @@ export function App() {
                       ) : null}
                     </div>
                   ))}
+                  {timelineEntries.length > 5 ? (
+                    <button
+                      type="button"
+                      className="historyExpandButton"
+                      aria-expanded={timelineExpanded}
+                      title={timelineExpanded ? "Show only the newest five snapshots" : "Show every snapshot for this file"}
+                      onClick={() => setTimelineExpanded(!timelineExpanded)}
+                    >
+                      <i className={`fa-solid ${timelineExpanded ? "fa-chevron-up" : "fa-chevron-down"}`} aria-hidden="true" />
+                      {timelineExpanded ? "Show fewer snapshots" : `Show all ${timelineEntries.length} snapshots`}
+                    </button>
+                  ) : null}
                 </div>
                 <div className="historySection">
-                  <h3>Git</h3>
+                  <h3 className="gitTitle"><i className="fa-solid fa-code-branch gitTitleIcon" aria-hidden="true" /> Git</h3>
                   {gitNote ? <p className="panelText historyNote">{gitNote}</p> : null}
                   {gitStatus && !gitStatus.isRepo ? (
                     <>
                       <p className="panelText">{gitStatus.note || "This project is not in a Git repository yet."}</p>
-                      <button type="button" disabled={gitBusy || !project} onClick={() => void runGitAction("init")}>
-                        {gitBusy ? <span className="spinner" /> : null} Start Git repository
+                      <button type="button" className="gitActionBranch" disabled={gitBusy || !project} onClick={() => void runGitAction("init")}>
+                        {gitBusy ? <span className="spinner" /> : <i className="fa-solid fa-code-branch" aria-hidden="true" />} Start Git repository
                       </button>
                     </>
                   ) : null}
@@ -7971,7 +7995,6 @@ export function App() {
                     <>
                       <div className="gitToolbar">
                         <label className="gitBranchPick">
-                          <i className="fa-solid fa-code-branch" aria-hidden="true" />
                           <select
                             value={gitStatus.branch}
                             disabled={gitBusy}
@@ -7984,11 +8007,12 @@ export function App() {
                             ))}
                           </select>
                         </label>
-                        <button type="button" disabled={gitBusy} title="Create a new branch" onClick={() => setGitBranchOpen(true)}>
+                        <button type="button" className="gitActionBranch" disabled={gitBusy} title="Create a new branch" onClick={() => setGitBranchOpen(true)}>
                           <i className="fa-solid fa-plus" aria-hidden="true" /> Branch
                         </button>
                         <button
                           type="button"
+                          className="gitActionStage"
                           disabled={gitBusy || !(gitStatus.files ?? []).some((file) => (file.unstaged || file.untracked) && !file.outsideProject)}
                           title="Stage all changed files in this project"
                           onClick={() => void runGitAction("stage", {
@@ -7997,10 +8021,11 @@ export function App() {
                               .map((file) => file.path),
                           })}
                         >
-                          Stage all
+                          <i className="fa-solid fa-layer-group" aria-hidden="true" /> Stage all
                         </button>
                         <button
                           type="button"
+                          className="gitActionDiscard"
                           disabled={gitBusy || !(gitStatus.files ?? []).some((file) => (file.unstaged || file.untracked) && !file.outsideProject)}
                           title="Discard unstaged changes. A timeline snapshot is kept first."
                           onClick={() => {
@@ -8012,10 +8037,11 @@ export function App() {
                             }
                           }}
                         >
-                          Discard
+                          <i className="fa-solid fa-trash-can" aria-hidden="true" /> Discard
                         </button>
                         <button
                           type="button"
+                          className="gitActionCommit"
                           disabled={gitBusy || !(gitStatus.files ?? []).some((file) => file.staged && !file.outsideProject)}
                           title="Commit the staged files"
                           onClick={() => setGitCommitOpen(true)}
@@ -8024,6 +8050,7 @@ export function App() {
                         </button>
                         <button
                           type="button"
+                          className="gitActionPull"
                           disabled={gitBusy}
                           title="Pull from the remote. No credentials are stored; a remote that needs a login fails plainly."
                           onClick={() => { if (window.confirm("Pull from the remote? This can change files in the project.")) void runGitAction("pull"); }}
@@ -8032,6 +8059,7 @@ export function App() {
                         </button>
                         <button
                           type="button"
+                          className="gitActionPush"
                           disabled={gitBusy}
                           title="Push to the remote. No credentials are stored; a remote that needs a login fails plainly."
                           onClick={() => void runGitAction("push")}
@@ -8073,14 +8101,30 @@ export function App() {
                           {!file.outsideProject ? (
                             <span className="historyRowActions">
                               {file.unstaged || file.untracked ? (
-                                <button type="button" disabled={gitBusy} onClick={() => void runGitAction("stage", { paths: [file.path] })}>Stage</button>
+                                <button type="button" className="gitActionStage" disabled={gitBusy} title="Stage this file" onClick={() => void runGitAction("stage", { paths: [file.path] })}>
+                                  <i className="fa-solid fa-plus" aria-hidden="true" /> Stage
+                                </button>
                               ) : null}
                               {file.staged ? (
-                                <button type="button" disabled={gitBusy} onClick={() => void runGitAction("unstage", { paths: [file.path] })}>Unstage</button>
+                                <button type="button" className="gitActionUnstage" disabled={gitBusy} title="Remove this file from the staged changes" onClick={() => void runGitAction("unstage", { paths: [file.path] })}>
+                                  <i className="fa-solid fa-minus" aria-hidden="true" /> Unstage
+                                </button>
+                              ) : null}
+                              {file.untracked && file.path !== ".gitignore" ? (
+                                <button
+                                  type="button"
+                                  className="gitActionIgnore"
+                                  disabled={gitBusy}
+                                  title={`Add ${file.path} to this project's .gitignore so Git stops listing it as untracked`}
+                                  onClick={() => void runGitAction("ignore", { paths: [file.path] })}
+                                >
+                                  <i className="fa-solid fa-eye-slash" aria-hidden="true" /> Ignore
+                                </button>
                               ) : null}
                               {file.unstaged || file.untracked ? (
                                 <button
                                   type="button"
+                                  className="gitActionDiscard"
                                   disabled={gitBusy}
                                   title="Discard this file's unstaged changes. A timeline snapshot is kept first."
                                   onClick={() => {
@@ -8089,11 +8133,13 @@ export function App() {
                                     }
                                   }}
                                 >
-                                  Discard
+                                  <i className="fa-solid fa-trash-can" aria-hidden="true" /> Discard
                                 </button>
                               ) : null}
                               {file.staged && file.unstaged ? (
-                                <button type="button" title="Diff the staged version" onClick={() => void showGitDiff(file.path, true)}>Staged diff</button>
+                                <button type="button" className="historyDiffButton" title="Diff the staged version" onClick={() => void showGitDiff(file.path, true)}>
+                                  <i className="fa-solid fa-code-compare" aria-hidden="true" /> Staged diff
+                                </button>
                               ) : null}
                             </span>
                           ) : null}

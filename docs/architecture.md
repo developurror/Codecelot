@@ -339,14 +339,17 @@ per-file states the server saves outside the project, in the config
 folder, on edit pauses (debounced major changes, capped), on every
 save, and around every agent write or delete (before and after,
 deduplicated, capped per file). The tab refreshes itself on save and
-file change; there is no manual snapshot or refresh button. The History tab lists
-them for the open file with a diff against the current file and a
-Restore that snapshots the current file first, so restoring is itself
-undoable from the same list. Secret files are never snapshotted.
+file change; there is no manual snapshot or refresh button. The History
+tab shows the newest five snapshots for the open file, expandable to
+the full list, with a diff against the current file and a Restore that
+snapshots the current file first, so restoring is itself undoable from
+the same list. Secret files are never snapshotted.
 Git (`server/git.go`) is the shared, committed history: the History
-tab toolbar switches branches and can stage, discard (timeline
-snapshot first), commit and create branches (both in modals), push,
-and pull, with changed files in the middle and commit history under.
+tab toolbar switches branches and can stage, ignore an untracked file
+by appending its exact anchored pattern to the project `.gitignore`,
+discard (timeline snapshot first), commit and create branches (both in
+modals), push, and pull, with changed files in the middle and commit
+history under.
 It runs the system `git` in the server container, confined to the
 project subtree of a repository inside the workspace. Push and pull
 attempt with no stored credentials and no prompts: a remote that
