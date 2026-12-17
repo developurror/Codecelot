@@ -533,3 +533,34 @@ func TestToolEventsPoll(t *testing.T) {
 		t.Fatalf("events: %s", recorder.Body.String())
 	}
 }
+
+func TestProposeStructuredRuleWritesNothingAndApplyRefuses(t *testing.T) {
+	config, _, _, project := agentToolFixture(t)
+	ctx := context.Background()
+	result, err := config.executeAgentTool(ctx, "demo", "propose_change", map[string]any{
+		"file": ".codecelot/rules", "mode": "append",
+		"newCode": "The page result is never below 1.",
+		"rule": map[string]any{
+			"text": "The page result is never below 1.", "kind": "contract-generated",
+			"post": "result >= 1", "domain": map[string]any{"page": map[string]any{"min": 0, "max": 200}},
+			"cases": 100, "seed": 1,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Proposal == nil || result.Proposal.Rule == nil ||
+		result.Proposal.Rule.Kind != "contract-generated" ||
+		result.Proposal.Rule.Post != "result >= 1" {
+		t.Fatalf("rule proposal %+v", result.Proposal)
+	}
+	if _, err := os.Stat(filepath.Join(project, ".codecelot", "rules")); !os.IsNotExist(err) {
+		t.Fatalf("rule proposal must not create .codecelot/rules: %v", err)
+	}
+	if _, err := config.executeAgentTool(ctx, "demo", "apply_change", map[string]any{
+		"file": ".codecelot/rules", "mode": "append", "newCode": "No console.log",
+		"rule": map[string]any{"text": "No console.log", "kind": "static-forbids", "pattern": "console.log"},
+	}); err == nil || !strings.Contains(err.Error(), "propose_change") {
+		t.Fatalf("apply_change rule must refuse plainly: %v", err)
+	}
+}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyProposalToText, normalizeProposal, proposalActionLabel } from "./proposals.ts";
+import { applyProposalToText, normalizeProposal, proposalActionLabel, ruleFromProposal } from "./proposals.ts";
 
 const catFile = `class Cat {
 \tconstructor(color) {
@@ -150,4 +150,68 @@ test("normalizeProposal refuses proposals it cannot apply", () => {
   // An unknown mode is dropped, not trusted; code still applies as legacy.
   const odd = normalizeProposal({ file: "main.js", mode: "delete", code: "x\n" });
   assert.equal(odd.mode, undefined);
+});
+
+
+test("rule proposals keep the structured rule object", () => {
+  const proposal = normalizeProposal({
+    title: "Page result limit",
+    file: ".codecelot/rules",
+    mode: "append",
+    newCode: "The page result is never below 1.",
+    rule: {
+      text: "The page result is never below 1.",
+      kind: "contract-generated",
+      post: "result >= 1",
+      domain: { page: { min: 0, max: 200 } },
+      cases: 100,
+      seed: 1,
+    },
+  });
+  assert.equal(proposal.rule.kind, "contract-generated");
+  assert.equal(proposal.rule.post, "result >= 1");
+  assert.equal(proposal.rule.domain, '{"page":{"min":0,"max":200}}');
+  assert.equal(proposal.rule.pattern, "");
+  assert.equal(proposal.rule.enabled, true);
+  assert.equal(ruleFromProposal(proposal).kind, "contract-generated");
+
+  const ruleOnly = normalizeProposal({
+    file: ".codecelot/rules",
+    mode: "append",
+    rule: { text: "No console.log", kind: "static-forbids", pattern: "console.log" },
+  });
+  assert.equal(ruleOnly.newCode, "No console.log");
+  assert.equal(ruleOnly.rule.pattern, "console.log");
+});
+
+test("plain-language rule drafts infer checkable fields", () => {
+  const page = normalizeProposal({
+    file: ".codecelot/rules", mode: "append",
+    newCode: "Add page result limit rule: the page result is never below 1, generated cases over page 0 to 200.",
+  });
+  assert.equal(page.rule.kind, "contract-generated");
+  assert.equal(page.rule.post, "result >= 1");
+  assert.match(page.rule.domain, /"page"/);
+
+  const proof = normalizeProposal({
+    file: ".codecelot/rules", mode: "append",
+    newCode: "Add proof rule clamp model, post bounds, drift guard, check, explain label/counterexample.",
+  });
+  assert.equal(proof.rule.kind, "contract-proof");
+  assert.equal(proof.rule.post, "result >= 0 && result <= 100");
+  assert.equal(proof.rule.model, "result == min(100, max(0, score))");
+  assert.match(proof.rule.domain, /"score"/);
+
+  const statik = normalizeProposal({
+    file: ".codecelot/rules", mode: "append", newCode: "No console.log",
+  });
+  assert.equal(statik.rule.kind, "static-forbids");
+  assert.equal(statik.rule.pattern, "console.log");
+
+  const json = normalizeProposal({
+    file: ".codecelot/rules", mode: "append",
+    newCode: '{"text":"Score bounded","kind":"contract-proof","post":"result <= 100","domain":{"score":{"min":-10,"max":200}},"model":"result == min(100, score)"}',
+  });
+  assert.equal(json.rule.kind, "contract-proof");
+  assert.equal(json.rule.model, "result == min(100, score)");
 });

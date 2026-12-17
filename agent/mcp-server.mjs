@@ -68,6 +68,16 @@ const proposalProperties = {
   oldText: ["string", "Exact existing text to replace."],
   newText: ["string", "Text that replaces oldText."],
   description: ["string", "What the change does and why."],
+  rule: ["object", "Structured rule for file .codecelot/rules: text, kind, pattern, pre/post/invariant, domain object, model, cases, seed. Accept stores it in .codecelot/project.json and checks it.", {
+    properties: {
+      text: { type: "string" }, kind: { type: "string" }, pattern: { type: "string" },
+      pre: { type: "string" }, post: { type: "string" }, invariant: { type: "string" },
+      domain: { type: "object", additionalProperties: true },
+      model: { type: "string" }, template: { type: "string" },
+      seed: { type: "integer" }, cases: { type: "integer" }, enabled: { type: "boolean" },
+    },
+    required: ["text", "kind"], additionalProperties: false,
+  }],
 };
 
 // Built-in tool definitions, used when the Codecelot server cannot be
@@ -149,10 +159,10 @@ const builtInTools = [
       createOnly: ["boolean", "Refuse when the file already exists."],
     }, ["path", "content"]) },
   { name: "propose_change", annotations: writeAnnotations,
-    description: "Propose a change for the user to Accept or Reject in chat, with a diff. Nothing is written until they accept. Use file+mode+newCode, path+content, or path+oldText+newText.",
+    description: "Propose a change for the user to Accept or Reject in chat, with a diff. Nothing is written until they accept. Use file+mode+newCode, path+content, or path+oldText+newText. For a rule, file is .codecelot/rules with a structured rule object; Accept stores and checks it.",
     inputSchema: objectSchema(proposalProperties) },
   { name: "apply_change", annotations: writeAnnotations,
-    description: "Apply a change now: file+mode+newCode, path+content, or path+oldText+newText. A checkpoint is made before writing; the result carries the diff.",
+    description: "Apply a change now: file+mode+newCode, path+content, or path+oldText+newText. A checkpoint is made before writing; the result carries the diff. Rules go through propose_change instead.",
     inputSchema: objectSchema(proposalProperties) },
   { name: "delete_file", annotations: destructiveAnnotations,
     description: "Delete one project file. A checkpoint is made first. Secret files are refused.",

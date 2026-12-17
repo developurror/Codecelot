@@ -108,6 +108,7 @@ func agentToolDefinitions() []readToolDef {
 		"oldText":     stringArg("Exact existing text to replace"),
 		"newText":     stringArg("Text that replaces oldText"),
 		"description": stringArg("What the change does and why"),
+		"rule":        ruleProposalSchema(),
 	}
 	defs = append(defs,
 		readToolDef{Name: "edit_file", Annotations: writeAnnotations,
@@ -124,10 +125,10 @@ func agentToolDefinitions() []readToolDef {
 				"createOnly": boolArgSchema("Refuse when the file already exists"),
 			}, "path", "content")},
 		readToolDef{Name: "propose_change", Annotations: writeAnnotations,
-			Description: "Propose a change for the user to Accept or Reject in chat, with a diff. Nothing is written until the user accepts. Use file+mode+newCode, path+content, or path+oldText+newText.",
+			Description: "Propose a change for the user to Accept or Reject in chat, with a diff. Nothing is written until the user accepts. Use file+mode+newCode, path+content, or path+oldText+newText. For a rule, file is .codecelot/rules, mode append, newCode is the rule text, and rule is the structured rule object (kind, pattern, pre/post/invariant, domain, model, cases, seed); Accept stores it in .codecelot/project.json, shows it in the Rules list, and checks it.",
 			InputSchema: toolSchema(proposalProperties)},
 		readToolDef{Name: "apply_change", Annotations: writeAnnotations,
-			Description: "Apply a change now: file+mode+newCode, path+content, or path+oldText+newText. A checkpoint is made before writing and the result carries the diff.",
+			Description: "Apply a change now: file+mode+newCode, path+content, or path+oldText+newText. A checkpoint is made before writing and the result carries the diff. Rules are the exception: use propose_change with file .codecelot/rules and a structured rule object, so Accept stores and checks the rule in the editor.",
 			InputSchema: toolSchema(proposalProperties)},
 		readToolDef{Name: "delete_file", Annotations: destructiveAnnotations,
 			Description: "Delete one project file. A checkpoint is made first. Secret files are refused.",
@@ -1065,6 +1066,11 @@ func proposalChange(projectRoot string, args map[string]any) (fileChange, propos
 	newCode, hasCode := rawArgString(args, "newCode")
 	mode := strings.ToLower(argString(args, "mode"))
 	blockName := argString(args, "blockName")
+	if path == ".codecelot/rules" && (!hasCode || strings.TrimSpace(newCode) == "") {
+		if rule := ruleProposalFromArgs(args, ""); rule != nil {
+			newCode, hasCode = rule.Text, true
+		}
+	}
 	if path == "" || !hasCode || strings.TrimSpace(newCode) == "" {
 		return fileChange{}, proposal{}, errors.New("change needs file and newCode (or path with content, or path with oldText and newText)")
 	}
@@ -1073,6 +1079,27 @@ func proposalChange(projectRoot string, args map[string]any) (fileChange, propos
 	}
 	if mode != "append" && mode != "replace" && mode != "file" {
 		return fileChange{}, proposal{}, fmt.Errorf("mode must be append, replace, or file, not %q", mode)
+	}
+	if path == ".codecelot/rules" {
+		// A rule proposal writes no file: Accept stores the structured
+		// rule in .codecelot/project.json and checks it in the editor.
+		rule := ruleProposalFromArgs(args, newCode)
+		if rule == nil {
+			return fileChange{}, proposal{}, errors.New("rule proposal needs a structured rule object (text and kind, plus pattern or contract fields) or plain rule text in newCode")
+		}
+		encoded, _ := json.MarshalIndent(rule, "", "  ")
+		diff := unifiedDiff(".codecelot/project.json", "", string(encoded)+"\n")
+		title := argString(args, "title")
+		if title == "" {
+			title = rule.Text
+		}
+		change := fileChange{path: path, newText: string(encoded) + "\n", diff: diff}
+		item := proposal{
+			Title: title, File: path, BlockName: blockName, Mode: "append",
+			NewCode: rule.Text, Description: argString(args, "description"),
+			Diff: diff, Rule: rule,
+		}
+		return change, item, nil
 	}
 	current, exists, err := readChangeTarget(projectRoot, path)
 	if err != nil {
@@ -1449,6 +1476,15 @@ type preparedTool struct {
 func (config serverConfig) prepareAgentTool(ctx context.Context, project, projectRoot, name string, args map[string]any) (preparedTool, error) {
 	switch name {
 	case "edit_file", "write_file", "apply_change":
+		if name == "apply_change" {
+			target := argString(args, "file")
+			if target == "" {
+				target = argString(args, "path")
+			}
+			if target == ".codecelot/rules" {
+				return preparedTool{}, errors.New("rules are not applied as files: use propose_change with file .codecelot/rules and a structured rule object; the user's Accept stores it in .codecelot/project.json, shows it in the Rules list, and checks it")
+			}
+		}
 		var change fileChange
 		var err error
 		if name == "edit_file" {

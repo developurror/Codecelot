@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -700,5 +701,39 @@ func TestSavedProvidersMigrateNamesAndCategory(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("migrated providers missing %s: %s", want, body)
 		}
+	}
+}
+
+func TestStructuredRuleProposalSurvivesCleanAndDraftPrompt(t *testing.T) {
+	reply := "Done.\n```json\n{\"proposals\":[{\"title\":\"Page limit\",\"file\":\".codecelot/rules\",\"mode\":\"append\",\"newCode\":\"The page result is never below 1.\",\"rule\":{\"text\":\"The page result is never below 1.\",\"kind\":\"contract-generated\",\"post\":\"result >= 1\",\"domain\":{\"page\":{\"min\":0,\"max\":200}},\"cases\":100,\"seed\":1}}]}\n```"
+	_, proposals := parseProposals(reply)
+	if len(proposals) != 1 || proposals[0].Rule == nil {
+		t.Fatalf("proposals %+v", proposals)
+	}
+	rule := proposals[0].Rule
+	if rule.Kind != "contract-generated" || rule.Post != "result >= 1" ||
+		!strings.Contains(string(rule.Domain), `"page"`) || rule.Cases == nil || *rule.Cases != 100 {
+		t.Fatalf("rule %+v domain %s", rule, rule.Domain)
+	}
+
+	prompt := draftProposalPrompt(&expectedProposal{Kind: "rule", File: ".codecelot/rules"})
+	for _, want := range []string{`"rule"`, "contract-proof", "result == min(100, max(0, score))", ".codecelot/project.json"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("draft prompt missing %q: %s", want, prompt)
+		}
+	}
+	schema, _ := json.Marshal(structuredReplySchema())
+	if !strings.Contains(string(schema), `"rule"`) || !strings.Contains(string(schema), `"domain"`) {
+		t.Fatalf("structured schema missing rule: %s", schema)
+	}
+
+	// Plain-language recovery still yields a checkable structured rule.
+	_, recovered := recoverDraftProposal(
+		"Add proof rule clamp model, post bounds, drift guard, check, explain label/counterexample.",
+		expectedProposal{Kind: "rule", File: ".codecelot/rules"})
+	if len(recovered) != 1 || recovered[0].Rule == nil ||
+		recovered[0].Rule.Kind != "contract-proof" ||
+		recovered[0].Rule.Model != "result == min(100, max(0, score))" {
+		t.Fatalf("recovered %+v", recovered)
 	}
 }
