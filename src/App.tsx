@@ -393,6 +393,21 @@ const tabIcons: Record<InspectorTab, string> = {
   About: "fa-circle-question",
 };
 
+// One colour per tool tab: sidebar icon, active tab, and the section
+// header inside all match, so the current section is obvious at a glance.
+const tabColors: Record<InspectorTab, string> = {
+  Project: "#82b4e0",
+  "Unit tests": "#d657c8",
+  Rules: "#57c98a",
+  Performance: "#e0a83e",
+  Preview: "#e06c6c",
+  "Run project": "#4fc3c7",
+  History: "#8b7cf6",
+  "Chat with your agent": "#c792ea",
+  Console: "#7fd8a4",
+  About: "#d8c27a",
+};
+
 const tabHelp: Record<InspectorTab, string> = {
   Project: "Project tree. Click a file to open it, manage files and folders, edit the selected block's description and ports.",
   "Unit tests": "Unit tests for the open file or selected block. Write test(\"block\", \"what it should do\", { input, expected }) or test(\"name\", () => { assertEqual(a, b); assertTrue(x); assertThrows(fn); }) in a .test.js file.",
@@ -6445,6 +6460,17 @@ export function App() {
   // History tab data: timeline snapshots for the open file and the
   // project's local Git status. Both refresh on tab open, file change,
   // and after every action; failures land in a plain note.
+  const refreshGitStatus = useCallback(async () => {
+    if (!project) { setGitStatus(null); return; }
+    try {
+      const status = await apiJson<GitStatusView>(`/api/git?project=${encodeURIComponent(project)}`);
+      setGitStatus(status);
+      setGitNote("");
+    } catch (error) {
+      setGitStatus(null);
+      setGitNote(error instanceof Error ? error.message : String(error));
+    }
+  }, [project]);
   const refreshHistoryGit = useCallback(async () => {
     if (!project) return;
     if (currentFile) {
@@ -6461,21 +6487,17 @@ export function App() {
     } else {
       setTimelineEntries([]);
     }
-    try {
-      const status = await apiJson<GitStatusView>(`/api/git?project=${encodeURIComponent(project)}`);
-      setGitStatus(status);
-      setGitNote("");
-    } catch (error) {
-      setGitStatus(null);
-      setGitNote(error instanceof Error ? error.message : String(error));
-    }
-  }, [project, currentFile]);
+    await refreshGitStatus();
+  }, [project, currentFile, refreshGitStatus]);
   // Auto-refresh: opening the tab, switching files, and every save
   // (fileText changes) reload the timeline and Git status. No manual
   // Refresh button.
   useEffect(() => {
     if (activeTab === "History") void refreshHistoryGit();
   }, [activeTab, refreshHistoryGit, fileText]);
+  // The bottom status bar always shows the branch, so Git status loads
+  // with the project and after saves, not only in the History tab.
+  useEffect(() => { void refreshGitStatus(); }, [refreshGitStatus, fileText]);
   // Each file starts with the newest five snapshots; older ones are one
   // expand click away instead of pushing Git far down the panel.
   useEffect(() => {
@@ -7137,6 +7159,7 @@ export function App() {
             aria-label={tabLabels[tab]}
             aria-pressed={tab === activeTab && !toolsCollapsed}
             className={tab === activeTab && !toolsCollapsed ? "inspectorTabButton active" : "inspectorTabButton"}
+            style={{ "--tabColor": tabColors[tab] } as React.CSSProperties}
             onClick={() => {
               setActiveTab(tab);
               setViewCollapsed("tools", false);
@@ -7175,7 +7198,11 @@ export function App() {
         ) : null}
       </nav>
       {toolsCollapsed ? null : (
-        <div className="inspectorMain">
+        <div
+          className="inspectorMain"
+          data-tab={activeTab}
+          style={{ "--tabColor": tabColors[activeTab] } as React.CSSProperties}
+        >
           <div className="inspectorBody">
             {activeTab === "Project" ? (
               <>
@@ -7994,19 +8021,6 @@ export function App() {
                   {gitStatus?.isRepo ? (
                     <>
                       <div className="gitToolbar">
-                        <label className="gitBranchPick">
-                          <select
-                            value={gitStatus.branch}
-                            disabled={gitBusy}
-                            title="Switch branch. Git refuses a switch that would overwrite local changes."
-                            onChange={(event) => void runGitAction("branch-switch", { branch: event.target.value })}
-                          >
-                            {gitStatus.detached ? <option value={gitStatus.branch}>{gitStatus.branch} (detached)</option> : null}
-                            {(gitStatus.branches ?? []).map((branch) => (
-                              <option key={branch} value={branch}>{branch}</option>
-                            ))}
-                          </select>
-                        </label>
                         <button type="button" className="gitActionBranch" disabled={gitBusy} title="Create a new branch" onClick={() => setGitBranchOpen(true)}>
                           <i className="fa-solid fa-plus" aria-hidden="true" /> Branch
                         </button>
@@ -9143,6 +9157,59 @@ export function App() {
       </section>
         ) : null}
       </main>
+
+      <footer className="statusBar" aria-label="Status bar">
+        {gitStatus?.isRepo ? (
+          <>
+            <label className="statusBranch" title={`Branch: ${gitStatus.branch}${gitStatus.detached ? " (detached)" : ""}. Switch branch; Git refuses a switch that would overwrite local changes.`}>
+              <i className="fa-solid fa-code-branch" aria-hidden="true" />
+              <select
+                value={gitStatus.branch}
+                disabled={gitBusy || !project}
+                aria-label="Git branch"
+                onChange={(event) => void runGitAction("branch-switch", { branch: event.target.value })}
+              >
+                {gitStatus.detached ? <option value={gitStatus.branch}>{gitStatus.branch} (detached)</option> : null}
+                {(gitStatus.branches ?? []).map((branch) => (
+                  <option key={branch} value={branch}>{branch}</option>
+                ))}
+              </select>
+              {(gitStatus.files ?? []).length > 0 || dirtyFiles.length > 0 ? (
+                <span className="statusDirty" title={`${(gitStatus.files ?? []).length} changed file(s)${dirtyFiles.length ? `, ${dirtyFiles.length} with unsaved edits` : ""}`}>*</span>
+              ) : null}
+            </label>
+            <span
+              className="statusSync"
+              title={gitStatus.upstream
+                ? `${gitStatus.upstream}: ${gitStatus.behind} to pull, ${gitStatus.ahead} to push`
+                : "No upstream branch configured"}
+            >
+              <i className="fa-solid fa-rotate" aria-hidden="true" /> {gitStatus.behind}↓ {gitStatus.ahead}↑
+            </span>
+            <span className="statusChanged" title="Changed files in the working tree">
+              <i className="fa-solid fa-file-pen" aria-hidden="true" /> {(gitStatus.files ?? []).length}
+            </span>
+          </>
+        ) : (
+          <span className="statusBranch statusBranchNone" title={project ? "This project is not in a Git repository yet. Start one in the History tab." : "Open a project to see its Git branch."}>
+            <i className="fa-solid fa-code-branch" aria-hidden="true" /> {project ? "no Git repository" : "no project"}
+          </span>
+        )}
+        <span
+          className="statusDiagnostics"
+          title={`Language diagnostics in ${currentFile || "the open file"}: ${lspDiagnostics.filter((entry) => entry.severity === 1).length} errors, ${lspDiagnostics.filter((entry) => entry.severity === 2).length} warnings`}
+        >
+          <i className="fa-solid fa-circle-xmark statusErrorIcon" aria-hidden="true" /> {lspDiagnostics.filter((entry) => entry.severity === 1).length}
+          <i className="fa-solid fa-triangle-exclamation statusWarningIcon" aria-hidden="true" /> {lspDiagnostics.filter((entry) => entry.severity === 2).length}
+        </span>
+        <span className="statusBarSpacer" />
+        <span className="statusFile" title={currentFile || undefined}>
+          {project ? `${project}${currentFile ? ` · ${currentFile}` : ""}` : "no project open"}
+        </span>
+        <span className="statusServer">
+          {serverState === "connected" ? `workspace: ${workspaceName}` : "connecting…"}
+        </span>
+      </footer>
 
       {agentFileNote ? (
         <div

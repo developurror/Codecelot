@@ -472,4 +472,20 @@ test("history tab, persistent undo, and local git wiring", () => {
   assert.match(styles, /\.gitActionStage i, \.gitActionCommit i \{ color: var\(--okGreen\); \}/);
   assert.match(styles, /\.gitActionDiscard i \{ color: var\(--errorRed\); \}/);
   assert.match(styles, /\.historyRestoreButton i \{ color: var\(--amber\); \}/);
+  // Branch picker sits in the sticky bottom status bar (long names
+  // ellipsize), not in the Git toolbar; sync/dirty/diagnostics counts
+  // ride along, VS Code style.
+  assert.match(app, /className="statusBar"/);
+  assert.match(app, /aria-label="Git branch"/);
+  assert.match(app, /statusSync/);
+  assert.match(app, /statusDiagnostics/);
+  assert.doesNotMatch(app, /gitBranchPick/);
+  assert.match(styles, /\.statusBar \{[\s\S]*?position: sticky; bottom: 0;/);
+  assert.match(styles, /\.statusBranch select \{[\s\S]*?text-overflow: ellipsis;/);
+  // One colour per tool tab: sidebar icon, active tab, section header.
+  assert.match(app, /const tabColors: Record<InspectorTab, string>/);
+  assert.match(app, /"--tabColor": tabColors\[tab\]/);
+  assert.match(app, /"--tabColor": tabColors\[activeTab\]/);
+  assert.match(styles, /\.inspectorTabButton\.active \{[\s\S]*?background: var\(--tabColor/);
+  assert.match(styles, /\.stickyPanelHeader \{[\s\S]*?border-top: 2px solid var\(--tabColor/);
 });
