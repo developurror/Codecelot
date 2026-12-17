@@ -92,6 +92,17 @@ export type ProofChecker = (obligation: string) => Promise<{
   detail?: string;
 }>;
 
+// RuleLocation is one place a broken rule points at, for the Show
+// button under the result and for agents fixing it through
+// check_rules. Line is 1-based, column 0-based, snippet is the
+// trimmed source line, capped.
+export interface RuleLocation {
+  file: string;
+  line: number;
+  column: number;
+  snippet: string;
+}
+
 export interface RuleResult {
   rule: Rule;
   scope: string; // block name, or "project"
@@ -101,6 +112,8 @@ export interface RuleResult {
   ok: boolean | null; // null = not checked yet
   label: string; // honest check-strength label
   detail: string;
+  locations?: RuleLocation[]; // first places found, capped for display
+  locationCount?: number; // total places found, when locations is capped
   evidence?: ProofEvidence;
 }
 
@@ -2011,18 +2024,43 @@ async function checkProofRule(
   };
 }
 
+// lineSnippet trims one source line for a rule location, capped so a
+// minified line cannot flood the result or the agent's context.
+function lineSnippet(line: string): string {
+  const trimmed = line.trim();
+  return trimmed.length > 200 ? `${trimmed.slice(0, 197)}...` : trimmed;
+}
+
+// blockRuleLocation points at a block's first line, for broken rules
+// with no finer place (runtime, contract, proof drift).
+function blockRuleLocation(file: string, block: CodeBlock): RuleLocation {
+  return {
+    file, line: block.startLine, column: 0,
+    snippet: lineSnippet(block.code.split("\n")[0] ?? ""),
+  };
+}
+
 // patternLocations finds every occurrence of pattern in source files,
-// as file:line strings in path order. Whole file text is scanned, so
-// code outside parsed blocks (Vue setup, top-level statements) counts.
-function patternLocations(files: ProjectFile[], pattern: string): string[] {
-  const locations: string[] = [];
+// in path order. Whole file text is scanned, so code outside parsed
+// blocks (Vue setup, top-level statements) counts.
+function patternLocations(files: ProjectFile[], pattern: string): RuleLocation[] {
+  const locations: RuleLocation[] = [];
   for (const file of files) {
     let from = 0;
     for (;;) {
       const at = file.text.indexOf(pattern, from);
       if (at < 0) break;
-      const line = file.text.slice(0, at).split("\n").length;
-      locations.push(`${file.path}:${line}`);
+      const before = file.text.slice(0, at);
+      const lineStart = before.lastIndexOf("\n") + 1;
+      const lineEnd = file.text.indexOf("\n", at);
+      locations.push({
+        file: file.path,
+        line: before.split("\n").length,
+        column: at - lineStart,
+        snippet: lineSnippet(file.text.slice(
+          lineStart, lineEnd < 0 ? file.text.length : lineEnd,
+        )),
+      });
       from = at + pattern.length;
     }
   }
@@ -2031,10 +2069,19 @@ function patternLocations(files: ProjectFile[], pattern: string): string[] {
 
 // locationSummary names the first locations and counts the rest, so a
 // pattern used everywhere does not flood the result line.
-function locationSummary(locations: string[]): string {
-  const shown = locations.slice(0, 8).join(", ");
+function locationSummary(locations: RuleLocation[]): string {
+  const shown = locations.slice(0, 8)
+    .map((location) => `${location.file}:${location.line}`).join(", ");
   const rest = locations.length - 8;
   return rest > 0 ? `${shown}, and ${rest} more` : shown;
+}
+
+// cappedLocations keeps the first places for Show buttons; the total
+// count rides along so "and N more" stays honest.
+function cappedLocations(locations: RuleLocation[]): {
+  locations: RuleLocation[]; locationCount: number;
+} {
+  return { locations: locations.slice(0, 50), locationCount: locations.length };
 }
 
 // checkProjectStaticRule scans all project source text for one static
@@ -2044,7 +2091,7 @@ function locationSummary(locations: string[]): string {
 function checkProjectStaticRule(
   rule: Rule,
   sourceFiles: ProjectFile[],
-): { ok: boolean | null; detail: string } {
+): { ok: boolean | null; detail: string; locations?: RuleLocation[]; locationCount?: number } {
   if (!rule.pattern) {
     return { ok: null, detail: "not checked: set the text this rule looks for" };
   }
@@ -2060,11 +2107,11 @@ function checkProjectStaticRule(
   const fileCount = `${scanned.length} source file${scanned.length === 1 ? "" : "s"}`;
   if (rule.kind === "static-contains") {
     return locations.length
-      ? { ok: true, detail: `found "${rule.pattern}" at ${locationSummary(locations)} (scanned ${fileCount})` }
+      ? { ok: true, detail: `found "${rule.pattern}" at ${locationSummary(locations)} (scanned ${fileCount})`, ...cappedLocations(locations) }
       : { ok: false, detail: `"${rule.pattern}" not found in ${fileCount}` };
   }
   return locations.length
-    ? { ok: false, detail: `found forbidden "${rule.pattern}" at ${locationSummary(locations)} (scanned ${fileCount})` }
+    ? { ok: false, detail: `found forbidden "${rule.pattern}" at ${locationSummary(locations)} (scanned ${fileCount})`, ...cappedLocations(locations) }
     : { ok: true, detail: `no "${rule.pattern}" in ${fileCount}` };
 }
 
@@ -2078,8 +2125,16 @@ async function checkOneRule(
   runInput: unknown,
   proofChecker?: ProofChecker,
   file = "",
-): Promise<{ ok: boolean | null; detail: string; evidence?: ProofEvidence }> {
-  if (rule.kind === "contract-proof") return checkProofRule(rule, proofChecker, block, registry, file);
+): Promise<{
+  ok: boolean | null; detail: string; evidence?: ProofEvidence;
+  locations?: RuleLocation[]; locationCount?: number;
+}> {
+  const blockLocation = file ? [blockRuleLocation(file, block)] : undefined;
+  if (rule.kind === "contract-proof") {
+    const checked = await checkProofRule(rule, proofChecker, block, registry, file);
+    return checked.ok === false && blockLocation
+      ? { ...checked, locations: blockLocation, locationCount: 1 } : checked;
+  }
   if (rule.kind === "static-contains" || rule.kind === "static-forbids") {
     if (!rule.pattern) {
       return { ok: null, detail: "not checked: set the text this rule looks for" };
@@ -2090,11 +2145,11 @@ async function checkOneRule(
     );
     if (rule.kind === "static-contains") {
       return locations.length
-        ? { ok: true, detail: `code contains "${rule.pattern}" at ${locationSummary(locations)}` }
-        : { ok: false, detail: `code does not contain "${rule.pattern}"` };
+        ? { ok: true, detail: `code contains "${rule.pattern}" at ${locationSummary(locations)}`, ...cappedLocations(locations) }
+        : { ok: false, detail: `code does not contain "${rule.pattern}"`, locations: blockLocation, locationCount: blockLocation?.length };
     }
     return locations.length
-      ? { ok: false, detail: `code contains forbidden "${rule.pattern}" at ${locationSummary(locations)}` }
+      ? { ok: false, detail: `code contains forbidden "${rule.pattern}" at ${locationSummary(locations)}`, ...cappedLocations(locations) }
       : { ok: true, detail: `code avoids "${rule.pattern}"` };
   }
   if (block.kind === "import") return { ok: true, detail: "import box, nothing to run" };
@@ -2158,6 +2213,10 @@ export async function checkRules(
           rule, scope: block.name, ...identity, ok: checked.ok,
           label: checked.evidence?.level ?? ruleLabels[rule.kind],
           detail: checked.detail, evidence: checked.evidence,
+          locations: checked.locations ?? (checked.ok === false
+            ? [blockRuleLocation(file, block)] : undefined),
+          locationCount: checked.locationCount
+            ?? (checked.ok === false ? 1 : undefined),
         });
       }
     }
@@ -2183,6 +2242,7 @@ export async function checkRules(
       results.push({
         rule, scope: "project", ...identity, ok: checked.ok,
         label: ruleLabels[rule.kind], detail: checked.detail,
+        locations: checked.locations, locationCount: checked.locationCount,
       });
       continue;
     }
@@ -2203,11 +2263,17 @@ export async function checkRules(
       continue;
     }
     const breakers: string[] = [];
+    const breakerLocations: RuleLocation[] = [];
     let unchecked = 0;
     let evidence: ProofEvidence | undefined;
     for (const { file, block } of everyBlock) {
       const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file);
-      if (checked.ok === false) breakers.push(block.name);
+      if (checked.ok === false) {
+        breakers.push(block.name);
+        breakerLocations.push(...(checked.locations?.length
+          ? checked.locations
+          : [blockRuleLocation(file, block)]));
+      }
       if (checked.ok === null) unchecked += 1;
       if (!evidence || (checked.ok === false && checked.evidence?.savedCounterexample)) {
         evidence = checked.evidence;
@@ -2227,6 +2293,9 @@ export async function checkRules(
             ? `held where checked; ${unchecked} block(s) not checked`
             : `held on ${everyBlock.length} blocks`,
       evidence,
+      locations: breakerLocations.length
+        ? breakerLocations.slice(0, 50) : undefined,
+      locationCount: breakerLocations.length || undefined,
     });
   }
   for (const result of results) {

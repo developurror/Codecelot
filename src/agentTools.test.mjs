@@ -85,7 +85,9 @@ test("test job result counts, names failures, and lights blocks", () => {
 test("rule job result counts unchecked apart from passed", () => {
   const result = ruleJobResult([
     { ok: true, scope: "Cat", rule: { text: "meows" }, detail: "held" },
-    { ok: false, scope: "Dog", rule: { text: "barks" }, detail: "broken by Dog" },
+    { ok: false, scope: "Dog", rule: { text: "barks" }, detail: "broken by Dog",
+      locations: [{ file: "main.js", line: 3, column: 2, snippet: "console.log(1);" }],
+      locationCount: 1 },
     { ok: null, scope: "project", rule: { text: "tidy" }, detail: "not checked" },
     { ok: null, scope: "project", rule: { text: "paused" }, label: "disabled", detail: "skipped: rule is off" },
   ], (scope) => (scope === "project" ? undefined : "main.js"));
@@ -93,7 +95,12 @@ test("rule job result counts unchecked apart from passed", () => {
   assert.equal(result.data.unchecked, 1);
   assert.equal(result.data.disabled, 1);
   assert.deepEqual(result.data.failures, [
-    { file: "main.js", block: "Dog", rule: "barks", error: "broken by Dog" },
+    { file: "main.js", block: "Dog", rule: "barks", error: "broken by Dog",
+      locations: [{ file: "main.js", line: 3, column: 2, snippet: "console.log(1);" }],
+      locationCount: 1 },
+  ]);
+  assert.deepEqual(result.data.results[1].locations, [
+    { file: "main.js", line: 3, column: 2, snippet: "console.log(1);" },
   ]);
 });
 

@@ -68,7 +68,9 @@ dependency, build, `.git`, and `.codecelot` folders.
 - `run_tests` runs the same runner as the Unit tests tab, for the whole
   project or one file or block. Results light the graph.
 - `check_rules` runs the same checker as the Rules tab, for the whole
-  project or one file or block, and returns evidence per rule.
+  project or one file or block, and returns evidence per rule. Broken
+  results carry `locations` (file, line, column, snippet); fix from
+  those instead of searching again.
 - `run_chain` runs blocks in the visual debugger in the order given.
   Each output feeds the next block's input. One block is a chain of
   one. It can use the editor's guessed mocks or captured real inputs

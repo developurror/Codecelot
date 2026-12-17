@@ -148,7 +148,8 @@ a block without that input.
 
 After Accept, `list_rules` to confirm kind/fields/scope/enabled as
 sent, then `check_rules` and report the verdict: held (at what
-level, domain, seed), broken (read the counterexample; decide code,
+level, domain, seed), broken (read `locations` file/line/snippet
+and the counterexample; decide code,
 rule, or domain), or not checked (a field or scope is wrong — fix
 and re-check, never report it as working).
 
