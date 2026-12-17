@@ -121,7 +121,9 @@ Unit tests live in `.test.js` files, either as a spec
 (`test("block", "what it should do", { input, expected })`) or as a
 function with `assertEqual`, `assertTrue`, and `assertThrows`. Rules are
 per block plus project-wide and labelled by how they were checked:
-static (code must contain / must not contain), runtime, generated
+static (code must contain / must not contain; project static rules
+scan every source file's whole text, Vue/TS and code outside blocks
+included, and report file:line locations), runtime, generated
 inputs, and contract rules (`src/proof.ts`) stating preconditions,
 postconditions, and invariants over a domain — checked by generated
 cases with shrinking, bounded exhaustive enumeration of small

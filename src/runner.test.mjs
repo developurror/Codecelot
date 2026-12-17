@@ -4,6 +4,7 @@ import test from "node:test";
 import { parseBlocks } from "./blocks.ts";
 import {
   callBlock,
+  checkRules,
   collectTests,
   consumerExampleValues,
   createStepRun,
@@ -11,6 +12,7 @@ import {
   exampleFieldTexts,
   findDataConsumers,
   findImporters,
+  isRuleSourcePath,
   loadRegistry,
   locateInStack,
   locateSyntaxError,
@@ -321,4 +323,78 @@ test("findImporters lists files importing the same module", () => {
   assert.deepEqual(importers.map((entry) => entry.file), ["src/other.js", "src/deep/nested.js", "src/main.test.js"]);
   assert.deepEqual(importers[0].names, ["bob", "label"]);
   assert.equal(importers[2].isTest, true);
+});
+
+test("project static rules scan whole source text, Vue setup included", async () => {
+  const feedLines = ["<script setup lang=\"ts\">", "const page = ref(1);"];
+  while (feedLines.length < 96) feedLines.push("// filler");
+  feedLines.push("console.log();", "</script>", "<template><main /></template>");
+  const sources = [
+    { path: "client/src/views/Feed.vue", text: feedLines.join("\n") },
+    { path: "client/src/api.ts", text: "export const api = {};\n" },
+  ];
+  const [broken] = await checkRules([], [], {}, [
+    { text: "No console.log", kind: "static-forbids", pattern: "console.log" },
+  ], {}, sink, undefined, { sourceFiles: sources });
+  assert.equal(broken.ok, false);
+  assert.match(broken.detail, /client\/src\/views\/Feed\.vue:97/);
+  assert.match(broken.detail, /scanned 2 source files/);
+
+  const [held] = await checkRules([], [], {}, [
+    { text: "No debugger", kind: "static-forbids", pattern: "debugger" },
+    { text: "Api exists", kind: "static-contains", pattern: "export const api" },
+    { text: "Missing marker", kind: "static-contains", pattern: "not-there" },
+  ], {}, sink, undefined, { sourceFiles: sources });
+  assert.equal(held.ok, true);
+  assert.match(held.detail, /no "debugger" in 2 source files/);
+});
+
+test("project static contains reports where the text was found", async () => {
+  const results = await checkRules([], [], {}, [
+    { text: "Api exists", kind: "static-contains", pattern: "export const api" },
+    { text: "Missing marker", kind: "static-contains", pattern: "not-there" },
+  ], {}, sink, undefined, {
+    sourceFiles: [{ path: "client/src/api.ts", text: "// header\nexport const api = {};\n" }],
+  });
+  assert.equal(results[0].ok, true);
+  assert.match(results[0].detail, /client\/src\/api\.ts:2/);
+  assert.equal(results[1].ok, false);
+  assert.match(results[1].detail, /not found in 1 source file/);
+});
+
+test("project rules with nothing to check are unchecked, never held on 0", async () => {
+  const results = await checkRules([], [], {}, [
+    { text: "No console.log", kind: "static-forbids", pattern: "console.log" },
+    { text: "Unset pattern", kind: "static-forbids", pattern: "" },
+    { text: "Runs clean", kind: "runtime-no-throw", pattern: "" },
+  ], {}, sink, undefined, { sourceFiles: [] });
+  assert.deepEqual(results.map((result) => result.ok), [null, null, null]);
+  assert.match(results[0].detail, /no project source files/);
+  assert.match(results[1].detail, /set the text/);
+  assert.match(results[2].detail, /no runnable blocks/);
+});
+
+test("rule source paths cover code files and skip build, deps, secrets", () => {
+  for (const path of ["src/Feed.vue", "src/api.ts", "main.py", "server/main.go", "src/app.css", "Dockerfile"]) {
+    assert.equal(isRuleSourcePath(path), true, path);
+  }
+  for (const path of ["node_modules/pkg/index.js", "dist/app.js", ".codecelot/project.json", ".env", "src/app.min.js", "README.md"]) {
+    assert.equal(isRuleSourcePath(path), false, path);
+  }
+});
+
+test("disabled rules are skipped and labelled, project and block", async () => {
+  const files = [{ path: "main.js", text: "function load() { console.log(1); }\n" }];
+  const blocks = [{ file: "main.js", blocks: parseBlocks(files[0].text, "main.js") }];
+  const results = await checkRules(files, blocks, {
+    "main.js::load": [{ text: "No log in load", kind: "static-forbids", pattern: "console.log", enabled: false }],
+  }, [
+    { text: "No console.log", kind: "static-forbids", pattern: "console.log", enabled: false },
+    { text: "Old rule without switch", kind: "static-forbids", pattern: "debugger" },
+  ], {}, sink, undefined, { sourceFiles: files });
+  assert.equal(results[0].ok, null);
+  assert.equal(results[0].label, "disabled");
+  assert.match(results[0].detail, /skipped: rule is off/);
+  assert.equal(results[1].label, "disabled");
+  assert.equal(results[2].ok, true, "absent enabled means on");
 });

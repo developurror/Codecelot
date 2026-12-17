@@ -68,6 +68,7 @@ export interface Rule {
   text: string;
   kind: RuleKind;
   pattern: string;
+  enabled?: boolean; // absent means on; off rules are skipped, labelled disabled
   pre?: string;
   post?: string;
   invariant?: string;
@@ -110,7 +111,21 @@ type Registry = Record<string, unknown>;
 type ConsoleSink = (line: string) => void;
 
 const isTestPath = (path: string) => path.includes(".test.");
-const isScriptPath = (path: string) => /\.(js|mjs|cjs)$/.test(path);
+const isScriptPath = (path: string) => /\.(js|mjs|cjs)$/i.test(path);
+
+// isRuleSourcePath picks code files a project static rule scans.
+// Wider than the runnable set: Vue/TS setup code and code outside any
+// parsed block still count. Build output, dependencies, editor
+// metadata, minified bundles, and secret-shaped files stay out.
+export function isRuleSourcePath(path: string): boolean {
+  const normalized = path.replace(/\\/g, "/");
+  if (/(?:^|\/)(?:node_modules|dist|build|coverage|vendor|\.git|\.codecelot)(?:\/|$)/.test(normalized)) return false;
+  const name = normalized.split("/").pop() ?? "";
+  if (/^\.env(?:\.|$)/i.test(name) || /\.(?:pem|key|p12|pfx)$/i.test(name)) return false;
+  if (/\.min\.(?:js|mjs|cjs|css)$/i.test(name)) return false;
+  if (/^(?:Dockerfile|Makefile|CMakeLists\.txt)$/.test(name)) return true;
+  return /\.(?:js|jsx|ts|tsx|mjs|cjs|vue|svelte|html?|css|scss|sass|less|py|rb|php|go|rs|java|kt|kts|swift|c|h|cpp|hpp|cc|cs|sh|bash|zsh|sql|graphql|gql)$/i.test(name);
+}
 
 // blankKeepLines replaces text with spaces, keeping newlines, so line
 // numbers still match the original file after stripping.
@@ -1682,24 +1697,96 @@ async function checkProofRule(
   };
 }
 
-// checkOneRule checks one rule against one block.
+// patternLocations finds every occurrence of pattern in source files,
+// as file:line strings in path order. Whole file text is scanned, so
+// code outside parsed blocks (Vue setup, top-level statements) counts.
+function patternLocations(files: ProjectFile[], pattern: string): string[] {
+  const locations: string[] = [];
+  for (const file of files) {
+    let from = 0;
+    for (;;) {
+      const at = file.text.indexOf(pattern, from);
+      if (at < 0) break;
+      const line = file.text.slice(0, at).split("\n").length;
+      locations.push(`${file.path}:${line}`);
+      from = at + pattern.length;
+    }
+  }
+  return locations;
+}
+
+// locationSummary names the first locations and counts the rest, so a
+// pattern used everywhere does not flood the result line.
+function locationSummary(locations: string[]): string {
+  const shown = locations.slice(0, 8).join(", ");
+  const rest = locations.length - 8;
+  return rest > 0 ? `${shown}, and ${rest} more` : shown;
+}
+
+// checkProjectStaticRule scans all project source text for one static
+// rule. Must-contain holds when the text appears somewhere in the
+// project; must-not-contain holds when it appears nowhere. No pattern
+// or no source files is not checked, never held.
+function checkProjectStaticRule(
+  rule: Rule,
+  sourceFiles: ProjectFile[],
+): { ok: boolean | null; detail: string } {
+  if (!rule.pattern) {
+    return { ok: null, detail: "not checked: set the text this rule looks for" };
+  }
+  const byPath = new Map<string, ProjectFile>();
+  for (const file of sourceFiles) {
+    if (isRuleSourcePath(file.path)) byPath.set(file.path, file);
+  }
+  const scanned = [...byPath.values()].sort((left, right) => left.path.localeCompare(right.path));
+  if (scanned.length === 0) {
+    return { ok: null, detail: "not checked: no project source files to scan" };
+  }
+  const locations = patternLocations(scanned, rule.pattern);
+  const fileCount = `${scanned.length} source file${scanned.length === 1 ? "" : "s"}`;
+  if (rule.kind === "static-contains") {
+    return locations.length
+      ? { ok: true, detail: `found "${rule.pattern}" at ${locationSummary(locations)} (scanned ${fileCount})` }
+      : { ok: false, detail: `"${rule.pattern}" not found in ${fileCount}` };
+  }
+  return locations.length
+    ? { ok: false, detail: `found forbidden "${rule.pattern}" at ${locationSummary(locations)} (scanned ${fileCount})` }
+    : { ok: true, detail: `no "${rule.pattern}" in ${fileCount}` };
+}
+
+// checkOneRule checks one rule against one block. file names where the
+// block lives; runtime kinds only run for runnable script files, so a
+// Vue/TS block reports not checked instead of a false break.
 async function checkOneRule(
   rule: Rule,
   block: CodeBlock,
   registry: Registry,
   runInput: unknown,
   proofChecker?: ProofChecker,
+  file = "",
 ): Promise<{ ok: boolean | null; detail: string; evidence?: ProofEvidence }> {
   if (rule.kind === "contract-proof") return checkProofRule(rule, proofChecker);
-  if (rule.kind === "static-contains") {
-    const ok = block.code.includes(rule.pattern);
-    return { ok, detail: ok ? `code contains "${rule.pattern}"` : `code does not contain "${rule.pattern}"` };
-  }
-  if (rule.kind === "static-forbids") {
-    const ok = !block.code.includes(rule.pattern);
-    return { ok, detail: ok ? `code avoids "${rule.pattern}"` : `code contains forbidden "${rule.pattern}"` };
+  if (rule.kind === "static-contains" || rule.kind === "static-forbids") {
+    if (!rule.pattern) {
+      return { ok: null, detail: "not checked: set the text this rule looks for" };
+    }
+    const locations = patternLocations(
+      [{ path: file || block.name, text: "\n".repeat(Math.max(0, block.startLine - 1)) + block.code }],
+      rule.pattern,
+    );
+    if (rule.kind === "static-contains") {
+      return locations.length
+        ? { ok: true, detail: `code contains "${rule.pattern}" at ${locationSummary(locations)}` }
+        : { ok: false, detail: `code does not contain "${rule.pattern}"` };
+    }
+    return locations.length
+      ? { ok: false, detail: `code contains forbidden "${rule.pattern}" at ${locationSummary(locations)}` }
+      : { ok: true, detail: `code avoids "${rule.pattern}"` };
   }
   if (block.kind === "import") return { ok: true, detail: "import box, nothing to run" };
+  if (file && !isScriptPath(file)) {
+    return { ok: null, detail: `not checked: ${file} is not runnable JavaScript in the editor` };
+  }
   if (rule.kind === "contract-generated" || rule.kind === "contract-bounded") {
     return checkContractRule(rule, block, registry);
   }
@@ -1721,8 +1808,12 @@ async function checkOneRule(
   return { ok: true, detail: `held on ${generatedInputs().length} generated inputs` };
 }
 
-// checkRules checks block rules per block and project rules against every
-// block, aggregated into one Held/Broken result each.
+// checkRules checks block rules per block and project rules once each,
+// aggregated into one Held/Broken/Unchecked result. files is the
+// runnable JavaScript set for the registry; options.sourceFiles is
+// every project source file, which project static rules scan as whole
+// text (Vue/TS and code outside blocks included). Without it, files
+// doubles as the source set.
 export async function checkRules(
   files: ProjectFile[],
   blocksByFile: { file: string; blocks: CodeBlock[] }[],
@@ -1731,13 +1822,21 @@ export async function checkRules(
   runInput: unknown,
   sink: ConsoleSink,
   proofChecker?: ProofChecker,
+  options: { sourceFiles?: ProjectFile[] } = {},
 ): Promise<RuleResult[]> {
   const registry = loadRegistry(files, sink);
   const results: RuleResult[] = [];
   for (const { file, blocks } of blocksByFile) {
     for (const block of blocks) {
       for (const rule of blockRules[`${file}::${block.name}`] ?? []) {
-        const checked = await checkOneRule(rule, block, registry, runInput, proofChecker);
+        if (rule.enabled === false) {
+          results.push({
+            rule, scope: block.name, ok: null, label: "disabled",
+            detail: "skipped: rule is off",
+          });
+          continue;
+        }
+        const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file);
         results.push({
           rule, scope: block.name, ok: checked.ok,
           label: checked.evidence?.level ?? ruleLabels[rule.kind],
@@ -1746,13 +1845,49 @@ export async function checkRules(
       }
     }
   }
-  const everyBlock = blocksByFile.flatMap((entry) => entry.blocks).filter((block) => block.kind !== "import");
+  // Runtime project rules aggregate over runnable blocks only; static
+  // and proof rules are checked once, not once per block.
+  const everyBlock = blocksByFile
+    .filter((entry) => isScriptPath(entry.file) && !isTestPath(entry.file))
+    .flatMap((entry) => entry.blocks.map((block) => ({ file: entry.file, block })))
+    .filter(({ block }) => block.kind !== "import");
   for (const rule of projectRules) {
+    if (rule.enabled === false) {
+      results.push({
+        rule, scope: "project", ok: null, label: "disabled",
+        detail: "skipped: rule is off",
+      });
+      continue;
+    }
+    if (rule.kind === "static-contains" || rule.kind === "static-forbids") {
+      const checked = checkProjectStaticRule(rule, options.sourceFiles ?? files);
+      results.push({
+        rule, scope: "project", ok: checked.ok,
+        label: ruleLabels[rule.kind], detail: checked.detail,
+      });
+      continue;
+    }
+    if (rule.kind === "contract-proof") {
+      const checked = await checkProofRule(rule, proofChecker);
+      results.push({
+        rule, scope: "project", ok: checked.ok,
+        label: checked.evidence?.level ?? ruleLabels[rule.kind],
+        detail: checked.detail, evidence: checked.evidence,
+      });
+      continue;
+    }
+    if (everyBlock.length === 0) {
+      results.push({
+        rule, scope: "project", ok: null, label: "not checked yet",
+        detail: "not checked: no runnable blocks in the project",
+      });
+      continue;
+    }
     const breakers: string[] = [];
     let unchecked = 0;
     let evidence: ProofEvidence | undefined;
-    for (const block of everyBlock) {
-      const checked = await checkOneRule(rule, block, registry, runInput, proofChecker);
+    for (const { file, block } of everyBlock) {
+      const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file);
       if (checked.ok === false) breakers.push(block.name);
       if (checked.ok === null) unchecked += 1;
       evidence ??= checked.evidence;
@@ -1760,18 +1895,20 @@ export async function checkRules(
     results.push({
       rule,
       scope: "project",
-      ok: breakers.length ? false : unchecked === everyBlock.length && everyBlock.length ? null : true,
+      ok: breakers.length ? false : unchecked === everyBlock.length ? null : true,
       label: evidence?.level ?? ruleLabels[rule.kind],
       detail: breakers.length
         ? `broken by ${breakers.join(", ")}`
-        : unchecked
-          ? `held where checked; ${unchecked} block(s) not checked`
-          : `held on ${everyBlock.length} blocks`,
+        : unchecked === everyBlock.length
+          ? "not checked on any block"
+          : unchecked
+            ? `held where checked; ${unchecked} block(s) not checked`
+            : `held on ${everyBlock.length} blocks`,
       evidence,
     });
   }
   for (const result of results) {
-    sink(`Rule [${result.scope}] ${result.ok === null ? "Unchecked" : result.ok ? "Held" : "Broken"} (${result.label}): ${result.rule.text} — ${result.detail}`);
+    sink(`Rule [${result.scope}] ${result.label === "disabled" ? "Skipped" : result.ok === null ? "Unchecked" : result.ok ? "Held" : "Broken"} (${result.label}): ${result.rule.text} — ${result.detail}`);
   }
   return results;
 }

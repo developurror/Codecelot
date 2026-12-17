@@ -47,8 +47,9 @@ test("popped-out view fills its window, not a slot cell", () => {
 // every source file plus the open file overlay.
 test("live matching considers vue/ts sources, not just runnable js", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
-  assert.match(app, /entry\.kind === "file" && isLiveSourcePath\(entry\.path\)/);
-  assert.match(app, /setLiveSourceFiles\(allSources\);/);
+  assert.match(app, /isLiveSourcePath\(entry\.path\) \|\| isRuleSourcePath\(entry\.path\)/);
+  assert.match(app, /setLiveSourceFiles\(liveSources\);/);
+  assert.match(app, /setSourceFiles\(ruleSources\);/);
   // Runner set stays runnable JS only.
   assert.match(app, /const loaded = allSources\.filter\(\(file\) => \/\\\.\(js\|mjs\|cjs\)\$\/\.test\(file\.path\)\);/);
   assert.match(app, /buildLiveFiles\(\s*liveSourceFiles\.length \? liveSourceFiles : projectFiles,/s);
@@ -319,7 +320,7 @@ test("agent write/run tools are wired in the UI", () => {
   assert.match(app, /Proof obligation \(SMT-LIB\)/);
   assert.match(app, /\/result`, \{\n\s+method: "POST",/);
   assert.match(app, /runTestsAction\(tests, block \|\| file \|\| "all", files, \{ fromAgent: true \}\)/);
-  assert.match(app, /checkRulesAction\(\{ file, block, files, meta, fromAgent: true \}\)/);
+  assert.match(app, /checkRulesAction\(\{ file, block, files, sourceFiles: sources, meta, fromAgent: true \}\)/);
   assert.match(app, /previewRegistryFor\(/);
   assert.match(app, /Agent chain run/);
   // Agent runs never trigger auto-fix.
@@ -546,4 +547,24 @@ test("eslint and skills tab wiring, duplicates removed", () => {
   assert.match(styles, /\.skillsBody \{ padding: 12px 14px 16px; \}/);
   assert.doesNotMatch(app, /Load project skills/);
   assert.doesNotMatch(app, /skills: \{entry\.skillFiles/);
+});
+
+// Regression: project static rules checked parsed blocks from runnable
+// JS only, so a Vue setup console.log held on 0 blocks. The checker
+// must get every source file, and saved rules list as title cards with
+// an on/off switch that persists at once.
+test("project static rules scan all sources; rule cards expand with a switch", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(app, /\{ sourceFiles: scopedSources \}/);
+  assert.match(app, /sourceFiles: sources, meta, fromAgent: true/);
+  assert.match(app, /className=\{`ruleCard\$\{enabled \? "" : " ruleCardOff"\}`\}/);
+  assert.match(app, /aria-expanded=\{expanded\}/);
+  assert.match(app, /role="switch"[\s\S]*?onChange=\{\(event\) => void toggleRule\(index, event\.target\.checked\)\}/);
+  assert.match(app, /fa-trash-can[\s\S]*?Remove/);
+  assert.match(app, /fa-plus ruleAddIcon[\s\S]*?Add rule/);
+  assert.match(app, /fa-floppy-disk ruleSaveIcon/);
+  assert.match(app, /fa-shield-halved ruleCheckIcon[\s\S]*?Check rules/);
+  assert.match(styles, /\.ruleCard \{/);
+  assert.match(styles, /\.ruleCardOff \{ opacity: 0\.65; \}/);
 });

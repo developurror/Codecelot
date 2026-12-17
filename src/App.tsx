@@ -64,6 +64,7 @@ import {
   exampleFieldTexts,
   findDataConsumers,
   findImporters,
+  isRuleSourcePath,
   locateInStack,
   loadPreviewRegistry,
   loadRegistry,
@@ -623,6 +624,9 @@ export function App() {
   // projectFiles stays runnable JS only, which is what the runner wants;
   // matching against that alone gave Vue/TS projects zero candidates.
   const [liveSourceFiles, setLiveSourceFiles] = useState<ProjectFile[]>([]);
+  // Every code file a project static rule scans as whole text (Vue/TS
+  // setup and code outside blocks included), wider than live matching.
+  const [sourceFiles, setSourceFiles] = useState<ProjectFile[]>([]);
   // Configs the project already has (EditorConfig, tsconfig, ESLint…),
   // detected read-only by the server. Settings shows them with sources.
   const [languageConfigs, setLanguageConfigs] = useState<DetectedConfig[]>([]);
@@ -633,6 +637,9 @@ export function App() {
   const [testResults, setTestResults] = useState<TestResult[]>([]);
   const [ruleResults, setRuleResults] = useState<RuleResult[]>([]);
   const [ruleDraft, setRuleDraft] = useState<Rule[]>([]);
+  // Saved rules list as title-only cards; expanding one shows its
+  // full edit fields. Indexes into ruleDraft for the current scope.
+  const [expandedRules, setExpandedRules] = useState<Set<number>>(new Set());
   const [testEditor, setTestEditor] = useState<{ path: string; text: string; saved: string } | null>(null);
   const [specDrafts, setSpecDrafts] = useState<Record<string, SpecCardDraft>>({});
   const [previewTodos, setPreviewTodos] = useState<{ id: number; title: string; done: boolean }[]>([]);
@@ -1250,11 +1257,15 @@ export function App() {
     }
   }, []);
 
-  const loadProjectFiles = useCallback(async (projectName: string, knownEntries?: FileEntry[]) => {
+  // fetchProjectFiles reads every source file once and splits it into
+  // the sets callers need: runnable JS for the runner, live-matching
+  // sources, and all code files for project static rules. State is
+  // updated here; the returned sets are fresh even before it lands.
+  const fetchProjectFiles = useCallback(async (projectName: string, knownEntries?: FileEntry[]) => {
     void loadLanguageConfigs(projectName);
     const entriesToUse = knownEntries ?? (await loadEntries(projectName));
     const sources = entriesToUse.filter(
-      (entry) => entry.kind === "file" && isLiveSourcePath(entry.path),
+      (entry) => entry.kind === "file" && (isLiveSourcePath(entry.path) || isRuleSourcePath(entry.path)),
     );
     const fetched = await Promise.all(sources.map(async (entry) => {
       const response = await fetch(
@@ -1263,11 +1274,19 @@ export function App() {
       return response.ok ? { path: entry.path, text: await response.text() } : null;
     }));
     const allSources = fetched.filter((file): file is ProjectFile => file !== null);
-    setLiveSourceFiles(allSources);
+    const liveSources = allSources.filter((file) => isLiveSourcePath(file.path));
+    const ruleSources = allSources.filter((file) => isRuleSourcePath(file.path));
     const loaded = allSources.filter((file) => /\.(js|mjs|cjs)$/.test(file.path));
+    setLiveSourceFiles(liveSources);
+    setSourceFiles(ruleSources);
     setProjectFiles(loaded);
-    return loaded;
+    return { runnable: loaded, liveSources, sources: ruleSources };
   }, [loadEntries, loadLanguageConfigs]);
+
+  const loadProjectFiles = useCallback(async (projectName: string, knownEntries?: FileEntry[]) => {
+    const { runnable } = await fetchProjectFiles(projectName, knownEntries);
+    return runnable;
+  }, [fetchProjectFiles]);
 
   const loadMetadata = useCallback(async (projectName: string) => {
     try {
@@ -2790,6 +2809,7 @@ export function App() {
         ? (metadata.blockRules[metaKey(currentFile, scopeName)] ?? [])
         : metadata.projectRules,
     );
+    setExpandedRules(new Set());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedBlockId, selectedMember, currentFile]);
 
@@ -2808,6 +2828,50 @@ export function App() {
     }
   }
 
+  // savedScopeRules is the persisted list for the current scope, used
+  // by the card switch/remove so they take effect at once without
+  // saving unrelated draft edits.
+  function savedScopeRules(): Rule[] {
+    return scopeName
+      ? (metadata.blockRules[metaKey(currentFile, scopeName)] ?? [])
+      : metadata.projectRules;
+  }
+
+  async function persistScopeRules(rules: Rule[]) {
+    if (scopeName) {
+      const key = metaKey(currentFile, scopeName);
+      await saveMetadata({ ...metadata, blockRules: { ...metadata.blockRules, [key]: rules } });
+    } else {
+      await saveMetadata({ ...metadata, projectRules: rules });
+    }
+  }
+
+  // toggleRule flips one card's switch and persists it right away, so
+  // the next Check rules already skips (or runs) it. A rule that only
+  // exists in the draft just flips there until Save.
+  async function toggleRule(index: number, enabled: boolean) {
+    setRuleDraft(ruleDraft.map((entry, at) => (at === index ? { ...entry, enabled } : entry)));
+    const saved = savedScopeRules();
+    if (index >= saved.length) return;
+    await persistScopeRules(saved.map((entry, at) => (at === index ? { ...entry, enabled } : entry)));
+    log(`Rule ${enabled ? "on" : "off"}: ${ruleDraft[index]?.text || "untitled rule"}${enabled ? "" : " (skipped when checking)"}.`);
+  }
+
+  // removeRule deletes one card from the draft and, when it was saved,
+  // from the persisted list at once.
+  async function removeRule(index: number) {
+    const removed = ruleDraft[index];
+    setRuleDraft(ruleDraft.filter((_, at) => at !== index));
+    setExpandedRules(new Set([...expandedRules]
+      .filter((at) => at !== index)
+      .map((at) => (at > index ? at - 1 : at))));
+    const saved = savedScopeRules();
+    if (index < saved.length) {
+      await persistScopeRules(saved.filter((_, at) => at !== index));
+    }
+    log(`Rule removed: ${removed?.text || "untitled rule"}.`);
+  }
+
   // checkRulesAction is the one rule checker: Rules tab and the agent
   // check_rules job both land results here. Agent runs may filter to
   // one file/block, pass fresh files/metadata, and get results back.
@@ -2815,6 +2879,7 @@ export function App() {
     file?: string;
     block?: string;
     files?: ProjectFile[];
+    sourceFiles?: ProjectFile[];
     meta?: ProjectMeta;
     fromAgent?: boolean;
   } = {}): Promise<RuleResult[]> {
@@ -2822,11 +2887,21 @@ export function App() {
     if (parsedInput === null && !options.fromAgent) return [];
     const input = parsedInput ?? {};
     const files = options.files ?? projectFiles;
+    // Project static rules scan every source file as whole text, not
+    // just runnable JS blocks: Vue setup and code outside blocks
+    // count. A check from the editor overlays the open file's unsaved
+    // text; agent/recheck runs pass fresh disk sources instead.
+    const allSources = options.sourceFiles ?? (() => {
+      const known = sourceFiles.length ? sourceFiles : liveSourceFiles.length ? liveSourceFiles : projectFiles;
+      if (!currentFile || !isRuleSourcePath(currentFile)) return known;
+      const byPath = new Map(known.map((file) => [file.path, file]));
+      byPath.set(currentFile, { path: currentFile, text: lspWholeText });
+      return [...byPath.values()];
+    })();
     const meta = options.meta ?? metadata;
     setBusy("Checking rules");
     try {
-      const allBlocksByFile = files
-        .filter((file) => !file.path.includes(".test."))
+      const ruleBlocksByFile = allSources
         .map((file) => {
           const parsed = parseBlocks(file.text, file.path);
           const memberBlocks = parsed.flatMap((block) =>
@@ -2851,7 +2926,7 @@ export function App() {
         });
       // Agent filter: one file and/or one block (a class name includes
       // its members). Project rules then check only what is in scope.
-      let blocksByFile = allBlocksByFile;
+      let blocksByFile = ruleBlocksByFile;
       if (options.file) {
         blocksByFile = blocksByFile.filter((entry) => entry.file === options.file);
         if (blocksByFile.length === 0) {
@@ -2872,6 +2947,28 @@ export function App() {
           throw new Error(`check_rules: no block ${wanted} found${options.file ? ` in ${options.file}` : ""}.`);
         }
       }
+      // Static scan scope follows the same filter: whole project, one
+      // file's whole text, or the selected blocks' text padded to its
+      // real lines so locations still report file:line. A class and
+      // its members overlap, so contained blocks drop out.
+      const scopedSources = options.block
+        ? blocksByFile.flatMap((entry) => {
+            const widestFirst = [...entry.blocks]
+              .sort((left, right) => (right.endOffset - right.startOffset) - (left.endOffset - left.startOffset));
+            const kept: typeof entry.blocks = [];
+            for (const block of widestFirst) {
+              if (!kept.some((other) => block.startOffset >= other.startOffset && block.endOffset <= other.endOffset)) {
+                kept.push(block);
+              }
+            }
+            return kept.map((block) => ({
+              path: entry.file,
+              text: "\n".repeat(Math.max(0, block.startLine - 1)) + block.code,
+            }));
+          })
+        : options.file
+          ? allSources.filter((file) => file.path === options.file)
+          : allSources;
       const results = await checkRules(
         files,
         blocksByFile,
@@ -2889,11 +2986,13 @@ export function App() {
             return { status: "unavailable" as const, detail: error instanceof Error ? error.message : "solver unreachable" };
           }
         },
+        { sourceFiles: scopedSources },
       );
       setRuleResults(results);
       const held = results.filter((result) => result.ok === true).length;
-      const unchecked = results.filter((result) => result.ok === null).length;
-      log(`Rules: ${held} held, ${results.length - held - unchecked} broken${unchecked ? `, ${unchecked} not checked` : ""}. Labels say how strong each check is.`);
+      const disabled = results.filter((result) => result.label === "disabled").length;
+      const unchecked = results.filter((result) => result.ok === null && result.label !== "disabled").length;
+      log(`Rules: ${held} held, ${results.length - held - unchecked - disabled} broken${unchecked ? `, ${unchecked} not checked` : ""}${disabled ? `, ${disabled} skipped (disabled)` : ""}. Labels say how strong each check is.`);
       if (!options.fromAgent && results.some((result) => result.ok === false)) maybeAutoFix(`Rules broken: ${results.filter((result) => result.ok === false).map((result) => `${result.rule.text}: ${result.detail}`).join("; ")}`);
       return results;
     } catch (error) {
@@ -4854,7 +4953,7 @@ export function App() {
         : "No block selected.",
       `Whole open file:\n${fileText.slice(0, 12000)}`,
       `Unit tests: ${visibleTests.map((test) => `${test.blockName}: ${test.description}`).join("; ") || "none"}`,
-      `Project rules: ${metadata.projectRules.map((rule) => rule.text).join("; ") || "none"}`,
+      `Project rules: ${metadata.projectRules.map((rule) => rule.enabled === false ? `${rule.text} (off)` : rule.text).join("; ") || "none"}`,
       selectedBlock
         ? `Block rules: ${(metadata.blockRules[metaKey(currentFile, selectedBlock.name)] ?? []).map((rule) => rule.text).join("; ") || "none"}`
         : "",
@@ -5680,8 +5779,8 @@ export function App() {
   // a check job sees the agent's latest writes, not stale state.
   async function freshProjectFiles() {
     const freshEntries = await loadEntries(project);
-    const files = await loadProjectFiles(project, freshEntries);
-    return { entries: freshEntries, files };
+    const { runnable: files, sources } = await fetchProjectFiles(project, freshEntries);
+    return { entries: freshEntries, files, sources };
   }
 
   // blockFileIn names the file a block (or Class.member) lives in.
@@ -5727,7 +5826,7 @@ export function App() {
   async function runAgentRuleJob(args: Record<string, unknown>): Promise<JobResult> {
     const file = stringArg(args, "file");
     const block = stringArg(args, "block");
-    const { entries: freshEntries, files } = await freshProjectFiles();
+    const { entries: freshEntries, files, sources } = await freshProjectFiles();
     if (file && !freshEntries.some((entry) => entry.path === file)) {
       throw new Error(`check_rules: no file ${file} in this project.`);
     }
@@ -5753,8 +5852,8 @@ export function App() {
     } catch {
       // Keep the metadata already in state.
     }
-    const results = await checkRulesAction({ file, block, files, meta, fromAgent: true });
-    const result = ruleJobResult(results, (scope) => blockFileIn(files, scope));
+    const results = await checkRulesAction({ file, block, files, sourceFiles: sources, meta, fromAgent: true });
+    const result = ruleJobResult(results, (scope) => blockFileIn(sources, scope));
     if (results.length === 0) {
       result.summary = `No rules matched${file ? ` file ${file}` : ""}${block ? ` block ${block}` : ""} (0/0 rules held)`;
     }
@@ -5769,7 +5868,7 @@ export function App() {
     const block = stringArg(args, "block");
     const obligations: { scope: string; rule: string; obligation?: string; error?: string }[] = [];
     const add = (scope: string, rule: Rule) => {
-      if (rule.kind !== "contract-proof") return;
+      if (rule.kind !== "contract-proof" || rule.enabled === false) return;
       try {
         obligations.push({ scope, rule: rule.text, obligation: proofObligation(rule) });
       } catch (error) {
@@ -6150,9 +6249,9 @@ export function App() {
       if (controller.signal.aborted) throw new DOMException("Stopped.", "AbortError");
       harnessOk = true;
       await loadEntries(project);
-      const loaded = await loadProjectFiles(project);
+      const { runnable: loaded, sources } = await fetchProjectFiles(project);
       if (currentFile && !isDirty) await openFile(project, currentFile, "activate").catch(() => {});
-      const outcome = await recheckAfterApply(loaded);
+      const outcome = await recheckAfterApply(loaded, sources);
       appendLine(outcome.summary);
       await refreshCheckpoints();
     } catch (error) {
@@ -6256,23 +6355,27 @@ export function App() {
   }
 
   // recheckAfterApply reruns all tests and rules on fresh file contents.
-  async function recheckAfterApply(loaded: ProjectFile[]): Promise<{ ok: boolean; summary: string }> {
+  async function recheckAfterApply(loaded: ProjectFile[], sources: ProjectFile[] = loaded): Promise<{ ok: boolean; summary: string }> {
     const tests = collectTests(loaded, consoleSink);
     const testOutcome = await runTests(loaded, tests, consoleSink);
     setTestResults(testOutcome);
-    const blocksByFile = loaded
-      .filter((file) => !file.path.includes(".test."))
+    const blocksByFile = sources
       .map((file) => ({ file: file.path, blocks: parseBlocks(file.text, file.path) }));
     const input = (() => { try { return JSON.parse(runInputText) as unknown; } catch { return {}; } })();
-    const ruleOutcome = await checkRules(loaded, blocksByFile, metadata.blockRules, metadata.projectRules, input, consoleSink);
+    const ruleOutcome = await checkRules(
+      loaded, blocksByFile, metadata.blockRules, metadata.projectRules, input, consoleSink,
+      undefined, { sourceFiles: sources },
+    );
     setRuleResults(ruleOutcome);
     const testsPassed = testOutcome.filter((result) => result.ok).length;
-    const rulesHeld = ruleOutcome.filter((result) => result.ok).length;
+    const rulesHeld = ruleOutcome.filter((result) => result.ok === true).length;
+    const rulesDisabled = ruleOutcome.filter((result) => result.label === "disabled").length;
+    const rulesUnchecked = ruleOutcome.filter((result) => result.ok === null && result.label !== "disabled").length;
     const failures = [
       ...testOutcome.filter((result) => !result.ok).map((result) => `test ${result.test.description}: ${result.error}`),
-      ...ruleOutcome.filter((result) => !result.ok).map((result) => `rule ${result.rule.text}: ${result.detail}`),
+      ...ruleOutcome.filter((result) => result.ok === false).map((result) => `rule ${result.rule.text}: ${result.detail}`),
     ];
-    const summary = `Unit tests ${testsPassed}/${testOutcome.length} passed. Rules ${rulesHeld}/${ruleOutcome.length} held.${failures.length ? ` Failing: ${failures.join("; ")}` : ""}`;
+    const summary = `Unit tests ${testsPassed}/${testOutcome.length} passed. Rules ${rulesHeld}/${ruleOutcome.length} held${rulesUnchecked ? `, ${rulesUnchecked} not checked` : ""}${rulesDisabled ? `, ${rulesDisabled} skipped (disabled)` : ""}.${failures.length ? ` Failing: ${failures.join("; ")}` : ""}`;
     log(summary);
     return { ok: failures.length === 0, summary };
   }
@@ -6314,7 +6417,7 @@ export function App() {
     });
     // Reloading project files also reloads tree entries, so a newly created
     // test file appears in the tree and the Unit tests list right away.
-    const loaded = await loadProjectFiles(project);
+    const { runnable: loaded, sources } = await fetchProjectFiles(project);
     if (isTestFile) {
       const updated = loaded.find((file) => file.path === proposal.file);
       if (updated) setTestEditor({ path: updated.path, text: updated.text, saved: updated.text });
@@ -6334,7 +6437,7 @@ export function App() {
       }
     }
     log(`Applied proposal: ${proposal.title}`);
-    return recheckAfterApply(loaded);
+    return recheckAfterApply(loaded, sources);
   }
 
   async function resolveProposal(entryIndex: number, proposalIndex: number, accept: boolean) {
@@ -7503,7 +7606,7 @@ export function App() {
         }}
       />
       <button type="button" disabled={chatBusy || !(draftInputs[kind] ?? "").trim()} onClick={() => draftRequest(kind)}>
-        {chatBusy ? <span className="spinner" /> : null} Draft with agent
+        {chatBusy ? <span className="spinner" /> : <i className="fa-solid fa-wand-magic-sparkles" aria-hidden="true" />} Draft with agent
       </button>
     </div>
   );
@@ -7924,8 +8027,45 @@ export function App() {
                   <span className="lightbulb" title={tabHelp.Rules}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 <p className="panelText">Labelled by how each was checked. Generated cases are not a proof; only a Z3-checked model earns the proof label, and it proves the model, not yet the code body.</p>
-                {ruleDraft.map((rule, index) => (
-                  <div key={index} className="ruleRow">
+                {ruleDraft.map((rule, index) => {
+                  const expanded = expandedRules.has(index);
+                  const enabled = rule.enabled !== false;
+                  return (
+                  <div key={index} className={`ruleCard${enabled ? "" : " ruleCardOff"}`}>
+                    <div className="ruleCardHeader">
+                      <button
+                        type="button"
+                        className="ruleCardTitle"
+                        aria-expanded={expanded}
+                        title={expanded ? "Collapse this rule" : "Expand to edit this rule"}
+                        onClick={() => setExpandedRules(new Set(
+                          expanded
+                            ? [...expandedRules].filter((at) => at !== index)
+                            : [...expandedRules, index],
+                        ))}
+                      >
+                        <i className={`fa-solid fa-chevron-${expanded ? "down" : "right"}`} aria-hidden="true" />
+                        <span>{rule.text.trim() || "Untitled rule"}</span>
+                        {!enabled ? <span className="ruleOffLabel">off</span> : null}
+                      </button>
+                      <label
+                        className="switchControl"
+                        title={enabled
+                          ? "Rule is on. Switch off to skip it when checking (it stays saved)."
+                          : "Rule is off and skipped when checking. Switch on to run it again."}
+                      >
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          aria-label={`${enabled ? "Disable" : "Enable"} rule ${rule.text.trim() || "untitled"}`}
+                          checked={enabled}
+                          onChange={(event) => void toggleRule(index, event.target.checked)}
+                        />
+                        <span className="switchTrack" aria-hidden="true" />
+                      </label>
+                    </div>
+                    {expanded ? (
+                    <div className="ruleCardBody">
                     <input
                       value={rule.text}
                       placeholder="What must hold, in plain language"
@@ -7952,7 +8092,6 @@ export function App() {
                           onChange={(event) => setRuleDraft(ruleDraft.map((entry, at) => (at === index ? { ...entry, pattern: event.target.value } : entry)))}
                         />
                       ) : null}
-                      <button type="button" title="Delete this rule" onClick={() => setRuleDraft(ruleDraft.filter((_, at) => at !== index))}>×</button>
                     </div>
                     {rule.kind.startsWith("contract-") ? (
                       <div className="contractFields">
@@ -7989,24 +8128,35 @@ export function App() {
                         ) : null}
                       </div>
                     ) : null}
-                    <span className="ruleLabel">{ruleLabels[rule.kind]}</span>
+                    <div className="ruleCardFooter">
+                      <span className="ruleLabel">{enabled ? ruleLabels[rule.kind] : "disabled"}</span>
+                      <button type="button" className="ruleRemoveButton" title="Remove this rule" onClick={() => void removeRule(index)}>
+                        <i className="fa-solid fa-trash-can" aria-hidden="true" /> Remove
+                      </button>
+                    </div>
+                    </div>
+                    ) : null}
                   </div>
-                ))}
+                  );
+                })}
                 <div className="panelActions">
-                  <button type="button" onClick={() => setRuleDraft([...ruleDraft, { text: "", kind: "static-forbids", pattern: "" }])}>
-                    Add rule
+                  <button type="button" onClick={() => {
+                    setRuleDraft([...ruleDraft, { text: "", kind: "static-forbids", pattern: "", enabled: true }]);
+                    setExpandedRules(new Set([...expandedRules, ruleDraft.length]));
+                  }}>
+                    <i className="fa-solid fa-plus ruleAddIcon" aria-hidden="true" /> Add rule
                   </button>
                   <button type="button" disabled={Boolean(busy)} onClick={() => void saveRulesAction()}>
-                    {busy === "Saving rules" ? <span className="spinner" /> : null} {selectedBlock ? "Save rules" : "Save project rules"}
+                    {busy === "Saving rules" ? <span className="spinner" /> : <i className="fa-solid fa-floppy-disk ruleSaveIcon" aria-hidden="true" />} {selectedBlock ? "Save rules" : "Save project rules"}
                   </button>
                   <button type="button" disabled={Boolean(busy)} onClick={() => void checkRulesAction()}>
-                    {busy === "Checking rules" ? <span className="spinner" /> : null} Check rules
+                    {busy === "Checking rules" ? <span className="spinner" /> : <i className="fa-solid fa-shield-halved ruleCheckIcon" aria-hidden="true" />} Check rules
                   </button>
                 </div>
                 <ul className="resultList">
                   {ruleResults.map((result, index) => (
                     <li key={index} className={result.ok === null ? "resultUnchecked" : result.ok ? "resultOk" : "resultBad"}>
-                      {result.ok === null ? "Not checked" : result.ok ? "Held" : "Broken"} [{result.scope}] {result.rule.text} ({result.label}) — {result.detail}
+                      {result.label === "disabled" ? "Skipped" : result.ok === null ? "Not checked" : result.ok ? "Held" : "Broken"} [{result.scope}] {result.rule.text} ({result.label}) — {result.detail}
                       {result.evidence?.counterexample !== undefined ? (
                         <div className="ruleEvidence">counterexample: {displayValue(result.evidence.counterexample)}</div>
                       ) : null}
