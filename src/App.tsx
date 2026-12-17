@@ -114,7 +114,9 @@ import {
   buildConnections,
   configKindLabels,
   effectiveEditorSettings,
+  treeWirePaths,
   type ConfigKind,
+  type ConnectionRow,
   type DetectedConfig,
   type FileConnections,
 } from "./languageSupport.ts";
@@ -6264,12 +6266,16 @@ export function App() {
       if (!isTestFile(file)) continue;
       const tested = [...new Set(collectedTests.filter((test) => test.file === file).map((test) => test.blockName).filter(Boolean))];
       for (const name of tested) {
+        // Wire target is the file defining the tested block, so the
+        // magenta test wire can run between the two tree rows.
+        const defining = allBlocksByFile.find((entry) =>
+          !isTestFile(entry.file) && entry.blocks.some((block) => block.name === name));
         testRows.push({
           key: `test-${file}-${name}`,
           kind: "test" as const,
           label: `${file} → tests ${name}`,
           fromFile: file,
-          toFile: "",
+          toFile: defining?.file ?? "",
           blockName: name,
         });
       }
@@ -6537,7 +6543,7 @@ export function App() {
                   <span className="lightbulb" title={tabHelp.Project}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                   <span className="projectName">{project || "—"}</span>
                 </div>
-                <div className="relationshipLegend" title="Gold arrow: exported from this file. Cyan arrow: import into the open file. File badges count imports and exports. Magenta: tests.">
+                <div className="relationshipLegend" title="Wires in the tree connect importing files to the files they take from: cyan import, gold re-export, magenta tests. They hide when the panel is too slim; the count badges stay. Gold arrow on a block: exported from this file.">
                   <span className="legendExport">● exported</span>
                   <span className="legendImport">● imports</span>
                   <span className="legendTest">● tests</span>
@@ -6613,30 +6619,17 @@ export function App() {
                       />
                     ))}
                   </ul>
-                  <div className="relationshipWires" aria-label="Import and export connections">
-                    <div className="relationshipHeading">
-                      <span>Import / export connections</span>
-                      <span className="lightbulb" title="Each row is one import or re-export wired to the file it takes from, resolved through relative paths and tsconfig aliases. Click a row to open the source file."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
-                    </div>
-                    {relationships.length > 0 ? relationships.map((row) => (
-                      <button
-                        key={row.key}
-                        type="button"
-                        className={`relationshipRow ${row.kind}`}
-                        title={`${row.label} — click to open ${row.toFile || row.fromFile}`}
-                        onClick={() => {
-                          const target = row.toFile || row.fromFile;
-                          setSelectedTreePath(target);
-                          void openFile(project, target, "preview").catch((error) => log(String(error)));
-                        }}
-                      >
-                        <span className="angularWire" aria-hidden="true" />
-                        <span>{row.label}</span>
-                      </button>
-                    )) : (
-                      <p className="panelText relationshipEmpty">No import or export connections found in this project's source files yet.</p>
-                    )}
-                  </div>
+                  <TreeWires
+                    rows={relationships}
+                    currentFile={currentFile}
+                    onOpenFile={(path) => {
+                      setSelectedTreePath(path);
+                      void openFile(project, path, "preview").catch((error) => log(String(error)));
+                    }}
+                  />
+                  {relationships.length === 0 ? (
+                    <p className="panelText relationshipEmpty">No import or export connections found in this project's source files yet.</p>
+                  ) : null}
                 </div>
                 <div className="treeActions">
                   <button
@@ -9027,6 +9020,100 @@ function performanceRows(metadata: ProjectMeta) {
   return rows;
 }
 
+
+// TreeWires draws the import/export/test connections as angular wires
+// in the tree's right gutter (Space style) instead of a separate list:
+// dot on the source row, lane run, arrowhead into the importing row.
+// It measures the visible file rows, so collapsed or filtered-out
+// files simply have no wire. When the panel is too slim the wires
+// hide entirely and only the count badges remain.
+function TreeWires({
+  rows,
+  currentFile,
+  onOpenFile,
+}: {
+  rows: ConnectionRow[];
+  currentFile: string;
+  onOpenFile: (path: string) => void;
+}) {
+  const svgRef = useRef<SVGSVGElement>(null);
+  const [geometry, setGeometry] = useState<{ width: number; height: number; centers: Map<string, number> }>(
+    { width: 0, height: 0, centers: new Map() },
+  );
+  const geometryKey = useRef("");
+  useEffect(() => {
+    const wrap = svgRef.current?.parentElement;
+    if (!wrap) return;
+    let frame = 0;
+    const measure = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const wrapRect = wrap.getBoundingClientRect();
+        const centers = new Map<string, number>();
+        wrap.querySelectorAll<HTMLElement>("[data-tree-path]").forEach((row) => {
+          const path = row.dataset.treePath;
+          if (!path) return;
+          const rect = row.getBoundingClientRect();
+          centers.set(path, rect.top - wrapRect.top + rect.height / 2);
+        });
+        // Height from the tree list itself: the overlay svg must not
+        // feed its own old height back into the measurement.
+        const treeRect = wrap.querySelector("ul.tree")?.getBoundingClientRect();
+        const height = treeRect ? Math.ceil(treeRect.bottom - wrapRect.top) : wrap.clientHeight;
+        const next = { width: wrap.clientWidth, height, centers };
+        const key = `${next.width}x${next.height}:${[...centers].map(([path, y]) => `${path}@${Math.round(y)}`).join("|")}`;
+        if (key !== geometryKey.current) {
+          geometryKey.current = key;
+          setGeometry(next);
+        }
+      });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(wrap);
+    const treeList = wrap.querySelector("ul.tree");
+    if (treeList) observer.observe(treeList);
+    return () => { cancelAnimationFrame(frame); observer.disconnect(); };
+  }, [rows, currentFile]);
+  const wires = treeWirePaths(rows, geometry.centers, geometry.width, currentFile);
+  // Reserve the gutter only while wires show, so a slim panel (or a
+  // project with no visible connections) keeps the full row width.
+  useEffect(() => {
+    const wrap = svgRef.current?.parentElement;
+    if (wrap) wrap.dataset.wires = wires.length > 0 ? "shown" : "hidden";
+  }, [wires.length]);
+  if (wires.length === 0) return <svg ref={svgRef} className="treeWires" aria-hidden="true" />;
+  return (
+    <svg
+      ref={svgRef}
+      className="treeWires"
+      width={geometry.width}
+      height={geometry.height}
+      viewBox={`0 0 ${geometry.width} ${geometry.height}`}
+      aria-label="Import and export connections in the tree"
+    >
+      {wires.map((wire) => (
+        <g
+          key={wire.key}
+          className={`treeWire ${wire.kind}${wire.focused ? " focused" : ""}`}
+          role="button"
+          tabIndex={0}
+          aria-label={`${wire.label}. Activate to open ${wire.toFile}.`}
+          onClick={() => onOpenFile(wire.toFile)}
+          onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onOpenFile(wire.toFile); } }}
+        >
+          <title>{`${wire.label} — click to open ${wire.toFile}`}</title>
+          <path d={wire.path} fill="none" />
+          <circle cx={wire.laneX} cy={wire.sourceY} r="3" />
+          <polygon
+            points={`${wire.contentRight + 1},${wire.targetY} ${wire.contentRight + 10},${wire.targetY - 4.5} ${wire.contentRight + 10},${wire.targetY + 4.5}`}
+          />
+        </g>
+      ))}
+    </svg>
+  );
+}
+
 // TreeRow renders folders, files, and each file's blocks nested under it,
 // like the Space Project panel: type labels, magenta test badges, export
 // arrows. Chevron clicks expand/collapse without opening anything; search
@@ -9102,6 +9189,7 @@ function TreeRow({
           node.kind === "folder" && dropPath === node.path ? "dropTarget" : "",
         ].filter(Boolean).join(" ")}
         style={{ paddingLeft: `${8 + depth * 16}px` }}
+        data-tree-path={node.kind === "file" ? node.path : undefined}
         draggable
         title={`Drag to move ${node.path}`}
         onDragStart={(event) => {

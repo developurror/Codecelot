@@ -382,6 +382,15 @@ test("language support wiring: detection, effective lint, connections", () => {
   // Tree blocks/connections use all sources, not runnable JS only.
   assert.match(app, /const treeSourceFiles = useMemo/);
   assert.match(app, /buildConnections\(treeSourceFiles, languageConfigs, testRows\)/);
-  assert.match(app, /Import \/ export connections/);
+  // Connections draw as angular wires inside the tree, not a list;
+  // they hide on a slim panel while the count badges stay.
+  assert.match(app, /function TreeWires\(/);
+  assert.match(app, /treeWirePaths\(rows, geometry\.centers, geometry\.width, currentFile\)/);
+  assert.match(app, /data-tree-path=\{node\.kind === "file" \? node\.path : undefined\}/);
+  assert.match(app, /wrap\.dataset\.wires = wires\.length > 0 \? "shown" : "hidden"/);
+  assert.doesNotMatch(app, /relationshipWires/);
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(styles, /@container \(max-width: 329px\) \{\s*\.treeWires \{ display: none; \}/);
+  assert.match(styles, /\.projectTreeWrap\[data-wires="shown"\] \{ padding-right: 76px; \}/);
   assert.match(app, /connectionsByFile=\{connections\.byFile\}/);
 });

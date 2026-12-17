@@ -702,7 +702,7 @@ export function buildConnections(
       const what = names.length ? names.join(", ") : "side effects";
       addRow({
         key: `imp-${file.path}-${resolved}-${statement.source}`,
-        kind: "import",
+        kind: statement.reExport ? "export" : "import",
         label: `${file.path} → ${verb} ${what} from ${resolved}`,
         fromFile: file.path,
         toFile: resolved,
@@ -712,4 +712,86 @@ export function buildConnections(
   }
   rows.sort((left, right) => left.label.localeCompare(right.label));
   return { rows: [...rows, ...testRows], byFile };
+}
+
+// --- In-tree connection wires ------------------------------------------
+
+// Below this panel width the angular wires hide and only the import /
+// export count badges stay; names and export arrows need the room.
+export const treeWireMinWidth = 330;
+// Right-hand gutter the wires run in, reserved only while they show.
+export const treeWireGutter = 76;
+
+export interface TreeWire {
+  key: string;
+  kind: ConnectionRow["kind"];
+  label: string;
+  fromFile: string;
+  toFile: string;
+  path: string;
+  laneX: number;
+  sourceY: number;
+  targetY: number;
+  contentRight: number;
+  focused: boolean;
+}
+
+// treeWirePaths turns connections between visible file rows into
+// angular wire paths in the tree's right gutter, Space style: dot on
+// the source (exporter) row, straight run in its own lane, arrowhead
+// into the importing row. Overlapping spans get separate lanes so
+// wires never merge into one line. Slim panels get no wires at all.
+export function treeWirePaths(
+  rows: ConnectionRow[],
+  rowCenters: Map<string, number>,
+  width: number,
+  currentFile = "",
+): TreeWire[] {
+  if (width < treeWireMinWidth) return [];
+  const contentRight = width - treeWireGutter;
+  const seen = new Set<string>();
+  const candidates: { row: ConnectionRow; sourceY: number; targetY: number }[] = [];
+  for (const row of rows) {
+    if (!row.fromFile || !row.toFile || row.fromFile === row.toFile) continue;
+    const pair = `${row.kind}:${row.fromFile}->${row.toFile}`;
+    if (seen.has(pair)) continue;
+    seen.add(pair);
+    const sourceY = rowCenters.get(row.toFile);
+    const targetY = rowCenters.get(row.fromFile);
+    if (sourceY === undefined || targetY === undefined) continue;
+    candidates.push({ row, sourceY, targetY });
+  }
+  // Longest spans first, so short wires fill the lanes they leave free.
+  candidates.sort((left, right) =>
+    Math.abs(right.sourceY - right.targetY) - Math.abs(left.sourceY - left.targetY));
+  const laneSpans: { low: number; high: number }[][] = [];
+  const wires: TreeWire[] = [];
+  for (const { row, sourceY, targetY } of candidates) {
+    const low = Math.min(sourceY, targetY) - 3;
+    const high = Math.max(sourceY, targetY) + 3;
+    let lane = laneSpans.findIndex((spans) =>
+      spans.every((span) => high < span.low || low > span.high));
+    if (lane < 0 && laneSpans.length < 9) {
+      lane = laneSpans.length;
+      laneSpans.push([]);
+    }
+    if (lane < 0) lane = 8; // gutter full: share the innermost lane
+    laneSpans[lane].push({ low, high });
+    const laneX = width - 12 - lane * 7;
+    wires.push({
+      key: row.key,
+      kind: row.kind,
+      label: row.label,
+      fromFile: row.fromFile,
+      toFile: row.toFile,
+      path: `M ${contentRight} ${sourceY} H ${laneX} V ${targetY} H ${contentRight + 9}`,
+      laneX,
+      sourceY,
+      targetY,
+      contentRight,
+      focused: row.fromFile === currentFile || row.toFile === currentFile,
+    });
+  }
+  // Focused wires last so they draw over the quiet ones.
+  return wires.sort((left, right) => Number(left.focused) - Number(right.focused));
 }
