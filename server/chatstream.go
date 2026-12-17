@@ -427,20 +427,38 @@ func mergeToolCallDelta(toolCalls map[int]map[string]any, delta map[string]any) 
 }
 
 // readResponsesStream folds Responses API events. The completed event
-// carries the whole response object, usage included.
+// carries the whole response object, usage included. Output items and
+// function-call argument deltas are also collected, so a provider
+// that ends the stream without a completed event still folds into a
+// reply whose reasoning and function_call items replay verbatim.
 func readResponsesStream(response *http.Response, onDelta func(string)) providerStreamResult {
 	var text strings.Builder
 	var completed []byte
+	items := map[int]map[string]any{}
+	itemAt := func(index int) map[string]any {
+		item, exists := items[index]
+		if !exists {
+			item = map[string]any{}
+			items[index] = item
+		}
+		return item
+	}
 	streamErr := sseDataLines(response.Body, func(payload string) error {
 		if payload == "[DONE]" {
 			return nil
 		}
 		var event struct {
-			Type     string          `json:"type"`
-			Delta    string          `json:"delta"`
-			Response json.RawMessage `json:"response"`
-			Error    json.RawMessage `json:"error"`
-			Message  string          `json:"message"`
+			Type        string          `json:"type"`
+			Delta       string          `json:"delta"`
+			Text        string          `json:"text"`
+			Arguments   string          `json:"arguments"`
+			Name        string          `json:"name"`
+			ItemID      string          `json:"item_id"`
+			OutputIndex *int            `json:"output_index"`
+			Item        map[string]any  `json:"item"`
+			Response    json.RawMessage `json:"response"`
+			Error       json.RawMessage `json:"error"`
+			Message     string          `json:"message"`
 		}
 		if json.Unmarshal([]byte(payload), &event) != nil {
 			return nil
@@ -453,6 +471,54 @@ func readResponsesStream(response *http.Response, onDelta func(string)) provider
 			text.WriteString(event.Delta)
 			if onDelta != nil && event.Delta != "" {
 				onDelta(event.Delta)
+			}
+		case "response.output_text.done":
+			if text.Len() == 0 && event.Text != "" {
+				text.WriteString(event.Text)
+				if onDelta != nil {
+					onDelta(event.Text)
+				}
+			}
+		case "response.output_item.added", "response.output_item.done":
+			if event.Item != nil {
+				index := len(items)
+				if event.OutputIndex != nil {
+					index = *event.OutputIndex
+				}
+				if event.Type == "response.output_item.done" {
+					items[index] = event.Item
+				} else if _, exists := items[index]; !exists {
+					items[index] = event.Item
+				}
+			}
+		case "response.function_call_arguments.delta",
+			"response.function_call_arguments.done":
+			index := len(items)
+			if event.OutputIndex != nil {
+				index = *event.OutputIndex
+			}
+			item := itemAt(index)
+			if _, ok := item["type"]; !ok {
+				item["type"] = "function_call"
+			}
+			if event.ItemID != "" {
+				if _, ok := item["id"]; !ok {
+					item["id"] = event.ItemID
+				}
+			}
+			if event.Name != "" {
+				item["name"] = event.Name
+			}
+			if event.Type == "response.function_call_arguments.done" {
+				if event.Arguments != "" {
+					item["arguments"] = event.Arguments
+				}
+			} else {
+				previous, _ := item["arguments"].(string)
+				if len(previous)+len(event.Delta) > maxProviderBodyBytes {
+					return fmt.Errorf("provider reply too large")
+				}
+				item["arguments"] = previous + event.Delta
 			}
 		case "response.completed", "response.incomplete":
 			if len(event.Response) > 0 {
@@ -474,6 +540,32 @@ func readResponsesStream(response *http.Response, onDelta func(string)) provider
 		return nil
 	})
 	data := completed
+	if len(items) > 0 {
+		indexes := make([]int, 0, len(items))
+		for index := range items {
+			indexes = append(indexes, index)
+		}
+		sort.Ints(indexes)
+		output := []map[string]any{}
+		for _, index := range indexes {
+			output = append(output, items[index])
+		}
+		if data == nil {
+			data, _ = json.Marshal(map[string]any{
+				"output_text": text.String(), "output": output,
+			})
+		} else {
+			// A completed event without output items still needs the
+			// collected ones, or tool calls in it would be lost.
+			var folded map[string]any
+			if json.Unmarshal(data, &folded) == nil {
+				if existing, _ := folded["output"].([]any); len(existing) == 0 {
+					folded["output"] = output
+					data, _ = json.Marshal(folded)
+				}
+			}
+		}
+	}
 	if data == nil {
 		data, _ = json.Marshal(map[string]any{"output_text": text.String()})
 	}
