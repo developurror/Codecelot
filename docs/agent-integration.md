@@ -659,7 +659,7 @@ Tool list, grouped by what the user sees:
 | Run project | `project_status`, `install_project`, `run_command`, `stop_command`, `monitor_health` | run |
 | Console | `run_terminal_command` (argv, no shell, checkpoint first) | run |
 | History | `git_status`, `git_diff`, `git_log`, `file_history` (timeline snapshots, read-only for the agent) | read |
-| History | `git_stage`, `git_unstage`, `git_commit`, `git_branch`, `git_init` (local Git only; no push/pull, no credentials, hooks not run) | write |
+| History | `git_stage`, `git_unstage`, `git_commit`, `git_branch`, `git_init` (agent Git is local only; push/pull are user actions in the History tab, no credentials stored, hooks not run) | write |
 
 Every tool result returns the same shapes the UI shows — a test run
 returns pass/fail per test with durations, a chain run returns

@@ -244,12 +244,34 @@ func TestGitRefusals(t *testing.T) {
 		t.Fatalf("secret diff %q, err %v", diff, err)
 	}
 
-	// No remote operations exist at all.
-	for _, action := range []string{"push", "pull", "fetch", "clone", "remote"} {
+	// Push/pull attempt plainly: no remote here, and no credentials stored.
+	for _, action := range []string{"push", "pull"} {
 		if _, err := config.gitAction(ctx, "demo", action, nil, "", "", "", ""); err == nil ||
-			!strings.Contains(err.Error(), "local") {
+			!strings.Contains(err.Error(), "no remote") {
 			t.Fatalf("action %s error: %v", action, err)
 		}
+	}
+	for _, action := range []string{"fetch", "clone", "remote"} {
+		if _, err := config.gitAction(ctx, "demo", action, nil, "", "", "", ""); err == nil ||
+			!strings.Contains(err.Error(), "unsupported") {
+			t.Fatalf("action %s error: %v", action, err)
+		}
+	}
+	// Discard restores tracked files and removes untracked ones.
+	writeProjectFile(t, projectRoot, "main.js", "one\n")
+	gitActionOK(t, config, "stage", []string{"main.js"}, "", "", "", "")
+	gitActionOK(t, config, "commit", nil, "init", "", "A", "a@example.com")
+	writeProjectFile(t, projectRoot, "main.js", "changed\n")
+	writeProjectFile(t, projectRoot, "scratch.txt", "temp\n")
+	if _, err := config.gitAction(ctx, "demo", "discard", []string{"main.js", "scratch.txt"}, "", "", "", ""); err != nil {
+		t.Fatalf("discard: %v", err)
+	}
+	content, err := os.ReadFile(filepath.Join(projectRoot, "main.js"))
+	if err != nil || strings.Contains(string(content), "changed") {
+		t.Fatalf("discard left tracked change: %q, %v", content, err)
+	}
+	if _, err := os.Stat(filepath.Join(projectRoot, "scratch.txt")); !os.IsNotExist(err) {
+		t.Fatalf("discard left untracked file: %v", err)
 	}
 }
 

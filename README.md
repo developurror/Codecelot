@@ -61,10 +61,10 @@ Early. This repo has:
   monitor a host app at its localhost address, with the full network
   request list (click a request to inspect it, click again to close)
 - a Console panel with output from runs, tests, rules, and Debugger
-- History panel: timeline snapshots of the open file (saved on save
-  and around agent writes; diff or restore any of them) and local Git
-  (status, stage, unstage, commit, branches, log, diff). No push or
-  pull and no credentials; commit hooks are not run. Editor undo
+- History panel: timeline snapshots of the open file (automatic on
+  edit pauses, save, and around agent writes; diff or restore any of
+  them) and Git (branch, stage, discard, commit, push, pull, log,
+  diff). No credentials are stored; commit hooks are not run. Editor undo
   (Ctrl+Z) and redo are kept across save and reload
 - Chat with your agent: direct model APIs (Google AI Studio,
   OpenRouter, Groq, Meta, local Ollama, or any OpenAI-compatible
