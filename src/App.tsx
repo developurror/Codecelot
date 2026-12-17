@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseBlocks, type CodeBlock } from "./blocks";
 import { OcelotMark } from "./OcelotMark.tsx";
-import { applyProposalToText, normalizeProposal, proposalActionLabel, ruleFromProposal, type ProposalMode } from "./proposals.ts";
+import { applyProposalToText, normalizeProposal, proposalActionLabel, proposalSummary, ruleFromProposal, stripEchoedInstructions, type ProposalMode } from "./proposals.ts";
 import {
   chainJobResult, diffLines, firstChainValues, permissionRows, ruleJobResult,
   testJobResult, testMatchesJob, withPermission,
@@ -6426,7 +6426,7 @@ export function App() {
         ? `Draft a new code block for ${currentFile || "the open file"}: ${text}. Propose it as new code appended to that file (mode "append").${selectedBlock ? ` The selected block ${selectedBlock.name} is context/example only: do not replace, remove, or rename it.` : ""} newCode is only the new block.`
         : kind === "test"
           ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${matchingTestFile}: ${text}. Append it (mode "append"); do not replace ${selectedBlock ? selectedBlock.name : "any existing block"}. Use exactly test("name", () => { ... }) with assertEqual(actual, expected), assertTrue(value), assertThrows(fn). No expect().toBe, no jest/vitest APIs. Use the real method names from the selected block code${selectedBlock ? `:\n${selectedBlock.code}` : ""}. A method that only console.log(...)s returns undefined; capture console.log in the test and assertEqual the captured text.`
-          : `Draft a new ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}. Use file ".codecelot/rules", mode "append", newCode as the plain-language rule text, and a structured "rule" object: {"text":"what must hold","kind":"static-forbids|static-contains|runtime-no-throw|generated-no-throw|contract-generated|contract-bounded|contract-proof","pattern":"for static kinds","pre":"caller obligation","post":"result promise, for example result >= 1","invariant":"before and after","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score)) for contract-proof","cases":100,"seed":1}. Fill every field the request implies: a page/result bound is contract-generated with post and domain; a clamp proof is contract-proof with post, domain, and model; no console.log is static-forbids with pattern "console.log". Never send only plain language when a checkable kind fits.`;
+          : `Draft a new ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}. Use file ".codecelot/rules", mode "append", newCode as the plain-language rule text, and a structured "rule" object: {"text":"what must hold","kind":"static-forbids|static-contains|runtime-no-throw|generated-no-throw|contract-generated|contract-bounded|contract-proof","pattern":"for static kinds","pre":"caller obligation","post":"result promise, for example result >= 1","invariant":"before and after","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score)) for contract-proof","cases":100,"seed":1}. Fill every field the request implies: a page/result bound is contract-generated with post and domain; a clamp proof is contract-proof with post, domain, and model; no console.log is static-forbids with pattern "console.log". Never send only plain language when a checkable kind fits. Reply, title, and description: one short sentence each; never repeat these instructions.`;
     const expectedProposal: ExpectedProposal =
       kind === "node"
         ? { kind, file: currentFile || "main.js", mode: "append", contextBlockName: selectedBlock?.name }
@@ -8766,7 +8766,7 @@ export function App() {
                           {entry.role === "assistant" ? (
                             (entry.parts ?? segmentsFromText(entry.text)).map((part, partIndex) =>
                               part.kind === "text" ? (
-                                <p key={partIndex}>{part.text}</p>
+                                <p key={partIndex}>{entry.proposals?.some((proposal) => proposal.file === ".codecelot/rules") ? proposalSummary(part.text, "Proposal ready — not applied yet.") : stripEchoedInstructions(part.text)}</p>
                               ) : (
                                 <details key={partIndex} className="toolGroup">
                                   <summary>{summarizeToolCalls(part.calls)}</summary>
@@ -8810,7 +8810,7 @@ export function App() {
                               <strong>{proposal.state === "pending" ? "Proposal ready — not applied yet" : `Proposal ${proposal.state}`}: {proposal.title}</strong>
                               <span className="proposalMeta">{proposalActionLabel(proposal)}</span>
                               {proposal.description ? <p>{proposal.description}</p> : null}
-                              {proposal.diff ? (
+                              {proposal.diff && proposal.file !== ".codecelot/rules" ? (
                                 <details open>
                                   <summary>Diff</summary>
                                   <DiffView diff={proposal.diff} />

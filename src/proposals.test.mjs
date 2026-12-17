@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyProposalToText, normalizeProposal, proposalActionLabel, ruleFromProposal } from "./proposals.ts";
+import { applyProposalToText, normalizeProposal, proposalActionLabel, proposalSummary, ruleFromProposal, stripEchoedInstructions } from "./proposals.ts";
 
 const catFile = `class Cat {
 \tconstructor(color) {
@@ -214,4 +214,37 @@ test("plain-language rule drafts infer checkable fields", () => {
   });
   assert.equal(json.rule.kind, "contract-proof");
   assert.equal(json.rule.model, "result == min(100, score)");
+});
+
+test("verbose rule proposals shrink to one short sentence, no leaked instructions", () => {
+  const leaked = "Add project-wide rule. newCode is the plain-language rule text and rule is the structured check: kind is static-forbids/static-contains (with pattern). Fill every field the request implies: no console.log needs pattern console.log. Accepting stores the rule object in .codecelot/project.json and checks it at once.";
+  const proposal = normalizeProposal({
+    title: leaked,
+    description: leaked,
+    file: ".codecelot/rules",
+    mode: "append",
+    newCode: "No console.log statements are allowed in the project.",
+    rule: { text: "No console.log statements are allowed in the project.", kind: "static-forbids", pattern: "console.log" },
+  });
+  assert.equal(proposal.title, "No console.log statements are allowed in the project.");
+  assert.equal(proposal.description, undefined);
+  assert.equal(proposalSummary(leaked, "Proposal ready — not applied yet."), "Proposal ready — not applied yet.");
+  // A normal long description keeps only its first sentence.
+  const plain = normalizeProposal({
+    title: "Feed", file: "main.js", mode: "append", newCode: "const feed = [];",
+    description: "Adds the feed list. It also wires refresh, pagination, and sorting for later.",
+  });
+  assert.equal(plain.description, "Adds the feed list.");
+});
+
+test("general chat replies drop echoed instructions and repeats", () => {
+  const echo = "Hello! You are the agent inside Codecelot, a code editor with a graph of code blocks. When tools are offered, use them. Test harness contract: a unit test is exactly test(name). Hello! You are the agent inside Codecelot, a code editor with a graph of code blocks.";
+  assert.equal(stripEchoedInstructions(echo), "Hello!");
+  assert.equal(
+    stripEchoedInstructions("You are the agent inside Codecelot. Be concise by default."),
+    "Hi — what would you like to work on?");
+  // A real answer passes through, deduped only on exact repeats.
+  assert.equal(
+    stripEchoedInstructions("The feed loads page 1 first. It appends later pages."),
+    "The feed loads page 1 first. It appends later pages.");
 });

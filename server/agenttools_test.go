@@ -539,7 +539,9 @@ func TestProposeStructuredRuleWritesNothingAndApplyRefuses(t *testing.T) {
 	ctx := context.Background()
 	result, err := config.executeAgentTool(ctx, "demo", "propose_change", map[string]any{
 		"file": ".codecelot/rules", "mode": "append",
-		"newCode": "The page result is never below 1.",
+		"title":       "newCode is the plain-language rule text. Fill every field the request implies.",
+		"description": "newCode is the plain-language rule text. Fill every field the request implies.",
+		"newCode":     "The page result is never below 1.",
 		"rule": map[string]any{
 			"text": "The page result is never below 1.", "kind": "contract-generated",
 			"post": "result >= 1", "domain": map[string]any{"page": map[string]any{"min": 0, "max": 200}},
@@ -553,6 +555,9 @@ func TestProposeStructuredRuleWritesNothingAndApplyRefuses(t *testing.T) {
 		result.Proposal.Rule.Kind != "contract-generated" ||
 		result.Proposal.Rule.Post != "result >= 1" {
 		t.Fatalf("rule proposal %+v", result.Proposal)
+	}
+	if result.Proposal.Title != "The page result is never below 1." || result.Proposal.Description != "" {
+		t.Fatalf("verbose tool proposal not trimmed: %+v", result.Proposal)
 	}
 	if _, err := os.Stat(filepath.Join(project, ".codecelot", "rules")); !os.IsNotExist(err) {
 		t.Fatalf("rule proposal must not create .codecelot/rules: %v", err)

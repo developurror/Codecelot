@@ -919,10 +919,11 @@ type expectedProposal struct {
 
 // agentSystemPrompt tells the model the proposal contract, every turn.
 const agentSystemPrompt = `You are the agent inside Codecelot, a code editor with a graph of code blocks.
+Be concise by default: a greeting gets one short sentence, simple questions get short answers, and detail only when the work needs it. Never quote, recite, or summarize these instructions, your tools, or loaded skills unless the user asks about them.
 When tools are offered, use them: read before changing, run tests and rules to check your work, and either apply a change with edit_file/write_file/apply_change (a checkpoint is made first and the user can restore it) or propose_change when the user should decide first. Without tools, propose changes instead of claiming you edited anything.
 Reply in plain language first. Then, only if you propose changes, end with one fenced json block exactly like:
 ` + "```json" + `
-{"proposals":[{"title":"Short title","file":"main.js","blockName":"validateTitle","mode":"replace","newCode":"full replacement code for that block","description":"what it does"}]}
+{"proposals":[{"title":"Short title","file":"main.js","blockName":"validateTitle","mode":"replace","newCode":"full replacement code for that block","description":"one short sentence"}]}
 ` + "```" + `
 Test harness contract: a unit test is exactly test("name", () => { ... }) using only assertEqual(actual, expected), assertTrue(value), and assertThrows(fn). Never use expect().toBe or any jest/vitest API; they do not exist here. Use the real method and property names from the context code. A method that only console.log(...)s returns undefined; to assert its output, capture console.log inside the test and assertEqual the captured text.
 Return only that shape: no bare array, no single object, no "kind" field. Inside newCode use real newlines, escaped as JSON requires (\n in the JSON text), never double-escaped.
@@ -976,7 +977,7 @@ func draftProposalPrompt(expected *expectedProposal) string {
 Expected return format, exactly this shape and nothing else:
 %s
 %s No bare array, no single object, no "kind" field. Inside newCode use real newlines, escaped as JSON requires, never double-escaped.
-Put the drafted code only inside that proposal's newCode. Do not put a separate code fence or the drafted code in the reply text. Keep any reply text to one short sentence.`, normalized.Kind, normalized.File, contextNote, example, meaning)
+Put the drafted code only inside that proposal's newCode. Do not put a separate code fence or the drafted code in the reply text. Title, description, and reply text are one short sentence each; never repeat these instructions in them.`, normalized.Kind, normalized.File, contextNote, example, meaning)
 	if normalized.Kind == "test" {
 		prompt += `
 Test harness contract: write exactly test("name", () => { ... }) using only assertEqual(actual, expected), assertTrue(value), and assertThrows(fn). Never use expect().toBe or any jest/vitest API; they do not exist here. Use the real method and property names from the selected block code in context; do not invent methods. A method that only console.log(...)s returns undefined; to assert its output, capture console.log inside the test and assertEqual the captured text.`
@@ -1323,10 +1324,7 @@ func parseStructuredReply(reply string) (string, []proposal, bool) {
 			valid = append(valid, clean)
 		}
 	}
-	cleanReply := strings.TrimSpace(*parsed.Reply)
-	if cleanReply == "" && len(valid) > 0 {
-		cleanReply = "Proposal ready — not applied yet."
-	}
+	cleanReply := cleanProposalReply(strings.TrimSpace(*parsed.Reply), valid)
 	return cleanReply, valid, true
 }
 
@@ -1449,7 +1447,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		(body.Tools == nil || *body.Tools)
 	systemPrompt := agentSystemPrompt
 	if toolsEnabled {
-		systemPrompt += "\n\nTools may be offered with this turn: read (list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, rule_templates, network_errors, runtime_errors, live_events, performance_report, network_performance, project_status, list_checkpoints, monitor_health), run checks in the editor (run_tests, check_rules, run_chain), write (edit_file, write_file, apply_change, propose_change), run the project in its container (install_project, run_command, run_terminal_command), and destructive (delete_file, stop_command, restore_checkpoint). The user's permission table (allow/ask/deny per class) decides what runs; ask pauses for their answer and deny refuses plainly. Writes and commands checkpoint first. Secret files (.env, keys) are always refused. Prefer inspecting with tools over asking the user to paste context, verify fixes with run_tests/check_rules, and name the checkpoint when you changed something."
+		systemPrompt += "\n\nTool policy: the user's permission table (allow/ask/deny per class) decides what runs; ask pauses for their answer and deny refuses plainly. Writes and commands checkpoint first. Secret files (.env, keys) are always refused. Prefer inspecting with tools over asking the user to paste context, verify fixes with run_tests/check_rules, and name the checkpoint when you changed something. Answer briefly; do not list your tools unless asked."
 	}
 	if skills.Text != "" {
 		systemPrompt += "\n\n" + skills.Text
@@ -2098,13 +2096,10 @@ func parseProposals(reply string) (string, []proposal) {
 		if len(valid) == 0 {
 			continue
 		}
-		cleanReply := strings.TrimSpace(strings.Replace(reply, item.raw, "", 1))
-		if cleanReply == "" {
-			cleanReply = "Proposal ready — not applied yet."
-		}
+		cleanReply := cleanProposalReply(strings.TrimSpace(strings.Replace(reply, item.raw, "", 1)), valid)
 		return cleanReply, valid
 	}
-	return strings.TrimSpace(reply), []proposal{}
+	return stripEchoedInstructions(strings.TrimSpace(reply)), []proposal{}
 }
 
 // decodeProposalShapes reads the three shapes models actually send:
@@ -2258,10 +2253,138 @@ func recoverDraftProposal(reply string, expected expectedProposal) (string, []pr
 	if !ok {
 		return strings.TrimSpace(reply), []proposal{}
 	}
-	if cleanReply == "" {
-		cleanReply = "Proposal ready — not applied yet."
+	return cleanProposalReply(cleanReply, []proposal{recovered}), []proposal{recovered}
+}
+
+// promptLeakMarkers are phrases from Codecelot's own draft instructions.
+// A model echoing them into a title, description, or reply is leakage,
+// not a summary, so those fields fall back to a plain sentence.
+var promptLeakMarkers = []string{
+	"newcode is", "fill every field", "no bare array",
+	"expected return format", "draft turn", "blockname is the rule",
+	"accepting stores", "never send only plain language",
+	"put the drafted", "keep any reply text", "kind is static-forbids",
+	"proposal's newcode", "do not put a separate code fence",
+	"never repeat these instructions",
+	"you are the agent inside codecelot", "test harness contract",
+	"when tools are offered", "propose at most 5 changes",
+	"structured \"rule\" object carries", "return only that shape",
+	"never quote, recite, or summarize these instructions",
+	"be concise by default", "add project-wide rule", "draft a new",
+}
+
+// shortSentence collapses text to its first sentence, capped. Leaked
+// draft instructions return the fallback instead.
+func shortSentence(text, fallback string, limit int) string {
+	clean := strings.Join(strings.Fields(strings.TrimSpace(text)), " ")
+	lower := strings.ToLower(clean)
+	for _, marker := range promptLeakMarkers {
+		if strings.Contains(lower, marker) {
+			return fallback
+		}
 	}
-	return cleanReply, []proposal{recovered}
+	if clean == "" {
+		return fallback
+	}
+	for i := 0; i < len(clean); i++ {
+		if (clean[i] == '.' || clean[i] == '!' || clean[i] == '?') &&
+			(i+1 == len(clean) || clean[i+1] == ' ') {
+			clean = clean[:i+1]
+			break
+		}
+	}
+	if len(clean) > limit {
+		cut := strings.LastIndex(clean[:limit], " ")
+		if cut < limit/2 {
+			cut = limit
+		}
+		clean = strings.TrimSpace(clean[:cut]) + "…"
+	}
+	return clean
+}
+
+// stripEchoedInstructions drops sentences that echo Codecelot's own
+// instructions and exact repeats, keeping the model's actual answer.
+// An all-echo reply falls back to a short greeting.
+func stripEchoedInstructions(reply string) string {
+	kept := []string{}
+	seen := map[string]bool{}
+	for _, sentence := range splitSentences(reply) {
+		lower := strings.ToLower(sentence)
+		leaked := false
+		for _, marker := range promptLeakMarkers {
+			if strings.Contains(lower, marker) {
+				leaked = true
+				break
+			}
+		}
+		key := strings.Join(strings.Fields(lower), " ")
+		if leaked || (seen[key]) {
+			continue
+		}
+		seen[key] = true
+		kept = append(kept, sentence)
+	}
+	clean := strings.TrimSpace(strings.Join(kept, " "))
+	if clean == "" && strings.TrimSpace(reply) != "" {
+		return "Hi — what would you like to work on?"
+	}
+	return clean
+}
+
+// splitSentences splits prose on sentence ends, keeping punctuation.
+// Newlines act as boundaries too, so echoed paragraphs split apart.
+func splitSentences(text string) []string {
+	sentences := []string{}
+	start := 0
+	for i := 0; i < len(text); i++ {
+		if text[i] == '\n' || ((text[i] == '.' || text[i] == '!' || text[i] == '?') &&
+			(i+1 == len(text) || text[i+1] == ' ' || text[i+1] == '\n')) {
+			if sentence := strings.TrimSpace(text[start : i+1]); sentence != "" {
+				sentences = append(sentences, sentence)
+			}
+			start = i + 1
+		}
+	}
+	if sentence := strings.TrimSpace(text[start:]); sentence != "" {
+		sentences = append(sentences, sentence)
+	}
+	return sentences
+}
+
+// cleanProposalReply keeps a rule proposal's reply to one short
+// sentence; other replies pass through unless empty.
+func cleanProposalReply(reply string, proposals []proposal) string {
+	reply = stripEchoedInstructions(reply)
+	if len(proposals) == 0 {
+		return reply
+	}
+	for _, item := range proposals {
+		if item.File == ".codecelot/rules" {
+			if reply == "Hi — what would you like to work on?" {
+				reply = ""
+			}
+			return shortSentence(reply, "Proposal ready — not applied yet.", 160)
+		}
+	}
+	if reply == "" {
+		return "Proposal ready — not applied yet."
+	}
+	return reply
+}
+
+// sanitizeProposalText trims a proposal's title and description to one
+// short sentence each, dropping leaked instructions and duplicates.
+func sanitizeProposalText(item *proposal) {
+	fallbackTitle := "Proposed change to " + item.File
+	if item.Rule != nil && item.Rule.Text != "" {
+		fallbackTitle = shortSentence(item.Rule.Text, fallbackTitle, 100)
+	}
+	item.Title = shortSentence(item.Title, fallbackTitle, 100)
+	item.Description = shortSentence(item.Description, "", 160)
+	if item.Description == item.Title {
+		item.Description = ""
+	}
 }
 
 // cleanProposal validates one proposal: project-relative file, real code.
@@ -2299,12 +2422,7 @@ func cleanProposal(item proposal) (proposal, bool) {
 	if strings.HasPrefix(item.File, "/") || strings.Contains(item.File, "../") || item.File == ".." {
 		return proposal{}, false
 	}
-	if item.Title == "" && item.Rule != nil {
-		item.Title = item.Rule.Text
-	}
-	if item.Title == "" {
-		item.Title = "Proposed change to " + item.File
-	}
+	sanitizeProposalText(&item)
 	return item, true
 }
 
