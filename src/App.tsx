@@ -44,6 +44,7 @@ import {
 import {
   appendLineToParts,
   appendTextToParts,
+  chatDisplayText,
   checkpointIdOf,
   appendToolToParts,
   parseChatStreamChunk,
@@ -51,6 +52,7 @@ import {
   segmentsFromText,
   summarizeToolCalls,
   toolCallDetail,
+  withChatDisplayText,
   type ChatPart,
   type ChatStreamEvent,
   type ToolCall,
@@ -247,12 +249,16 @@ interface ExpectedProposal {
 }
 interface ChatEntry {
   role: "user" | "assistant";
+  // text is the full prompt sent to the agent and replayed as
+  // history; displayText is the friendly request the bubble shows
+  // when the prompt carries internal draft instructions.
   text: string;
+  displayText?: string;
   // Harness turns keep structured parts so tool events render as one
   // collapsible group; text holds the flattened form for history/storage.
   parts?: ChatPart[];
   proposals?: Proposal[];
-  retryDraft?: { prompt: string; expectedProposal: ExpectedProposal };
+  retryDraft?: { prompt: string; displayText?: string; expectedProposal: ExpectedProposal };
   structured?: boolean;
   structuredFallback?: boolean;
   toolsFallback?: boolean;
@@ -1124,7 +1130,9 @@ export function App() {
     function onChatStorage(event: StorageEvent) {
       if (!project || event.key !== `codecelot.chat.${project}` || !event.newValue) return;
       try {
-        const entries = JSON.parse(event.newValue) as ChatEntry[];
+        const parsed = JSON.parse(event.newValue) as ChatEntry[];
+        const entries = (Array.isArray(parsed) ? parsed : []).map((entry) =>
+          entry.role === "user" ? withChatDisplayText(entry) : entry);
         if (JSON.stringify(entries) !== JSON.stringify(chatEntriesRef.current)) {
           chatEntriesRef.current = entries;
           setChatEntries(entries);
@@ -1786,7 +1794,10 @@ export function App() {
       // Chat history is kept per project in this browser, proposals included.
       try {
         const savedChat = JSON.parse(localStorage.getItem(`codecelot.chat.${projectName}`) ?? "[]") as ChatEntry[];
-        chatEntriesRef.current = Array.isArray(savedChat) ? savedChat.slice(-100) : [];
+        chatEntriesRef.current = Array.isArray(savedChat)
+          ? savedChat.slice(-100).map((entry) =>
+            entry.role === "user" ? withChatDisplayText(entry) : entry)
+          : [];
       } catch {
         chatEntriesRef.current = [];
       }
@@ -5108,14 +5119,19 @@ export function App() {
     expectedProposal?: ExpectedProposal,
     structured = false,
     tier: TaskTier = expectedProposal && expectedProposal.kind !== "node" ? "light" : "standard",
-    options: { task?: string; automatic?: boolean } = {},
+    options: { task?: string; automatic?: boolean; displayText?: string } = {},
   ): Promise<Proposal[]> {
     const trimmed = text.trim();
     if (!trimmed || chatBusy) return [];
+    // The bubble shows the friendly request; the full prompt (draft
+    // template included) is what the agent gets and history replays.
+    const derivedDisplay = chatDisplayText({ text: trimmed });
+    const displayText = options.displayText?.trim()
+      || (derivedDisplay !== trimmed ? derivedDisplay : "");
     const task = options.task
       ?? (expectedProposal ? `draft-${expectedProposal.kind}` : "chat");
     if (settings.chatMode === "harness") {
-      await sendHarnessChat(trimmed, tier, task, options.automatic === true);
+      await sendHarnessChat(trimmed, tier, task, options.automatic === true, displayText);
       return [];
     }
     const choice = agentChoiceForTier(tier);
@@ -5124,7 +5140,10 @@ export function App() {
       log("No agent provider yet. Add one in Settings ▸ Providers, then pick it in Settings ▸ Agent. Local providers need no key.");
       return [];
     }
-    const history: ChatEntry[] = [...chatEntriesRef.current, { role: "user", text: trimmed }];
+    const history: ChatEntry[] = [
+      ...chatEntriesRef.current,
+      { role: "user", text: trimmed, ...(displayText ? { displayText } : {}) },
+    ];
     chatEntriesRef.current = history;
     setChatEntries(history);
     setChatBusy(true);
@@ -5336,7 +5355,7 @@ export function App() {
           quotaWarnings: result.quotaWarnings,
           retryDraft:
             expectedProposal && proposals.length === 0
-              ? { prompt: trimmed, expectedProposal }
+              ? { prompt: trimmed, displayText: displayText || undefined, expectedProposal }
               : undefined,
         },
       ];
@@ -6216,10 +6235,14 @@ export function App() {
     tier: TaskTier = "standard",
     task = "chat",
     automatic = false,
+    displayText = "",
   ): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed || chatBusy || !project) return;
-    const history: ChatEntry[] = [...chatEntriesRef.current, { role: "user", text: trimmed }];
+    const history: ChatEntry[] = [
+      ...chatEntriesRef.current,
+      { role: "user", text: trimmed, ...(displayText ? { displayText } : {}) },
+    ];
     chatEntriesRef.current = [...history, { role: "assistant", text: "", parts: [] }];
     setChatEntries(chatEntriesRef.current);
     setChatBusy(true);
@@ -6433,7 +6456,15 @@ export function App() {
         : kind === "test"
           ? { kind, file: matchingTestFile || "main.test.js", mode: "append", contextBlockName: selectedBlock?.name }
           : { kind, file: ".codecelot/rules", mode: "append", blockName: selectedBlock?.name, contextBlockName: selectedBlock?.name };
-    void sendChat(ask, expectedProposal);
+    // The chat bubble shows only the user's request; the template
+    // above is instructions for the agent, kept in collapsed details.
+    const displayText =
+      kind === "node"
+        ? `Draft a new code block for ${currentFile || "the open file"}: ${text}`
+        : kind === "test"
+          ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${matchingTestFile}: ${text}`
+          : `Draft a ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}`;
+    void sendChat(ask, expectedProposal, false, undefined, { displayText });
   }
 
   // recheckAfterApply reruns all tests and rules on fresh file contents.
@@ -8786,7 +8817,15 @@ export function App() {
                               ),
                             )
                           ) : (
-                            <p>{entry.text}</p>
+                            <>
+                              <p>{chatDisplayText(entry)}</p>
+                              {chatDisplayText(entry) !== entry.text ? (
+                                <details className="chatPromptDetails">
+                                  <summary>Details sent to the agent</summary>
+                                  <pre className="stackTrace">{entry.text}</pre>
+                                </details>
+                              ) : null}
+                            </>
                           )}
                           {entry.answeredBy ? <span className="structuredChip answeredByChip" title="Model that actually answered this turn, its tier, and token count. Measured means the provider reported it; estimated means counted from text length.">{usageBadgeLabel(entry.answeredBy, entry.usage, entry.fallbackNote)}</span> : null}
                           {entry.quotaWarnings?.map((warning) => <span key={warning} className="structuredChip quotaWarningChip" title="A quota budget is at least 80% used. Nothing stops yet; automatic tasks pause at the limit and manual turns ask.">⚠ {warning}</span>)}
@@ -8799,7 +8838,7 @@ export function App() {
                               <button
                                 type="button"
                                 disabled={chatBusy}
-                                onClick={() => void sendChat(entry.retryDraft!.prompt, entry.retryDraft!.expectedProposal)}
+                                onClick={() => void sendChat(entry.retryDraft!.prompt, entry.retryDraft!.expectedProposal, false, undefined, { displayText: entry.retryDraft!.displayText })}
                               >
                                 {chatBusy ? <span className="spinner" /> : null} Retry draft
                               </button>

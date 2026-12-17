@@ -606,3 +606,20 @@ test("agent rule draft persists structured rule, refreshes list, checks", () => 
   assert.doesNotMatch(app, /put the rule in plain language as newCode/);
   assert.doesNotMatch(app, /Rule added\. Set how it is checked/);
 });
+
+// Regression: the draft template (instructions for the agent) was
+// stored as the user chat bubble, so "no console.log" showed a wall
+// of internal prompt text. The bubble now shows the friendly request
+// (displayText, persisted beside the full prompt), with the template
+// in collapsed details; legacy saved bubbles recover it on load.
+test("draft template hides behind friendly chat display text", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /displayText\?: string;/);
+  assert.match(app, /void sendChat\(ask, expectedProposal, false, undefined, \{ displayText \}\);/);
+  assert.match(app, /\{ role: "user", text: trimmed, \.\.\.\(displayText \? \{ displayText \} : \{\}\) \}/);
+  assert.match(app, /messages: history\.map\(\(entry\) => \(\{ role: entry\.role, content: entry\.text \}\)\)/);
+  assert.match(app, /withChatDisplayText\(entry\)/);
+  assert.match(app, /<p>\{chatDisplayText\(entry\)\}<\/p>/);
+  assert.match(app, /<summary>Details sent to the agent<\/summary>/);
+  assert.doesNotMatch(app, /<p>\{entry\.text\}<\/p>/);
+});

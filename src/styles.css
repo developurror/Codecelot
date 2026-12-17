@@ -509,6 +509,8 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .chatEntry p { margin: 2px 0; white-space: pre-wrap; }
 .chatEntry.user { align-self: flex-end; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; max-width: 92%; }
 .chatRole { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+.chatPromptDetails { margin: 2px 0; }
+.chatPromptDetails pre { white-space: pre-wrap; word-break: break-word; }
 .toolGroup { margin: 2px 0; }
 .toolGroup summary { font-size: 12px; }
 .toolGroup ul { margin: 4px 0 2px; padding-left: 18px; color: var(--muted); font-size: 12px; }
