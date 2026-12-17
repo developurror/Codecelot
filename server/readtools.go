@@ -1,10 +1,10 @@
 package main
 
-// Read-only agent tools: one implementation behind the MCP server the
+// Read agent tools: one implementation behind the MCP server the
 // harness spawns and the direct API function-calling loop. Every tool is
 // class "read" in the permission table (allow by default), confined to
-// one project folder, and refuses secret-shaped files. Nothing here
-// writes, runs, or deletes; run/write tools are a later slice.
+// one project folder, and refuses secret-shaped files. Write/run tools
+// live in agenttools.go behind the same boundary.
 
 import (
 	"context"
@@ -30,7 +30,7 @@ type readToolDef struct {
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
 	Annotations map[string]any `json:"annotations"`
-	Permission  string         `json:"permission"` // permission class; read tools are allow
+	Permission  string         `json:"permission"` // permission class id
 }
 
 type blockRef struct {
@@ -41,12 +41,17 @@ type blockRef struct {
 // readToolResult is what both routes hand back. Blocks/Files name what
 // the tool touched so the UI can light the graph like a user click.
 type readToolResult struct {
-	Tool      string     `json:"tool"`
-	Summary   string     `json:"summary"`
-	Data      any        `json:"data"`
-	Blocks    []blockRef `json:"blocks,omitempty"`
-	Files     []string   `json:"files,omitempty"`
-	Truncated bool       `json:"truncated,omitempty"`
+	Tool       string     `json:"tool"`
+	Summary    string     `json:"summary"`
+	Data       any        `json:"data"`
+	Blocks     []blockRef `json:"blocks,omitempty"`
+	Files      []string   `json:"files,omitempty"`
+	Truncated  bool       `json:"truncated,omitempty"`
+	Edited     bool       `json:"edited,omitempty"`
+	Checkpoint any        `json:"checkpoint,omitempty"`
+	Diff       string     `json:"diff,omitempty"`
+	Proposal   *proposal  `json:"proposal,omitempty"`
+	EventID    int64      `json:"eventId,omitempty"`
 }
 
 func toolSchema(properties map[string]any, required ...string) map[string]any {
@@ -108,7 +113,7 @@ func readToolDefinitions() []readToolDef {
 	}
 	for index := range defs {
 		defs[index].Annotations = annotations
-		defs[index].Permission = "allow"
+		defs[index].Permission = "read"
 	}
 	return defs
 }
@@ -120,40 +125,6 @@ func isReadTool(name string) bool {
 		}
 	}
 	return false
-}
-
-// handleReadTools lists the read tools and the permission table for them.
-func (config serverConfig) handleReadTools(response http.ResponseWriter, request *http.Request) {
-	writeJSON(response, http.StatusOK, map[string]any{
-		"tools": readToolDefinitions(),
-		"permissions": []map[string]any{
-			{"class": "read", "default": "allow", "examples": "list/read files and blocks, tests, rules, network and runtime errors, performance"},
-			{"class": "run-checks", "default": "allow", "examples": "unit tests, rules, graph chain (later slice)"},
-			{"class": "write", "default": "proposal-or-checkpoint", "examples": "code changes (later slice)"},
-			{"class": "destructive", "default": "ask", "examples": "delete files, restore checkpoint (later slice)"},
-			{"class": "outside-project", "default": "never", "examples": "anything beyond the workspace folder"},
-		},
-	})
-}
-
-// handleReadToolCall runs one read tool. The MCP wrapper and tests use
-// this; the direct loop calls executeReadTool in-process.
-func (config serverConfig) handleReadToolCall(response http.ResponseWriter, request *http.Request) {
-	var body struct {
-		Project   string         `json:"project"`
-		Name      string         `json:"name"`
-		Arguments map[string]any `json:"arguments"`
-	}
-	if err := decodeJSONBody(request, &body); err != nil {
-		writeError(response, http.StatusBadRequest, err)
-		return
-	}
-	result, err := config.executeReadTool(request.Context(), body.Project, body.Name, body.Arguments)
-	if err != nil {
-		writeError(response, http.StatusBadRequest, err)
-		return
-	}
-	writeJSON(response, http.StatusOK, result)
 }
 
 // --- argument helpers -------------------------------------------------------
@@ -608,11 +579,11 @@ func eventStatus(event map[string]any) int {
 	return 0
 }
 
-// executeReadTool runs one read tool against one project. Unknown or
-// write-shaped names are refused here, at the tool boundary.
+// executeReadTool runs one read tool against one project. Write/run
+// names go through executeAgentTool, which classes and permissions them.
 func (config serverConfig) executeReadTool(ctx context.Context, project, name string, args map[string]any) (readToolResult, error) {
 	if !isReadTool(name) {
-		return readToolResult{}, fmt.Errorf("tool %q is not a Codecelot read tool; write and run tools are not offered yet", name)
+		return readToolResult{}, fmt.Errorf("tool %q is not a Codecelot read tool", name)
 	}
 	if args == nil {
 		args = map[string]any{}

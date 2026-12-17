@@ -1,6 +1,8 @@
 // Black-box sidecar test with a fake OpenCode ACP process. The fake reads
 // fake-mode.txt in the project folder: "ok", "missing-model", "set-fails",
-// or "mcp-permission" (asks permission for a Codecelot read tool mid-turn).
+// "mcp-permission" (asks permission for a Codecelot read tool mid-turn),
+// "mcp-write-permission" (same for a write tool), or "native-edit"
+// (asks permission for a harness-native edit inside the project).
 // It logs every ACP method to acp-log.jsonl in the project folder.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -38,19 +40,25 @@ process.stdin.on("data", (chunk) => {
     else if (message.method === "session/set_config_option") {
       if (mode === "set-fails") fail("Invalid credential"); else reply({});
     }
-    else if (message.method === "session/prompt" && mode === "mcp-permission") {
-      // Stream one read-tool call, then ask permission for it with a
-      // kind the workspace policy would otherwise refuse. The prompt
+    else if (message.method === "session/prompt" &&
+        (mode === "mcp-permission" || mode === "mcp-write-permission" || mode === "native-edit")) {
+      // Stream one tool call, then ask permission for it. The prompt
       // reply waits for the permission answer (handled below).
       globalThis.promptId = message.id;
+      const shapes = {
+        "mcp-permission": { title: "codecelot_network_errors", kind: "other", locations: [] },
+        "mcp-write-permission": { title: "codecelot_edit_file", kind: "edit", locations: [{ path: "main.js" }] },
+        "native-edit": { title: "Edit main.js", kind: "edit", locations: [{ path: "main.js" }] },
+      };
+      const shape = shapes[mode];
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
         sessionId: "fake-session",
         update: { sessionUpdate: "tool_call", toolCallId: "call-1",
-          title: "codecelot_network_errors", kind: "other", status: "pending", locations: [] },
+          title: shape.title, kind: shape.kind, status: "pending", locations: shape.locations },
       } }) + "\\n");
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 99, method: "session/request_permission", params: {
         sessionId: "fake-session",
-        toolCall: { toolCallId: "call-1", title: "codecelot_network_errors", kind: "other", locations: [] },
+        toolCall: { toolCallId: "call-1", title: shape.title, kind: shape.kind, locations: shape.locations },
         options: [
           { optionId: "allow", name: "Allow once", kind: "allow_once" },
           { optionId: "reject", name: "Reject once", kind: "reject_once" },
@@ -152,7 +160,7 @@ test("set_config_option failure names the model and the auth check", async () =>
   assert.match(error.message, /opencode auth list/);
 });
 
-test("Codecelot read tools are allowed, unless the policy denies all", async () => {
+test("Codecelot tools pass permission (server enforces), unless the policy denies all", async () => {
   const allowed = await runPrompt("mcp-permission", 18106, {});
   const permission = allowed.events.find((event) => event.type === "permission");
   assert.equal(permission.allowed, true);
@@ -164,6 +172,113 @@ test("Codecelot read tools are allowed, unless the policy denies all", async () 
 
   const denied = await runPrompt("mcp-permission", 18107, {}, { AGENT_PERMISSION_POLICY: "deny-all" });
   assert.equal(denied.events.find((event) => event.type === "permission").allowed, false);
+
+  // Write tools pass here too: the Codecelot server applies the
+  // allow/ask/deny table, so the sidecar must not double-prompt.
+  const write = await runPrompt("mcp-write-permission", 18108, {},
+    { CODECELOT_SERVER_URL: "http://127.0.0.1:1" });
+  const writePermission = write.events.find((event) => event.type === "permission");
+  assert.equal(writePermission.allowed, true);
+  assert.equal(writePermission.name, "edit_file");
+  assert.equal(write.events.find((event) => event.type === "tool").name, "edit_file");
+});
+
+test("native harness edits follow the server permission table", async () => {
+  const { createServer } = await import("node:http");
+  const checks = [];
+  let allow = false;
+  const permissionServer = createServer(async (request, response) => {
+    let text = "";
+    for await (const chunk of request) text += chunk;
+    checks.push(JSON.parse(text));
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify(allow
+      ? { allowed: true }
+      : { allowed: false, reason: "refused: write tools are set to deny" }));
+  });
+  await new Promise((resolve) => permissionServer.listen(0, "127.0.0.1", resolve));
+  const serverUrl = `http://127.0.0.1:${permissionServer.address().port}`;
+  try {
+    const denied = await runPrompt("native-edit", 18109, {}, { CODECELOT_SERVER_URL: serverUrl });
+    const deniedEvent = denied.events.find((event) => event.type === "permission");
+    assert.equal(deniedEvent.allowed, false);
+    assert.equal(deniedEvent.toolClass, "write");
+    assert.match(deniedEvent.reason, /set to deny/);
+    assert.equal(checks[0].class, "write");
+    assert.equal(checks[0].project, "demo");
+
+    allow = true;
+    const allowed = await runPrompt("native-edit", 18110, {}, { CODECELOT_SERVER_URL: serverUrl });
+    assert.equal(allowed.events.find((event) => event.type === "permission").allowed, true);
+  } finally {
+    permissionServer.close();
+  }
+});
+
+test("checkpoint create and diff show changes, secrets hidden, run honours dir", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "codecelot-sidecar-"));
+  const workspace = path.join(root, "workspace");
+  const project = path.join(workspace, "demo");
+  await mkdir(path.join(project, "client"), { recursive: true });
+  await writeFile(path.join(project, "main.js"), "export const x = 1;\n");
+  await writeFile(path.join(project, "gone.txt"), "bye\n");
+  await writeFile(path.join(project, ".env"), "SECRET=one\n");
+  const sidecar = spawn(process.execPath, [sidecarPath], {
+    env: {
+      ...process.env,
+      CODECELOT_WORKSPACE_ROOT: workspace,
+      AGENT_HOME: path.join(root, "agent-home"),
+      AGENT_PORT: "18111",
+    },
+    stdio: "ignore",
+  });
+  const call = async (method, target, body) => {
+    const response = await fetch(`http://127.0.0.1:18111${target}`, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  try {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try { if ((await fetch("http://127.0.0.1:18111/health")).ok) break; } catch { /* not up yet */ }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const created = await call("POST", "/checkpoints/create",
+      { project: "demo", reason: "before edit_file: main.js" });
+    assert.equal(created.status, 200);
+    const checkpointId = created.body.checkpoint.id;
+    assert.ok(checkpointId);
+
+    await writeFile(path.join(project, "main.js"), "export const x = 2;\n");
+    await writeFile(path.join(project, "new.txt"), "fresh\n");
+    await writeFile(path.join(project, ".env"), "SECRET=two\n");
+    const { rm } = await import("node:fs/promises");
+    await rm(path.join(project, "gone.txt"));
+
+    const diff = await call("POST", "/checkpoints/diff", { project: "demo", id: checkpointId });
+    assert.equal(diff.status, 200);
+    const byPath = Object.fromEntries(diff.body.files.map((file) => [file.path, file]));
+    assert.equal(byPath["main.js"].status, "modified");
+    assert.match(byPath["main.js"].diff, /-export const x = 1;/);
+    assert.match(byPath["main.js"].diff, /\+export const x = 2;/);
+    assert.equal(byPath["new.txt"].status, "added");
+    assert.equal(byPath["gone.txt"].status, "deleted");
+    assert.match(byPath[".env"].diff, /secret file: diff hidden/);
+    assert.ok(!JSON.stringify(diff.body).includes("SECRET=two"));
+
+    const ran = await call("POST", "/run",
+      { project: "demo", command: ["pwd"], dir: "client" });
+    assert.equal(ran.status, 200);
+    assert.ok(ran.body.stdout.trim().endsWith(path.join("demo", "client")));
+    assert.ok(ran.body.checkpoint.id);
+    const escaped = await call("POST", "/run",
+      { project: "demo", command: ["pwd"], dir: "../outside" });
+    assert.equal(escaped.status, 400);
+  } finally {
+    sidecar.kill("SIGKILL");
+  }
 });
 
 test("package script process starts, logs, and stops", async () => {

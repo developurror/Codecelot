@@ -8,11 +8,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const mcpServerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "mcp-server.mjs");
-const readToolNames = [
+const allToolNames = [
   "list_files", "read_file", "search_code", "list_blocks", "read_block",
   "block_wires", "relationships", "list_tests", "list_rules",
   "network_errors", "runtime_errors", "live_events",
   "performance_report", "network_performance",
+  "edit_file", "write_file", "propose_change", "apply_change", "delete_file",
+  "run_tests", "check_rules", "run_chain", "project_status",
+  "install_project", "run_command", "run_terminal_command", "stop_command",
+  "monitor_health", "list_checkpoints", "restore_checkpoint",
 ];
 
 // startMcp spawns the MCP server against one Codecelot server URL and
@@ -92,9 +96,16 @@ async function fakeToolServer() {
             inputSchema: { type: "object", properties: { path: { type: "string" } } },
             annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
           },
-          // A write tool the server should never offer here; the
-          // wrapper must not advertise what it refuses to run.
-          { name: "apply_change", description: "write", inputSchema: { type: "object", properties: {} } },
+          {
+            name: "edit_file",
+            description: "Server edit definition.",
+            inputSchema: { type: "object", properties: { path: { type: "string" } } },
+            annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+            permission: "write",
+          },
+          // A tool the wrapper does not know; it must not advertise
+          // what it refuses to run.
+          { name: "evil_tool", description: "nope", inputSchema: { type: "object", properties: {} } },
         ],
       });
       return;
@@ -106,6 +117,14 @@ async function fakeToolServer() {
       calls.push(body);
       if (body.name === "search_code") {
         sendJson(200, { error: "no matches for that pattern" });
+      } else if (body.name === "edit_file") {
+        sendJson(200, {
+          tool: "edit_file", summary: "Wrote main.js. Checkpoint cp-1 made first.",
+          data: { path: "main.js" }, blocks: [{ file: "main.js", name: "loadFeed" }],
+          files: ["main.js"], edited: true,
+          checkpoint: { id: "cp-1" }, diff: "--- a/main.js\n+++ b/main.js\n+// hi\n",
+          eventId: 42,
+        });
       } else if (body.name === "read_file") {
         sendJson(200, {
           tool: "read_file", summary: "big file",
@@ -137,9 +156,11 @@ test("initialize negotiates, ping answers, notifications and bad input are handl
     });
     assert.equal(init.result.protocolVersion, "2025-03-26");
     assert.deepEqual(init.result.capabilities, { tools: { listChanged: false } });
-    assert.deepEqual(init.result.serverInfo, { name: "codecelot-read-tools", version: "0.0.1" });
+    assert.deepEqual(init.result.serverInfo, { name: "codecelot-tools", version: "0.0.1" });
     assert.match(init.result.instructions, /demo/);
-    assert.match(init.result.instructions, /[Rr]ead-only/);
+    assert.match(init.result.instructions, /permission table/);
+    assert.match(init.result.instructions, /checkpoint first/);
+    assert.match(init.result.instructions, /Secret files/);
 
     mcp.notify("notifications/initialized", {});
     const ping = await mcp.request("ping", {});
@@ -158,13 +179,15 @@ test("initialize negotiates, ping answers, notifications and bad input are handl
   }
 });
 
-test("tools/list uses server definitions, tools/call forwards and refuses write tools", async () => {
+test("tools/list uses server definitions, tools/call forwards write tools and refuses unknown ones", async () => {
   const fake = await fakeToolServer();
   const mcp = startMcp(fake.url);
   try {
     const listed = await mcp.request("tools/list", {});
-    assert.deepEqual(listed.result.tools.map((tool) => tool.name), ["list_files"]);
+    assert.deepEqual(listed.result.tools.map((tool) => tool.name), ["list_files", "edit_file"]);
     assert.equal(listed.result.tools[0].description, "Server definition wins.");
+    // The server's permission class is not part of the MCP tool shape.
+    assert.equal(listed.result.tools[1].permission, undefined);
 
     const called = await mcp.request("tools/call", {
       name: "list_files",
@@ -180,13 +203,24 @@ test("tools/list uses server definitions, tools/call forwards and refuses write 
     assert.equal(failed.result.isError, true);
     assert.match(failed.result.content[0].text, /no matches/);
 
-    // Write and unknown tools are refused here and never forwarded.
-    for (const name of ["apply_change", "run_command", "nope"]) {
+    // Write tools forward to the server, which enforces permissions
+    // and checkpoints; the result keeps diff/checkpoint/edited.
+    const edited = await mcp.request("tools/call", {
+      name: "edit_file",
+      arguments: { path: "main.js", oldText: "a", newText: "b" },
+    });
+    assert.equal(edited.result.isError, undefined);
+    assert.equal(edited.result.structuredContent.edited, true);
+    assert.equal(edited.result.structuredContent.checkpoint.id, "cp-1");
+    assert.match(edited.result.structuredContent.diff, /\+\/\/ hi/);
+
+    // Unknown tools are refused here and never forwarded.
+    for (const name of ["evil_tool", "nope"]) {
       const refused = await mcp.request("tools/call", { name, arguments: {} });
       assert.equal(refused.result.isError, true);
-      assert.match(refused.result.content[0].text, /not a Codecelot read tool/);
+      assert.match(refused.result.content[0].text, /not a Codecelot tool/);
     }
-    assert.equal(fake.calls.length, 2);
+    assert.equal(fake.calls.length, 3);
 
     // Oversized results are capped in the text content with a note,
     // while structuredContent keeps the full object.
@@ -208,10 +242,13 @@ test("server down: built-in definitions list, calls fail plainly, version falls 
     assert.equal(init.result.protocolVersion, "2025-06-18");
 
     const listed = await mcp.request("tools/list", {});
-    assert.deepEqual(listed.result.tools.map((tool) => tool.name), readToolNames);
+    assert.deepEqual(listed.result.tools.map((tool) => tool.name), allToolNames);
+    const byName = Object.fromEntries(listed.result.tools.map((tool) => [tool.name, tool]));
+    assert.equal(byName.read_file.annotations.readOnlyHint, true);
+    assert.equal(byName.edit_file.annotations.readOnlyHint, false);
+    assert.equal(byName.delete_file.annotations.destructiveHint, true);
+    assert.equal(byName.install_project.annotations.openWorldHint, true);
     for (const tool of listed.result.tools) {
-      assert.equal(tool.annotations.readOnlyHint, true);
-      assert.equal(tool.annotations.destructiveHint, false);
       assert.equal(tool.inputSchema.type, "object");
       assert.ok(tool.description.length > 0);
     }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   appendLineToParts,
+  checkpointIdOf,
   appendTextToParts,
   appendToolToParts,
   dedupeToolCalls,
@@ -107,4 +108,21 @@ test("Codecelot read tools label by name and touched block, detail kept", () => 
     "Tools: read_block loadFeed, network_errors (2 calls)",
   );
   assert.match(toolCallDetail(calls[0]), /read_block loadFeed · completed — loadFeed \(function\)/);
+});
+
+test("write tool events keep checkpoint and summary through merges", () => {
+  const calls = dedupeToolCalls([
+    { id: 7, name: "edit_block", title: "edit_block", status: "in_progress", blocks: [{ file: "main.js", name: "Cat" }], files: ["main.js"] },
+    { id: 7, name: "edit_block", title: "edit_block", status: "completed", edited: true, summary: "Edited Cat in main.js", checkpoint: "2026-12-16T19:00:00Z-copy" },
+  ]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].checkpoint, "2026-12-16T19:00:00Z-copy");
+  assert.equal(calls[0].edited, true);
+  assert.match(toolCallDetail(calls[0]), /edit_block Cat · completed — Edited Cat in main\.js/);
+});
+
+test("checkpoint id reads from the checkpoint entry or a bare id", () => {
+  assert.equal(checkpointIdOf({ title: "edit", checkpoint: { id: "abc-copy" } }), "abc-copy");
+  assert.equal(checkpointIdOf({ title: "edit", checkpoint: "abc-copy" }), "abc-copy");
+  assert.equal(checkpointIdOf({ title: "read" }), "");
 });

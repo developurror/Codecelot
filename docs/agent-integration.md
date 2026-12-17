@@ -20,9 +20,22 @@ lights where the agent looked) and the read-only half of Slice 8
 (direct API function-calling loop on chat-style providers, tools and
 structured output never in one request, Gemini thought signatures
 replayed verbatim, usage counted per call, quotas checked per round)
-are built 2026-12-16. Per-message override, run/write tools, and the
-rest are not built except where
-"today" is stated. It updates the agent part of the
+are built 2026-12-16. Slice 7 is built 2026-12-16: write/run tools
+(`edit_file`, `write_file`, `propose_change`, `apply_change`,
+`delete_file`, `run_tests`, `check_rules`, `run_chain`,
+`install_project`, `run_command`, `run_terminal_command`,
+`stop_command`, `project_status`, `monitor_health`,
+`list_checkpoints`, `restore_checkpoint`) behind one permission table
+(read/run checks/write/run project/destructive, allow/ask/deny in
+Settings ▸ Agent, destructive asks by default), checkpoint before
+every write and command, ask prompts with the exact action and diff,
+proposal and checkpoint diff views, secret files always refused, and
+the same tools on the direct loop, so Slice 8 is built for chat-style
+providers. Check tools run in the open editor through its own runner
+(browser jobs), so agent results land in the tabs and light the graph
+exactly like the user's clicks; without the project open they time
+out plainly. Per-message override and the rest are not built except
+where "today" is stated. It updates the agent part of the
 main spec sheets and the agent providers draft with what live testing
 taught us: free tiers are small, models differ a lot in strength and
 limit, and the agent should be able to use Codecelot's own tools the
@@ -78,9 +91,9 @@ the same permissions and checkpoints that guard everything else.
 | Fallback | Tier-down chain on 429/503, cooldowns, answered-by badge; cross-provider opt-in |
 | Usage counting | None. Token use is not recorded or shown |
 | Quotas | None. Auto-fix has an attempt cap, nothing counts tokens or cost |
-| MCP tools | Read tools built: `agent/mcp-server.mjs` wraps `server/readtools.go`; sidecar passes it in `mcpServers` |
-| Permissions | Harness permission policy in the sidecar (read/edit inside the project allowed, the rest denied); direct route only proposes |
-| Checkpoints | Before each harness turn and terminal command; restore in the UI |
+| MCP tools | Full tool set built: `agent/mcp-server.mjs` wraps `server/readtools.go` + `server/agenttools.go`; sidecar passes it in `mcpServers`; direct loop offers the same tools |
+| Permissions | One allow/ask/deny table per class in Settings ▸ Agent, enforced by the server for MCP, direct, and native harness calls; outside-project and secret files always refused |
+| Checkpoints | Before each harness turn, write, and command; restore and per-file diff in the UI |
 
 ## Rules that do not change
 
@@ -102,9 +115,10 @@ These hold for every feature below:
 4. **The container boundary holds.** The agent and its tools run
    inside the agent container with the workspace as the only shared
    folder. No Docker socket, no home folder, no SSH keys.
-5. **Nothing writes without a way back.** Direct-route changes are
-   proposals the user accepts. Harness and MCP writes happen after a
-   checkpoint, and the checkpoint stays restorable.
+5. **Nothing writes without a way back.** A proposal waits for the
+   user to accept. A direct write (any route) happens only after a
+   checkpoint, under the permission table, and the checkpoint stays
+   restorable with a diff of what changed since it.
 6. **Honest labels.** Free versus paid, measured versus estimated,
    known limit versus unknown: the UI says which, and never presents
    a guess as a fact. Same rule as test and rule labels.
