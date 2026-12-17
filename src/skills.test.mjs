@@ -17,6 +17,7 @@ test("new skill names become skills/<name>.md, shaped paths kept", () => {
   assert.deepEqual(skills.newSkillPath("testing"), { path: "skills/testing.md" });
   assert.deepEqual(skills.newSkillPath("testing.md"), { path: "skills/testing.md" });
   assert.deepEqual(skills.newSkillPath("AGENTS.md"), { path: "AGENTS.md" });
+  assert.deepEqual(skills.newSkillPath("codecelot.md"), { path: "CODECELOT.md" });
   assert.deepEqual(skills.newSkillPath(".cursor/rules/style.mdc"), { path: ".cursor/rules/style.mdc" });
   assert.deepEqual(skills.newSkillPath(".github/muse-instructions.md"),
     { path: ".github/muse-instructions.md" });
@@ -25,36 +26,43 @@ test("new skill names become skills/<name>.md, shaped paths kept", () => {
   assert.match(skills.newSkillPath("").error, /Give the skill a name/);
 });
 
-test("enabled paths and summary respect toggles and the master switch", () => {
+test("enabled paths, load-all state, and summary respect switches", () => {
   const files = skills.normalizeSkillFiles([
-    { path: "SKILLS.md", label: "Skills", kind: "skills", enabled: true, bytes: 10 },
-    { path: "AGENTS.md", label: "Agents", kind: "agents", enabled: false, bytes: 5 },
+    { id: "bundled:CODECELOT.md", path: "CODECELOT.md", label: "Codecelot editor skill",
+      kind: "codecelot", enabled: true, bytes: 10, bundled: true, copy: false, written: false },
+    { id: "AGENTS.md", path: "AGENTS.md", label: "Agents", kind: "agents",
+      enabled: false, bytes: 5, bundled: false, copy: false, written: true },
     { nope: true },
   ]);
   assert.equal(files.length, 2);
-  assert.deepEqual(skills.enabledSkillPaths(files), ["SKILLS.md"]);
-  assert.match(skills.skillsSummaryLine(files, true), /2 skills, 1 loaded/);
-  assert.match(skills.skillsSummaryLine(files, false), /loading is off/);
-  assert.match(skills.skillsSummaryLine([], true), /No skills listed/);
+  assert.equal(files[0].id, "bundled:CODECELOT.md");
+  // Bundled travels as text, never as a harness read path.
+  assert.deepEqual(skills.enabledSkillPaths(files), []);
+  assert.equal(skills.bundledSkillNeedsEmbed(files), true);
+  assert.equal(skills.allSkillsLoaded(files), false);
+  assert.equal(skills.someSkillsLoaded(files), true);
+  assert.match(skills.skillsSummaryLine(files), /2 skills, 1 loaded/);
+  assert.match(skills.skillsSummaryLine([]), /No skills listed/);
+  const allOn = files.map((file) => ({ ...file, enabled: true }));
+  assert.equal(skills.allSkillsLoaded(allOn), true);
+  assert.deepEqual(skills.enabledSkillPaths(allOn), ["AGENTS.md"]);
 });
 
-test("unwritten bundled skill is listed, embedded for harness, not read from disk", () => {
+test("bundled and copy count as one loaded version for load all", () => {
   const files = skills.normalizeSkillFiles([
-    { path: "SKILLS.md", label: "Codecelot editor skill", kind: "skills",
-      enabled: true, bytes: 15951, bundled: true, written: false },
-    { path: "AGENTS.md", label: "Agents", kind: "agents", enabled: true, bytes: 5,
-      bundled: false, written: true },
+    { id: "bundled:CODECELOT.md", path: "CODECELOT.md", label: "Codecelot editor skill",
+      kind: "codecelot", enabled: false, bytes: 10, bundled: true, copy: false, written: false },
+    { id: "CODECELOT.md", path: "CODECELOT.md", label: "Codecelot editor skill copy",
+      kind: "codecelot", enabled: true, bytes: 12, bundled: false, copy: true, written: true },
+    { id: "AGENTS.md", path: "AGENTS.md", label: "Agents", kind: "agents",
+      enabled: true, bytes: 5, bundled: false, copy: false, written: true },
   ]);
-  assert.equal(files[0].bundled, true);
-  assert.equal(files[0].written, false);
-  // Harness reads written files only; the bundled text rides along.
-  assert.deepEqual(skills.enabledSkillPaths(files), ["AGENTS.md"]);
-  assert.equal(skills.bundledSkillNeedsEmbed(files), true);
-  assert.match(skills.skillsSummaryLine(files, true), /2 skills, 2 loaded/);
-  // Switched off: no embed. Written: read from disk, no embed.
-  const off = files.map((file) => file.bundled ? { ...file, enabled: false } : file);
-  assert.equal(skills.bundledSkillNeedsEmbed(off), false);
-  const written = files.map((file) => file.bundled ? { ...file, written: true } : file);
-  assert.equal(skills.bundledSkillNeedsEmbed(written), false);
-  assert.deepEqual(skills.enabledSkillPaths(written), ["SKILLS.md", "AGENTS.md"]);
+  // Copy on, bundled off, everything else on: load all is satisfied.
+  assert.equal(skills.allSkillsLoaded(files), true);
+  assert.equal(skills.bundledSkillNeedsEmbed(files), false);
+  assert.deepEqual(skills.enabledSkillPaths(files), ["CODECELOT.md", "AGENTS.md"]);
+  assert.match(skills.skillsSummaryLine(files), /3 skills, 2 loaded/);
+  const noneOn = files.map((file) => ({ ...file, enabled: false }));
+  assert.equal(skills.allSkillsLoaded(noneOn), false);
+  assert.equal(skills.someSkillsLoaded(noneOn), false);
 });

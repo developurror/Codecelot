@@ -80,7 +80,7 @@ func TestChatLoadsProjectSkillsIntoSystemPrompt(t *testing.T) {
 	if !(rootAt < aAt && aAt < bAt) {
 		t.Fatalf("skills out of order: root %d, a %d, b %d", rootAt, aAt, bAt)
 	}
-	for _, want := range []string{`"skillFiles":["SKILLS.md","skills/a-first.md","skills/b-second.md"]`, `"skillsTruncated":false`} {
+	for _, want := range []string{`"skillFiles":["CODECELOT.md (bundled)","SKILLS.md","skills/a-first.md","skills/b-second.md"]`, `"skillsTruncated":false`} {
 		if !strings.Contains(responseBody, want) {
 			t.Fatalf("chat response missing %s: %s", want, responseBody)
 		}
@@ -103,7 +103,7 @@ func TestChatSkillsToggleOffExcludesSkills(t *testing.T) {
 
 func TestProjectSkillsCapAndConfinement(t *testing.T) {
 	workspaceRoot := t.TempDir()
-	config := serverConfig{workspaceRoot: workspaceRoot}
+	config := serverConfig{workspaceRoot: workspaceRoot, configDir: t.TempDir()}
 
 	// Cap: one huge SKILLS.md is trimmed to the total budget.
 	writeSkillFile(t, filepath.Join(workspaceRoot, "big", "SKILLS.md"), strings.Repeat("x", 64<<10))
@@ -111,8 +111,8 @@ func TestProjectSkillsCapAndConfinement(t *testing.T) {
 	if len(loaded.Text) > maxSkillBytes {
 		t.Fatalf("skill text %d bytes, cap is %d", len(loaded.Text), maxSkillBytes)
 	}
-	if !loaded.Truncated || len(loaded.Files) != 1 {
-		t.Fatalf("huge skill should load trimmed: %+v", loaded.Files)
+	if !loaded.Truncated || len(loaded.Files) != 2 {
+		t.Fatalf("bundled plus huge skill should load trimmed: %+v", loaded.Files)
 	}
 
 	// Confinement: a skill symlink pointing outside the project is skipped.
@@ -130,8 +130,8 @@ func TestProjectSkillsCapAndConfinement(t *testing.T) {
 	if strings.Contains(loaded.Text, "OUTSIDE-SECRET-MARKER") {
 		t.Fatal("symlinked skill escaped the project")
 	}
-	if len(loaded.Files) != 1 || loaded.Files[0] != "SKILLS.md" {
-		t.Fatalf("only the root skill should load: %+v", loaded.Files)
+	if len(loaded.Files) != 2 || loaded.Files[0] != "CODECELOT.md (bundled)" || loaded.Files[1] != "SKILLS.md" {
+		t.Fatalf("only bundled plus root skill should load: %+v", loaded.Files)
 	}
 
 	// A project name that escapes the workspace loads nothing.

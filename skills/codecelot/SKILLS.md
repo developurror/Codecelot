@@ -56,7 +56,7 @@ Use these instead of asking the user to paste context:
 - Project and recovery state: `project_status`, `list_checkpoints`,
   `file_history`.
 - Git, local only: `git_status`, `git_diff`, `git_log`.
-- Agent instructions: `list_skills`, then `read_file` for a written skill file (the unwritten bundled skill is already in your instructions when enabled).
+- Agent instructions: `list_skills`, then `read_file` for a written skill file (the bundled `CODECELOT.md` skill is already in your instructions when enabled).
 
 Secret files (`.env`, keys, credential stores) are always refused.
 Report a refusal; never work around it. Search and listing skip
@@ -299,17 +299,18 @@ shape the current turn gives you.
 A project can carry its own instructions for agents: `SKILLS.md`,
 `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/*.md`,
 `.github/muse-instructions.md`, and `skills/*.md` files. The Skills
-tab lists them all with a switch beside each one; the user chooses
-which ones load. This bundled editor skill is always listed in the
-`SKILLS.md` slot and enabled by default, even before `SKILLS.md` is
-written into the project; writing it replaces that entry with the
-on-disk file, never a second copy. In direct API chat the enabled
-skills are added to your instructions, including this text while
-unwritten. In harness mode this text rides in your prompt while
-unwritten, and you are told exactly which enabled written files to
-read first. `list_skills` shows each skill, its enabled state, and
-`bundled`/`written` flags; there is no agent tool to toggle, add, or
-delete a skill file. To
+tab lists them all with a switch beside each one, plus a Load all
+skills switch that flips them all; a skill that is on is loaded. This
+bundled editor skill is always listed as `CODECELOT.md` (bundled) and
+enabled by default; it loads as-is, with no project file. Writing a
+copy creates an editable `CODECELOT.md` file beside it, and only one
+of the two loads at a time. In direct API chat the enabled skills are
+added to your instructions, including this text when the bundled
+entry is on. In harness mode this text rides in your prompt when the
+bundled entry is on, and you are told exactly which enabled written
+files to read first. `list_skills` shows each skill, its enabled
+state, and `bundled`/`copy`/`written` flags; there is no agent tool
+to toggle, add, or delete a skill file. To
 improve a skill, use `propose_skill_change`: it writes nothing until
 the user accepts the proposal in chat (accepting checkpoints first).
 Never edit a skill file directly when asked to improve it. Follow

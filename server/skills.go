@@ -1,13 +1,14 @@
 package main
 
 // Project skills: every enabled agent skill (the bundled Codecelot
-// editor skill in the SKILLS.md slot, plus AGENTS.md, CLAUDE.md,
-// Cursor rules, Copilot instructions, skills/*.md; see
-// agent_skills.go) is instructions for agents. Direct API chat appends
-// them to the system prompt under "Project skills", including the
-// bundled text before SKILLS.md is written into the project. The same
-// bundled text lives at skills/codecelot/SKILLS.md in the repo (a test
-// keeps the two copies identical).
+// editor skill as virtual CODECELOT.md or its written copy, plus
+// SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot
+// instructions, skills/*.md; see agent_skills.go) is instructions for
+// agents. Direct API chat appends them to the system prompt under
+// "Project skills"; the bundled entry contributes its embedded text
+// directly, no project file needed. The same bundled text lives at
+// skills/codecelot/SKILLS.md in the repo (a test keeps the two copies
+// identical).
 
 import (
 	_ "embed"
@@ -32,8 +33,8 @@ type loadedSkills struct {
 }
 
 // handleBundledSkill serves the editor skill so the screen can write
-// it into the current project as SKILLS.md, and so harness chat can
-// carry its text while it is still unwritten.
+// a customized copy into the current project, and so harness chat can
+// carry its text while the bundled entry is enabled.
 func (config serverConfig) handleBundledSkill(response http.ResponseWriter, request *http.Request) {
 	response.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	_, _ = response.Write([]byte(bundledCodecelotSkill))
@@ -48,7 +49,7 @@ func (config serverConfig) skillCandidates(project, projectRoot string) []agentS
 
 // loadProjectSkills reads the project's enabled skills, confined to
 // the project folder (a symlink pointing out is skipped, never
-// followed), capped at maxSkillBytes total. The unwritten bundled
+// followed), capped at maxSkillBytes total. The bundled
 // editor skill contributes its embedded text. A missing project means
 // no skills, not an error: chat still works without them.
 func (config serverConfig) loadProjectSkills(projectName string) loadedSkills {
@@ -73,10 +74,10 @@ func (config serverConfig) loadProjectSkills(projectName string) loadedSkills {
 		header := "\n### " + relativePath + "\n\n"
 		var content string
 		var truncated bool
-		if skill.Bundled && !skill.Written {
+		if skill.Bundled {
 			content = bundledCodecelotSkill
-			displayName = "SKILLS.md (bundled)"
-			header = "\n### SKILLS.md (bundled Codecelot editor skill, not written into the project yet)\n\n"
+			displayName = "CODECELOT.md (bundled)"
+			header = "\n### CODECELOT.md (bundled Codecelot editor skill)\n\n"
 		} else {
 			absolutePath, err := resolveProjectPath(projectRoot, relativePath)
 			if err != nil {

@@ -347,24 +347,29 @@ the strip; none of them blocks saving. Prettier, Biome, and
 Stylelint are still detected only.
 
 The Skills tab (same slice) is the one home for agent markdown:
-`server/agent_skills.go` discovers `SKILLS.md`, `AGENTS.md`,
-`CLAUDE.md` (nested copies included), `.cursor/rules/*.md|mdc`,
-`.github/muse-instructions.md`, and `skills/*.md`, skipping
-dependency/output folders and symlinks that escape the project. The
-bundled editor skill always occupies the `SKILLS.md` slot: listed
-(`bundled: true, written: false`) and enabled by default before that
-file is written, viewable in the tab, and replaced by the written
-file (marked bundled only when its text matches) so it never appears
-twice; a custom root `SKILLS.md` takes the slot instead. Per-skill
+`server/agent_skills.go` discovers `CODECELOT.md`, `SKILLS.md`,
+`AGENTS.md`, `CLAUDE.md` (nested copies included),
+`.cursor/rules/*.md|mdc`, `.github/muse-instructions.md`, and
+`skills/*.md`, skipping dependency/output folders and symlinks that
+escape the project. The bundled editor skill is a virtual
+`CODECELOT.md` entry (`bundled: true, written: false`, id
+`bundled:CODECELOT.md`): always listed, enabled by default, viewable
+in the tab, and loaded directly with no project file. Write a copy
+creates a real `CODECELOT.md` beside it (`copy: true`; a legacy root
+`SKILLS.md` holding exactly the bundled text counts as a copy too).
+Bundled and copy are one group — enabling one switches the others
+off, and list/loading normalization keeps at most one enabled, so
+the same instructions never reach chat twice. Per-skill
 enable/disable lives in the config folder (`agent-skills.json`),
-never in the project, and persists for the unwritten bundled entry
-too. Enabled skills are what direct chat loads (32 KiB cap, root
-instruction files first, bundled text included while unwritten);
-harness chat reads the enabled written files and carries the
-unwritten bundled text in its prompt. The master load toggle, the
-editor-skill write button, and the skill list moved here from
-Settings, the Project panel, and Chat, with no duplicates left
-behind. Edits and
+never in the project. Load all skills is a bulk flip of the
+individual switches (group-aware: it keeps the version in use),
+not a separate gate; a skill that is on is loaded. Enabled skills
+are what direct chat loads (32 KiB cap, root instruction files
+first, bundled text included when the bundled entry is on); harness
+chat reads the enabled written files and carries the bundled text
+in its prompt. The skill list and editor-skill copy button live
+here only, with no duplicates in Settings, the Project panel, or
+Chat. Edits and
 adds snapshot the old version into the timeline first. Agents get
 `list_skills` (read) and `propose_skill_change` (write class, skill
 paths only): a proposal writes nothing until the user accepts it in

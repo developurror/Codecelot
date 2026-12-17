@@ -68,7 +68,7 @@ func classifyConfigPath(path string) (kind string, label string, ok bool) {
 		return "stylelint", "Stylelint config", true
 	case name == "package.json":
 		return "package", "package.json", true
-	case name == "SKILLS.md" || name == "AGENTS.md" || name == "CLAUDE.md":
+	case name == "CODECELOT.md" || name == "SKILLS.md" || name == "AGENTS.md" || name == "CLAUDE.md":
 		return "agent-markdown", name, true
 	case strings.Contains(path, ".cursor/rules/") && (strings.HasSuffix(name, ".md") || strings.HasSuffix(name, ".mdc")):
 		return "agent-markdown", "Cursor rules", true
