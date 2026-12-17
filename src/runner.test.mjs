@@ -419,3 +419,140 @@ test("disabled rules are skipped and labelled, project and block", async () => {
   assert.equal(results[1].label, "disabled");
   assert.equal(results[2].ok, true, "absent enabled means on");
 });
+
+// Proof step 3: TS/Vue pure functions check through the agent
+// adapter executor; impure/unavailable is not checked, never held.
+function pureBlock(name, inputs) {
+  return {
+    id: name, name, kind: "function", startLine: 1, endLine: 1,
+    startOffset: 0, endOffset: 10, code: "", inputs, outputs: ["result"],
+    exported: true, members: [], memberBlocks: [], source: "", calls: [],
+  };
+}
+
+test("TS contract-generated runs through the pure executor and shrinks", async () => {
+  const batches = [];
+  const pureExecutor = async (file, block, inputs) => {
+    batches.push(inputs.length);
+    return {
+      available: true,
+      results: inputs.map((input) => ({
+        ok: true,
+        output: (typeof input === "object" ? input.score : input) > 100 ? 101 : (typeof input === "object" ? input.score : input),
+      })),
+    };
+  };
+  const [result] = await checkRules([], [{
+    file: "src/score.ts",
+    blocks: [pureBlock("clampScore", ["score"])],
+  }], {
+    "src/score.ts::clampScore": [{
+      text: "score stays in range", kind: "contract-generated", pattern: "",
+      pre: "score >= 0", post: "result >= 0 && result <= 100",
+      domain: '{"score":{"min":0,"max":500}}', seed: 3, cases: 50,
+    }],
+  }, [], {}, sink, undefined, { pureExecutor });
+  assert.equal(result.ok, false);
+  assert.equal(result.label, "generated cases");
+  assert.equal(result.evidence.counterexample.score, 101);
+  assert.ok(batches[0] > 1, "generated cases batch into one adapter request");
+});
+
+test("Vue contract-bounded holds exhaustively through the pure executor", async () => {
+  const pureExecutor = async (file, block, inputs) => ({
+    available: true,
+    results: inputs.map((input) => ({ ok: true, output: Math.max(1, (typeof input === "object" ? input.page : input) + 1) })),
+  });
+  const [result] = await checkRules([], [{
+    file: "src/views/Feed.vue",
+    blocks: [pureBlock("nextPage", ["page"])],
+  }], {
+    "src/views/Feed.vue::nextPage": [{
+      text: "page result is never below 1", kind: "contract-bounded", pattern: "",
+      post: "result >= 1", domain: '{"page":{"min":0,"max":5}}',
+    }],
+  }, [], {}, sink, undefined, { pureExecutor });
+  assert.equal(result.ok, true);
+  assert.equal(result.label, "bounded exhaustive");
+  assert.match(result.detail, /pure TS\/Vue adapter/);
+});
+
+test("proof drift guard compares the model with a TS block", async () => {
+  const pureExecutor = async (file, block, inputs) => ({
+    available: true,
+    results: inputs.map((input) => ({ ok: true, output: Math.min(100, Math.max(0, typeof input === "object" ? input.score : input)) })),
+  });
+  const proofChecker = async () => ({ status: "unsat" });
+  const [result] = await checkRules([], [{
+    file: "src/score.ts",
+    blocks: [pureBlock("clampScore", ["score"])],
+  }], {
+    "src/score.ts::clampScore": [{
+      text: "clamped", kind: "contract-proof", pattern: "",
+      post: "result >= 0 && result <= 100",
+      domain: '{"score":{"min":-10,"max":500}}',
+      model: "result == min(100, max(0, score))", cases: 20,
+    }],
+  }, [], {}, sink, proofChecker, { pureExecutor });
+  assert.equal(result.ok, true);
+  assert.match(result.label, /proof checked \(model\)/);
+  assert.equal(result.evidence.drift.status, "held");
+});
+
+test("impure TS block is not checked with the adapter reason", async () => {
+  const pureExecutor = async () => ({
+    available: false,
+    reason: 'the block calls api.get() on an import from "./api"; the pure adapter does not load imports',
+    results: [],
+  });
+  const [result] = await checkRules([], [{
+    file: "src/feed.ts",
+    blocks: [pureBlock("loadPage", ["page"])],
+  }], {
+    "src/feed.ts::loadPage": [{
+      text: "page result is never below 1", kind: "contract-generated", pattern: "",
+      post: "result >= 1", domain: '{"page":{"min":0,"max":5}}', cases: 10,
+    }],
+  }, [], {}, sink, undefined, { pureExecutor });
+  assert.equal(result.ok, null);
+  assert.equal(result.label, "not checked yet");
+  assert.match(result.detail, /does not load imports/);
+});
+
+test("TS block without the agent container is not checked, with the start hint", async () => {
+  const [result] = await checkRules([], [{
+    file: "src/score.ts",
+    blocks: [pureBlock("clampScore", ["score"])],
+  }], {
+    "src/score.ts::clampScore": [{
+      text: "clamped", kind: "contract-bounded", pattern: "",
+      post: "result <= 100", domain: '{"score":{"min":0,"max":5}}',
+    }],
+  }, [], {}, sink);
+  assert.equal(result.ok, null);
+  assert.match(result.detail, /agent container/);
+});
+
+test("project contract rule only matches blocks with the domain inputs", async () => {
+  const pureExecutor = async (file, block, inputs) => ({
+    available: true,
+    results: inputs.map((input) => ({ ok: true, output: Math.max(1, typeof input === "object" ? input.page : input) })),
+  });
+  const blocksByFile = [{
+    file: "src/views/Feed.vue",
+    blocks: [pureBlock("nextPage", ["page"]), pureBlock("formatDate", ["date"])],
+  }];
+  const [held] = await checkRules([], blocksByFile, {}, [{
+    text: "page result is never below 1", kind: "contract-generated", pattern: "",
+    post: "result >= 1", domain: '{"page":{"min":0,"max":5}}', cases: 10,
+  }], {}, sink, undefined, { pureExecutor, sourceFiles: [] });
+  assert.equal(held.ok, true);
+  assert.match(held.detail, /held on 1 block/);
+  const [unmatched] = await checkRules([], blocksByFile, {}, [{
+    text: "score clamped", kind: "contract-generated", pattern: "",
+    post: "result <= 100", domain: '{"score":{"min":0,"max":5}}', cases: 10,
+  }], {}, sink, undefined, { pureExecutor, sourceFiles: [] });
+  assert.equal(unmatched.ok, null);
+  assert.match(unmatched.detail, /no runnable or pure TS\/Vue block takes exactly/);
+  assert.match(unmatched.detail, /score/);
+});

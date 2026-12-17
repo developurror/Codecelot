@@ -286,7 +286,7 @@ the result is a stale-model warning and a failure — the proof
 protects the model, not this code — even when Z3 proved the model.
 If they agree on the sampled cases, the proof label gains
 "+ generated drift guard". If no comparison was possible (project
-rule, non-runnable file, every case discarded), the proof result is
+rule, impure block, every case discarded), the proof result is
 not a pass and says the model was not compared with code. The same
 guard runs inside generated/bounded contract rules that state a
 model.
@@ -337,6 +337,74 @@ skip the model and use static forbids plus generated contract cases
 over its value boundaries.
 
 ---
+
+## Pure TypeScript and Vue blocks
+
+### What is it?
+
+Contract generated, bounded, and drift-guard cases can now run a
+pure function written in TypeScript or in a Vue file, not only plain
+JavaScript in the editor. *Pure* means the result depends only on
+the inputs and nothing else changes: no network, files, clock,
+randomness, shared state, or input mutation. A block that uses an
+import or a side effect is **not checked yet**, with the exact
+reason named — it is never quietly passed, and running the whole
+app does not change that.
+
+### How is it made?
+
+The editor sends the block's file text (unsaved edits included) and
+a batch of JSON inputs to `POST /api/agent/pure-blocks`, which the
+server forwards to the agent container sidecar
+(`agent/pure-blocks.mjs`). There, the bundled TypeScript compiler
+parses the file — for Vue, only the `<script>` sections — and the
+adapter keeps the named function plus the same-file pure helpers and
+constants it uses. Type-only imports are fine; value imports,
+Vue reactivity (`ref`, `computed`, lifecycle), `this`, async,
+`fetch`, `console`, `Math.random`, assignments to shared state, and
+mutating methods on inputs are refused before anything runs. The
+kept slice is transpiled (types stripped) and run on each input in
+a fresh context with no console, process, require, fetch, or
+timers, under a per-call time cap. Project contract rules only
+aggregate blocks whose inputs match the rule domain exactly, so a
+`page` rule does not run against every function in the project;
+when nothing matches, the result says which inputs were sought.
+
+```ts
+// Runs: pure, same-file helper only.
+function cap(score: number) { return Math.min(100, score); }
+export function clampScore(score: number) { return Math.max(0, cap(score)); }
+
+// Not checked: the import is named in the reason.
+import { api } from "./api";
+export function loadPage(page: number) { return api.get(`/feed?page=${page}`); }
+```
+
+### Why this way and not another?
+
+Running the whole project and calling into it was rejected: imports
+execute arbitrary project code, component state makes results
+depend on more than the inputs, and a contract case must be
+repeatable from its JSON input alone. Extracting the pure slice
+keeps cases repeatable and the container boundary intact. The
+purity check is deliberately conservative — it refuses some blocks
+a person could prove pure — because a false "held" is worse than an
+honest "not checked".
+
+### Pros and cons
+
+Pros: palette-like TypeScript/Vue functions get generated, bounded,
+and drift checks today; refusals name the import or side effect to
+fix or extract. Cons: only same-file helpers are followed, results
+must be plain JSON data, async blocks are refused, and the agent
+container must be running.
+
+### When another way would make more sense
+
+For behaviour that is mostly effects (fetching, rendering), test
+the running app and use static forbids plus contract rules on the
+pure calculation extracted from it. Extracting that pure core is
+usually the right move anyway: it is the part a rule can protect.
 
 ## The bundled RULE.md skill
 
@@ -394,12 +462,16 @@ it, or switch it off and rely on project skills alone.
    generated/bounded checks and SMT export where the theory allows,
    saved counterexamples persisted and replayed first, and rule
    templates in the Rules tab and the agent `rule_templates` tool.
-3. **Code-level proof adapters:** for pure cores, export laws to a
+3. **Done (step 3):** pure TypeScript/Vue execution adapter in the
+   agent container: same-file pure slice, conservative purity check,
+   transpiled batch runs for generated/bounded/drift cases, imports
+   and side effects honestly not checked with the reason named.
+4. **Code-level proof adapters:** for pure cores, export laws to a
    proof checker (Lean/Bend-style) or a Dafny-style verifier, so the
    top label can become proof over the code, not only the model.
    The rule record does not change; only the checker behind the
    label gets stronger.
-4. **Richer proof export:** whole-array/sequence reasoning and
+5. **Richer proof export:** whole-array/sequence reasoning and
    `sum()`/`sorted()`/`unique()` in SMT where a theory can state
    them honestly, without weakening the label.
 

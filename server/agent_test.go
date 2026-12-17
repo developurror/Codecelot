@@ -57,3 +57,24 @@ func TestAgentLspProxyForwards(t *testing.T) {
 		t.Fatalf("lsp proxy reply = %d %s", recorder.Code, recorder.Body.String())
 	}
 }
+
+// The pure-block route forwards its JSON batch to the sidecar.
+func TestAgentPureBlocksProxyForwards(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/pure-blocks" || request.Method != http.MethodPost {
+			t.Errorf("upstream got %s %s", request.Method, request.URL.Path)
+		}
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"available":true,"results":[{"ok":true,"output":100}]}`))
+	}))
+	defer upstream.Close()
+	t.Setenv("CODECELOT_AGENT_URL", upstream.URL)
+	config := serverConfig{workspaceRoot: t.TempDir(), webRoot: t.TempDir(), configDir: t.TempDir()}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest("POST", "/api/agent/pure-blocks",
+		strings.NewReader(`{"project":"demo","block":{"file":"src/score.ts","blockName":"clampScore"},"inputs":[{"score":150}]}`))
+	config.handleAgentPureBlocks(recorder, request)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"output":100`) {
+		t.Fatalf("pure-blocks proxy reply = %d %s", recorder.Code, recorder.Body.String())
+	}
+}

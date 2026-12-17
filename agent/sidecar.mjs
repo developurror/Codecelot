@@ -11,6 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LspManager } from "./lsp.mjs";
 import { EslintRunner } from "./eslint.mjs";
+import { PureBlockRunner } from "./pure-blocks.mjs";
 
 const workspaceRoot = process.env.CODECELOT_WORKSPACE_ROOT || "/workspace";
 const agentHome = process.env.AGENT_HOME || "/agent-home";
@@ -1460,6 +1461,14 @@ const eslintRunner = new EslintRunner({
   childEnv,
 });
 
+// Pure TS/Vue contract blocks run here too: the adapter purity-checks
+// and transpiles one function, never the project or its imports.
+const pureBlockRunner = new PureBlockRunner({
+  workspaceRoot,
+  projectDirFor: projectDir,
+  childEnv,
+});
+
 function sendJson(response, status, value) {
   response.writeHead(status, { "Content-Type": "application/json" });
   response.end(JSON.stringify(value));
@@ -1495,6 +1504,12 @@ const server = createServer(async (request, response) => {
       // fix:true is the opt-in fix-dry-run, nothing is written here.
       const body = await readBody(request, 3 * 1024 * 1024);
       sendJson(response, 200, await eslintRunner.handle(body));
+    } else if (request.method === "POST" && url.pathname === "/pure-blocks") {
+      // One pure TS/Vue block on a batch of JSON inputs. File text
+      // rides along so unsaved edits are checked; the adapter caps
+      // text, inputs, and per-call time itself.
+      const body = await readBody(request, 8 * 1024 * 1024);
+      sendJson(response, 200, await pureBlockRunner.handle(body));
     } else if (request.method === "POST" && url.pathname === "/acp/prompt") {
       const body = await readBody(request);
       if (!body.project || !body.prompt) throw new Error("project and prompt are required");
