@@ -46,11 +46,13 @@ import {
   appendTextToParts,
   checkpointIdOf,
   appendToolToParts,
+  parseChatStreamChunk,
   partsToText,
   segmentsFromText,
   summarizeToolCalls,
   toolCallDetail,
   type ChatPart,
+  type ChatStreamEvent,
   type ToolCall,
 } from "./chatTools.ts";
 import {
@@ -221,6 +223,25 @@ interface ChatEntry {
   structuredFallback?: boolean;
   toolsFallback?: boolean;
   skillFiles?: string[];
+  answeredBy?: AnsweredBy;
+  fallbackNote?: string;
+  usage?: ChatUsage;
+  quotaWarnings?: string[];
+}
+
+// DirectChatResult is the final object of a direct turn, streamed or
+// not: reply, proposals, tool events, answered-by badge data.
+interface DirectChatResult {
+  reply: string;
+  proposals?: unknown[];
+  structured?: boolean;
+  structuredFallback?: boolean;
+  toolsFallback?: boolean;
+  streamed?: boolean;
+  streamFallback?: boolean;
+  toolEvents?: ToolCall[];
+  skillFiles?: string[];
+  skillsTruncated?: boolean;
   answeredBy?: AnsweredBy;
   fallbackNote?: string;
   usage?: ChatUsage;
@@ -594,6 +615,8 @@ export function App() {
   const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
   const [chatDraft, setChatDraft] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
+  const [chatStopping, setChatStopping] = useState(false);
+  const chatAbortRef = useRef<AbortController | null>(null);
   const [draftInputs, setDraftInputs] = useState<Record<string, string>>({});
   const [autoFixNote, setAutoFixNote] = useState("");
   const [agentHealth, setAgentHealth] = useState("");
@@ -4277,7 +4300,19 @@ export function App() {
     }
   }
 
+  // stopChat aborts the running turn, direct or harness. Partial
+  // text and finished tool calls stay in the chat; the server cancels
+  // the provider call or ACP session through the dropped connection.
+  function stopChat() {
+    if (!chatAbortRef.current) return;
+    setChatStopping(true);
+    if (autoFixRunningRef.current) autoFixStopRef.current = true;
+    chatAbortRef.current.abort();
+  }
+
   // sendChat posts one turn; proposals land under the reply, unapplied.
+  // Direct turns stream: tokens and tool events land live, then the
+  // final event carries proposals and the answered-by badge.
   async function sendChat(
     text: string,
     expectedProposal?: ExpectedProposal,
@@ -4303,6 +4338,29 @@ export function App() {
     chatEntriesRef.current = history;
     setChatEntries(history);
     setChatBusy(true);
+    setChatStopping(false);
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+    // Live parts build the assistant entry as events arrive; the
+    // final event then adds proposals and the answered-by badge.
+    let liveParts: ChatPart[] = [];
+    let liveProposalRaws: unknown[] = [];
+    let placeholderAdded = false;
+    const updateLiveParts = (change: (parts: ChatPart[]) => ChatPart[]) => {
+      liveParts = change(liveParts);
+      const entries = [...chatEntriesRef.current];
+      // The placeholder sits right after history; tool-event polling
+      // may append its own entry meanwhile, so never assume last.
+      const placeholderIndex = history.length;
+      if (!entries[placeholderIndex]) return;
+      entries[placeholderIndex] = {
+        ...entries[placeholderIndex],
+        parts: liveParts,
+        text: partsToText(liveParts),
+      };
+      chatEntriesRef.current = entries;
+      setChatEntries(entries);
+    };
     try {
       const tierChoices = {
         light: agentChoiceForTier("light"),
@@ -4341,9 +4399,14 @@ export function App() {
         log(message);
         return [];
       }
-      const result = await apiJson<{ reply: string; proposals?: unknown[]; structured?: boolean; structuredFallback?: boolean; toolsFallback?: boolean; toolEvents?: ToolCall[]; skillFiles?: string[]; skillsTruncated?: boolean; answeredBy?: AnsweredBy; fallbackNote?: string; usage?: ChatUsage; quotaWarnings?: string[] }>("/api/chat", {
+      if (controller.signal.aborted) throw new DOMException("Stopped.", "AbortError");
+      chatEntriesRef.current = [...history, { role: "assistant", text: "", parts: [] }];
+      setChatEntries(chatEntriesRef.current);
+      placeholderAdded = true;
+      const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           providerId: choice.provider.id,
           model: choice.model,
@@ -4364,8 +4427,66 @@ export function App() {
           // Tools on normal turns; draft turns keep structured output
           // (Gemini refuses tools + structured in one request).
           tools: !expectedProposal,
+          stream: true,
         }),
       });
+      let result: DirectChatResult | null = null;
+      const contentType = response.headers.get("Content-Type") ?? "";
+      if (response.ok && response.body && contentType.includes("application/x-ndjson")) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        const handleEvent = (event: ChatStreamEvent) => {
+          if (event.type === "delta" && event.text) {
+            updateLiveParts((parts) => appendTextToParts(parts, event.text!));
+          } else if (event.type === "tool" && event.tool) {
+            const call = event.tool;
+            updateLiveParts((parts) => appendToolToParts(parts, call));
+            if (call.status === "completed" || call.status === "failed") {
+              if (call.proposal) liveProposalRaws = [...liveProposalRaws, call.proposal];
+              // Light the graph and reload edited files as each tool
+              // finishes; the final apply sees the same ids and skips.
+              void applyToolEvents([{
+                id: call.id ?? call.toolCallId ?? `direct-${Date.now()}`,
+                tool: call.name ?? call.title,
+                summary: call.summary ?? call.detail,
+                blocks: call.blocks,
+                files: call.files ?? call.locations,
+                edited: call.edited,
+                checkpoint: call.checkpoint,
+                diff: call.diff,
+                proposal: call.proposal,
+              }], false);
+            }
+          } else if (event.type === "attempt" && event.attempt?.model) {
+            const attempt = event.attempt;
+            const line = attempt.skipped
+              ? `Skipped ${attempt.model}: ${attempt.reason ?? "not available"}.`
+              : `${attempt.model} was ${attempt.reason ?? "unavailable"} — trying the next model…`;
+            updateLiveParts((parts) => appendLineToParts(parts, line));
+          } else if (event.type === "notice" && event.message) {
+            updateLiveParts((parts) => appendLineToParts(parts, event.message!));
+          } else if (event.type === "done") {
+            result = event.result as DirectChatResult;
+          } else if (event.type === "error") {
+            throw new Error(event.error ?? "agent request failed");
+          }
+        };
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const parsed = parseChatStreamChunk(buffer, decoder.decode(value, { stream: true }));
+          buffer = parsed.buffer;
+          parsed.events.forEach(handleEvent);
+        }
+        const tail = parseChatStreamChunk(buffer, decoder.decode());
+        tail.events.forEach(handleEvent);
+        if (!result) throw new Error("The agent stream ended before the final answer. Try again.");
+      } else {
+        const body = (await response.json().catch(() => ({}))) as DirectChatResult & { error?: string };
+        if (!response.ok) throw new Error(body.error ?? `agent request failed (${response.status})`);
+        result = body;
+      }
       // Proposals arrive as draft cards and/or propose_change tool
       // calls; both normalise to the same card, duplicates dropped.
       const proposals: Proposal[] = [];
@@ -4379,14 +4500,23 @@ export function App() {
       };
       (result.proposals ?? []).forEach(addProposal);
       (result.toolEvents ?? []).forEach((call) => addProposal(call.proposal));
-      // Tool events collapse into one group above the reply. Applying
-      // them lights the graph and reloads edited files once; the poll
-      // later sees the same ids and skips them.
-      let parts: ChatPart[] | undefined;
-      if (result.toolEvents?.length) {
+      liveProposalRaws.forEach(addProposal);
+      // Keep the live order (text, tools, text) when streaming showed
+      // it. A reply fence held back live, or a plain non-streamed
+      // reply, rebuilds the parts so nothing is missing.
+      let parts: ChatPart[] | undefined = liveParts.length ? liveParts : undefined;
+      const liveText = liveParts
+        .filter((part) => part.kind === "text")
+        .map((part) => (part.kind === "text" ? part.text : ""))
+        .join("\n");
+      if (!result.streamed || !liveText.trim()) {
+        parts = appendTextToParts(liveParts, result.reply);
+      } else if (result.reply.includes("```") && !liveText.includes("```")) {
         parts = [];
-        for (const call of result.toolEvents) parts = appendToolToParts(parts, call);
+        for (const call of result.toolEvents ?? []) parts = appendToolToParts(parts, call);
         parts = appendTextToParts(parts, result.reply);
+      }
+      if (result.toolEvents?.length) {
         void applyToolEvents(result.toolEvents.map((call, index) => ({
           id: call.id ?? `direct-${Date.now()}-${index}`,
           tool: call.name ?? call.title,
@@ -4431,23 +4561,49 @@ export function App() {
       if (result.toolsFallback) {
         log(`${choice.provider.name} model ${choice.model} rejected tools; answered without them and will skip tools this session.`);
       }
+      if (result.streamFallback) {
+        log(`${choice.provider.name} rejected streaming; answered without it and will skip streaming this session.`);
+      }
       if (result.skillFiles && result.skillFiles.length > 0) {
         log(`Loaded project skills: ${result.skillFiles.join(", ")}${result.skillsTruncated ? " (trimmed at 32 KiB)" : ""}.`);
       }
       return proposals;
     } catch (error) {
-      const message = error instanceof Error ? error.message : "agent request failed";
-      chatEntriesRef.current = [...history, { role: "assistant", text: message }];
+      const stopped = controller.signal.aborted
+        || (error instanceof DOMException && error.name === "AbortError");
+      const message = stopped
+        ? "Stopped."
+        : error instanceof Error ? error.message : "agent request failed";
+      // Partial text, finished tools, and any proposal already made
+      // stay in the chat; only the missing final badge is lost.
+      const proposals: Proposal[] = [];
+      for (const raw of liveProposalRaws) {
+        const proposal = normalizeProposal(raw);
+        if (proposal && !proposals.some((entry) => entry.file === proposal.file && entry.newCode === proposal.newCode)) {
+          proposals.push({ ...proposal, state: "pending" as const });
+        }
+      }
+      const settledParts = liveParts.map((part) => part.kind === "tools"
+        ? { ...part, calls: part.calls.map((call) => call.status === "running" ? { ...call, status: "failed" } : call) }
+        : part);
+      const parts = placeholderAdded
+        ? appendLineToParts(settledParts, message)
+        : undefined;
+      chatEntriesRef.current = [
+        ...history,
+        { role: "assistant", text: parts ? partsToText(parts) : message, parts, proposals },
+      ];
       void refreshUsageSummary();
       void refreshQuotas();
       setChatEntries(chatEntriesRef.current);
       log(message);
-      return [];
+      return proposals;
     } finally {
+      if (chatAbortRef.current === controller) chatAbortRef.current = null;
+      setChatStopping(false);
       setChatBusy(false);
     }
   }
-
 
   // askAgentAboutError sends the editor annotation to Chat, through the
   // selected provider or harness, with the faulty lines as context.
@@ -5078,6 +5234,9 @@ export function App() {
     chatEntriesRef.current = [...history, { role: "assistant", text: "", parts: [] }];
     setChatEntries(chatEntriesRef.current);
     setChatBusy(true);
+    setChatStopping(false);
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
     // Tool events fold into one collapsible group in parts; text stays the
     // flattened summary so history and storage never carry the flood.
     const updateParts = (change: (parts: ChatPart[]) => ChatPart[]) => {
@@ -5104,9 +5263,11 @@ export function App() {
           ? "Automatic task paused: quota reached. Raise it in Settings ▸ Agent to continue."
           : "Not sent: quota limit reached and you chose not to send anyway.");
       }
+      if (controller.signal.aborted) throw new DOMException("Stopped.", "AbortError");
       const response = await fetch("/api/agent/prompt", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           project,
           model: harnessModelForTier(tier),
@@ -5162,6 +5323,7 @@ export function App() {
           }
         }
       }
+      if (controller.signal.aborted) throw new DOMException("Stopped.", "AbortError");
       harnessOk = true;
       await loadEntries(project);
       const loaded = await loadProjectFiles(project);
@@ -5170,7 +5332,16 @@ export function App() {
       appendLine(outcome.summary);
       await refreshCheckpoints();
     } catch (error) {
-      appendLine(error instanceof Error ? error.message : "agent harness failed");
+      const stopped = controller.signal.aborted
+        || (error instanceof DOMException && error.name === "AbortError");
+      appendLine(stopped ? "Stopped." : error instanceof Error ? error.message : "agent harness failed");
+      if (stopped) {
+        // Edits made before the stop are already on disk; refresh so
+        // the tree and graph match, without rechecking tests/rules.
+        await loadEntries(project).catch(() => {});
+        await loadProjectFiles(project).catch(() => {});
+        await refreshCheckpoints().catch(() => {});
+      }
     } finally {
       // Harness turns report no token counts, so this entry is estimated
       // from text length and labelled that way in the ledger.
@@ -5187,6 +5358,8 @@ export function App() {
           ok: harnessOk, milliseconds: Date.now() - startedAt,
         }),
       }).then(() => { void refreshUsageSummary(); void refreshQuotas(); }).catch(() => {});
+      if (chatAbortRef.current === controller) chatAbortRef.current = null;
+      setChatStopping(false);
       setChatBusy(false);
     }
   }
@@ -6917,7 +7090,7 @@ export function App() {
                     {autoFixNote ? (
                       <div className="autoFixBanner">
                         <span>{chatBusy ? <span className="spinner" /> : null}{autoFixNote}</span>
-                        <button type="button" onClick={() => { autoFixStopRef.current = true; setAutoFixNote("Auto-fix stopping…"); }}>Stop</button>
+                        <button type="button" onClick={() => { autoFixStopRef.current = true; setAutoFixNote("Auto-fix stopping…"); stopChat(); }}>Stop</button>
                         <button type="button" onClick={() => setAutoFixNote("")}>Dismiss</button>
                       </div>
                     ) : null}
@@ -6996,7 +7169,7 @@ export function App() {
                           ))}
                         </div>
                       ))}
-                      {chatBusy ? <p className="panelText"><span className="spinner" /> Your agent is working…</p> : null}
+                      {chatBusy ? <p className="panelText"><span className="spinner" /> {chatStopping ? "Stopping…" : "Your agent is working…"}</p> : null}
                     </div>
                     <div className="chatInputRow">
                       <textarea
@@ -7012,13 +7185,24 @@ export function App() {
                           }
                         }}
                       />
-                      <button
-                        type="button"
-                        disabled={chatBusy || !chatDraft.trim()}
-                        onClick={() => { const text = chatDraft; setChatDraft(""); void sendChat(text); }}
-                      >
-                        {chatBusy ? <span className="spinner" /> : null} Send
-                      </button>
+                      {chatBusy ? (
+                        <button
+                          type="button"
+                          disabled={chatStopping}
+                          title="Stop this turn. Partial text and finished tool calls stay in the chat."
+                          onClick={stopChat}
+                        >
+                          <span className="spinner" /> {chatStopping ? "Stopping…" : "Stop"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={!chatDraft.trim()}
+                          onClick={() => { const text = chatDraft; setChatDraft(""); void sendChat(text); }}
+                        >
+                          Send
+                        </button>
+                      )}
                     </div>
                     <div className="checkpointList">
                       <div className="panelHeading">

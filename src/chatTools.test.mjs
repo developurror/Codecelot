@@ -6,6 +6,7 @@ import {
   appendTextToParts,
   appendToolToParts,
   dedupeToolCalls,
+  parseChatStreamChunk,
   partsToText,
   segmentsFromText,
   summarizeToolCalls,
@@ -125,4 +126,28 @@ test("checkpoint id reads from the checkpoint entry or a bare id", () => {
   assert.equal(checkpointIdOf({ title: "edit", checkpoint: { id: "abc-copy" } }), "abc-copy");
   assert.equal(checkpointIdOf({ title: "edit", checkpoint: "abc-copy" }), "abc-copy");
   assert.equal(checkpointIdOf({ title: "read" }), "");
+});
+
+test("chat stream chunks split into whole NDJSON events", () => {
+  let parsed = parseChatStreamChunk("", '{"type":"delta","text":"Hel');
+  assert.deepEqual(parsed.events, []);
+  parsed = parseChatStreamChunk(parsed.buffer, 'lo"}\n{"type":"tool","tool":{"title":"read_block","status":"running"}}\nnot json\n{"type":"done","result":{"reply":"Hello"}}');
+  assert.deepEqual(parsed.events.map((event) => event.type), ["delta", "tool"]);
+  parsed = parseChatStreamChunk(parsed.buffer, "\n");
+  assert.deepEqual(parsed.events.map((event) => event.type), ["done"]);
+  assert.equal(parsed.buffer, "");
+});
+
+test("live running and completed tool events fold by toolCallId", () => {
+  let parts = appendToolToParts([], {
+    id: "call-1", toolCallId: "call-1", title: "edit_file", name: "edit_file", status: "running",
+  });
+  parts = appendToolToParts(parts, {
+    id: 42, toolCallId: "call-1", title: "edit_file", name: "edit_file",
+    status: "completed", files: ["main.js"], edited: true,
+  });
+  assert.equal(parts.length, 1);
+  assert.equal(parts[0].calls.length, 1);
+  assert.equal(parts[0].calls[0].status, "completed");
+  assert.equal(summarizeToolCalls(parts[0].calls), "Tools: edit_file main.js (1 call)");
 });

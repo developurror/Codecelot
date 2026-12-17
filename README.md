@@ -122,8 +122,10 @@ then pick it in the project picker.
    and fallback skips a model that would break a budget.
 6. Open Chat with your agent and ask. On normal turns the agent can call
    tools itself: inspect files, blocks, tests, rules, errors, and
-   performance, run checks, edit files, and run the project. Tool calls
-   show as one collapsed group and light the graph. Writes need the
+   performance, run checks, edit files, and run the project. Replies
+   stream in as they are written, tool calls show as one collapsed
+   group and light the graph, and Stop ends a turn while keeping what
+   already arrived. Writes need the
    agent container (below) for their checkpoint; without it the agent
    can still read and propose changes. Draft turns use structured
    output instead (some providers refuse tools and structured output
