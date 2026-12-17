@@ -215,6 +215,64 @@ export function checkpointIdOf(call: ToolCall): string {
   return typeof call.checkpoint === "string" ? call.checkpoint : call.checkpoint.id ?? "";
 }
 
+// ChatDisplayEntry is the part of a chat entry that decides what the
+// user bubble shows: text is the full prompt sent to the agent (and
+// replayed as history), displayText is the friendly request shown.
+export interface ChatDisplayEntry {
+  text: string;
+  displayText?: string;
+}
+
+// legacyDraftDisplay recovers the friendly request from a draft prompt
+// saved before displayText existed: the template wrapped the user's
+// words in instructions meant for the agent, not for the chat bubble.
+function legacyDraftDisplay(text: string): string {
+  const drafts: { prefix: RegExp; marker: string; label: string }[] = [
+    {
+      prefix: /^Draft a new (project-wide rule|rule for .+?): /,
+      marker: '. Use file ".codecelot/rules"',
+      label: "Draft a $1",
+    },
+    {
+      prefix: /^Draft a new (code block for .+?): /,
+      marker: ". Propose it as new code appended to that file",
+      label: "Draft a new $1",
+    },
+    {
+      prefix: /^Draft a new (unit test(?: for .+?)? in .+?): /,
+      marker: '. Append it (mode "append")',
+      label: "Draft a new $1",
+    },
+  ];
+  for (const draft of drafts) {
+    const prefix = draft.prefix.exec(text);
+    if (!prefix) continue;
+    const markerAt = text.indexOf(draft.marker, prefix[0].length);
+    if (markerAt < 0) continue;
+    const request = text.slice(prefix[0].length, markerAt).trim().replace(/\.\.$/, ".");
+    if (request) return `${draft.label.replace("$1", prefix[1])}: ${request}`;
+  }
+  return "";
+}
+
+// chatDisplayText is what a user bubble shows: the stored friendly
+// request, else one recovered from a legacy draft template, else the
+// text itself. The full prompt stays in text for the agent/history.
+export function chatDisplayText(entry: ChatDisplayEntry): string {
+  const display = entry.displayText?.trim();
+  if (display) return display;
+  return legacyDraftDisplay(entry.text.trim()) || entry.text;
+}
+
+// withChatDisplayText fills displayText in on a persisted entry that
+// predates it, so saved history carries the friendly request beside
+// the full prompt instead of re-deriving it on every render.
+export function withChatDisplayText<T extends ChatDisplayEntry>(entry: T): T {
+  if (entry.displayText?.trim()) return entry;
+  const display = legacyDraftDisplay(entry.text.trim());
+  return display && display !== entry.text ? { ...entry, displayText: display } : entry;
+}
+
 // ChatStreamEvent is one NDJSON event from a streaming direct turn:
 // delta (live text), tool, attempt (fallback/quota/cooldown skip),
 // notice, done (final result), or error.

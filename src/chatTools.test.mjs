@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   appendLineToParts,
+  chatDisplayText,
   checkpointIdOf,
   appendTextToParts,
   appendToolToParts,
@@ -11,6 +12,7 @@ import {
   segmentsFromText,
   summarizeToolCalls,
   toolCallDetail,
+  withChatDisplayText,
 } from "./chatTools.ts";
 
 test("status updates for one call id dedupe to the final status", () => {
@@ -150,4 +152,45 @@ test("live running and completed tool events fold by toolCallId", () => {
   assert.equal(parts[0].calls.length, 1);
   assert.equal(parts[0].calls[0].status, "completed");
   assert.equal(summarizeToolCalls(parts[0].calls), "Tools: edit_file main.js (1 call)");
+});
+
+test("draft bubbles show the friendly request, not the agent template", () => {
+  const rulePrompt = 'Draft a new project-wide rule: Add project rule no console.log, check it.. Use file ".codecelot/rules", mode "append", newCode as the plain-language rule text, and a structured "rule" object: {"kind":"static-forbids"}. Fill every field the request implies.';
+  assert.equal(
+    chatDisplayText({ text: rulePrompt }),
+    "Draft a project-wide rule: Add project rule no console.log, check it.",
+  );
+  const blockRule = 'Draft a new rule for loadFeed: page never below 1. Use file ".codecelot/rules", mode "append", newCode as the plain-language rule text.';
+  assert.equal(
+    chatDisplayText({ text: blockRule }),
+    "Draft a rule for loadFeed: page never below 1",
+  );
+  const nodePrompt = 'Draft a new code block for main.js: a clamp helper. Propose it as new code appended to that file (mode "append"). newCode is only the new block.';
+  assert.equal(
+    chatDisplayText({ text: nodePrompt }),
+    "Draft a new code block for main.js: a clamp helper",
+  );
+  const testPrompt = 'Draft a new unit test for clamp in main.test.js: bounds hold. Append it (mode "append"); do not replace clamp. Use exactly test("name", () => { ... }).';
+  assert.equal(
+    chatDisplayText({ text: testPrompt }),
+    "Draft a new unit test for clamp in main.test.js: bounds hold",
+  );
+  // Stored display text wins; plain chat passes through untouched.
+  assert.equal(
+    chatDisplayText({ text: rulePrompt, displayText: "Draft a project-wide rule: no console.log" }),
+    "Draft a project-wide rule: no console.log",
+  );
+  assert.equal(chatDisplayText({ text: "hello there" }), "hello there");
+});
+
+test("persisted legacy entries gain display text beside the full prompt", () => {
+  const prompt = 'Draft a new project-wide rule: no console.log. Use file ".codecelot/rules", mode "append", newCode as the plain-language rule text.';
+  const entry = withChatDisplayText({ role: "user", text: prompt });
+  assert.equal(entry.text, prompt);
+  assert.equal(entry.displayText, "Draft a project-wide rule: no console.log");
+  // Already-friendly and plain entries are returned unchanged.
+  const friendly = { role: "user", text: prompt, displayText: "Draft a project-wide rule: no console.log" };
+  assert.equal(withChatDisplayText(friendly), friendly);
+  const plain = { role: "user", text: "hello" };
+  assert.equal(withChatDisplayText(plain), plain);
 });
