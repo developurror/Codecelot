@@ -336,18 +336,21 @@ browser: typing bursts group into one step, saving does not clear the
 stack, and it is still there after a reload when the text still
 matches the stack top. Timeline snapshots (`server/history.go`) are
 per-file states the server saves outside the project, in the config
-folder, on every save and around every agent write or delete (before
-and after, deduplicated, capped per file). The History tab lists
+folder, on edit pauses (debounced major changes, capped), on every
+save, and around every agent write or delete (before and after,
+deduplicated, capped per file). The tab refreshes itself on save and
+file change; there is no manual snapshot or refresh button. The History tab lists
 them for the open file with a diff against the current file and a
 Restore that snapshots the current file first, so restoring is itself
 undoable from the same list. Secret files are never snapshotted.
 Git (`server/git.go`) is the shared, committed history: the History
-tab shows status, branches, and recent log, and can stage, unstage,
-commit, create or switch branches, diff any file (working tree or
-staged), and init a repository. It runs the system `git` in the
-server container, confined to the project subtree of a repository
-inside the workspace. There are deliberately no remote operations —
-no push, pull, fetch, or clone — and no credentials: global/system
+tab toolbar switches branches and can stage, discard (timeline
+snapshot first), commit and create branches (both in modals), push,
+and pull, with changed files in the middle and commit history under.
+It runs the system `git` in the server container, confined to the
+project subtree of a repository inside the workspace. Push and pull
+attempt with no stored credentials and no prompts: a remote that
+needs a login fails with a plain error. Global/system
 git config and credential helpers are disabled, hooks and signing are
 not run, and the commit identity comes from the tab's fields or the
 repo's local config. The agent gets the same surface as tools

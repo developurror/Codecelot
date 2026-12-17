@@ -400,7 +400,7 @@ const tabHelp: Record<InspectorTab, string> = {
   Performance: "Speed numbers from graph and test runs, plus network response times per route. Slowest block is marked; save a baseline to see changes.",
   Preview: "Run and Debug: visual debugger. Run a graph chain (one selected block, or Shift-click connected blocks to add steps) and watch inputs, outputs, errors, mocks, and live capture from the running app.",
   "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
-  History: "Timeline snapshots of the open file (saved on save and around agent writes; restore or diff any of them) and local Git: status, stage, unstage, commit, branches, log, diff. No push or pull, no credentials.",
+  History: "Timeline snapshots of the open file (automatic on edit pauses, save, and around agent writes; restore or diff any of them) and Git: branch, stage, discard, commit, push, pull, log, diff. No credentials are stored; a remote that needs a login fails plainly.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API and Harness (OpenCode) share the same tools over MCP: read, write, and run checks, each allowed, asked, or denied in Settings ▸ Agent ▸ Tool permissions. Edits take a checkpoint first; proposals wait for your Accept.",
   Console: "Output from runs, tests, rules, and Debugger. Terminal runs one command in the agent container, no shell.",
   About: "What this version does, and where its settings and metadata live.",
@@ -703,6 +703,9 @@ export function App() {
   const [gitDiffView, setGitDiffView] = useState<{ path: string; staged: boolean; diff: string } | null>(null);
   const [commitMessage, setCommitMessage] = useState("");
   const [newBranchName, setNewBranchName] = useState("");
+  const [gitCommitOpen, setGitCommitOpen] = useState(false);
+  const [gitBranchOpen, setGitBranchOpen] = useState(false);
+  const autoSnapshotRef = useRef<{ key: string; text: string; at: number }>({ key: "", text: "", at: 0 });
   const [gitIdentity, setGitIdentity] = useState<{ name: string; email: string }>(() =>
     loadJson("codecelot.gitIdentity", { name: "", email: "" }));
   // Persistent undo/redo stacks per editor view, kept in this browser so
@@ -899,6 +902,20 @@ export function App() {
     ? spacerForLine(displayText, annotationDisplayLine, ANNOTATION_SPACER_LINES)
     : null;
   const paddedDisplayText = annotationSpacer ? insertLineSpacer(displayText, annotationSpacer) : displayText;
+  // Annotation spacer appearing/clearing above the viewport shifts the
+  // text below it; compensate scroll so the view itself never moves.
+  // Explicit debugger jumps set scroll themselves after this.
+  const prevAnnotationLineRef = useRef(-1);
+  useEffect(() => {
+    const previous = prevAnnotationLineRef.current;
+    prevAnnotationLineRef.current = annotationDisplayLine;
+    const area = editorRef.current;
+    if (!area || previous === annotationDisplayLine) return;
+    const lineHeight = 20;
+    const topLine = Math.floor(area.scrollTop / lineHeight) + 1;
+    if (previous > 0 && previous < topLine) area.scrollTop = Math.max(0, area.scrollTop - ANNOTATION_SPACER_LINES * lineHeight);
+    if (annotationDisplayLine > 0 && annotationDisplayLine < topLine) area.scrollTop += ANNOTATION_SPACER_LINES * lineHeight;
+  }, [annotationDisplayLine]);
   const visibleEntries = entries.filter((entry) => !entry.path.startsWith(".codecelot"));
   const allFiles = visibleEntries.filter((entry) => entry.kind === "file");
   const tree = useMemo(() => {
@@ -1801,18 +1818,6 @@ export function App() {
       setFailedBlockId(block?.id ?? "");
       return { issue, block };
     };
-    const issueDisplayLine = (line: number) => {
-      if (editorMode === "member" && selectedBlock && selectedMember) {
-        const member = selectedBlock.memberBlocks.find((entry) => entry.name === selectedMember.memberName);
-        return member && line >= member.startLine && line <= member.endLine
-          ? line - member.startLine + 1 : 0;
-      }
-      if (editorMode === "block" && selectedBlock) {
-        return line >= selectedBlock.startLine && line <= selectedBlock.endLine
-          ? line - selectedBlock.startLine + 1 : 0;
-      }
-      return line;
-    };
     if (!isDirty) {
       // Already saved but broken by an older save (imports above the
       // <template>): Ctrl+S repairs the whole file without an edit first.
@@ -1845,33 +1850,20 @@ export function App() {
       log(found
         ? `Type error in ${currentFile}:${found.issue.line}: ${found.issue.message}`
         : `No simple type mismatches in ${currentFile}.`);
-      if (found) {
-        const displayLine = issueDisplayLine(found.issue.line);
-        if (displayLine > 0) {
-          requestAnimationFrame(() => {
-            const area = editorRef.current;
-            if (!area) return;
-            const lines = editorText.split("\n");
-            const targetLine = Math.min(displayLine - 1, lines.length - 1);
-            const offset = lines.slice(0, targetLine).reduce((sum, line) => sum + line.length + 1, 0);
-            area.selectionStart = offset;
-            area.selectionEnd = offset;
-            area.scrollTop = Math.max(0, targetLine * 20 - 60);
-            setCaretLine(targetLine + 1);
-          });
-        }
-      }
+      // No view yank: the annotation shows in place; jumping to an
+      // error is the visual debugger's explicit action, not saving's.
       return;
     }
     setBusy("Saving");
     try {
       // Linting applies on save only, unless the user opted into typing mode.
       // The textarea offset may include the annotation spacer; translate it.
+      const savedScrollTop = editorRef.current?.scrollTop ?? 0;
+      const savedSelectionEnd = editorRef.current?.selectionEnd ?? 0;
       const rawCaret = editorRef.current?.selectionStart ?? 0;
       const caret = annotationDisplayLine > 0
         ? paddedOffsetToReal(rawCaret, spacerForLine(editorText, annotationDisplayLine, ANNOTATION_SPACER_LINES))
         : rawCaret;
-      const caretLineText = editorText.slice(0, caret).split("\n").pop() ?? "";
       const effective = effectiveForFile(currentFile);
       let lintedEditor = lintCode(editorText, effective.lint);
       let nextFileText = lintedEditor;
@@ -1923,30 +1915,31 @@ export function App() {
         ? `${savedLabel} Type error line ${found.issue.line}: ${found.issue.message}`
         : savedLabel);
       await loadProjectFiles(project);
-      // Caret and view follow the type error, else the worked-on line
-      // if linting moved it.
+      // Preserve scroll and caret across save/lint/annotation changes.
+      // Saving never yanks the view to an error or another line; only
+      // explicit debugger jumps move the view.
       requestAnimationFrame(() => {
         const area = editorRef.current;
         if (!area) return;
-        const trimmed = caretLineText.trim();
-        const lines = lintedEditor.split("\n");
-        const foundLine = trimmed ? lines.findIndex((line) => line.trim() === trimmed) : -1;
-        const issueLine = found ? issueDisplayLine(found.issue.line) : 0;
-        const targetLine = issueLine > 0
-          ? Math.min(issueLine - 1, lines.length - 1)
-          : foundLine >= 0 ? foundLine : Math.min(caretLine - 1, lines.length - 1);
-        const offset = lines.slice(0, targetLine).reduce((sum, line) => sum + line.length + 1, 0);
-        area.selectionStart = offset;
-        area.selectionEnd = offset;
-        area.scrollTop = Math.max(0, targetLine * 20 - 60);
-        setCaretLine(targetLine + 1);
+        const spacer = annotationDisplayLine > 0
+          ? spacerForLine(lintedEditor, annotationDisplayLine, ANNOTATION_SPACER_LINES)
+          : null;
+        const clamp = (offset: number) => Math.max(0, Math.min(offset, lintedEditor.length));
+        const start = clamp(caret);
+        const end = clamp(annotationDisplayLine > 0
+          ? paddedOffsetToReal(savedSelectionEnd, spacerForLine(editorText, annotationDisplayLine, ANNOTATION_SPACER_LINES))
+          : savedSelectionEnd);
+        area.selectionStart = spacer ? realOffsetToPadded(start, spacer) : start;
+        area.selectionEnd = spacer ? realOffsetToPadded(Math.max(start, end), spacer) : Math.max(start, end);
+        area.scrollTop = savedScrollTop;
+        prevCaretRef.current = area.selectionStart;
       });
     } catch (error) {
       log(error instanceof Error ? error.message : "could not save");
     } finally {
       setBusy("");
     }
-  }, [project, currentFile, isDirty, editorMode, selectedBlock, selectedMember, editorText, fileText, loadProjectFiles, log, effectiveForFile, caretLine, annotationDisplayLine]);
+  }, [project, currentFile, isDirty, editorMode, selectedBlock, selectedMember, editorText, fileText, loadProjectFiles, log, effectiveForFile, annotationDisplayLine]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -6476,9 +6469,41 @@ export function App() {
       setGitNote(error instanceof Error ? error.message : String(error));
     }
   }, [project, currentFile]);
+  // Auto-refresh: opening the tab, switching files, and every save
+  // (fileText changes) reload the timeline and Git status. No manual
+  // Refresh button.
   useEffect(() => {
     if (activeTab === "History") void refreshHistoryGit();
-  }, [activeTab, refreshHistoryGit]);
+  }, [activeTab, refreshHistoryGit, fileText]);
+
+  // Major-change snapshots: after an edit burst pauses (2.5s), snapshot
+  // the whole file once if it changed by a word or more since the last
+  // auto snapshot. Not every letter: debounce + minimum change + a
+  // 15s floor between snapshots, size-capped, whole-file view only.
+  useEffect(() => {
+    if (!project || !currentFile || editorMode !== "whole" || showingTests || !isDirty) return;
+    if (editorText.length > 262144) return;
+    const key = `${project}::${currentFile}`;
+    const timer = window.setTimeout(() => {
+      const last = autoSnapshotRef.current;
+      const baseline = last.key === key ? last.text : fileText;
+      const changed = Math.abs(editorText.length - baseline.length);
+      const wordChanged = editorText !== baseline
+        && (changed >= 8 || /\s/.test(editorText.slice(Math.max(0, Math.min(editorText.length, baseline.length) - 1), Math.min(editorText.length, baseline.length) + 8)));
+      if (!wordChanged) return;
+      if (last.key === key && Date.now() - last.at < 15000 && changed < 200) return;
+      autoSnapshotRef.current = { key, text: editorText, at: Date.now() };
+      void apiJson<{ entries: TimelineEntry[] }>("/api/history/snapshot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, path: currentFile, content: editorText, reason: "edit pause (unsaved)" }),
+      }).then((body) => {
+        if (activeTab === "History") setTimelineEntries(body.entries ?? []);
+      }).catch(() => {});
+    }, 2500);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editorText, project, currentFile, editorMode, showingTests, isDirty]);
 
   const runGitAction = async (action: string, extra: Record<string, unknown> = {}) => {
     if (!project || gitBusy) return;
@@ -6492,12 +6517,12 @@ export function App() {
       setGitStatus(body.status);
       setGitNote("");
       log(body.summary);
-      if (action === "commit") setCommitMessage("");
-      if (action === "branch-create-switch" || action === "branch-create") setNewBranchName("");
+      if (action === "commit") { setCommitMessage(""); setGitCommitOpen(false); }
+      if (action === "branch-create-switch" || action === "branch-create") { setNewBranchName(""); setGitBranchOpen(false); }
       // A branch switch can change files on disk; reload the open file
       // when it has no unsaved edits, and refresh the tree either way.
       await loadProjectFiles(project).catch(() => {});
-      if ((action === "branch-switch" || action === "branch-create-switch") && currentFile && !isDirty) {
+      if ((action === "branch-switch" || action === "branch-create-switch" || action === "pull" || action === "discard") && currentFile && !isDirty) {
         await openFile(project, currentFile, "activate").catch(() => {});
       }
     } catch (error) {
@@ -6532,26 +6557,6 @@ export function App() {
         `/api/history/entry?project=${encodeURIComponent(project)}&path=${encodeURIComponent(currentFile)}&id=${encodeURIComponent(entry.id)}`,
       );
       setTimelineDiff({ id: entry.id, diff: body.diff });
-    } catch (error) {
-      setTimelineNote(error instanceof Error ? error.message : String(error));
-    }
-  };
-
-  const snapshotNow = async () => {
-    if (!project || !currentFile) return;
-    try {
-      // Whole-file view snapshots what you see (draft included, labelled);
-      // block/member views snapshot the file on disk.
-      const body = await apiJson<{ entries: TimelineEntry[] }>("/api/history/snapshot", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(editorMode === "whole" && !showingTests
-          ? { project, path: currentFile, content: editorText, reason: isDirty ? "manual snapshot (unsaved draft)" : "manual snapshot" }
-          : { project, path: currentFile, reason: "manual snapshot" }),
-      });
-      setTimelineEntries(body.entries ?? []);
-      setTimelineNote("");
-      log(`Snapshot saved for ${currentFile}.`);
     } catch (error) {
       setTimelineNote(error instanceof Error ? error.message : String(error));
     }
@@ -7918,22 +7923,16 @@ export function App() {
                 <div className="panelHeading stickyPanelHeader">
                   <span>History</span>
                   <span className="lightbulb" title={tabHelp.History}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
-                  <button type="button" className="iconButton" title="Refresh timeline and Git status" disabled={!project} onClick={() => void refreshHistoryGit()}>
-                    <i className="fa-solid fa-rotate" aria-hidden="true" /> Refresh
-                  </button>
                 </div>
                 <div className="historySection">
-                  <h3>Timeline{currentFile ? ` — ${currentFile}` : ""}</h3>
+                  <h3>
+                    Timeline{currentFile ? ` — ${currentFile}` : ""}{" "}
+                    <span className="lightbulb" title="Snapshots are saved automatically on edit pauses, on save, and around agent writes, outside the project folder. Undo in the editor (Ctrl+Z) also survives save and reload."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                  </h3>
                   {!currentFile ? <p className="panelText">Open a file to see its snapshots.</p> : null}
-                  {currentFile ? (
-                    <p className="panelText">
-                      Snapshots are saved on save and around agent writes, outside the project folder.
-                      Undo in the editor (Ctrl+Z) also survives save and reload.
-                    </p>
-                  ) : null}
                   {timelineNote ? <p className="panelText historyNote">{timelineNote}</p> : null}
                   {currentFile && timelineEntries.length === 0 && !timelineNote ? (
-                    <p className="panelText">No snapshots yet. Save the file, or take one now.</p>
+                    <p className="panelText">No snapshots yet. Edit or save the file and they appear here automatically.</p>
                   ) : null}
                   {timelineEntries.map((entry) => (
                     <div key={entry.id} className="historyRow">
@@ -7956,11 +7955,6 @@ export function App() {
                       ) : null}
                     </div>
                   ))}
-                  {currentFile ? (
-                    <button type="button" onClick={() => void snapshotNow()}>
-                      <i className="fa-solid fa-camera" aria-hidden="true" /> Snapshot now
-                    </button>
-                  ) : null}
                 </div>
                 <div className="historySection">
                   <h3>Git</h3>
@@ -7975,9 +7969,9 @@ export function App() {
                   ) : null}
                   {gitStatus?.isRepo ? (
                     <>
-                      <div className="gitBranchRow">
-                        <label>
-                          Branch{" "}
+                      <div className="gitToolbar">
+                        <label className="gitBranchPick">
+                          <i className="fa-solid fa-code-branch" aria-hidden="true" />
                           <select
                             value={gitStatus.branch}
                             disabled={gitBusy}
@@ -7990,39 +7984,13 @@ export function App() {
                             ))}
                           </select>
                         </label>
-                        {gitStatus.upstream ? (
-                          <span className="historyReason">
-                            {gitStatus.upstream}
-                            {gitStatus.ahead ? ` · ${gitStatus.ahead} ahead` : ""}
-                            {gitStatus.behind ? ` · ${gitStatus.behind} behind` : ""}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="entryForm">
-                        <input
-                          value={newBranchName}
-                          placeholder="new branch name"
-                          onChange={(event) => setNewBranchName(event.target.value)}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter" && newBranchName.trim()) {
-                              void runGitAction("branch-create-switch", { branch: newBranchName.trim() });
-                            }
-                          }}
-                        />
-                        <button
-                          type="button"
-                          disabled={gitBusy || !newBranchName.trim()}
-                          title="Create this branch and switch to it"
-                          onClick={() => void runGitAction("branch-create-switch", { branch: newBranchName.trim() })}
-                        >
-                          Create branch
+                        <button type="button" disabled={gitBusy} title="Create a new branch" onClick={() => setGitBranchOpen(true)}>
+                          <i className="fa-solid fa-plus" aria-hidden="true" /> Branch
                         </button>
-                      </div>
-                      <div className="gitBulkRow">
-                        <span>{(gitStatus.files ?? []).length} changed file{(gitStatus.files ?? []).length === 1 ? "" : "s"}</span>
                         <button
                           type="button"
                           disabled={gitBusy || !(gitStatus.files ?? []).some((file) => (file.unstaged || file.untracked) && !file.outsideProject)}
+                          title="Stage all changed files in this project"
                           onClick={() => void runGitAction("stage", {
                             paths: (gitStatus.files ?? [])
                               .filter((file) => (file.unstaged || file.untracked) && !file.outsideProject)
@@ -8033,16 +8001,53 @@ export function App() {
                         </button>
                         <button
                           type="button"
-                          disabled={gitBusy || !(gitStatus.files ?? []).some((file) => file.staged && !file.outsideProject)}
-                          onClick={() => void runGitAction("unstage", {
-                            paths: (gitStatus.files ?? [])
-                              .filter((file) => file.staged && !file.outsideProject)
-                              .map((file) => file.path),
-                          })}
+                          disabled={gitBusy || !(gitStatus.files ?? []).some((file) => (file.unstaged || file.untracked) && !file.outsideProject)}
+                          title="Discard unstaged changes. A timeline snapshot is kept first."
+                          onClick={() => {
+                            const paths = (gitStatus.files ?? [])
+                              .filter((file) => (file.unstaged || file.untracked) && !file.outsideProject)
+                              .map((file) => file.path);
+                            if (window.confirm(`Discard unstaged changes in ${paths.length} file${paths.length === 1 ? "" : "s"}? Untracked files are deleted. A timeline snapshot is kept first.`)) {
+                              void runGitAction("discard", { paths });
+                            }
+                          }}
                         >
-                          Unstage all
+                          Discard
                         </button>
+                        <button
+                          type="button"
+                          disabled={gitBusy || !(gitStatus.files ?? []).some((file) => file.staged && !file.outsideProject)}
+                          title="Commit the staged files"
+                          onClick={() => setGitCommitOpen(true)}
+                        >
+                          <i className="fa-solid fa-check" aria-hidden="true" /> Commit
+                        </button>
+                        <button
+                          type="button"
+                          disabled={gitBusy}
+                          title="Pull from the remote. No credentials are stored; a remote that needs a login fails plainly."
+                          onClick={() => { if (window.confirm("Pull from the remote? This can change files in the project.")) void runGitAction("pull"); }}
+                        >
+                          <i className="fa-solid fa-arrow-down" aria-hidden="true" /> Pull
+                        </button>
+                        <button
+                          type="button"
+                          disabled={gitBusy}
+                          title="Push to the remote. No credentials are stored; a remote that needs a login fails plainly."
+                          onClick={() => void runGitAction("push")}
+                        >
+                          <i className="fa-solid fa-arrow-up" aria-hidden="true" /> Push
+                        </button>
+                        {gitBusy ? <span className="spinner" /> : null}
                       </div>
+                      {gitStatus.upstream ? (
+                        <p className="panelText historyReason">
+                          {gitStatus.upstream}
+                          {gitStatus.ahead ? ` · ${gitStatus.ahead} ahead` : ""}
+                          {gitStatus.behind ? ` · ${gitStatus.behind} behind` : ""}
+                        </p>
+                      ) : null}
+                      <h4>Changed files ({(gitStatus.files ?? []).length})</h4>
                       {(gitStatus.files ?? []).length === 0 ? <p className="panelText">Working tree clean.</p> : null}
                       {(gitStatus.files ?? []).map((file) => (
                         <div key={`${file.path}-${file.index}${file.worktree}`} className="historyRow">
@@ -8073,6 +8078,20 @@ export function App() {
                               {file.staged ? (
                                 <button type="button" disabled={gitBusy} onClick={() => void runGitAction("unstage", { paths: [file.path] })}>Unstage</button>
                               ) : null}
+                              {file.unstaged || file.untracked ? (
+                                <button
+                                  type="button"
+                                  disabled={gitBusy}
+                                  title="Discard this file's unstaged changes. A timeline snapshot is kept first."
+                                  onClick={() => {
+                                    if (window.confirm(`Discard changes in ${file.path}?${file.untracked ? " The untracked file is deleted." : ""} A timeline snapshot is kept first.`)) {
+                                      void runGitAction("discard", { paths: [file.path] });
+                                    }
+                                  }}
+                                >
+                                  Discard
+                                </button>
+                              ) : null}
                               {file.staged && file.unstaged ? (
                                 <button type="button" title="Diff the staged version" onClick={() => void showGitDiff(file.path, true)}>Staged diff</button>
                               ) : null}
@@ -8086,8 +8105,28 @@ export function App() {
                           ) : null}
                         </div>
                       ))}
+                      <h4>Commit history</h4>
+                      {(gitStatus.log ?? []).length === 0 ? <p className="panelText">No commits yet.</p> : null}
+                      {(gitStatus.log ?? []).map((entry) => (
+                        <p key={entry.hash} className="gitLogRow" title={`${entry.hash}\n${entry.author} · ${entry.date}`}>
+                          <code>{entry.short}</code> {entry.subject}
+                          <span className="historyReason"> — {entry.author}, {new Date(entry.date).toLocaleDateString()}</span>
+                        </p>
+                      ))}
+                    </>
+                  ) : null}
+                  {!gitStatus && !gitNote ? <p className="panelText">Reading Git status…</p> : null}
+                </div>
+                {gitCommitOpen && gitStatus?.isRepo ? (
+                  <div className="modalOverlay" onClick={() => setGitCommitOpen(false)}>
+                    <div className="modal" role="dialog" aria-label="Commit staged files" onClick={(event) => event.stopPropagation()}>
+                      <h2>Commit staged files</h2>
+                      <p className="panelText">
+                        {(gitStatus.files ?? []).filter((file) => file.staged).map((file) => file.path).join(", ") || "Nothing staged."}
+                      </p>
                       <div className="gitCommitBox">
                         <input
+                          autoFocus
                           value={commitMessage}
                           placeholder="Commit message"
                           onChange={(event) => setCommitMessage(event.target.value)}
@@ -8123,34 +8162,66 @@ export function App() {
                             }}
                           />
                         </div>
+                        <p className="panelText">Hooks and signing are not run. Nothing is pushed.</p>
+                      </div>
+                      <div className="modalActions">
+                        <button type="button" onClick={() => setGitCommitOpen(false)}>Cancel</button>
                         <button
                           type="button"
                           disabled={gitBusy || !commitMessage.trim() || !(gitStatus.files ?? []).some((file) => file.staged)}
-                          title="Commit the staged files. Hooks and signing are not run; nothing is pushed."
                           onClick={() => void runGitAction("commit", {
                             message: commitMessage.trim(),
                             authorName: gitIdentity.name.trim(),
                             authorEmail: gitIdentity.email.trim(),
                           })}
                         >
-                          {gitBusy ? <span className="spinner" /> : null} Commit staged
+                          {gitBusy ? <span className="spinner" /> : null} Commit
                         </button>
-                        <p className="panelText">Local only: no push or pull, no credentials, hooks not run.</p>
                       </div>
-                      <h4>Recent commits</h4>
-                      {(gitStatus.log ?? []).length === 0 ? <p className="panelText">No commits yet.</p> : null}
-                      {(gitStatus.log ?? []).map((entry) => (
-                        <p key={entry.hash} className="gitLogRow" title={`${entry.hash}\n${entry.author} · ${entry.date}`}>
-                          <code>{entry.short}</code> {entry.subject}
-                          <span className="historyReason"> — {entry.author}, {new Date(entry.date).toLocaleDateString()}</span>
-                        </p>
-                      ))}
-                    </>
-                  ) : null}
-                  {!gitStatus && !gitNote ? <p className="panelText">Reading Git status…</p> : null}
-                </div>
+                    </div>
+                  </div>
+                ) : null}
+                {gitBranchOpen && gitStatus?.isRepo ? (
+                  <div className="modalOverlay" onClick={() => setGitBranchOpen(false)}>
+                    <div className="modal" role="dialog" aria-label="Create branch" onClick={(event) => event.stopPropagation()}>
+                      <h2>Create branch</h2>
+                      <div className="gitCommitBox">
+                        <input
+                          autoFocus
+                          value={newBranchName}
+                          placeholder="new branch name"
+                          onChange={(event) => setNewBranchName(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter" && newBranchName.trim()) {
+                              void runGitAction("branch-create-switch", { branch: newBranchName.trim() });
+                            }
+                          }}
+                        />
+                      </div>
+                      <div className="modalActions">
+                        <button type="button" onClick={() => setGitBranchOpen(false)}>Cancel</button>
+                        <button
+                          type="button"
+                          disabled={gitBusy || !newBranchName.trim()}
+                          title="Create this branch without switching"
+                          onClick={() => void runGitAction("branch-create", { branch: newBranchName.trim() })}
+                        >
+                          Create only
+                        </button>
+                        <button
+                          type="button"
+                          disabled={gitBusy || !newBranchName.trim()}
+                          title="Create this branch and switch to it"
+                          onClick={() => void runGitAction("branch-create-switch", { branch: newBranchName.trim() })}
+                        >
+                          Create and switch
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
               </>
-            ) : activeTab === "Console" ? (
+) : activeTab === "Console" ? (
               <>
                 <div className="panelHeading stickyPanelHeader">
                   <span>Console</span>

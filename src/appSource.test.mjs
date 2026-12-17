@@ -419,7 +419,8 @@ test("language support wiring: detection, effective lint, connections", () => {
 });
 
 // History + Git: persistent undo stacks, timeline snapshots, and local
-// Git share the History tab and the one DiffView. No remote operations.
+// Git share the History tab and the one DiffView. Push/pull attempt
+// plainly with no stored credentials.
 test("history tab, persistent undo, and local git wiring", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
@@ -436,7 +437,17 @@ test("history tab, persistent undo, and local git wiring", () => {
   assert.match(app, /runGitAction\("commit"/);
   assert.match(app, /runGitAction\("branch-create-switch"/);
   assert.match(app, /runGitAction\("init"\)/);
-  assert.match(app, /No push or pull, no credentials/);
+  assert.match(app, /No credentials are stored; a remote that needs a login fails plainly/);
+  assert.match(app, /runGitAction\("discard"/);
+  assert.match(app, /runGitAction\("push"\)/);
+  assert.match(app, /runGitAction\("pull"\)/);
+  assert.match(app, /gitCommitOpen/);
+  assert.match(app, /gitBranchOpen/);
+  assert.match(app, /className="gitToolbar"/);
+  assert.doesNotMatch(app, /Snapshot now/);
+  assert.doesNotMatch(app, /Refresh timeline and Git status/);
+  assert.match(app, /edit pause \(unsaved\)/);
+  assert.match(app, /Preserve scroll and caret across save/);
   assert.match(app, /<DiffView diff=\{timelineDiff\.diff\} \/>/);
   assert.match(app, /<DiffView diff=\{gitDiffView\.diff\} \/>/);
   // Undo stacks persist in the browser and bind Ctrl+Z / Ctrl+Shift+Z.

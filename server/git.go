@@ -1,9 +1,10 @@
 package main
 
-// Local Git work only: status, diff, stage, unstage, commit, branches, log,
-// init. There is deliberately no push/pull/fetch/clone/remote action and no
-// credential handling: the system git runs with hooks, credential helpers,
-// external diff tools, and global/system config all switched off.
+// Git work: status, diff, stage, unstage, discard, commit, branches, log,
+// init, and push/pull attempts. Codecelot stores no credentials and runs
+// git with hooks, credential helpers, terminal prompts, external diff
+// tools, and global/system config switched off, so a remote that needs a
+// login fails with a plain error instead of asking for a secret.
 
 import (
 	"bytes"
@@ -611,16 +612,16 @@ func (repo gitRepo) validateBranchName(ctx context.Context, branch string) (stri
 	return branch, nil
 }
 
-// gitAction runs one local Git action and returns a plain summary. Actions:
-// init, stage, unstage, commit, branch-create, branch-switch,
-// branch-create-switch. Paths are project-relative. Nothing here touches a
-// remote or a credential; those actions do not exist.
+// gitAction runs one Git action and returns a plain summary. Actions:
+// init, stage, unstage, discard, commit, branch-create, branch-switch,
+// branch-create-switch, push, pull. Paths are project-relative. Push and
+// pull never prompt for or store credentials (see the file header).
 func (config serverConfig) gitAction(ctx context.Context, project, action string, paths []string, message, branch, authorName, authorEmail string) (string, error) {
 	switch action {
-	case "init", "stage", "unstage", "commit",
-		"branch-create", "branch-switch", "branch-create-switch":
+	case "init", "stage", "unstage", "discard", "commit",
+		"branch-create", "branch-switch", "branch-create-switch", "push", "pull":
 	default:
-		return "", fmt.Errorf("unsupported Git action %q: Codecelot only does local Git work, with no push, pull, fetch, or remotes", action)
+		return "", fmt.Errorf("unsupported Git action %q", action)
 	}
 
 	repo, isRepo, err := config.discoverGitRepo(ctx, project)
@@ -674,6 +675,51 @@ func (config serverConfig) gitAction(ctx context.Context, project, action string
 			}
 		}
 		return "Unstaged " + fileCountText(len(cleaned)) + ".", nil
+
+	case "discard":
+		cleaned, err := validateGitPaths(repo, paths, false)
+		if err != nil {
+			return "", err
+		}
+		// Snapshot first so a discard is undoable from the timeline.
+		for _, path := range cleaned {
+			config.snapshotDiskFileHistory(project, repo.projectRoot, path, "before discard")
+		}
+		// Tracked files go back to the index version; untracked files are
+		// removed. Ask git which is which instead of guessing.
+		tracked := []string{}
+		untracked := []string{}
+		for _, path := range cleaned {
+			_, _, _, exitCode, err := runGit(ctx, repo.projectRoot, gitOutputCap, nil,
+				"ls-files", "--error-unmatch", "--", path)
+			if err != nil {
+				return "", err
+			}
+			if exitCode == 0 {
+				tracked = append(tracked, path)
+			} else {
+				untracked = append(untracked, path)
+			}
+		}
+		if len(tracked) > 0 {
+			args := append([]string{"restore", "--worktree", "--"}, tracked...)
+			if _, err := gitOutput(ctx, repo.projectRoot, args...); err != nil {
+				return "", err
+			}
+		}
+		for _, path := range untracked {
+			full, err := resolveProjectPath(repo.projectRoot, path)
+			if err != nil {
+				return "", err
+			}
+			if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+				return "", err
+			}
+		}
+		return "Discarded changes in " + fileCountText(len(cleaned)) + ". A timeline snapshot was kept first.", nil
+
+	case "push", "pull":
+		return repo.gitRemoteAction(ctx, action)
 
 	case "commit":
 		message = strings.TrimSpace(message)
@@ -770,6 +816,56 @@ func (config serverConfig) gitAction(ctx context.Context, project, action string
 		return "Created and switched to branch " + branch + ".", nil
 	}
 	return "", fmt.Errorf("unsupported Git action %q", action)
+}
+
+// gitRemoteAction attempts push or pull with no credential prompts and
+// no stored secrets. A remote that needs a login fails plainly; a remote
+// that needs none (local path, public pull) works.
+func (repo gitRepo) gitRemoteAction(ctx context.Context, action string) (string, error) {
+	remoteOutput, err := gitOutput(ctx, repo.projectRoot, "remote")
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(remoteOutput) == "" {
+		return "", fmt.Errorf("cannot %s: this repository has no remote configured. Add one with git remote add in a terminal; Codecelot does not store credentials", action)
+	}
+	args := []string{action}
+	if action == "pull" {
+		args = append(args, "--no-edit")
+	}
+	stdout, stderr, _, exitCode, err := runGit(ctx, repo.projectRoot, gitOutputCap, nil, args...)
+	if err != nil {
+		return "", err
+	}
+	if exitCode != 0 {
+		detail := cleanGitError(stderr, "git "+action+" failed").Error()
+		lower := strings.ToLower(detail)
+		if strings.Contains(lower, "authentication") || strings.Contains(lower, "permission denied") ||
+			strings.Contains(lower, "could not read username") || strings.Contains(lower, "terminal prompts disabled") ||
+			strings.Contains(lower, "403") || strings.Contains(lower, "401") {
+			return "", fmt.Errorf("cannot %s: the remote needs credentials and Codecelot does not store or ask for secrets. Push or pull from your own terminal instead. (%s)", action, detail)
+		}
+		return "", errors.New(detail)
+	}
+	summary := strings.TrimSpace(stdout)
+	if summary == "" {
+		summary = strings.TrimSpace(stderr)
+	}
+	if summary == "" {
+		if action == "push" {
+			return "Pushed.", nil
+		}
+		return "Pulled.", nil
+	}
+	lines := strings.Split(summary, "\n")
+	if len(lines) > 3 {
+		lines = lines[:3]
+	}
+	verb := "Pushed"
+	if action == "pull" {
+		verb = "Pulled"
+	}
+	return verb + ": " + strings.Join(lines, " "), nil
 }
 
 // handleGitStatus returns the Git view for ?project=.
