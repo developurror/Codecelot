@@ -63,9 +63,10 @@ Early. This repo has:
 - a Console panel with output from runs, tests, rules, and Debugger
 - History panel: timeline snapshots of the open file (automatic on
   edit pauses, save, and around agent writes; diff or restore any of
-  them) and Git (branch, stage, discard, commit, push, pull, log,
-  diff). No credentials are stored; commit hooks are not run. Editor undo
-  (Ctrl+Z) and redo are kept across save and reload
+  them) and Git (branch, stage, ignore untracked files, discard,
+  commit, push, pull, log, diff). No credentials are stored; commit
+  hooks are not run. Editor undo (Ctrl+Z) and redo are kept across
+  save and reload
 - Chat with your agent: direct model APIs (Google AI Studio,
   OpenRouter, Groq, Meta, local Ollama, or any OpenAI-compatible
   address). The agent uses the same tools you do: read files and
