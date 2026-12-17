@@ -653,7 +653,7 @@ Tool list, grouped by what the user sees:
 | Graph | `list_blocks`, `read_block`, `block_wires`, `relationships` | read |
 | Editor | `propose_change` (proposal, user accepts), `apply_change` (checkpoint first) | write |
 | Tests | `list_tests`, `run_tests` (selected/file/all), `draft_test` | read/run |
-| Rules | `list_rules` (with contract clauses), `check_rules` (evidence: cases, seed, shrunk counterexample, obligation), `proof_obligation` (export SMT-LIB; exporting is not proving) | read/run |
+| Rules | `list_rules` (contract clauses, template, saved counterexamples), `rule_templates` (one-click contract shapes; editable starting points), `check_rules` (saved counterexamples replay first, new ones saved; evidence: cases, seed, shrunk counterexample, drift guard, obligation), `proof_obligation` (export SMT-LIB; exporting is not proving, drift means the model is stale) | read/run |
 | Debugger | `run_chain`, `step_block`, `network_errors`, `runtime_errors`, `live_events` | run/read |
 | Performance | `performance_report`, `network_performance` | read |
 | Run project | `project_status`, `install_project`, `run_command`, `stop_command`, `monitor_health` | run |

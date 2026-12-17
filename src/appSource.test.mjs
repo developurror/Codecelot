@@ -568,3 +568,21 @@ test("project static rules scan all sources; rule cards expand with a switch", (
   assert.match(styles, /\.ruleCard \{/);
   assert.match(styles, /\.ruleCardOff \{ opacity: 0\.65; \}/);
 });
+
+
+// Proof step 2: templates in the Rules tab, saved counterexamples
+// persisted and replayed, drift evidence and stale warnings shown.
+test("rule templates, saved counterexamples, and drift guard are wired", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(app, /ruleFromTemplate\(ruleTemplateId, selectedBlock\?\.inputs\[0\]\)/);
+  assert.match(app, /Add template/);
+  assert.match(app, /savedCounterexamples: \[\.\.\.existing, input\]\.slice\(-20\)/);
+  assert.match(app, /counterexample\$\{savedCounterexampleCount === 1 \? "" : "s"\} saved for replay/);
+  assert.match(app, /clearSavedCounterexamples/);
+  assert.match(app, /saved counterexample/);
+  assert.match(app, /drift guard:/);
+  assert.match(app, /result\.evidence\?\.warning/);
+  assert.match(styles, /\.ruleTemplatePicker \{/);
+  assert.match(styles, /\.savedCounterexamples \{/);
+});

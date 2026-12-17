@@ -98,8 +98,10 @@ func readToolDefinitions() []readToolDef {
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional file scope")})},
 		{Name: "list_tests", Description: "Unit tests in the project (spec cards and test() calls), optionally for one file or block.",
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional source or test file"), "block": stringArg("Optional block name")})},
-		{Name: "list_rules", Description: "Rules blocks must obey, with honest check labels and contract clauses (pre/post/invariant/domain/model). Project rules plus per-block rules.",
+		{Name: "list_rules", Description: "Rules blocks must obey, with honest check labels, contract clauses (pre/post/invariant/domain/model), template id, and saved counterexamples replayed first. Project rules plus per-block rules.",
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional file scope"), "block": stringArg("Optional block name")})},
+		{Name: "rule_templates", Description: "List one-click contract rule templates (range, conservation, idempotence, sorted, no-duplicates, never-deletes, sequence-state, string-boundary). With template and optional input name, returns one editable rule object for that block input; templates are starting points, not claims, and adding/saving a rule stays a user/editor action.",
+			InputSchema: toolSchema(map[string]any{"template": stringArg("Optional template id"), "input": stringArg("Optional block input name the rule should name")})},
 		{Name: "network_errors", Description: "Failed requests from the running app preview (Debugger Network errors): method, path, status, timing. No bodies or headers.",
 			InputSchema: toolSchema(map[string]any{"limit": intArg("Max errors, default 20")})},
 		{Name: "runtime_errors", Description: "Browser runtime errors from the running app preview: message, source file and line, stack excerpt.",
@@ -807,6 +809,18 @@ func (config serverConfig) executeReadTool(ctx context.Context, project, name st
 		result.Summary = fmt.Sprintf("%d rules (labelled by check strength; generated cases are not a proof)", len(rules))
 		result.Data = map[string]any{"rules": rules}
 
+	case "rule_templates":
+		templates, err := ruleTemplatesTool(argString(args, "template"), argString(args, "input"))
+		if err != nil {
+			return result, err
+		}
+		if argString(args, "template") != "" {
+			result.Summary = "1 rule template (editable starting point, not a claim)"
+		} else {
+			result.Summary = fmt.Sprintf("%d rule templates (editable starting points, not claims)", len(templates))
+		}
+		result.Data = map[string]any{"templates": templates}
+
 	case "network_errors", "runtime_errors", "live_events":
 		events, note := config.fetchLiveEvents(ctx)
 		limit := argInt(args, "limit", 20, 1, 100)
@@ -1063,7 +1077,9 @@ func collectToolRules(metadata map[string]any, onlyFile, onlyBlock string) []map
 				"pre":     rule["pre"], "post": rule["post"], "invariant": rule["invariant"],
 				"domain": rule["domain"], "model": rule["model"],
 				"seed": rule["seed"], "cases": rule["cases"],
-				"label": label,
+				"template":             rule["template"],
+				"savedCounterexamples": rule["savedCounterexamples"],
+				"label":                label,
 			})
 		}
 	}

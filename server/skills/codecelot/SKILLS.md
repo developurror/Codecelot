@@ -47,7 +47,7 @@ Use these instead of asking the user to paste context:
 - Graph: `list_blocks`, `read_block`, `block_wires`, `relationships`.
   `read_block` includes code, inputs, outputs, calls, description,
   tests, and rules when Codecelot has them.
-- Tests and rules: `list_tests`, `list_rules`.
+- Tests and rules: `list_tests`, `list_rules`, `rule_templates`.
 - Running app evidence: `network_errors`, `runtime_errors`,
   `live_events`, `network_performance`, `monitor_health`.
   Network tools return method, path, status, and timing evidence, not
@@ -57,7 +57,7 @@ Use these instead of asking the user to paste context:
   `file_history`.
 - Git, local only: `git_status`, `git_diff`, `git_log`.
 - Agent instructions: `list_skills`, then `read_file` for a written skill file (the bundled `CODECELOT.md` and `RULE.md` skills are already in your instructions when enabled).
-- Proof obligations: `proof_obligation` exports SMT-LIB for contract-proof rules; exporting is not proving.
+- Proof obligations: `proof_obligation` exports SMT-LIB for contract-proof rules; exporting is not proving. `rule_templates` lists one-click contract shapes or builds one editable rule for a block input.
 
 Secret files (`.env`, keys, credential stores) are always refused.
 Report a refusal; never work around it. Search and listing skip
@@ -89,13 +89,19 @@ dependency, build, `.git`, and `.codecelot` folders.
   Spec-card tests and `test(...)` calls are both listed by `list_tests`.
 - Rules say what a block, or the whole project, must never break. Each
   result is labelled by strength: static check, runtime check,
-  generated cases, bounded exhaustive, proof checked (model), or not
+  generated cases, bounded exhaustive, proof checked (model), proof
+  checked (model) + generated drift guard, model drift, or not
   checked yet. Contract rules state preconditions, postconditions,
-  and invariants over a domain; failures return a shrunk
-  counterexample. Generated cases are never a proof. Only a Z3
+  and invariants over number, string, array, object, and
+  operation-sequence domains; failures return a shrunk
+  counterexample, which is saved on the rule and replayed first on
+  the next check. Generated cases are never a proof. Only a Z3
   `unsat` on the stated result model earns the proof label, and it
-  proves the model, not yet the code body. The bundled `RULE.md`
-  skill explains how to write these rules well.
+  proves the model, not yet the code body; the drift guard compares
+  the model with the actual block on generated cases, a mismatch is
+  a stale-model failure, and proof with no drift comparison is not a
+  pass. The bundled `RULE.md` skill explains how to write these
+  rules well.
 - Performance numbers come from real runs: last time, average, run
   count, slowest block marked, and change against a saved baseline.
   Network performance is per route: average, p95, max, calls, and

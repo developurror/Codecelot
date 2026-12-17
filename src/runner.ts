@@ -6,8 +6,10 @@ import { parseBlocks, type CodeBlock } from "./blocks.ts";
 import { chainInputValues } from "./chain.ts";
 import { displayValue } from "./displayValue.ts";
 import {
-  boundedInputs, contractHolds, domainSize, generatedInputs as contractInputs,
-  parseDomain, proofObligation, shrinkCounterexample, type ProofEvidence,
+  boundedInputs, contractHolds, contractValuesEqual, domainSize,
+  generatedInputs as contractInputs, modelResult, parseDomain,
+  proofObligation, shrinkCounterexample, validateModel,
+  type DriftEvidence, type ProofEvidence,
 } from "./proof.ts";
 import {
   buildMockEnvironment,
@@ -76,6 +78,8 @@ export interface Rule {
   model?: string;
   seed?: number;
   cases?: number;
+  template?: string;
+  savedCounterexamples?: Record<string, unknown>[];
 }
 
 export type { ProofEvidence } from "./proof.ts";
@@ -91,6 +95,9 @@ export type ProofChecker = (obligation: string) => Promise<{
 export interface RuleResult {
   rule: Rule;
   scope: string; // block name, or "project"
+  file?: string;
+  ruleIndex?: number;
+  ruleKey?: string; // metadata key for block rules, "project" otherwise
   ok: boolean | null; // null = not checked yet
   label: string; // honest check-strength label
   detail: string;
@@ -1546,15 +1553,35 @@ function generatedInputs(): unknown[] {
   ];
 }
 
+// savedInputs reads the rule's saved counterexamples: plain input
+// objects replayed first on every re-check, capped so a long history
+// cannot slow checking down. Malformed entries are ignored here and
+// never counted as evidence.
+function savedInputs(rule: Rule): Record<string, unknown>[] {
+  if (!Array.isArray(rule.savedCounterexamples)) return [];
+  return rule.savedCounterexamples
+    .filter((entry) => entry && typeof entry === "object" && !Array.isArray(entry))
+    .slice(0, 20)
+    .map((entry) => structuredClone(entry));
+}
+
 // contractCase runs one input and reports which clause failed, or
 // "discard" when the precondition does not hold (the caller's
-// obligation, not a counterexample against this block).
+// obligation, not a counterexample against this block). When the rule
+// states a model, the model must also predict the actual result:
+// a mismatch is model drift, reported as a stale-model warning.
 async function contractCase(
   rule: Rule,
   block: CodeBlock,
   registry: Registry,
   input: Record<string, unknown>,
-): Promise<{ state: "held" | "discard" | "broken"; detail: string }> {
+): Promise<{
+  state: "held" | "discard" | "broken";
+  detail: string;
+  drift?: boolean;
+  modelResult?: unknown;
+  actualResult?: unknown;
+}> {
   const before = { ...input, old: structuredClone(input) };
   if (!contractHolds(rule.pre, before)) return { state: "discard", detail: "precondition did not hold" };
   if (!contractHolds(rule.invariant, before)) {
@@ -1562,11 +1589,25 @@ async function contractCase(
   }
   const result = await callBlock(registry, block.name, adaptInput(block, structuredClone(input)));
   if (!result.ok) return { state: "broken", detail: `threw on ${displayValue(input)}: ${result.error}` };
+  let secondResult: unknown;
+  if (rule.template === "idempotence") {
+    const secondInput = block.inputs.length === 1
+      ? { [block.inputs[0]]: structuredClone(result.output) }
+      : result.output && typeof result.output === "object" && !Array.isArray(result.output)
+        ? structuredClone(result.output as Record<string, unknown>)
+        : { [block.inputs[0] ?? "value"]: structuredClone(result.output) };
+    const second = await callBlock(registry, block.name, adaptInput(block, secondInput));
+    if (!second.ok) {
+      return { state: "broken", detail: `second application threw on ${displayValue(secondInput)}: ${second.error}` };
+    }
+    secondResult = second.output;
+  }
   const after: Record<string, unknown> = {
     ...input,
     ...(result.output && typeof result.output === "object" && !Array.isArray(result.output)
       ? result.output as Record<string, unknown> : {}),
     result: result.output, output: result.output, old: structuredClone(input),
+    result2: secondResult, secondResult,
   };
   if (!contractHolds(rule.post, after)) {
     return { state: "broken", detail: `postcondition failed on ${displayValue(input)} -> ${displayValue(result.output)}` };
@@ -1574,24 +1615,152 @@ async function contractCase(
   if (!contractHolds(rule.invariant, after)) {
     return { state: "broken", detail: `invariant failed after the call on ${displayValue(input)} -> ${displayValue(result.output)}` };
   }
+  if (rule.model?.trim()) {
+    const predicted = modelResult(rule, structuredClone(input));
+    if (!contractValuesEqual(predicted, result.output)) {
+      return {
+        state: "broken",
+        drift: true,
+        modelResult: predicted,
+        actualResult: result.output,
+        detail: `model drift (stale model warning): model predicts ${displayValue(predicted)} but ${block.name} returned ${displayValue(result.output)} on ${displayValue(input)}; the proof protects the model, not this code`,
+      };
+    }
+  }
   return { state: "held", detail: "held" };
 }
 
-// checkContractRule runs generated or bounded contract cases. A
-// failure is shrunk to a smaller counterexample before reporting.
+// driftCase compares only the model with the block, for proof rules:
+// the postcondition is Z3's question, drift is the code question.
+async function driftCase(
+  rule: Rule,
+  block: CodeBlock,
+  registry: Registry,
+  input: Record<string, unknown>,
+): Promise<{
+  state: "held" | "discard" | "broken";
+  detail: string;
+  modelResult?: unknown;
+  actualResult?: unknown;
+}> {
+  const before = { ...input, old: structuredClone(input) };
+  if (!contractHolds(rule.pre, before)) return { state: "discard", detail: "precondition did not hold" };
+  if (!contractHolds(rule.invariant, before)) {
+    return { state: "broken", detail: `invariant failed before the call on ${displayValue(input)}` };
+  }
+  const predicted = modelResult(rule, structuredClone(input));
+  const result = await callBlock(registry, block.name, adaptInput(block, structuredClone(input)));
+  if (!result.ok) {
+    return {
+      state: "broken",
+      modelResult: predicted,
+      detail: `model drift (stale model warning): model predicts ${displayValue(predicted)} but ${block.name} threw on ${displayValue(input)}: ${result.error}`,
+    };
+  }
+  if (!contractValuesEqual(predicted, result.output)) {
+    return {
+      state: "broken",
+      modelResult: predicted,
+      actualResult: result.output,
+      detail: `model drift (stale model warning): model predicts ${displayValue(predicted)} but ${block.name} returned ${displayValue(result.output)} on ${displayValue(input)}; the proof protects the model, not this code`,
+    };
+  }
+  return { state: "held", detail: "model matched the block", modelResult: predicted, actualResult: result.output };
+}
+
+// runDriftGuard replays saved counterexamples first, then generated
+// cases from the domain, comparing model and block each time. A
+// failure is shrunk unless it came from the saved replay, which is
+// reported exactly as saved so the regression case stays stable.
+async function runDriftGuard(
+  rule: Rule,
+  block: CodeBlock,
+  registry: Registry,
+): Promise<DriftEvidence> {
+  let domain;
+  try {
+    domain = parseDomain(rule.domain);
+    validateModel(rule);
+    contractHolds(rule.pre, {}); contractHolds(rule.invariant, {});
+  } catch (error) {
+    return {
+      status: "not checked", casesRun: 0, discarded: 0, replayedSavedCounterexamples: 0,
+      detail: `drift guard not checked: ${error instanceof Error ? error.message : "bad model or domain"}`,
+    };
+  }
+  const seed = rule.seed ?? 1;
+  const saved = savedInputs(rule);
+  const generated = contractInputs(
+    domain, block.inputs, Math.min(1000, Math.max(1, rule.cases ?? 100)), seed,
+  );
+  const seen = new Set(saved.map((input) => JSON.stringify(input)));
+  const inputs = [
+    ...saved.map((input) => ({ input, saved: true })),
+    ...generated
+      .filter((input) => !seen.has(JSON.stringify(input)))
+      .map((input) => ({ input, saved: false })),
+  ];
+  let run = 0;
+  let discarded = 0;
+  let replayed = 0;
+  for (const { input, saved: fromSaved } of inputs) {
+    const outcome = await driftCase(rule, block, registry, input);
+    if (outcome.state === "discard") { discarded += 1; continue; }
+    run += 1;
+    if (fromSaved) replayed += 1;
+    if (outcome.state === "broken") {
+      const counterexample = fromSaved
+        ? input
+        : await shrinkCounterexample(input, async (candidate) =>
+          (await driftCase(rule, block, registry, candidate)).state === "broken");
+      const finalOutcome = fromSaved ? outcome : await driftCase(rule, block, registry, counterexample);
+      return {
+        status: "broken",
+        casesRun: run,
+        discarded,
+        replayedSavedCounterexamples: replayed,
+        detail: `${fromSaved ? "replayed saved counterexample: " : ""}${finalOutcome.detail}`,
+        counterexample,
+        modelResult: finalOutcome.modelResult,
+        actualResult: finalOutcome.actualResult,
+      };
+    }
+  }
+  if (run === 0) {
+    return {
+      status: "not checked", casesRun: 0, discarded, replayedSavedCounterexamples: 0,
+      detail: `drift guard not checked: every case was discarded by the precondition (${discarded} discarded)`,
+    };
+  }
+  return {
+    status: "held",
+    casesRun: run,
+    discarded,
+    replayedSavedCounterexamples: replayed,
+    detail: `model matched ${block.name} on ${run} generated cases (seed ${seed}${replayed ? `, including ${replayed} replayed saved counterexample${replayed === 1 ? "" : "s"}` : ""}${discarded ? `, ${discarded} discarded by precondition` : ""}); generated cases are not a proof the model always matches`,
+  };
+}
+
+// checkContractRule runs generated or bounded contract cases. Saved
+// counterexamples replay first; a new failure is shrunk and returned
+// as evidence.savedCounterexample for the caller to persist.
 async function checkContractRule(
   rule: Rule,
   block: CodeBlock,
   registry: Registry,
 ): Promise<{ ok: boolean | null; detail: string; evidence: ProofEvidence }> {
   const bounded = rule.kind === "contract-bounded";
-  const level = bounded ? "bounded exhaustive" as const : "generated cases" as const;
+  const hasModel = Boolean(rule.model?.trim());
+  const level = bounded
+    ? hasModel ? "bounded exhaustive + model drift guard" as const : "bounded exhaustive" as const
+    : hasModel ? "generated cases + model drift guard" as const : "generated cases" as const;
   let domain;
   try {
     domain = parseDomain(rule.domain);
     // Parse every clause once up front so a typo is "not checked",
     // not a stream of fake counterexamples.
     contractHolds(rule.pre, {}); contractHolds(rule.post, {}); contractHolds(rule.invariant, {});
+    validateModel(rule);
   } catch (error) {
     return {
       ok: null,
@@ -1610,25 +1779,49 @@ async function checkContractRule(
     };
   }
   const seed = rule.seed ?? 1;
-  const inputs = bounded
+  const saved = savedInputs(rule);
+  const fresh = bounded
     ? boundedInputs(domain)
     : contractInputs(domain, block.inputs, Math.min(1000, Math.max(1, rule.cases ?? 100)), seed);
+  const seen = new Set(saved.map((input) => JSON.stringify(input)));
+  const inputs = [
+    ...saved.map((input) => ({ input, saved: true })),
+    ...fresh
+      .filter((input) => !seen.has(JSON.stringify(input)))
+      .map((input) => ({ input, saved: false })),
+  ];
   let run = 0;
   let discarded = 0;
-  for (const input of inputs) {
+  let replayed = 0;
+  for (const { input, saved: fromSaved } of inputs) {
     const outcome = await contractCase(rule, block, registry, input);
     if (outcome.state === "discard") { discarded += 1; continue; }
     run += 1;
+    if (fromSaved) replayed += 1;
     if (outcome.state === "broken") {
-      const shrunk = await shrinkCounterexample(input, async (candidate) =>
-        (await contractCase(rule, block, registry, candidate)).state === "broken");
-      const shrunkOutcome = await contractCase(rule, block, registry, shrunk);
+      const counterexample = fromSaved
+        ? input
+        : await shrinkCounterexample(input, async (candidate) =>
+          (await contractCase(rule, block, registry, candidate)).state === "broken");
+      const finalOutcome = fromSaved ? outcome : await contractCase(rule, block, registry, counterexample);
       return {
         ok: false,
-        detail: `${shrunkOutcome.detail} (shrunk counterexample; seed ${seed})`,
+        detail: `${fromSaved ? "replayed saved counterexample: " : ""}${finalOutcome.detail} (${fromSaved ? "saved case" : "shrunk counterexample"}; seed ${seed})`,
         evidence: {
-          level, casesRun: run, discarded, seed, domainSize: bounded ? size : undefined,
-          counterexample: shrunk, originalCounterexample: input,
+          level: finalOutcome.drift && !bounded ? "model drift (generated cases)" : level,
+          casesRun: run, discarded, seed, domainSize: bounded ? size : undefined,
+          counterexample, originalCounterexample: input,
+          savedCounterexample: counterexample,
+          replayedSavedCounterexamples: replayed,
+          warning: finalOutcome.drift ? "stale model: update the model or the code, then re-check both" : undefined,
+          drift: hasModel ? {
+            status: finalOutcome.drift ? "broken" : "held",
+            casesRun: run, discarded, replayedSavedCounterexamples: replayed,
+            detail: finalOutcome.drift ? finalOutcome.detail : "model matched until the contract failure",
+            counterexample: finalOutcome.drift ? counterexample : undefined,
+            modelResult: finalOutcome.modelResult,
+            actualResult: finalOutcome.actualResult,
+          } : undefined,
         },
       };
     }
@@ -1640,60 +1833,181 @@ async function checkContractRule(
       evidence: { level: "not checked yet", casesRun: 0, discarded, seed, domainSize: bounded ? size : undefined },
     };
   }
+  const replayNote = replayed
+    ? `, including ${replayed} replayed saved counterexample${replayed === 1 ? "" : "s"}`
+    : "";
   return {
     ok: true,
     detail: bounded
-      ? `held on all ${run} domain combinations${discarded ? ` (${discarded} discarded by precondition)` : ""}`
-      : `held on ${run} generated cases (seed ${seed}${discarded ? `, ${discarded} discarded by precondition` : ""}); not a proof`,
-    evidence: { level, casesRun: run, discarded, seed, domainSize: bounded ? size : undefined },
+      ? `held on all ${run} domain combinations${replayNote}${discarded ? ` (${discarded} discarded by precondition)` : ""}${hasModel ? "; model matched the block on every case" : ""}`
+      : `held on ${run} generated cases (seed ${seed}${replayNote}${discarded ? `, ${discarded} discarded by precondition` : ""})${hasModel ? "; model matched the block on those cases" : ""}; not a proof`,
+    evidence: {
+      level, casesRun: run, discarded, seed, domainSize: bounded ? size : undefined,
+      replayedSavedCounterexamples: replayed,
+      drift: hasModel ? {
+        status: "held", casesRun: run, discarded, replayedSavedCounterexamples: replayed,
+        detail: bounded
+          ? "model matched the block on every domain combination"
+          : "model matched the block on the generated cases; that is not a proof it always matches",
+      } : undefined,
+    },
   };
 }
 
-// checkProofRule exports the SMT obligation and asks the solver.
-// Only "unsat" earns the proof label, and only for the stated model.
+// checkProofRule asks Z3 about the model and, when a runnable block
+// is known, runs the generated drift guard against the actual code.
+// Only unsat earns the proof label; unsat plus a held drift guard
+// earns the combined label. Unsat with drift broken is a failure
+// (stale model), and unsat with drift unchecked is not a pass: the
+// model was proved, the code was not compared.
 async function checkProofRule(
   rule: Rule,
   proofChecker?: ProofChecker,
+  block?: CodeBlock,
+  registry?: Registry,
+  file = "",
 ): Promise<{ ok: boolean | null; detail: string; evidence: ProofEvidence }> {
+  const seed = rule.seed ?? 1;
+  let drift: DriftEvidence;
+  if (!block || !registry) {
+    drift = {
+      status: "not checked", casesRun: 0, discarded: 0, replayedSavedCounterexamples: 0,
+      detail: "drift guard not checked: this proof rule is not tied to one runnable block, so the model was not compared with code",
+    };
+  } else if (file && !isScriptPath(file)) {
+    drift = {
+      status: "not checked", casesRun: 0, discarded: 0, replayedSavedCounterexamples: 0,
+      detail: `drift guard not checked: ${file} is not runnable JavaScript in the editor, so the model was not compared with code`,
+    };
+  } else if (!rule.model?.trim()) {
+    drift = {
+      status: "not checked", casesRun: 0, discarded: 0, replayedSavedCounterexamples: 0,
+      detail: "drift guard not checked: no result model to compare with the block",
+    };
+  } else {
+    drift = await runDriftGuard(rule, block, registry);
+  }
+  const driftEvidence = {
+    drift,
+    replayedSavedCounterexamples: drift.replayedSavedCounterexamples,
+    savedCounterexample: drift.counterexample,
+    warning: drift.status === "broken"
+      ? "stale model: update the model or the code, then re-check both"
+      : drift.status === "not checked"
+        ? "stale-model warning: the model has not been compared with the code"
+        : undefined,
+  };
+
   let obligation: string;
   try {
     obligation = proofObligation(rule);
   } catch (error) {
+    if (drift.status === "broken") {
+      return {
+        ok: false,
+        detail: drift.detail,
+        evidence: {
+          level: "model drift (generated cases)", casesRun: drift.casesRun,
+          discarded: drift.discarded, seed, counterexample: drift.counterexample,
+          ...driftEvidence,
+        },
+      };
+    }
     return {
       ok: null,
-      detail: `not checked: ${error instanceof Error ? error.message : "no obligation"}`,
-      evidence: { level: "not checked yet", casesRun: 0, discarded: 0 },
+      detail: `not checked: ${error instanceof Error ? error.message : "no obligation"}. ${drift.detail}`,
+      evidence: {
+        level: "not checked yet", casesRun: drift.casesRun,
+        discarded: drift.discarded, seed, ...driftEvidence,
+      },
     };
   }
   if (!proofChecker) {
+    if (drift.status === "broken") {
+      return {
+        ok: false,
+        detail: drift.detail,
+        evidence: {
+          level: "model drift (generated cases)", casesRun: drift.casesRun,
+          discarded: drift.discarded, seed, obligation,
+          counterexample: drift.counterexample, ...driftEvidence,
+        },
+      };
+    }
     return {
       ok: null,
-      detail: "not checked: proof obligation exported, but no solver is connected",
-      evidence: { level: "not checked yet", casesRun: 0, discarded: 0, obligation },
+      detail: `not checked: proof obligation exported, but no solver is connected. ${drift.detail}`,
+      evidence: {
+        level: "not checked yet", casesRun: drift.casesRun,
+        discarded: drift.discarded, seed, obligation, ...driftEvidence,
+      },
     };
   }
   const answer = await proofChecker(obligation);
   if (answer.status === "unsat") {
+    if (drift.status === "broken") {
+      return {
+        ok: false,
+        detail: `Z3 proved the stated model (unsat), but ${drift.detail}`,
+        evidence: {
+          level: "model drift (generated cases)", casesRun: drift.casesRun,
+          discarded: drift.discarded, seed, obligation, checker: "Z3",
+          counterexample: drift.counterexample, ...driftEvidence,
+        },
+      };
+    }
+    if (drift.status === "held") {
+      return {
+        ok: true,
+        detail: `Z3 found no counterexample to the stated result model (unsat), and the ${drift.detail}. The proof covers the model; the drift guard covers the sampled code cases.`,
+        evidence: {
+          level: "proof checked (model) + generated drift guard",
+          casesRun: drift.casesRun, discarded: drift.discarded, seed,
+          obligation, checker: "Z3", ...driftEvidence,
+        },
+      };
+    }
     return {
-      ok: true,
-      detail: "Z3 found no counterexample to the stated result model (unsat). This proves the model, not yet the code body.",
-      evidence: { level: "proof checked (model)", casesRun: 0, discarded: 0, obligation, checker: "Z3" },
+      ok: null,
+      detail: `Z3 proved the stated model (unsat), but this is not a pass for the code: ${drift.detail}`,
+      evidence: {
+        level: "proof checked (model)", casesRun: drift.casesRun,
+        discarded: drift.discarded, seed, obligation, checker: "Z3",
+        ...driftEvidence,
+      },
     };
   }
   if (answer.status === "sat") {
     return {
       ok: false,
-      detail: `Z3 found a counterexample to the stated model${answer.model ? `: ${answer.model}` : ""}`,
+      detail: `Z3 found a counterexample to the stated model${answer.model ? `: ${answer.model}` : ""}${drift.status === "broken" ? `. Also ${drift.detail}` : ""}`,
       evidence: {
-        level: "proof checked (model)", casesRun: 0, discarded: 0, obligation,
-        checker: "Z3", counterexample: answer.model,
+        level: "proof checked (model)", casesRun: drift.casesRun,
+        discarded: drift.discarded, seed, obligation, checker: "Z3",
+        counterexample: drift.counterexample ?? answer.model,
+        ...driftEvidence,
+      },
+    };
+  }
+  if (drift.status === "broken") {
+    return {
+      ok: false,
+      detail: drift.detail,
+      evidence: {
+        level: "model drift (generated cases)", casesRun: drift.casesRun,
+        discarded: drift.discarded, seed, obligation, checker: "Z3",
+        counterexample: drift.counterexample, ...driftEvidence,
       },
     };
   }
   return {
     ok: null,
-    detail: `not checked: solver answered ${answer.status}${answer.detail ? ` (${answer.detail})` : ""}`,
-    evidence: { level: "not checked yet", casesRun: 0, discarded: 0, obligation, checker: "Z3" },
+    detail: `not checked: solver answered ${answer.status}${answer.detail ? ` (${answer.detail})` : ""}. ${drift.detail}`,
+    evidence: {
+      level: "not checked yet", casesRun: drift.casesRun,
+      discarded: drift.discarded, seed, obligation, checker: "Z3",
+      ...driftEvidence,
+    },
   };
 }
 
@@ -1765,7 +2079,7 @@ async function checkOneRule(
   proofChecker?: ProofChecker,
   file = "",
 ): Promise<{ ok: boolean | null; detail: string; evidence?: ProofEvidence }> {
-  if (rule.kind === "contract-proof") return checkProofRule(rule, proofChecker);
+  if (rule.kind === "contract-proof") return checkProofRule(rule, proofChecker, block, registry, file);
   if (rule.kind === "static-contains" || rule.kind === "static-forbids") {
     if (!rule.pattern) {
       return { ok: null, detail: "not checked: set the text this rule looks for" };
@@ -1828,17 +2142,20 @@ export async function checkRules(
   const results: RuleResult[] = [];
   for (const { file, blocks } of blocksByFile) {
     for (const block of blocks) {
-      for (const rule of blockRules[`${file}::${block.name}`] ?? []) {
+      const rules = blockRules[`${file}::${block.name}`] ?? [];
+      for (let ruleIndex = 0; ruleIndex < rules.length; ruleIndex += 1) {
+        const rule = rules[ruleIndex];
+        const identity = { file, ruleIndex, ruleKey: `${file}::${block.name}` };
         if (rule.enabled === false) {
           results.push({
-            rule, scope: block.name, ok: null, label: "disabled",
+            rule, scope: block.name, ...identity, ok: null, label: "disabled",
             detail: "skipped: rule is off",
           });
           continue;
         }
         const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file);
         results.push({
-          rule, scope: block.name, ok: checked.ok,
+          rule, scope: block.name, ...identity, ok: checked.ok,
           label: checked.evidence?.level ?? ruleLabels[rule.kind],
           detail: checked.detail, evidence: checked.evidence,
         });
@@ -1851,10 +2168,12 @@ export async function checkRules(
     .filter((entry) => isScriptPath(entry.file) && !isTestPath(entry.file))
     .flatMap((entry) => entry.blocks.map((block) => ({ file: entry.file, block })))
     .filter(({ block }) => block.kind !== "import");
-  for (const rule of projectRules) {
+  for (let ruleIndex = 0; ruleIndex < projectRules.length; ruleIndex += 1) {
+    const rule = projectRules[ruleIndex];
+    const identity = { ruleIndex, ruleKey: "project" };
     if (rule.enabled === false) {
       results.push({
-        rule, scope: "project", ok: null, label: "disabled",
+        rule, scope: "project", ...identity, ok: null, label: "disabled",
         detail: "skipped: rule is off",
       });
       continue;
@@ -1862,7 +2181,7 @@ export async function checkRules(
     if (rule.kind === "static-contains" || rule.kind === "static-forbids") {
       const checked = checkProjectStaticRule(rule, options.sourceFiles ?? files);
       results.push({
-        rule, scope: "project", ok: checked.ok,
+        rule, scope: "project", ...identity, ok: checked.ok,
         label: ruleLabels[rule.kind], detail: checked.detail,
       });
       continue;
@@ -1870,7 +2189,7 @@ export async function checkRules(
     if (rule.kind === "contract-proof") {
       const checked = await checkProofRule(rule, proofChecker);
       results.push({
-        rule, scope: "project", ok: checked.ok,
+        rule, scope: "project", ...identity, ok: checked.ok,
         label: checked.evidence?.level ?? ruleLabels[rule.kind],
         detail: checked.detail, evidence: checked.evidence,
       });
@@ -1878,7 +2197,7 @@ export async function checkRules(
     }
     if (everyBlock.length === 0) {
       results.push({
-        rule, scope: "project", ok: null, label: "not checked yet",
+        rule, scope: "project", ...identity, ok: null, label: "not checked yet",
         detail: "not checked: no runnable blocks in the project",
       });
       continue;
@@ -1890,11 +2209,14 @@ export async function checkRules(
       const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file);
       if (checked.ok === false) breakers.push(block.name);
       if (checked.ok === null) unchecked += 1;
-      evidence ??= checked.evidence;
+      if (!evidence || (checked.ok === false && checked.evidence?.savedCounterexample)) {
+        evidence = checked.evidence;
+      }
     }
     results.push({
       rule,
       scope: "project",
+      ...identity,
       ok: breakers.length ? false : unchecked === everyBlock.length ? null : true,
       label: evidence?.level ?? ruleLabels[rule.kind],
       detail: breakers.length

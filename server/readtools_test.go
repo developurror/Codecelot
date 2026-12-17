@@ -27,7 +27,7 @@ func readToolFixture(t *testing.T) (serverConfig, http.Handler) {
 		".codecelot/project.json": `{"blocks":{"main.js::loadFeed":{"description":"Loads one feed page"}},` +
 			`"projectRules":[{"text":"Never log secrets","kind":"static-forbids","pattern":"console.log"},` +
 			`{"text":"Paused rule","kind":"static-forbids","pattern":"debugger","enabled":false}],` +
-			`"blockRules":{"main.js::loadFeed":[{"text":"Always return posts","kind":"runtime-no-throw","pattern":""}]},` +
+			`"blockRules":{"main.js::loadFeed":[{"text":"Always return posts","kind":"contract-generated","pattern":"","template":"sorted","savedCounterexamples":[{"page":101}]}]},` +
 			`"performance":{"runs":[{"at":"2026-12-16T00:00:00Z","timings":{"main.js::loadFeed":12,"main.js::fetchPage":30}}],"baseline":{"main.js::loadFeed":10}}}`,
 	}
 	for name, text := range files {
@@ -106,6 +106,36 @@ func TestReadToolsProjectGraphTestsRulesPerformance(t *testing.T) {
 		!strings.Contains(string(encoded), `"enabled":false`) ||
 		!strings.Contains(string(encoded), `"label":"disabled"`) {
 		t.Fatalf("list_rules enabled/label: %s", encoded)
+	}
+
+	if !strings.Contains(string(encoded), `"template":"sorted"`) ||
+		!strings.Contains(string(encoded), `"savedCounterexamples":[{"page":101}]`) {
+		t.Fatalf("list_rules template/saved counterexamples: %s", encoded)
+	}
+
+	result, err = config.executeReadTool(ctx, "demo", "rule_templates", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ = json.Marshal(result)
+	for _, want := range []string{`"id":"range"`, `"id":"idempotence"`, `"id":"sequence-state"`} {
+		if !strings.Contains(string(encoded), want) {
+			t.Fatalf("rule_templates missing %s: %s", want, encoded)
+		}
+	}
+	result, err = config.executeReadTool(ctx, "demo", "rule_templates",
+		map[string]any{"template": "sorted", "input": "values"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ = json.Marshal(result)
+	if !strings.Contains(string(encoded), `"post":"sorted(result) == true"`) ||
+		!strings.Contains(string(encoded), `values`) {
+		t.Fatalf("rule_templates sorted rule: %s", encoded)
+	}
+	if _, err := config.executeReadTool(ctx, "demo", "rule_templates",
+		map[string]any{"template": "wat"}); err == nil {
+		t.Fatal("rule_templates unknown id should fail plainly")
 	}
 
 	result, err = config.executeReadTool(ctx, "demo", "performance_report", map[string]any{})
