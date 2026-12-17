@@ -8,6 +8,7 @@ import { connect as netConnect } from "node:net";
 import { cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const workspaceRoot = process.env.CODECELOT_WORKSPACE_ROOT || "/workspace";
 const agentHome = process.env.AGENT_HOME || "/agent-home";
@@ -162,10 +163,59 @@ async function restoreCheckpoint(project, id) {
 // streamed session/update notifications, permission requests answered by
 // policy, session/cancel on disconnect or timeout.
 
+// Codecelot's own MCP read tools (agent/mcp-server.mjs). They only read
+// project state through the server, so they are allow-class under the
+// workspace policy whatever kind the harness reports for them.
+const codecelotReadTools = [
+  "list_files", "read_file", "search_code", "list_blocks", "read_block",
+  "block_wires", "relationships", "list_tests", "list_rules",
+  "network_errors", "runtime_errors", "live_events",
+  "performance_report", "network_performance",
+];
+
+// readToolName extracts a Codecelot read tool name from a harness tool
+// title or kind, tolerating the prefixes harnesses add (codecelot_,
+// codecelot-, mcp...). Returns "" when the text names no read tool.
+function readToolName(text) {
+  for (const token of String(text || "").toLowerCase().split(/[^a-z0-9_-]+/)) {
+    let candidate = token.replace(/^[_-]+/, "");
+    let stripped = true;
+    while (stripped) {
+      stripped = false;
+      for (const prefix of ["codecelot", "mcp"]) {
+        if (candidate.startsWith(prefix + "_") || candidate.startsWith(prefix + "-")) {
+          candidate = candidate.slice(prefix.length + 1).replace(/^[_-]+/, "");
+          stripped = true;
+        }
+      }
+    }
+    if (codecelotReadTools.includes(candidate)) return candidate;
+  }
+  return "";
+}
+
+// codecelotMcpServers is the session/new MCP list: one stdio server, the
+// read-tools wrapper next to this sidecar, told which project it serves
+// and where the Codecelot server lives.
+function codecelotMcpServers(project) {
+  return [{
+    name: "codecelot",
+    command: process.execPath,
+    args: [fileURLToPath(new URL("./mcp-server.mjs", import.meta.url))],
+    env: [
+      { name: "CODECELOT_PROJECT", value: project },
+      { name: "CODECELOT_SERVER_URL", value: process.env.CODECELOT_SERVER_URL || "http://codecelot:8080" },
+      { name: "CODECELOT_WORKSPACE_ROOT", value: workspaceRoot },
+    ],
+  }];
+}
+
 function permissionAllowed(params, dir) {
   if (permissionPolicy === "allow-all") return true;
   if (permissionPolicy === "deny-all") return false;
   const toolCall = params.toolCall || {};
+  if (readToolName(toolCall.title) || readToolName(toolCall.kind) ||
+      readToolName(toolCall.name) || readToolName(toolCall.toolName)) return true;
   const kind = toolCall.kind || "";
   if (kind !== "read" && kind !== "edit" && kind !== "search") return false;
   const locations = toolCall.locations || [];
@@ -190,12 +240,17 @@ function normalizeUpdate(params) {
   if (kind === "tool_call" || kind === "tool_call_update") {
     const locations = (update.locations || []).map((location) => location.path);
     const edited = update.kind === "edit" && update.status === "completed";
+    // name names the Codecelot read tool behind the call when the title
+    // carries one, so the UI can label and light the graph for it.
+    const name = readToolName(update.title) || readToolName(update.kind) ||
+      readToolName(update.name) || readToolName(update.toolName);
     return {
       type: edited ? "file-changed" : "tool",
       // toolCallId lets the UI fold pending/in_progress/completed updates
       // of one call into a single row instead of flooding the chat.
       id: update.toolCallId || "",
       title: update.title || update.kind || "tool",
+      ...(name ? { name } : {}),
       status: update.status || "",
       locations,
     };
@@ -311,7 +366,7 @@ async function runAcpPrompt(project, prompt, model, emit, isGone) {
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: { name: "codecelot", version: "0.0.1" },
     });
-    const session = await request("session/new", { cwd: dir, mcpServers: [] });
+    const session = await request("session/new", { cwd: dir, mcpServers: codecelotMcpServers(project) });
     sessionId = session.sessionId;
     if (model) await selectModel(session, model, request, emit);
     const result = await request("session/prompt", {

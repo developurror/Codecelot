@@ -8,6 +8,7 @@ import {
   partsToText,
   segmentsFromText,
   summarizeToolCalls,
+  toolCallDetail,
 } from "./chatTools.ts";
 
 test("status updates for one call id dedupe to the final status", () => {
@@ -87,4 +88,23 @@ test("legacy persisted tool lines group and dedupe like live events", () => {
 test("plain text without tool lines stays one text part", () => {
   const parts = segmentsFromText("Just a reply.\nSecond line.");
   assert.deepEqual(parts, [{ kind: "text", text: "Just a reply.\nSecond line." }]);
+});
+
+test("Codecelot read tools label by name and touched block, detail kept", () => {
+  const calls = [
+    {
+      id: "call-1", name: "read_block", title: "read_block", status: "completed",
+      detail: "loadFeed (function) in main.js lines 1-3",
+      blocks: [{ file: "main.js", name: "loadFeed" }], files: ["main.js"],
+    },
+    {
+      id: "call-2", name: "network_errors", title: "network_errors", status: "completed",
+      detail: "1 network errors", files: [],
+    },
+  ];
+  assert.equal(
+    summarizeToolCalls(calls),
+    "Tools: read_block loadFeed, network_errors (2 calls)",
+  );
+  assert.match(toolCallDetail(calls[0]), /read_block loadFeed · completed — loadFeed \(function\)/);
 });

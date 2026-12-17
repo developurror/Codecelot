@@ -122,6 +122,8 @@ func newHandler(config serverConfig) http.Handler {
 	mux.HandleFunc("GET /api/agent/process", config.handleAgentProcessList)
 	mux.HandleFunc("GET /api/agent/preview-events", config.handleAgentPreviewEvents)
 	mux.HandleFunc("POST /api/agent/capture/arm", config.handleAgentCaptureArm)
+	mux.HandleFunc("GET /api/agent/tools", config.handleReadTools)
+	mux.HandleFunc("POST /api/agent/tools/call", config.handleReadToolCall)
 	mux.HandleFunc("/api/agent-preview/", config.handleAgentPreview)
 	mux.HandleFunc("GET /api/agent/checkpoints", config.handleAgentCheckpoints)
 	mux.HandleFunc("POST /api/agent/checkpoints/restore", config.handleAgentCheckpointRestore)

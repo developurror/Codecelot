@@ -47,9 +47,11 @@ Early. This repo has:
   request list (click a request to inspect it, click again to close)
 - a Console panel with output from runs, tests, rules, and Debugger
 - Chat with your agent: direct model APIs (Gemini, OpenRouter, Groq,
-  Meta, local Ollama, or any OpenAI-compatible address). The agent only
-  proposes changes; you accept or reject each one. Tests and rules are
-  rechecked after an accepted change
+  Meta, local Ollama, or any OpenAI-compatible address). The agent can
+  read the project with read-only tools (files, blocks, tests, rules,
+  network/runtime errors, performance) and only proposes changes; you
+  accept or reject each one. Tests and rules are rechecked after an
+  accepted change
 - optional auto-fix for errors, off by default
 - project skills: `SKILLS.md` plus `skills/*.md` are sent to your agent
   as instructions (Settings toggle, on by default)
@@ -116,8 +118,11 @@ then pick it in the project picker.
    tab sets quotas (requests, tokens, or estimated cost, daily or
    monthly): automatic tasks pause at the limit, manual turns ask first,
    and fallback skips a model that would break a budget.
-6. Open Chat with your agent and ask. Draft and fix replies use structured
-   output when the provider supports it (Settings per provider: Auto/On/Off).
+6. Open Chat with your agent and ask. On normal turns the agent can call
+   read-only tools to inspect files, blocks, tests, rules, errors, and
+   performance itself; tool calls show as one collapsed group and light
+   the graph. Draft turns use structured output instead (some providers
+   refuse tools and structured output in one request).
    Most providers use API style "Chat completions"; pick "Responses"
    only when a provider asks for the newer OpenAI style. Muse Spark is
    reached through the agent container below, not as a direct provider.
@@ -140,7 +145,9 @@ needs a Go subscription; with an empty balance it refuses. Free models
 end in `-free`. Check your login and models with
 `docker compose exec agent opencode auth list` and
 `docker compose exec agent opencode models opencode`.
-The agent container sees only the workspace folder. It cannot see your
+The harness agent also gets Codecelot's read-only tools over MCP, so it
+can inspect blocks, tests, rules, errors, and performance the same way
+the direct route does. The agent container sees only the workspace folder. It cannot see your
 home folder, SSH keys, or Docker. A checkpoint is saved before each
 harness turn and each terminal command; restore it from the Chat panel.
 Harness logins live in a Docker volume named `agent-home`.

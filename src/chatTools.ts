@@ -8,6 +8,13 @@ export interface ToolCall {
   status?: string;
   locations?: string[];
   edited?: boolean;
+  // Codecelot read tools (direct loop and MCP) name themselves and the
+  // blocks/files they touched, so chat can label them and the graph can
+  // light up like the user clicked there.
+  name?: string;
+  detail?: string;
+  blocks?: { file: string; name: string }[];
+  files?: string[];
 }
 
 export type ChatPart =
@@ -50,6 +57,10 @@ function mergeToolCall(previous: ToolCall, next: ToolCall): ToolCall {
     status: next.status || previous.status,
     locations,
     edited: previous.edited || next.edited,
+    name: next.name || previous.name,
+    detail: next.detail || previous.detail,
+    blocks: next.blocks?.length ? next.blocks : previous.blocks,
+    files: next.files?.length ? next.files : previous.files,
   };
 }
 
@@ -117,6 +128,10 @@ export function appendLineToParts(parts: ChatPart[], line: string): ChatPart[] {
 // toolCallLabel is the short name shown in the group summary, e.g.
 // "read main.js" or "edited main.test.js".
 export function toolCallLabel(call: ToolCall): string {
+  if (call.name) {
+    const target = call.blocks?.[0]?.name || (call.files?.[0] ? basename(call.files[0]) : "");
+    return target ? `${call.name} ${target}` : call.name;
+  }
   const location = call.locations?.[0];
   if (call.edited) return `edited ${basename(location || call.title)}`;
   if (isPathTitle(call.title)) return basename(call.title);
@@ -142,7 +157,8 @@ export function summarizeToolCalls(calls: ToolCall[]): string {
 export function toolCallDetail(call: ToolCall): string {
   const status = call.status ? ` · ${call.status}` : "";
   const locations = call.locations?.length ? ` (${call.locations.join(", ")})` : "";
-  return `${toolCallLabel(call)}${status}${locations}`;
+  const detail = call.detail ? ` — ${call.detail}` : "";
+  return `${toolCallLabel(call)}${status}${detail}${locations}`;
 }
 
 // partsToText flattens parts for storage/history: message text plus one

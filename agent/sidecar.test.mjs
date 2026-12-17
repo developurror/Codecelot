@@ -1,5 +1,6 @@
 // Black-box sidecar test with a fake OpenCode ACP process. The fake reads
-// fake-mode.txt in the project folder: "ok", "missing-model", or "set-fails".
+// fake-mode.txt in the project folder: "ok", "missing-model", "set-fails",
+// or "mcp-permission" (asks permission for a Codecelot read tool mid-turn).
 // It logs every ACP method to acp-log.jsonl in the project folder.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -37,14 +38,37 @@ process.stdin.on("data", (chunk) => {
     else if (message.method === "session/set_config_option") {
       if (mode === "set-fails") fail("Invalid credential"); else reply({});
     }
+    else if (message.method === "session/prompt" && mode === "mcp-permission") {
+      // Stream one read-tool call, then ask permission for it with a
+      // kind the workspace policy would otherwise refuse. The prompt
+      // reply waits for the permission answer (handled below).
+      globalThis.promptId = message.id;
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId: "fake-session",
+        update: { sessionUpdate: "tool_call", toolCallId: "call-1",
+          title: "codecelot_network_errors", kind: "other", status: "pending", locations: [] },
+      } }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 99, method: "session/request_permission", params: {
+        sessionId: "fake-session",
+        toolCall: { toolCallId: "call-1", title: "codecelot_network_errors", kind: "other", locations: [] },
+        options: [
+          { optionId: "allow", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject", name: "Reject once", kind: "reject_once" },
+        ],
+      } }) + "\\n");
+    }
     else if (message.method === "session/prompt") reply({ stopReason: "end_turn" });
+    else if (message.id === 99 && message.result) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: globalThis.promptId,
+        result: { stopReason: "end_turn" } }) + "\\n");
+    }
   }
 });
 `;
 
 // runPrompt starts the sidecar against a temp workspace and posts one prompt.
-// Returns { events, calls } with the ACP messages the fake received.
-async function runPrompt(mode, port, body) {
+// Returns { events, calls, workspace } with the ACP messages the fake received.
+async function runPrompt(mode, port, body, extraEnv = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "codecelot-sidecar-"));
   const workspace = path.join(root, "workspace");
   const project = path.join(workspace, "demo");
@@ -61,6 +85,7 @@ async function runPrompt(mode, port, body) {
       AGENT_HOME: path.join(root, "agent-home"),
       AGENT_PORT: String(port),
       OPENCODE_BIN: fakeBin,
+      ...extraEnv,
     },
     stdio: "ignore",
   });
@@ -80,16 +105,28 @@ async function runPrompt(mode, port, body) {
     const events = (await response.text()).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
     const calls = (await readFile(path.join(project, "acp-log.jsonl"), "utf8"))
       .trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
-    return { events, calls };
+    return { events, calls, workspace };
   } finally {
     sidecar.kill("SIGKILL");
   }
 }
 
 test("requested model is set before the prompt", async () => {
-  const { events, calls } = await runPrompt("ok", 18101, { model: "opencode/muse-spark-1.3-contributor-free" });
+  const { events, calls, workspace } = await runPrompt("ok", 18101, { model: "opencode/muse-spark-1.3-contributor-free" });
   const methods = calls.map((call) => call.method);
   assert.deepEqual(methods, ["initialize", "session/new", "session/set_config_option", "session/prompt"]);
+  // session/new hands the harness the Codecelot read-tools MCP server:
+  // node running mcp-server.mjs next to the sidecar, project in its env.
+  const mcpServers = calls[1].params.mcpServers;
+  assert.equal(mcpServers.length, 1);
+  assert.equal(mcpServers[0].name, "codecelot");
+  assert.match(mcpServers[0].command, /node(\.exe)?$/);
+  assert.equal(mcpServers[0].args.length, 1);
+  assert.ok(mcpServers[0].args[0].endsWith("mcp-server.mjs"));
+  const mcpEnv = Object.fromEntries(mcpServers[0].env.map((entry) => [entry.name, entry.value]));
+  assert.equal(mcpEnv.CODECELOT_PROJECT, "demo");
+  assert.ok(mcpEnv.CODECELOT_SERVER_URL);
+  assert.equal(mcpEnv.CODECELOT_WORKSPACE_ROOT, workspace);
   assert.deepEqual(calls[2].params, {
     sessionId: "fake-session",
     configId: "model",
@@ -113,6 +150,20 @@ test("set_config_option failure names the model and the auth check", async () =>
   const error = events.find((event) => event.type === "error");
   assert.match(error.message, /could not select harness model/);
   assert.match(error.message, /opencode auth list/);
+});
+
+test("Codecelot read tools are allowed, unless the policy denies all", async () => {
+  const allowed = await runPrompt("mcp-permission", 18106, {});
+  const permission = allowed.events.find((event) => event.type === "permission");
+  assert.equal(permission.allowed, true);
+  // The streamed tool call names the read tool for the UI.
+  const tool = allowed.events.find((event) => event.type === "tool");
+  assert.equal(tool.name, "network_errors");
+  assert.equal(tool.title, "codecelot_network_errors");
+  assert.ok(allowed.events.some((event) => event.type === "turn-done"));
+
+  const denied = await runPrompt("mcp-permission", 18107, {}, { AGENT_PERMISSION_POLICY: "deny-all" });
+  assert.equal(denied.events.find((event) => event.type === "permission").allowed, false);
 });
 
 test("package script process starts, logs, and stops", async () => {

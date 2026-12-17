@@ -1074,6 +1074,93 @@ func rememberStructuredUnsupported(provider storedProvider) {
 	structuredUnsupported.keys[structuredMemoryKey(provider)] = true
 }
 
+// toolsUnsupported remembers providers that rejected function calling, so
+// the direct read-tool loop stops paying a failed request per turn.
+var toolsUnsupported = struct {
+	sync.Mutex
+	keys map[string]bool
+}{keys: map[string]bool{}}
+
+func toolsKnownUnsupported(provider storedProvider) bool {
+	toolsUnsupported.Lock()
+	defer toolsUnsupported.Unlock()
+	return toolsUnsupported.keys[structuredMemoryKey(provider)]
+}
+
+func rememberToolsUnsupported(provider storedProvider) {
+	toolsUnsupported.Lock()
+	defer toolsUnsupported.Unlock()
+	toolsUnsupported.keys[structuredMemoryKey(provider)] = true
+}
+
+// toolsRejected reports a 400/422 that blames the tools request itself,
+// the one case the loop retries without tools (and with structured
+// output back on, since the two cannot ride together on Gemini).
+func toolsRejected(status int, data []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+		return false
+	}
+	text := strings.ToLower(string(data))
+	return strings.Contains(text, "tool") || strings.Contains(text, "function_call") ||
+		strings.Contains(text, "function calling")
+}
+
+// chatToolCall is one function call the model asked for. Raw keeps the
+// provider's exact object: Gemini's OpenAI-compatible endpoint hides a
+// thought_signature in extra_content, and replaying the call without it
+// fails the next request, so the assistant message goes back verbatim.
+type chatToolCall struct {
+	ID        string
+	Name      string
+	Arguments string
+}
+
+// parseChatToolCalls reads choices[0].message.tool_calls plus the raw
+// assistant message to replay. No calls means the reply is final text.
+func parseChatToolCalls(data []byte) (map[string]any, []chatToolCall) {
+	var parsed struct {
+		Choices []struct {
+			Message map[string]any `json:"message"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(data, &parsed) != nil || len(parsed.Choices) == 0 {
+		return nil, nil
+	}
+	message := parsed.Choices[0].Message
+	rawCalls, _ := message["tool_calls"].([]any)
+	calls := []chatToolCall{}
+	for _, raw := range rawCalls {
+		call, _ := raw.(map[string]any)
+		function, _ := call["function"].(map[string]any)
+		name, _ := function["name"].(string)
+		if name == "" {
+			continue
+		}
+		id, _ := call["id"].(string)
+		arguments, _ := function["arguments"].(string)
+		calls = append(calls, chatToolCall{ID: id, Name: name, Arguments: arguments})
+	}
+	if len(calls) == 0 {
+		return nil, nil
+	}
+	return message, calls
+}
+
+// directToolDefinitions renders the read tools as OpenAI-style functions.
+func directToolDefinitions() []map[string]any {
+	definitions := []map[string]any{}
+	for _, def := range readToolDefinitions() {
+		definitions = append(definitions, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name": def.Name, "description": def.Description,
+				"parameters": def.InputSchema,
+			},
+		})
+	}
+	return definitions
+}
+
 // structuredRejected reports a 400/422 that blames the structured-output
 // request itself, the one case auto mode retries without it.
 func structuredRejected(status int, data []byte) bool {
@@ -1161,6 +1248,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		Context            string            `json:"context"`
 		ExpectedProposal   *expectedProposal `json:"expectedProposal,omitempty"`
 		Structured         bool              `json:"structured,omitempty"`
+		Tools              *bool             `json:"tools,omitempty"` // absent means read tools on
 	}
 	if err := decodeJSONBody(request, &body); err != nil {
 		writeError(response, http.StatusBadRequest, err)
@@ -1225,7 +1313,15 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	if body.Project != "" && (body.LoadSkills == nil || *body.LoadSkills) {
 		skills = config.loadProjectSkills(body.Project)
 	}
+	// Read tools ride normal chat turns. Draft turns keep structured
+	// output instead: Gemini's OpenAI-compatible endpoint refuses tools
+	// and structured output in one request, so a turn picks one.
+	toolsEnabled := body.Project != "" && body.ExpectedProposal == nil &&
+		(body.Tools == nil || *body.Tools)
 	systemPrompt := agentSystemPrompt
+	if toolsEnabled {
+		systemPrompt += "\n\nRead-only tools may be offered with this turn (list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, network_errors, runtime_errors, live_events, performance_report, network_performance). Use them to inspect the project yourself instead of asking the user to paste files or context. They cannot write, run, or delete anything; code changes still arrive as proposals the user accepts."
+	}
 	if skills.Text != "" {
 		systemPrompt += "\n\n" + skills.Text
 	}
@@ -1264,6 +1360,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	if tzOffset < -14*60 || tzOffset > 14*60 {
 		tzOffset = 0
 	}
+candidateLoop:
 	for index, candidate := range chain {
 		current := candidate.provider
 		fellBackFrom := ""
@@ -1308,11 +1405,25 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		// Structured output per provider setting. Auto tries it, retries
 		// plain once on a schema rejection, remembers the rejection.
 		mode := normalizeStructuredOutput(current.StructuredOutput)
-		useStructured := wantStructured && mode != "off" &&
+		// Read tools only on the chat style for now; the Responses style
+		// keeps structured output. Tools and structured output never ride
+		// together (Gemini refuses the combination), so tools win a turn.
+		useTools := toolsEnabled && effectiveAPIStyle(current) != "responses" &&
+			!toolsKnownUnsupported(current)
+		useStructured := wantStructured && !useTools && mode != "off" &&
 			(mode == "on" || !structuredKnownUnsupported(current))
 		structuredUsed := false
 		structuredFallback := false
-		send := func(structured bool) (int, []byte, http.Header, error) {
+		toolsFallback := false
+		toolEvents := []map[string]any{}
+		toolUsage := []usageEntry{}
+		toolMessages := []map[string]any{}
+		for _, message := range messages {
+			toolMessages = append(toolMessages, map[string]any{
+				"role": message.Role, "content": message.Content,
+			})
+		}
+		send := func(structured, withTools bool) (int, []byte, http.Header, error) {
 			if effectiveAPIStyle(current) == "responses" {
 				instructions, input := responsesPrompt(messages)
 				payload := map[string]any{
@@ -1325,10 +1436,14 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 				return callProviderWithHeaders(request.Context(), current, http.MethodPost, "/responses", payload)
 			}
 			payload := map[string]any{
-				"model": current.Model, "messages": messages, "temperature": 0.2,
+				"model": current.Model, "messages": toolMessages, "temperature": 0.2,
 			}
 			if structured {
 				payload["response_format"] = structuredReplyFormat()
+			}
+			if withTools {
+				payload["tools"] = directToolDefinitions()
+				payload["tool_choice"] = "auto"
 			}
 			return callProviderWithHeaders(request.Context(), current, http.MethodPost, "/chat/completions", payload)
 		}
@@ -1348,16 +1463,107 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 				Milliseconds: time.Since(started).Milliseconds(),
 			})
 		}
-		started := time.Now()
-		status, data, headers, callErr := send(useStructured)
-		if callErr == nil && useStructured && mode == "auto" && structuredRejected(status, data) {
-			record(status, data, "", false, started)
-			rememberStructuredUnsupported(current)
-			structuredFallback = true
+		// The read-tool loop: the model may ask for read tools, Codecelot
+		// runs them (allow class, project-confined) and hands results
+		// back, capped per turn. Each provider call is recorded.
+		const maxToolRounds = 6
+		const maxToolCalls = 12
+		var status int
+		var data []byte
+		var headers http.Header
+		var callErr error
+		var started time.Time
+		toolRounds := 0
+		toolCallsMade := 0
+		for {
 			started = time.Now()
-			status, data, headers, callErr = send(false)
-		} else if useStructured && callErr == nil && status >= 200 && status < 300 {
-			structuredUsed = true
+			status, data, headers, callErr = send(useStructured, useTools)
+			if callErr == nil && useTools && toolRounds == 0 && toolsRejected(status, data) {
+				record(status, data, "", false, started)
+				rememberToolsUnsupported(current)
+				toolsFallback = true
+				useTools = false
+				useStructured = wantStructured && mode != "off" &&
+					(mode == "on" || !structuredKnownUnsupported(current))
+				continue
+			}
+			if callErr == nil && useStructured && mode == "auto" && structuredRejected(status, data) {
+				record(status, data, "", false, started)
+				rememberStructuredUnsupported(current)
+				structuredFallback = true
+				useStructured = false
+				continue
+			}
+			if useStructured && callErr == nil && status >= 200 && status < 300 {
+				structuredUsed = true
+			}
+			if callErr != nil || status < 200 || status >= 300 || !useTools {
+				break
+			}
+			assistantMessage, calls := parseChatToolCalls(data)
+			if len(calls) == 0 {
+				break
+			}
+			toolUsage = append(toolUsage, record(status, data, "", true, started))
+			toolMessages = append(toolMessages, assistantMessage)
+			for _, call := range calls {
+				toolCallsMade++
+				event := map[string]any{
+					"id": call.ID, "name": call.Name, "title": call.Name, "status": "completed",
+				}
+				var content string
+				if toolCallsMade > maxToolCalls {
+					content = `{"error":"tool call limit for this turn reached; answer with what you have"}`
+					event["status"] = "failed"
+					event["detail"] = "tool call limit reached"
+				} else {
+					arguments := map[string]any{}
+					if strings.TrimSpace(call.Arguments) != "" {
+						_ = json.Unmarshal([]byte(call.Arguments), &arguments)
+					}
+					result, toolErr := config.executeReadTool(request.Context(), body.Project, call.Name, arguments)
+					if toolErr != nil {
+						encoded, _ := json.Marshal(map[string]any{"error": toolErr.Error()})
+						content = string(encoded)
+						event["status"] = "failed"
+						event["detail"] = toolErr.Error()
+					} else {
+						encoded, _ := json.Marshal(result)
+						content = string(encoded)
+						if len(content) > 16000 {
+							content = content[:16000] + "\n[tool result trimmed]"
+						}
+						event["detail"] = result.Summary
+						event["blocks"] = result.Blocks
+						event["files"] = result.Files
+						event["locations"] = result.Files
+					}
+				}
+				toolEvents = append(toolEvents, event)
+				toolMessages = append(toolMessages, map[string]any{
+					"role": "tool", "tool_call_id": call.ID, "name": call.Name, "content": content,
+				})
+			}
+			toolRounds++
+			if toolRounds >= maxToolRounds || toolCallsMade >= maxToolCalls {
+				// One last answer without tools offered, history intact.
+				useTools = false
+			}
+			// Quotas guard every extra provider call the loop makes.
+			decision := config.checkQuotaCandidate(quotaCandidate{
+				ProviderID: current.ID, Provider: current.Name, Model: current.Model,
+				Tier: tier, Task: task, Automatic: body.Automatic,
+				EstimatedTokens: estimatedInput,
+			}, time.Now().UTC(), tzOffset)
+			if !decision.Allowed && !body.QuotaOverride {
+				writeJSON(response, http.StatusTooManyRequests, map[string]any{
+					"error": "Quota reached during tool calls: " + strings.Join(decision.BlockedBy, "; ") +
+						". Raise the quota in Settings ▸ Agent, or send anyway for one turn.",
+					"attempts": attempts, "toolEvents": toolEvents,
+					"cooldowns": config.activeCooldowns(time.Now().UTC()),
+				})
+				return
+			}
 		}
 		if callErr != nil {
 			record(0, nil, "", false, started)
@@ -1382,7 +1588,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 					Tier: candidate.tier, Status: status, Reason: capacityReason(status),
 					RetryAt: retryAt.Format(time.RFC3339),
 				})
-				continue
+				continue candidateLoop
 			}
 			// Not capacity: a bad key or refused prompt fails everywhere.
 			writeJSON(response, http.StatusBadGateway, map[string]any{
@@ -1401,6 +1607,13 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 			return
 		}
 		usage := record(status, data, reply, true, started)
+		for _, extra := range toolUsage {
+			usage.InputTokens += extra.InputTokens
+			usage.OutputTokens += extra.OutputTokens
+			usage.TotalTokens += extra.TotalTokens
+			usage.Measured = usage.Measured && extra.Measured
+			usage.Milliseconds += extra.Milliseconds
+		}
 		config.clearCooldown(current.ID, current.Model)
 		cleanReply, proposals, structuredParsed := parseStructuredReply(reply)
 		if !structuredParsed {
@@ -1420,7 +1633,11 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 			first := attempts[0]
 			fallbackNote = fmt.Sprintf("Answered by %s — %s was %s.", current.Model, first.Model, first.Reason)
 		}
-		events := []map[string]any{{"type": "message", "text": cleanReply}}
+		events := []map[string]any{}
+		for _, event := range toolEvents {
+			events = append(events, map[string]any{"type": "tool", "tool": event})
+		}
+		events = append(events, map[string]any{"type": "message", "text": cleanReply})
 		for _, item := range proposals {
 			events = append(events, map[string]any{"type": "proposal", "proposal": item})
 		}
@@ -1429,7 +1646,8 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 			"answeredBy": answeredBy, "fallbackUsed": fallbackUsed,
 			"fallbackNote": fallbackNote, "attempts": attempts, "usage": usage,
 			"quotaWarnings": quotaWarnings,
-			"structured": structuredUsed, "structuredFallback": structuredFallback,
+			"structured":    structuredUsed, "structuredFallback": structuredFallback,
+			"toolEvents": toolEvents, "toolsFallback": toolsFallback,
 			"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
 		})
 		writeJSON(response, http.StatusOK, map[string]any{
@@ -1438,8 +1656,9 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 			"answeredBy": answeredBy, "fallbackUsed": fallbackUsed,
 			"fallbackNote": fallbackNote, "attempts": attempts, "usage": usage,
 			"quotaWarnings": quotaWarnings,
-			"cooldowns": config.activeCooldowns(time.Now().UTC()),
-			"structured": structuredUsed, "structuredFallback": structuredFallback,
+			"cooldowns":     config.activeCooldowns(time.Now().UTC()),
+			"structured":    structuredUsed, "structuredFallback": structuredFallback,
+			"toolEvents": toolEvents, "toolsFallback": toolsFallback,
 			"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
 		})
 		return

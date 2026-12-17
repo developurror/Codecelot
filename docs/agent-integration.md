@@ -13,7 +13,15 @@ tokens, and estimated cost per provider/model/tier/automatic scope,
 daily/monthly, 80% warning, manual stop-and-ask, automatic pause,
 fallback skipping quota-blocked models, editable price table, starter
 automatic budget offered when auto-fix is enabled) is built 2026-12-16.
-Per-message override, MCP tools, and the rest are not built except where
+Slice 6 (MCP read tools: one Go read-tool core behind an MCP stdio
+server the sidecar passes to OpenCode in `mcpServers`, read class =
+allow, secret files refused, tool events collapsed in chat, graph
+lights where the agent looked) and the read-only half of Slice 8
+(direct API function-calling loop on chat-style providers, tools and
+structured output never in one request, Gemini thought signatures
+replayed verbatim, usage counted per call, quotas checked per round)
+are built 2026-12-16. Per-message override, run/write tools, and the
+rest are not built except where
 "today" is stated. It updates the agent part of the
 main spec sheets and the agent providers draft with what live testing
 taught us: free tiers are small, models differ a lot in strength and
@@ -70,7 +78,7 @@ the same permissions and checkpoints that guard everything else.
 | Fallback | Tier-down chain on 429/503, cooldowns, answered-by badge; cross-provider opt-in |
 | Usage counting | None. Token use is not recorded or shown |
 | Quotas | None. Auto-fix has an attempt cap, nothing counts tokens or cost |
-| MCP tools | None. The sidecar starts OpenCode with `mcpServers: []` in `agent/sidecar.mjs` |
+| MCP tools | Read tools built: `agent/mcp-server.mjs` wraps `server/readtools.go`; sidecar passes it in `mcpServers` |
 | Permissions | Harness permission policy in the sidecar (read/edit inside the project allowed, the rest denied); direct route only proposes |
 | Checkpoints | Before each harness turn and terminal command; restore in the UI |
 
