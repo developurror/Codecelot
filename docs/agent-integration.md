@@ -660,7 +660,7 @@ Tool list, grouped by what the user sees:
 | Console | `run_terminal_command` (argv, no shell, checkpoint first) | run |
 | History | `git_status`, `git_diff`, `git_log`, `file_history` (timeline snapshots, read-only for the agent) | read |
 | History | `git_stage`, `git_unstage`, `git_commit`, `git_branch`, `git_init` (agent Git is local only; push/pull are user actions in the History tab, no credentials stored, hooks not run) | write |
-| Skills | `list_skills` (agent-markdown files with enabled-for-loading state) | read |
+| Skills | `list_skills` (agent skills with enabled-for-loading state; bundled editor skill always listed in the `SKILLS.md` slot, `written: false` until on disk) | read |
 | Skills | `propose_skill_change` (improve one skill file by proposal; skill paths only, nothing written until the user accepts, checkpoint first) | write |
 
 Every tool result returns the same shapes the UI shows — a test run

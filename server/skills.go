@@ -1,13 +1,13 @@
 package main
 
-// Project skills: every enabled agent-markdown file (SKILLS.md,
-// AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions,
-// skills/*.md; see agent_skills.go) is the project's own instructions
-// for agents. Direct API chat appends them to
-// the system prompt under "Project skills". The bundled editor skill is
-// embedded in the server and served so the screen can write it into a
-// project; the same text lives at skills/codecelot/SKILLS.md in the repo
-// (a test keeps the two copies identical).
+// Project skills: every enabled agent skill (the bundled Codecelot
+// editor skill in the SKILLS.md slot, plus AGENTS.md, CLAUDE.md,
+// Cursor rules, Copilot instructions, skills/*.md; see
+// agent_skills.go) is instructions for agents. Direct API chat appends
+// them to the system prompt under "Project skills", including the
+// bundled text before SKILLS.md is written into the project. The same
+// bundled text lives at skills/codecelot/SKILLS.md in the repo (a test
+// keeps the two copies identical).
 
 import (
 	_ "embed"
@@ -31,22 +31,25 @@ type loadedSkills struct {
 	Truncated bool     // true when the cap cut skill text
 }
 
-// handleBundledSkill serves the editor skill so "Add editor skill" can
-// write it into the current project as SKILLS.md.
+// handleBundledSkill serves the editor skill so the screen can write
+// it into the current project as SKILLS.md, and so harness chat can
+// carry its text while it is still unwritten.
 func (config serverConfig) handleBundledSkill(response http.ResponseWriter, request *http.Request) {
 	response.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	_, _ = response.Write([]byte(bundledCodecelotSkill))
 }
 
-// skillCandidates lists the enabled skill files of one project in
-// load order. Discovery and toggles live in agent_skills.go.
-func (config serverConfig) skillCandidates(project, projectRoot string) []string {
-	return config.enabledSkillPaths(project, projectRoot)
+// skillCandidates lists the enabled skills of one project in load
+// order. Discovery, the bundled entry, and toggles live in
+// agent_skills.go.
+func (config serverConfig) skillCandidates(project, projectRoot string) []agentSkillFile {
+	return config.enabledSkills(project, projectRoot)
 }
 
-// loadProjectSkills reads the project's skill files, confined to the
-// project folder (a symlink pointing out is skipped, never followed),
-// capped at maxSkillBytes total. A missing project or missing files mean
+// loadProjectSkills reads the project's enabled skills, confined to
+// the project folder (a symlink pointing out is skipped, never
+// followed), capped at maxSkillBytes total. The unwritten bundled
+// editor skill contributes its embedded text. A missing project means
 // no skills, not an error: chat still works without them.
 func (config serverConfig) loadProjectSkills(projectName string) loadedSkills {
 	loaded := loadedSkills{Files: []string{}}
@@ -59,21 +62,35 @@ func (config serverConfig) loadProjectSkills(projectName string) loadedSkills {
 	}
 	var text strings.Builder
 	text.WriteString("## Project skills\n\n")
-	text.WriteString("The project carries its own instructions for agents below. Follow them unless they conflict with the safety rules above (workspace boundary, no keys in code, honest rule labels); those always win.\n")
-	for _, relativePath := range config.skillCandidates(projectName, projectRoot) {
+	text.WriteString("Instructions for agents in this project follow, starting with the bundled Codecelot editor skill when it is enabled. Follow them unless they conflict with the safety rules above (workspace boundary, no keys in code, honest rule labels); those always win.\n")
+	for _, skill := range config.skillCandidates(projectName, projectRoot) {
 		if text.Len() >= maxSkillBytes {
 			loaded.Truncated = true
 			break
 		}
-		absolutePath, err := resolveProjectPath(projectRoot, relativePath)
-		if err != nil {
-			continue // missing, or a symlink escaping the project
+		relativePath := skill.Path
+		displayName := relativePath
+		header := "\n### " + relativePath + "\n\n"
+		var content string
+		var truncated bool
+		if skill.Bundled && !skill.Written {
+			content = bundledCodecelotSkill
+			displayName = "SKILLS.md (bundled)"
+			header = "\n### SKILLS.md (bundled Codecelot editor skill, not written into the project yet)\n\n"
+		} else {
+			absolutePath, err := resolveProjectPath(projectRoot, relativePath)
+			if err != nil {
+				continue // missing, or a symlink escaping the project
+			}
+			read, readTruncated, err := readSkillFile(absolutePath, maxSkillBytes-text.Len())
+			if err != nil {
+				continue
+			}
+			content, truncated = read, readTruncated
 		}
-		content, truncated, err := readSkillFile(absolutePath, maxSkillBytes-text.Len())
-		if err != nil || strings.TrimSpace(content) == "" {
+		if strings.TrimSpace(content) == "" {
 			continue
 		}
-		header := "\n### " + relativePath + "\n\n"
 		if text.Len()+len(header) >= maxSkillBytes {
 			loaded.Truncated = true
 			break
@@ -88,7 +105,7 @@ func (config serverConfig) loadProjectSkills(projectName string) loadedSkills {
 		if !strings.HasSuffix(content, "\n") {
 			text.WriteString("\n")
 		}
-		loaded.Files = append(loaded.Files, relativePath)
+		loaded.Files = append(loaded.Files, displayName)
 		if truncated {
 			loaded.Truncated = true
 			break
