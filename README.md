@@ -66,7 +66,9 @@ Early. This repo has:
   them) and Git (branch, stage, ignore untracked files, discard,
   commit, push, pull, log, diff). No credentials are stored; commit
   hooks are not run. Editor undo (Ctrl+Z) and redo are kept across
-  save and reload
+  save and reload. The bottom status bar shows the branch (switch
+  there; long names shorten), sync and changed-file counts, and
+  language errors and warnings
 - Chat with your agent: direct model APIs (Google AI Studio,
   OpenRouter, Groq, Meta, local Ollama, or any OpenAI-compatible
   address). The agent uses the same tools you do: read files and

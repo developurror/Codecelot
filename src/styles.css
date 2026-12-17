@@ -589,8 +589,12 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   width: 32px; height: 32px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
   background: transparent; border-color: transparent; color: var(--muted); font-size: 15px;
 }
-.inspectorTabButton:hover { background: var(--surfaceRaised); color: var(--text); }
-.inspectorTabButton.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.inspectorTabButton { color: var(--tabColor, var(--muted)); opacity: 0.72; }
+.inspectorTabButton:hover { background: var(--surfaceRaised); color: var(--tabColor, var(--text)); opacity: 1; }
+.inspectorTabButton.active {
+  background: var(--tabColor, var(--accent)); border-color: var(--tabColor, var(--accent));
+  color: #101216; opacity: 1;
+}
 .inspectorTabsSpacer { flex: 1; }
 /* Run-and-debug tab mark: bug with a small play triangle, VS Code style. */
 .debuggerTabIcon { position: relative; display: inline-flex; line-height: 1; }
@@ -709,7 +713,12 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   z-index: 5;
   background: var(--surface);
 }
-.stickyPanelHeader { border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+.stickyPanelHeader {
+  border-top: 2px solid var(--tabColor, var(--accent));
+  border-bottom: 1px solid var(--border); padding-bottom: 8px;
+}
+.inspectorMain .panelHeading { box-shadow: inset 3px 0 0 var(--tabColor, transparent); }
+.inspectorMain .historySection h3, .inspectorMain .historySection h4 { color: var(--tabColor, var(--text)); }
 .chatStickyHeader { border-bottom: 1px solid var(--border); padding-bottom: 4px; }
 .chatHeaderActions { align-items: center; padding-top: 8px; padding-bottom: 6px; }
 .chatHealthStatus { color: var(--muted); font-size: 12px; }
@@ -1150,8 +1159,6 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .gitActionDiscard i { color: var(--errorRed); }
 .gitActionPull i { color: #7cc7e0; }
 .gitActionIgnore i { color: #c792ea; }
-.gitBranchPick { display: inline-flex; gap: 6px; align-items: center; min-width: 0; }
-.gitBranchPick select { max-width: 180px; }
 .gitBadges { display: inline-flex; gap: 4px; }
 .gitBadge {
   border: 1px solid currentColor; border-radius: 999px;
@@ -1170,3 +1177,45 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .gitCommitBox > input { width: 100%; }
 .gitLogRow { margin: 4px 0; font-size: 12px; }
 .gitLogRow code { color: var(--amber); }
+
+/* Bottom status bar (VS Code style): branch picker lives here, sticky
+   under the workspace, so a long branch name ellipsizes instead of
+   pushing the Git toolbar buttons out of alignment. */
+.statusBar {
+  position: sticky; bottom: 0; z-index: 20; flex-shrink: 0;
+  display: flex; align-items: center; gap: 14px;
+  min-height: 28px; padding: 2px 12px;
+  background: #14171e; border-top: 1px solid var(--border);
+  font-size: 12px; color: var(--muted); white-space: nowrap;
+}
+.statusBranch {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+  color: var(--accent); font-family: ui-monospace, monospace;
+}
+.statusBranch select {
+  max-width: min(240px, 38vw); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  background: transparent; border-color: transparent; color: var(--text);
+  padding: 2px 4px; font-family: ui-monospace, monospace; font-size: 12px;
+}
+.statusBranch select:hover, .statusBranch select:focus { border-color: var(--border); background: var(--surfaceRaised); }
+.statusBranchNone { color: var(--muted); }
+.statusDirty { color: var(--amber); font-weight: 700; }
+.statusSync, .statusChanged, .statusDiagnostics {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-family: ui-monospace, monospace;
+}
+.statusSync i { color: #7cc7e0; }
+.statusChanged i { color: var(--amber); }
+.statusErrorIcon { color: var(--errorRed); }
+.statusWarningIcon { color: var(--amber); margin-left: 6px; }
+.statusBarSpacer { flex: 1; }
+.statusFile {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  font-family: ui-monospace, monospace;
+}
+.statusServer { font-family: ui-monospace, monospace; }
+@media (max-width: 720px) {
+  .statusFile, .statusServer, .statusChanged { display: none; }
+  .statusBranch select { max-width: 46vw; }
+}
