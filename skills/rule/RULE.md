@@ -91,6 +91,67 @@ three things is wrong before editing: the code, the rule, or the
 domain. Never weaken a rule just to make a run green; that deletes
 the safeguard the user asked for. Propose rule changes visibly.
 
+## Sending a rule to Codecelot
+
+A rule is structured data, not a sentence. **Never send only a plain
+sentence** ("the page result is never below 1"): without `kind` and
+its fields the checker has nothing to check and the honest result is
+"not checked". The sentence goes in `text`/`newCode`; the check lives
+in the `rule` object. Propose it with `file: ".codecelot/rules"`,
+`mode: "append"` (`propose_change` or draft). Accepting stores it in
+`.codecelot/project.json`, lists it, and checks it at once. Never
+write those paths as files yourself.
+
+### Scope: project or block
+
+- **Project** (omit `blockName`): whole-project promises, above all
+  static text rules. A project contract is checked against every
+  block, and a project proof has no block for the drift guard, so it
+  can never pass.
+- **Block** (`blockName` set): every rule over `result`, a domain, or
+  a model. Read the block first so domain keys are its real inputs.
+
+### Required fields by kind
+
+Every rule: `text`, `kind`. Plus: `static-forbids`/`static-contains`
+need `pattern` (empty checks nothing); `generated-no-throw` needs
+`domain`, `cases`, `seed`; `contract-generated`/`contract-bounded`
+need `post` (or `invariant`) and `domain` for every input used, `pre`
+when inputs are the caller's problem, generated also `cases`/`seed`,
+optional `model` adds the drift guard; `contract-proof` needs `post`,
+`domain`, and `model`, with `cases`/`seed` for the drift guard.
+
+### Examples
+
+Simple, project scope:
+
+```json
+{"title":"No console.log","file":".codecelot/rules","mode":"append","newCode":"Do not use console.log statements in production code.","rule":{"text":"Do not use console.log statements in production code.","kind":"static-forbids","pattern":"console.log","enabled":true}}
+```
+
+Generated, block scope — domain includes the breaking edge `page: 0`:
+
+```json
+{"title":"Page result stays at least 1","file":".codecelot/rules","mode":"append","blockName":"loadFeed","newCode":"The page result is never below 1.","rule":{"text":"The page result is never below 1.","kind":"contract-generated","post":"result >= 1","domain":{"page":{"min":0,"max":200}},"cases":100,"seed":1,"enabled":true}}
+```
+
+Proof, block scope — domain reaches past both bounds:
+
+```json
+{"title":"Clamp stays between 0 and 100","file":".codecelot/rules","mode":"append","blockName":"clampScore","newCode":"The clamped score is always between 0 and 100.","rule":{"text":"The clamped score is always between 0 and 100.","kind":"contract-proof","post":"result >= 0 && result <= 100","domain":{"score":{"min":-200,"max":300}},"model":"result == min(100, max(0, score))","cases":100,"seed":1,"enabled":true}}
+```
+
+Adapt names/bounds to the real block; never copy `page`/`score` onto
+a block without that input.
+
+### Verify the check result
+
+After Accept, `list_rules` to confirm kind/fields/scope/enabled as
+sent, then `check_rules` and report the verdict: held (at what
+level, domain, seed), broken (read the counterexample; decide code,
+rule, or domain), or not checked (a field or scope is wrong — fix
+and re-check, never report it as working).
+
 ## Choosing the check level
 
 - Pure calculation with a small domain: bounded exhaustive.
