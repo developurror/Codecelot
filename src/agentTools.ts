@@ -206,6 +206,8 @@ export interface RuleJobEntry {
   rule: { text: string; kind?: string };
   label?: string;
   detail: string;
+  locations?: { file: string; line: number; column: number; snippet: string }[];
+  locationCount?: number;
   evidence?: unknown;
 }
 
@@ -223,6 +225,9 @@ export function ruleJobResult(
     block: result.scope,
     rule: result.rule.text,
     error: result.detail,
+    ...(result.locations?.length
+      ? { locations: result.locations, locationCount: result.locationCount }
+      : {}),
   }));
   return {
     summary: `${passed}/${results.length} rules held`
@@ -234,6 +239,9 @@ export function ruleJobResult(
       results: results.map((result) => ({
         scope: result.scope, rule: result.rule.text, kind: result.rule.kind,
         ok: result.ok, label: result.label, detail: result.detail,
+        ...(result.locations?.length
+          ? { locations: result.locations, locationCount: result.locationCount }
+          : {}),
         evidence: result.evidence,
       })),
     },

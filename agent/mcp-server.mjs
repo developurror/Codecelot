@@ -171,7 +171,7 @@ const builtInTools = [
     description: "Run the project's unit tests in the editor, optionally for one file or block. Results light the graph.",
     inputSchema: objectSchema({ file: fileProperty, block: blockNameProperty }) },
   { name: "check_rules", annotations: checkAnnotations,
-    description: "Check the project's rules in the editor, optionally for one file or block. Saved counterexamples replay first; model drift is a stale-model failure.",
+    description: "Check the project's rules in the editor, optionally for one file or block. Saved counterexamples replay first; model drift is a stale-model failure. Broken results carry locations (file, line, column, snippet).",
     inputSchema: objectSchema({ file: fileProperty, block: blockNameProperty }) },
   { name: "proof_obligation", annotations: checkAnnotations,
     description: "Export SMT-LIB proof obligations for contract-proof rules. Exporting is not proving; check_rules runs Z3 and the drift guard.",

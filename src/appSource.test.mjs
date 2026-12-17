@@ -567,6 +567,15 @@ test("project static rules scan all sources; rule cards expand with a switch", (
   assert.match(app, /fa-shield-halved ruleCheckIcon[\s\S]*?Check rules/);
   assert.match(styles, /\.ruleCard \{/);
   assert.match(styles, /\.ruleCardOff \{ opacity: 0\.65; \}/);
+  // Broken results get Show buttons that open the file at the line.
+  assert.match(app, /result\.ok === false && result\.locations\?\.length/);
+  assert.match(app, /result\.locations\.slice\(0, 8\)\.map/);
+  assert.match(app, /Show \{location\.file\}:\{location\.line\}/);
+  assert.match(app, /onClick=\{\(\) => void showRuleLocation\(location\)\}/);
+  assert.match(app, /await openFile\(project, location\.file, "pin"\);/);
+  assert.match(app, /jumpToFileLine\(location\.line, location\.column, true\);/);
+  assert.match(styles, /\.ruleLocations \{/);
+  assert.match(styles, /\.ruleShowButton \{/);
 });
 
 

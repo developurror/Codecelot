@@ -339,6 +339,10 @@ test("project static rules scan whole source text, Vue setup included", async ()
   assert.equal(broken.ok, false);
   assert.match(broken.detail, /client\/src\/views\/Feed\.vue:97/);
   assert.match(broken.detail, /scanned 2 source files/);
+  assert.deepEqual(broken.locations, [
+    { file: "client/src/views/Feed.vue", line: 97, column: 0, snippet: "console.log();" },
+  ]);
+  assert.equal(broken.locationCount, 1);
 
   const [held] = await checkRules([], [], {}, [
     { text: "No debugger", kind: "static-forbids", pattern: "debugger" },
@@ -360,6 +364,23 @@ test("project static contains reports where the text was found", async () => {
   assert.match(results[0].detail, /client\/src\/api\.ts:2/);
   assert.equal(results[1].ok, false);
   assert.match(results[1].detail, /not found in 1 source file/);
+});
+
+test("broken static rules carry every location for Show buttons", async () => {
+  const sources = [
+    { path: "server/src/index.ts", text: "boot();\n  console.log(\"a\");\nconsole.log(\"b\");\n" },
+    { path: "client/src/views/Feed.vue", text: "<script setup>\nconsole.log();\n</script>\n" },
+  ];
+  const [broken] = await checkRules([], [], {}, [
+    { text: "No console.log", kind: "static-forbids", pattern: "console.log" },
+  ], {}, sink, undefined, { sourceFiles: sources });
+  assert.equal(broken.ok, false);
+  assert.deepEqual(broken.locations, [
+    { file: "client/src/views/Feed.vue", line: 2, column: 0, snippet: "console.log();" },
+    { file: "server/src/index.ts", line: 2, column: 2, snippet: 'console.log("a");' },
+    { file: "server/src/index.ts", line: 3, column: 0, snippet: 'console.log("b");' },
+  ]);
+  assert.equal(broken.locationCount, 3);
 });
 
 test("project rules with nothing to check are unchecked, never held on 0", async () => {

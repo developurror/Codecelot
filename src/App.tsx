@@ -81,6 +81,7 @@ import {
   type ProjectFile,
   type Rule,
   type RuleKind,
+  type RuleLocation,
   type RuleResult,
   type ChainStepResult,
   type ConsumerRunResult,
@@ -1735,13 +1736,17 @@ export function App() {
 
   // jumpToFileLine moves the caret to a whole-file line (1-based),
   // switching to whole-file view when the line is outside the slice.
-  function jumpToFileLine(line: number, character = 0) {
-    if (lspSlice && (line < lspSlice.startLine || line > lspSlice.endLine)) showWholeFile();
+  // assumeWholeFile is for callers that already opened/switched to the
+  // whole file, where the slice in this render is stale.
+  function jumpToFileLine(line: number, character = 0, assumeWholeFile = false) {
+    if (!assumeWholeFile && lspSlice
+      && (line < lspSlice.startLine || line > lspSlice.endLine)) showWholeFile();
     requestAnimationFrame(() => {
       const area = editorRef.current;
       if (!area) return;
       const lines = area.value.split("\n");
-      const displayLine = lspSlice && line >= lspSlice.startLine && line <= lspSlice.endLine
+      const displayLine = !assumeWholeFile && lspSlice
+        && line >= lspSlice.startLine && line <= lspSlice.endLine
         ? line - lspSlice.startLine + 1
         : line;
       const wanted = Math.max(1, Math.min(displayLine, lines.length));
@@ -1753,6 +1758,24 @@ export function App() {
       area.scrollTop = Math.max(0, (wanted - 3) * 20);
       setCaretLine(wanted);
     });
+  }
+
+  // showRuleLocation opens the file a broken rule points at and puts
+  // the caret on its line. Explicit click only: checking rules never
+  // moves the editor on its own.
+  async function showRuleLocation(location: RuleLocation) {
+    if (!project) return;
+    try {
+      if (location.file !== currentFile) {
+        await openFile(project, location.file, "pin");
+      } else if (editorMode !== "whole") {
+        showWholeFile();
+      }
+    } catch (error) {
+      log(String(error));
+      return;
+    }
+    jumpToFileLine(location.line, location.column, true);
   }
 
   // tabMode: "preview" (tree click, replaced by next preview), "pin"
@@ -8343,6 +8366,26 @@ export function App() {
                   {ruleResults.map((result, index) => (
                     <li key={index} className={result.ok === null ? "resultUnchecked" : result.ok ? "resultOk" : "resultBad"}>
                       {result.label === "disabled" ? "Skipped" : result.ok === null ? "Not checked" : result.ok ? "Held" : "Broken"} [{result.scope}] {result.rule.text} ({result.label}) — {result.detail}
+                      {result.ok === false && result.locations?.length ? (
+                        <div className="ruleLocations">
+                          {result.locations.slice(0, 8).map((location, at) => (
+                            <button
+                              key={`${location.file}:${location.line}:${location.column}:${at}`}
+                              type="button"
+                              className="ruleShowButton"
+                              title={`Open ${location.file} at line ${location.line}`}
+                              onClick={() => void showRuleLocation(location)}
+                            >
+                              <i className="fa-solid fa-location-dot" aria-hidden="true" /> Show {location.file}:{location.line}
+                            </button>
+                          ))}
+                          {(result.locationCount ?? result.locations.length) > 8 ? (
+                            <span className="ruleLocationsMore">
+                              and {(result.locationCount ?? result.locations.length) - 8} more
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : null}
                       {result.evidence?.counterexample !== undefined ? (
                         <div className="ruleEvidence">counterexample: {displayValue(result.evidence.counterexample)}</div>
                       ) : null}
