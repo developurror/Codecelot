@@ -534,25 +534,88 @@ test("TS block without the agent container is not checked, with the start hint",
 });
 
 test("project contract rule only matches blocks with the domain inputs", async () => {
-  const pureExecutor = async (file, block, inputs) => ({
-    available: true,
-    results: inputs.map((input) => ({ ok: true, output: Math.max(1, typeof input === "object" ? input.page : input) })),
-  });
+  const called = [];
+  const pureExecutor = async (file, block, inputs) => {
+    called.push(block.name);
+    return {
+      available: true,
+      results: inputs.map((input) => ({
+        ok: true,
+        output: Math.max(1, typeof input === "object"
+          ? input.page ?? input.input ?? input.user
+          : input),
+      })),
+    };
+  };
   const blocksByFile = [{
     file: "src/views/Feed.vue",
-    blocks: [pureBlock("nextPage", ["page"]), pureBlock("formatDate", ["date"])],
+    blocks: [
+      pureBlock("nextPage", ["page"]),
+      pureBlock("formatDate", ["date"]),
+      pureBlock("publicUser", ["user"]),
+      pureBlock("genericInput", ["input"]),
+      pureBlock("genericData", ["data"]),
+      pureBlock("genericOptions", ["options"]),
+      pureBlock("genericProps", ["props"]),
+    ],
   }];
   const [held] = await checkRules([], blocksByFile, {}, [{
     text: "page result is never below 1", kind: "contract-generated", pattern: "",
     post: "result >= 1", domain: '{"page":{"min":0,"max":5}}', cases: 10,
+    savedCounterexamples: [{ user: 0 }, { page: 0, user: 0 }, { page: 0 }],
   }], {}, sink, undefined, { pureExecutor, sourceFiles: [] });
   assert.equal(held.ok, true);
   assert.match(held.detail, /held on 1 block/);
+  assert.deepEqual(called, ["nextPage"], "page domain never substitutes onto user or generic inputs");
+  assert.deepEqual(held.evidence.savedCounterexamples, [{ page: 0 }]);
+  assert.equal(held.evidence.clearedSavedCounterexamples, 2);
+  assert.equal(held.evidence.replayedSavedCounterexamples, 1);
+
+  called.length = 0;
   const [unmatched] = await checkRules([], blocksByFile, {}, [{
     text: "score clamped", kind: "contract-generated", pattern: "",
     post: "result <= 100", domain: '{"score":{"min":0,"max":5}}', cases: 10,
+    savedCounterexamples: [{ user: 0 }],
   }], {}, sink, undefined, { pureExecutor, sourceFiles: [] });
   assert.equal(unmatched.ok, null);
   assert.match(unmatched.detail, /no runnable or pure TS\/Vue block takes exactly/);
   assert.match(unmatched.detail, /score/);
+  assert.deepEqual(called, []);
+  assert.deepEqual(unmatched.evidence.savedCounterexamples, []);
+  assert.equal(unmatched.evidence.clearedSavedCounterexamples, 1);
+
+  // Generic and user parameters do match when the domain names them.
+  for (const name of ["input", "user"]) {
+    called.length = 0;
+    const [exact] = await checkRules([], blocksByFile, {}, [{
+      text: `${name} result is never below 1`, kind: "contract-generated", pattern: "",
+      post: "result >= 1", domain: JSON.stringify({ [name]: { min: 0, max: 5 } }), cases: 5,
+    }], {}, sink, undefined, { pureExecutor, sourceFiles: [] });
+    assert.equal(exact.ok, true, name);
+    assert.deepEqual(called, [name === "input" ? "genericInput" : "publicUser"]);
+  }
+});
+
+test("block contract domain names are never substituted onto other inputs", async () => {
+  let calls = 0;
+  const pureExecutor = async () => {
+    calls += 1;
+    return { available: true, results: [{ ok: true, output: 0 }] };
+  };
+  const [result] = await checkRules([], [{
+    file: "server/src/db.ts",
+    blocks: [pureBlock("publicUser", ["user"])],
+  }], {
+    "server/src/db.ts::publicUser": [{
+      text: "page result is never below 1", kind: "contract-generated", pattern: "",
+      post: "result >= 1", domain: '{"page":{"min":0,"max":200}}', cases: 10,
+      savedCounterexamples: [{ user: 0 }],
+    }],
+  }, [], {}, sink, undefined, { pureExecutor });
+  assert.equal(result.ok, null);
+  assert.match(result.detail, /domain names page, but publicUser takes user/);
+  assert.match(result.detail, /never substituted/);
+  assert.equal(calls, 0);
+  assert.deepEqual(result.evidence.savedCounterexamples, []);
+  assert.equal(result.evidence.clearedSavedCounterexamples, 1);
 });

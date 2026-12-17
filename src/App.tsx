@@ -3075,36 +3075,52 @@ export function App() {
         },
       );
       // Persist new counterexamples on their rules so the next check
-      // replays them first. Only input counterexamples are saved;
-      // a solver model string is evidence, not a replayable input.
+      // replays them first, and clear stale saved cases whose keys no
+      // longer match the rule domain. Only input counterexamples are
+      // saved; a solver model string is evidence, not a replayable input.
       let savedCounterexampleCount = 0;
+      let clearedSavedCounterexampleCount = 0;
       {
         let nextMeta = meta;
-        const withCounterexample = (rules: Rule[], index: number, input: Record<string, unknown>) => {
+        const withCounterexamples = (
+          rules: Rule[],
+          index: number,
+          cleaned: Record<string, unknown>[] | undefined,
+          input: Record<string, unknown> | undefined,
+          cleared: number,
+        ) => {
           const rule = rules[index];
           if (!rule) return rules;
-          const existing = rule.savedCounterexamples ?? [];
-          if (existing.some((entry) => JSON.stringify(entry) === JSON.stringify(input))) return rules;
-          savedCounterexampleCount += 1;
+          const existing = cleaned ?? rule.savedCounterexamples ?? [];
+          const next = input && !existing.some((entry) => JSON.stringify(entry) === JSON.stringify(input))
+            ? [...existing, input].slice(-20)
+            : existing;
+          if (JSON.stringify(next) === JSON.stringify(rule.savedCounterexamples ?? [])) return rules;
+          if (input && next.length > existing.length) savedCounterexampleCount += 1;
+          clearedSavedCounterexampleCount += cleared;
           return rules.map((entry, at) => at === index
-            ? { ...entry, savedCounterexamples: [...existing, input].slice(-20) }
+            ? { ...entry, savedCounterexamples: next }
             : entry);
         };
         for (const result of results) {
+          const cleaned = result.evidence?.savedCounterexamples;
           const input = result.evidence?.savedCounterexample;
-          if (!input || result.ruleIndex === undefined || !result.ruleKey) continue;
+          if ((!cleaned && !input) || result.ruleIndex === undefined || !result.ruleKey) continue;
+          const cleared = result.evidence?.clearedSavedCounterexamples ?? 0;
           if (result.ruleKey === "project") {
-            const rules = withCounterexample(nextMeta.projectRules, result.ruleIndex, input);
+            const rules = withCounterexamples(
+              nextMeta.projectRules, result.ruleIndex, cleaned, input, cleared,
+            );
             if (rules !== nextMeta.projectRules) nextMeta = { ...nextMeta, projectRules: rules };
           } else {
             const current = nextMeta.blockRules[result.ruleKey] ?? [];
-            const rules = withCounterexample(current, result.ruleIndex, input);
+            const rules = withCounterexamples(current, result.ruleIndex, cleaned, input, cleared);
             if (rules !== current) {
               nextMeta = { ...nextMeta, blockRules: { ...nextMeta.blockRules, [result.ruleKey]: rules } };
             }
           }
         }
-        if (savedCounterexampleCount > 0) {
+        if (savedCounterexampleCount > 0 || clearedSavedCounterexampleCount > 0) {
           const draftMatchesSaved = JSON.stringify(ruleDraft) === JSON.stringify(savedScopeRules());
           await saveMetadata(nextMeta);
           if (draftMatchesSaved) refreshRuleDraftFromMeta(nextMeta, true);
@@ -3114,7 +3130,7 @@ export function App() {
       const held = results.filter((result) => result.ok === true).length;
       const disabled = results.filter((result) => result.label === "disabled").length;
       const unchecked = results.filter((result) => result.ok === null && result.label !== "disabled").length;
-      log(`Rules: ${held} held, ${results.length - held - unchecked - disabled} broken${unchecked ? `, ${unchecked} not checked` : ""}${disabled ? `, ${disabled} skipped (disabled)` : ""}${savedCounterexampleCount ? `; ${savedCounterexampleCount} counterexample${savedCounterexampleCount === 1 ? "" : "s"} saved for replay` : ""}. Labels say how strong each check is.`);
+      log(`Rules: ${held} held, ${results.length - held - unchecked - disabled} broken${unchecked ? `, ${unchecked} not checked` : ""}${disabled ? `, ${disabled} skipped (disabled)` : ""}${savedCounterexampleCount ? `; ${savedCounterexampleCount} counterexample${savedCounterexampleCount === 1 ? "" : "s"} saved for replay` : ""}${clearedSavedCounterexampleCount ? `; ${clearedSavedCounterexampleCount} stale saved counterexample${clearedSavedCounterexampleCount === 1 ? "" : "s"} cleared` : ""}. Labels say how strong each check is.`);
       if (!options.fromAgent && results.some((result) => result.ok === false)) maybeAutoFix(`Rules broken: ${results.filter((result) => result.ok === false).map((result) => `${result.rule.text}: ${result.detail}`).join("; ")}`);
       return results;
     } catch (error) {

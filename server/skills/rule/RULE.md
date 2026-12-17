@@ -101,8 +101,10 @@ write those paths as files yourself.
 
 - **Project** (omit `blockName`): whole-project promises, above all
   static text rules. A project contract only checks blocks whose
-  inputs match the domain exactly; no match is not checked. A
-  project proof has no block for the drift guard, so it never passes.
+  inputs match the domain exactly — a `page` domain never runs on
+  `input`/`data`/`options`/`props`/`user` unless the domain names
+  that input; no match is not checked. A project proof has no block
+  for the drift guard, so it never passes.
 - **Block** (`blockName` set): every rule over `result`, a domain, or
   a model. Read the block first so domain keys are its real inputs.
   Pure TS/Vue functions run in the agent container; imports or side

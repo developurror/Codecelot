@@ -367,8 +367,13 @@ kept slice is transpiled (types stripped) and run on each input in
 a fresh context with no console, process, require, fetch, or
 timers, under a per-call time cap. Project contract rules only
 aggregate blocks whose inputs match the rule domain exactly, so a
-`page` rule does not run against every function in the project;
-when nothing matches, the result says which inputs were sought.
+`page` rule does not run against every function in the project —
+not against a generic `input`/`data`/`options`/`props` parameter
+and not against an unrelated `user` parameter; those blocks match
+only when the domain itself names that input. Saved counterexamples
+whose keys no longer match the domain are stale: they are not
+replayed and are cleared from the rule on the next check. When
+nothing matches, the result says which inputs were sought.
 
 ```ts
 // Runs: pure, same-file helper only.

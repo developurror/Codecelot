@@ -23,6 +23,8 @@ export interface DriftEvidence {
   casesRun: number;
   discarded: number;
   replayedSavedCounterexamples: number;
+  savedCounterexamples?: Record<string, unknown>[];
+  clearedSavedCounterexamples?: number;
   detail: string;
   counterexample?: Record<string, unknown>;
   modelResult?: unknown;
@@ -46,6 +48,8 @@ export interface ProofEvidence {
   counterexample?: unknown;
   originalCounterexample?: unknown;
   savedCounterexample?: Record<string, unknown>;
+  savedCounterexamples?: Record<string, unknown>[];
+  clearedSavedCounterexamples?: number;
   replayedSavedCounterexamples?: number;
   drift?: DriftEvidence;
   warning?: string;

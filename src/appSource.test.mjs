@@ -586,7 +586,10 @@ test("rule templates, saved counterexamples, and drift guard are wired", () => {
   const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
   assert.match(app, /ruleFromTemplate\(ruleTemplateId, selectedBlock\?\.inputs\[0\]\)/);
   assert.match(app, /Add template/);
-  assert.match(app, /savedCounterexamples: \[\.\.\.existing, input\]\.slice\(-20\)/);
+  assert.match(app, /\[\.\.\.existing, input\]\.slice\(-20\)/);
+  assert.match(app, /result\.evidence\?\.savedCounterexamples/);
+  assert.match(app, /clearedSavedCounterexampleCount/);
+  assert.match(app, /stale saved counterexample/);
   assert.match(app, /counterexample\$\{savedCounterexampleCount === 1 \? "" : "s"\} saved for replay/);
   assert.match(app, /clearSavedCounterexamples/);
   assert.match(app, /saved counterexample/);

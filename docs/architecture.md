@@ -140,7 +140,9 @@ generated/bounded/drift cases through the agent container adapter
 (`agent/pure-blocks.mjs`, `POST /api/agent/pure-blocks`): same-file
 pure slice only, transpiled and batch-run on JSON inputs; imports
 and side effects are not checked, with the reason named. Project
-contract rules aggregate only blocks whose inputs match the domain.
+contract rules aggregate only blocks whose inputs match the domain
+exactly (no generic-parameter substitution), and saved
+counterexamples with mismatched keys are cleared instead of replayed.
 See `docs/proof-system.md`. Graph and test runs record per-block timings (last 50 runs);
 the Performance panel marks the slowest block and compares against a
 saved baseline. Debugger runs the Todo blocks as a small app when a
