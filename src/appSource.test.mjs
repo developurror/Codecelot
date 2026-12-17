@@ -506,27 +506,40 @@ test("eslint and skills tab wiring, duplicates removed", () => {
   assert.match(app, /\/api\/skills\/toggle/);
   assert.match(app, /propose_skill_change/);
   assert.match(app, /enabledSkillPaths\(skillList\)/);
-  // Bundled editor skill: always listed (badge while unwritten),
-  // viewable, harness prompt carries its text, writing keeps one entry.
+  // Bundled editor skill: virtual CODECELOT.md, badge just
+  // "bundled", harness prompt carries its text, Write a copy makes
+  // an editable duplicate that loads instead of it.
   assert.match(app, /bundledSkillNeedsEmbed\(skillList\)/);
-  assert.match(app, /bundled · not written yet/);
-  assert.match(app, /Write SKILLS\.md/);
+  assert.match(app, /<span className="skillBadge">bundled<\/span>/);
+  assert.doesNotMatch(app, /bundled · not written yet/);
+  assert.match(app, /Write a copy/);
+  assert.match(app, /path: "CODECELOT\.md", content: skillDraft\.text, createOnly: true/);
   assert.doesNotMatch(app, /No agent skill files in this project yet/);
+  assert.doesNotMatch(app, /already loads with chat when its switch is on/);
   assert.match(styles, /\.skillList \{/);
-  // Moved, not duplicated: one Add editor skill, one load toggle.
-  assert.equal(app.match(/Add editor skill/g).length, 1);
-  assert.equal(app.match(/loadProjectSkills: event\.target\.checked/g).length, 1);
+  // Moved, not duplicated: one editor-skill copy action in the modal.
+  assert.equal(app.match(/Write editor skill copy/g).length, 1);
   // Skills UI: Add skill opens a modal form, the list refreshes itself
-  // after adding (no Refresh button), loading is switches (one global,
-  // one beside each skill), and the bundled editor skill enables itself.
+  // after adding (no Refresh button). Load all skills flips every
+  // individual switch (bulk toggle, in-between state shown); there is
+  // no separate master gate setting. The in-tab editor can be
+  // cancelled/closed, and Open in editor stays for written files.
   assert.match(app, /skillAddOpen/);
   assert.match(app, /aria-label="Add a skill"/);
   assert.doesNotMatch(app, /Refresh list/);
-  assert.match(app, /role="switch"[\s\S]*?aria-label="Load enabled skills with chat"/);
-  assert.match(app, /aria-label=\{`Load \$\{file\.path\} with chat`\}/);
-  assert.match(app, /path: "SKILLS\.md", enabled: true/);
-  assert.match(app, /loadProjectSkills: true/);
+  assert.match(app, /role="switch"[\s\S]*?aria-label="Load all skills with chat"/);
+  assert.match(app, /<span>Load all skills<\/span>/);
+  assert.match(app, /toggleAllSkills\(event\.target\.checked\)/);
+  assert.match(app, /all: true, enabled/);
+  assert.match(app, /input\.indeterminate/);
+  assert.doesNotMatch(app, /loadProjectSkills/);
+  assert.match(app, /aria-label=\{`Load \$\{file\.bundled \? "bundled " : ""\}\$\{file\.path\} with chat`\}/);
+  assert.match(app, /closeSkillDraft/);
+  assert.match(app, /aria-label="Cancel editing and close the skill editor"/);
+  assert.match(app, />\s*Cancel\s*<\/button>/);
+  assert.match(app, /Open in editor/);
   assert.match(styles, /\.switchControl input:checked \+ \.switchTrack/);
+  assert.match(styles, /\.switchControl input:indeterminate \+ \.switchTrack/);
   assert.match(styles, /\.skillsBody \{ padding: 12px 14px 16px; \}/);
   assert.doesNotMatch(app, /Load project skills/);
   assert.doesNotMatch(app, /skills: \{entry\.skillFiles/);

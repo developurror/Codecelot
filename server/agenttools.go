@@ -236,10 +236,10 @@ func agentToolDefinitions() []readToolDef {
 				"switch": boolArgSchema("Switch to it after creating"),
 			}, "name")},
 		readToolDef{Name: "list_skills", Annotations: checkAnnotations,
-			Description: "List the project's agent skills with whether each is enabled for loading. The bundled Codecelot editor skill always appears in the SKILLS.md slot (bundled true; written false until SKILLS.md is in the project, so read_file cannot open it yet — its text is already in your instructions when enabled). Written files (AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md, and SKILLS.md once written) can be read with read_file. The user toggles loading in the Skills tab.",
+			Description: "List the project's agent skills with whether each is enabled for loading. The bundled Codecelot editor skill always appears as virtual CODECELOT.md (bundled true, written false; read_file cannot open it — its text is already in your instructions when enabled). A written CODECELOT.md is its customized copy (copy true); bundled and copy never load together. Other written files (SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md) can be read with read_file. The user toggles loading in the Skills tab.",
 			InputSchema: toolSchema(map[string]any{})},
 		readToolDef{Name: "propose_skill_change", Annotations: writeAnnotations,
-			Description: "Propose an improvement to one agent skill file for the user to Accept or Reject in chat, with a diff. Path must be a skill file (SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules/*.md, .github/muse-instructions.md, skills/*.md). Nothing is written until the user accepts; accepting takes a checkpoint first. Use path+content or path+oldText+newText.",
+			Description: "Propose an improvement to one agent skill file for the user to Accept or Reject in chat, with a diff. Path must be a skill file (CODECELOT.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules/*.md, .github/muse-instructions.md, skills/*.md). Nothing is written until the user accepts; accepting takes a checkpoint first. Use path+content or path+oldText+newText.",
 			InputSchema: toolSchema(map[string]any{
 				"title":       stringArg("Short title for the improvement"),
 				"path":        pathArg,
@@ -1756,11 +1756,13 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 					if skill.Enabled {
 						enabled++
 					}
-					files = append(files, skill.Path)
+					if skill.Written {
+						files = append(files, skill.Path)
+					}
 				}
 				return readToolResult{
 					Tool:    name,
-					Summary: fmt.Sprintf("%d agent skill files, %d enabled for loading", len(skills), enabled),
+					Summary: fmt.Sprintf("%d agent skills, %d enabled for loading", len(skills), enabled),
 					Data:    map[string]any{"skills": skills},
 					Files:   files,
 				}, nil
@@ -2061,7 +2063,7 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 			skillPath := cleanHistoryPath(argString(args, "path"))
 			if _, _, ok := classifyAgentSkillPath(skillPath); !ok {
 				return finish(readToolResult{}, fmt.Errorf(
-					"refused: %s is not an agent skill file; propose_skill_change only edits SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, or skills/*.md", skillPath))
+					"refused: %s is not an agent skill file; propose_skill_change only edits CODECELOT.md, SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, or skills/*.md", skillPath))
 			}
 			args["path"] = skillPath
 		}

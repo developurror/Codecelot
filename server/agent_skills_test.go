@@ -161,114 +161,213 @@ func TestProposeSkillChangeTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list_skills: %v", err)
 	}
-	if !strings.Contains(result.Summary, "1 agent skill files, 1 enabled") {
+	if !strings.Contains(result.Summary, "2 agent skills, 2 enabled") {
 		t.Fatalf("list_skills summary: %s", result.Summary)
 	}
 }
 
-// The bundled editor skill is listed and loaded by default before
-// SKILLS.md exists, its switch persists while unwritten, and writing
-// the file replaces the entry instead of duplicating it.
-func TestBundledSkillListedLoadedAndWrittenWithoutDuplicate(t *testing.T) {
+// skillListFromBody decodes a skills reply for state assertions.
+func skillListFromBody(t *testing.T, body string) []agentSkillFile {
+	t.Helper()
+	var reply struct {
+		Skills []agentSkillFile `json:"skills"`
+	}
+	if err := json.Unmarshal([]byte(body), &reply); err != nil {
+		t.Fatalf("decode skills reply: %v (%s)", err, body)
+	}
+	return reply.Skills
+}
+
+func skillByID(t *testing.T, skills []agentSkillFile, id string) agentSkillFile {
+	t.Helper()
+	for _, skill := range skills {
+		if skill.ID == id {
+			return skill
+		}
+	}
+	t.Fatalf("skill %q not listed in %+v", id, skills)
+	return agentSkillFile{}
+}
+
+// The bundled editor skill is listed as virtual CODECELOT.md and
+// loaded by default; Load all flips every switch; writing a copy
+// lists it beside the bundled entry and only one version loads.
+func TestBundledSkillCopyAndLoadAll(t *testing.T) {
 	handler, workspaceRoot := skillsTestHandler(t)
 	project := filepath.Join(workspaceRoot, "demo")
-	if err := os.MkdirAll(project, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeSkillFile(t, filepath.Join(project, "AGENTS.md"), "AGENTS-MARKER")
 
 	// Listed first, enabled, bundled, not written.
 	recorder := doProviderRequest(handler, http.MethodGet, "/api/skills?project=demo", "")
-	body := recorder.Body.String()
-	if recorder.Code != http.StatusOK ||
-		!strings.Contains(body, `"path":"SKILLS.md","label":"Codecelot editor skill","kind":"skills","enabled":true`) ||
-		!strings.Contains(body, `"bundled":true,"written":false`) {
-		t.Fatalf("bundled skill not listed by default: %d %s", recorder.Code, body)
+	skills := skillListFromBody(t, recorder.Body.String())
+	if recorder.Code != http.StatusOK || len(skills) != 2 {
+		t.Fatalf("skills list: %d %s", recorder.Code, recorder.Body.String())
 	}
-	if strings.Count(body, `"path":"SKILLS.md"`) != 1 {
-		t.Fatalf("bundled skill listed more than once: %s", body)
+	bundled := skillByID(t, skills, bundledSkillID)
+	if bundled.Path != "CODECELOT.md" || !bundled.Enabled || !bundled.Bundled ||
+		bundled.Copy || bundled.Written {
+		t.Fatalf("bundled skill wrong: %+v", bundled)
 	}
 
-	// Viewable before it is written.
+	// Viewable by id, and loaded into direct chat by default.
 	recorder = doProviderRequest(handler, http.MethodGet,
-		"/api/skills/file?project=demo&path=SKILLS.md", "")
+		"/api/skills/file?project=demo&path=CODECELOT.md&id="+bundledSkillID, "")
 	if recorder.Code != http.StatusOK ||
 		!strings.Contains(recorder.Body.String(), "Working in Codecelot") ||
-		!strings.Contains(recorder.Body.String(), `"bundled":true`) ||
-		!strings.Contains(recorder.Body.String(), `"written":false`) {
-		t.Fatalf("bundled skill not viewable unwritten: %d %s", recorder.Code, recorder.Body.String())
+		!strings.Contains(recorder.Body.String(), `"bundled":true`) {
+		t.Fatalf("bundled skill not viewable: %d %s", recorder.Code, recorder.Body.String())
 	}
-
-	// Loaded into direct chat by default, labelled as bundled.
 	chat := `{"providerId":"fake","project":"demo","loadSkills":true,"messages":[{"role":"user","content":"hi"}]}`
 	providerRequest, responseBody := chatWithSkills(t, handler, chat)
 	if !strings.Contains(providerRequest, "Working in Codecelot") ||
-		!strings.Contains(responseBody, `"skillFiles":["SKILLS.md (bundled)"]`) {
+		!strings.Contains(responseBody, `"skillFiles":["CODECELOT.md (bundled)","AGENTS.md"]`) {
 		t.Fatalf("bundled skill not loaded by default: %s / %s", providerRequest, responseBody)
 	}
 
-	// Switching it off persists while unwritten and stops loading.
+	// Load all off flips every individual switch; one switch back on
+	// loads just that skill.
 	recorder = doProviderRequest(handler, http.MethodPost, "/api/skills/toggle",
-		`{"project":"demo","path":"SKILLS.md","enabled":false}`)
-	if recorder.Code != http.StatusOK ||
-		!strings.Contains(recorder.Body.String(), `"enabled":false`) ||
-		!strings.Contains(recorder.Body.String(), `"bundled":true,"written":false`) {
-		t.Fatalf("bundled toggle off: %d %s", recorder.Code, recorder.Body.String())
-	}
-	recorder = doProviderRequest(handler, http.MethodGet, "/api/skills?project=demo", "")
-	if !strings.Contains(recorder.Body.String(), `"path":"SKILLS.md"`) ||
-		!strings.Contains(recorder.Body.String(), `"enabled":false`) {
-		t.Fatalf("bundled toggle not persisted: %s", recorder.Body.String())
+		`{"project":"demo","all":true,"enabled":false}`)
+	skills = skillListFromBody(t, recorder.Body.String())
+	for _, skill := range skills {
+		if skill.Enabled {
+			t.Fatalf("load all off left %s enabled", skill.ID)
+		}
 	}
 	providerRequest, responseBody = chatWithSkills(t, handler, chat)
 	if strings.Contains(providerRequest, "Working in Codecelot") ||
+		strings.Contains(providerRequest, "AGENTS-MARKER") ||
 		!strings.Contains(responseBody, `"skillFiles":[]`) {
-		t.Fatalf("disabled bundled skill still loaded: %s / %s", providerRequest, responseBody)
-	}
-
-	// Writing it (as the Add button does) keeps exactly one entry,
-	// now written and still marked bundled.
-	quoted, _ := json.Marshal(bundledCodecelotSkill)
-	writeBody := `{"project":"demo","path":"SKILLS.md","content":` + string(quoted) + `}`
-	recorder = doProviderRequest(handler, http.MethodPut, "/api/skills/file", writeBody)
-	body = recorder.Body.String()
-	// The reply also carries a top-level path, so count list entries
-	// by their label.
-	if recorder.Code != http.StatusOK || strings.Count(body, `"label":"Codecelot editor skill"`) != 1 ||
-		!strings.Contains(body, `"bundled":true,"written":true`) {
-		t.Fatalf("written bundled skill duplicated or unmarked: %d %s", recorder.Code, body)
-	}
-	data, err := os.ReadFile(filepath.Join(project, "SKILLS.md"))
-	if err != nil || string(data) != bundledCodecelotSkill {
-		t.Fatalf("SKILLS.md not written: %v", err)
-	}
-	// The off switch survived the write; switching back on loads the
-	// written file under its plain path.
-	if !strings.Contains(body, `"enabled":false`) {
-		t.Fatalf("toggle lost on write: %s", body)
+		t.Fatalf("load all off still loaded skills: %s / %s", providerRequest, responseBody)
 	}
 	recorder = doProviderRequest(handler, http.MethodPost, "/api/skills/toggle",
-		`{"project":"demo","path":"SKILLS.md","enabled":true}`)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("toggle back on: %d %s", recorder.Code, recorder.Body.String())
-	}
-	providerRequest, responseBody = chatWithSkills(t, handler, chat)
-	if !strings.Contains(providerRequest, "Working in Codecelot") ||
-		!strings.Contains(responseBody, `"skillFiles":["SKILLS.md"]`) {
-		t.Fatalf("written bundled skill not loaded: %s / %s", providerRequest, responseBody)
+		`{"project":"demo","path":"AGENTS.md","id":"AGENTS.md","enabled":true}`)
+	skills = skillListFromBody(t, recorder.Body.String())
+	if skillByID(t, skills, bundledSkillID).Enabled ||
+		!skillByID(t, skills, "AGENTS.md").Enabled {
+		t.Fatalf("individual toggle wrong: %+v", skills)
 	}
 
-	// A custom root SKILLS.md takes the slot: one entry, not bundled,
-	// and the bundled text is not loaded alongside it.
+	// Load all on flips them back on.
+	recorder = doProviderRequest(handler, http.MethodPost, "/api/skills/toggle",
+		`{"project":"demo","all":true,"enabled":true}`)
+	skills = skillListFromBody(t, recorder.Body.String())
+	for _, skill := range skills {
+		if !skill.Enabled {
+			t.Fatalf("load all on left %s disabled", skill.ID)
+		}
+	}
+
+	// Writing a copy lists it beside the bundled entry. Switching the
+	// copy on switches the bundled entry off, and chat loads the copy
+	// instead of the bundled text.
+	recorder = doProviderRequest(handler, http.MethodPut, "/api/skills/file",
+		`{"project":"demo","path":"CODECELOT.md","content":"# my copy\nCOPY-MARKER\n","createOnly":true}`)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("write copy: %d %s", recorder.Code, recorder.Body.String())
+	}
+	skills = skillListFromBody(t, recorder.Body.String())
+	copySkill := skillByID(t, skills, "CODECELOT.md")
+	if !copySkill.Copy || copySkill.Bundled || !copySkill.Written {
+		t.Fatalf("copy flags wrong: %+v", copySkill)
+	}
+	if skillByID(t, skills, bundledSkillID).Enabled && copySkill.Enabled {
+		t.Fatalf("bundled and copy both enabled: %+v", skills)
+	}
+	recorder = doProviderRequest(handler, http.MethodPost, "/api/skills/toggle",
+		`{"project":"demo","path":"CODECELOT.md","id":"CODECELOT.md","enabled":true}`)
+	skills = skillListFromBody(t, recorder.Body.String())
+	if skillByID(t, skills, bundledSkillID).Enabled ||
+		!skillByID(t, skills, "CODECELOT.md").Enabled {
+		t.Fatalf("copy should replace bundled: %+v", skills)
+	}
+	// The bundled text is still viewable by id beside the copy.
+	recorder = doProviderRequest(handler, http.MethodGet,
+		"/api/skills/file?project=demo&path=CODECELOT.md&id="+bundledSkillID, "")
+	if !strings.Contains(recorder.Body.String(), "Working in Codecelot") {
+		t.Fatalf("bundled view beside copy: %s", recorder.Body.String())
+	}
+	recorder = doProviderRequest(handler, http.MethodGet,
+		"/api/skills/file?project=demo&path=CODECELOT.md&id=CODECELOT.md", "")
+	if !strings.Contains(recorder.Body.String(), "COPY-MARKER") ||
+		!strings.Contains(recorder.Body.String(), `"copy":true`) {
+		t.Fatalf("copy view: %s", recorder.Body.String())
+	}
+	providerRequest, responseBody = chatWithSkills(t, handler, chat)
+	if !strings.Contains(providerRequest, "COPY-MARKER") ||
+		strings.Contains(providerRequest, "Working in Codecelot") ||
+		!strings.Contains(responseBody, `"skillFiles":["CODECELOT.md","AGENTS.md"]`) {
+		t.Fatalf("copy should load instead of bundled: %s / %s", providerRequest, responseBody)
+	}
+
+	// Switching the bundled entry back on switches the copy off.
+	recorder = doProviderRequest(handler, http.MethodPost, "/api/skills/toggle",
+		`{"project":"demo","path":"CODECELOT.md","id":"`+bundledSkillID+`","enabled":true}`)
+	skills = skillListFromBody(t, recorder.Body.String())
+	if !skillByID(t, skills, bundledSkillID).Enabled ||
+		skillByID(t, skills, "CODECELOT.md").Enabled {
+		t.Fatalf("bundled should replace copy: %+v", skills)
+	}
+
+	// Load all on keeps the version in use (bundled), never both.
+	recorder = doProviderRequest(handler, http.MethodPost, "/api/skills/toggle",
+		`{"project":"demo","all":true,"enabled":true}`)
+	skills = skillListFromBody(t, recorder.Body.String())
+	if !skillByID(t, skills, bundledSkillID).Enabled ||
+		skillByID(t, skills, "CODECELOT.md").Enabled ||
+		!skillByID(t, skills, "AGENTS.md").Enabled {
+		t.Fatalf("load all should keep bundled, not both: %+v", skills)
+	}
+
+	// Load all off, then on with no version in use: the copy wins.
+	_ = doProviderRequest(handler, http.MethodPost, "/api/skills/toggle",
+		`{"project":"demo","all":true,"enabled":false}`)
+	recorder = doProviderRequest(handler, http.MethodPost, "/api/skills/toggle",
+		`{"project":"demo","all":true,"enabled":true}`)
+	skills = skillListFromBody(t, recorder.Body.String())
+	if skillByID(t, skills, bundledSkillID).Enabled ||
+		!skillByID(t, skills, "CODECELOT.md").Enabled {
+		t.Fatalf("load all should pick the copy: %+v", skills)
+	}
+
+	// A custom root SKILLS.md is independent: it loads beside the
+	// copy, and the bundled text stays out.
 	writeSkillFile(t, filepath.Join(project, "SKILLS.md"), "CUSTOM-ROOT-SKILL")
 	recorder = doProviderRequest(handler, http.MethodGet, "/api/skills?project=demo", "")
-	body = recorder.Body.String()
-	if strings.Count(body, `"path":"SKILLS.md"`) != 1 ||
-		!strings.Contains(body, `"bundled":false,"written":true`) {
-		t.Fatalf("custom SKILLS.md should take the slot alone: %s", body)
+	skills = skillListFromBody(t, recorder.Body.String())
+	custom := skillByID(t, skills, "SKILLS.md")
+	if custom.Bundled || custom.Copy || !custom.Enabled {
+		t.Fatalf("custom SKILLS.md wrong: %+v", custom)
 	}
 	providerRequest, _ = chatWithSkills(t, handler, chat)
 	if !strings.Contains(providerRequest, "CUSTOM-ROOT-SKILL") ||
+		!strings.Contains(providerRequest, "COPY-MARKER") ||
 		strings.Contains(providerRequest, "Working in Codecelot") {
-		t.Fatalf("custom skill should load without bundled text: %s", providerRequest)
+		t.Fatalf("custom skill should load beside copy only: %s", providerRequest)
+	}
+}
+
+// A legacy root SKILLS.md holding exactly the bundled text is a copy:
+// listed beside the bundled entry, one of the two loads, and its old
+// switch state carries over.
+func TestLegacyExactSkillsCopyDoesNotDoubleLoad(t *testing.T) {
+	handler, workspaceRoot := skillsTestHandler(t)
+	project := filepath.Join(workspaceRoot, "demo")
+	writeSkillFile(t, filepath.Join(project, "SKILLS.md"), bundledCodecelotSkill)
+
+	recorder := doProviderRequest(handler, http.MethodGet, "/api/skills?project=demo", "")
+	skills := skillListFromBody(t, recorder.Body.String())
+	legacy := skillByID(t, skills, "SKILLS.md")
+	if !legacy.Copy || !legacy.Enabled {
+		t.Fatalf("legacy copy wrong: %+v", legacy)
+	}
+	if skillByID(t, skills, bundledSkillID).Enabled {
+		t.Fatalf("bundled and legacy copy both enabled: %+v", skills)
+	}
+	chat := `{"providerId":"fake","project":"demo","loadSkills":true,"messages":[{"role":"user","content":"hi"}]}`
+	providerRequest, responseBody := chatWithSkills(t, handler, chat)
+	if strings.Count(providerRequest, "Working in Codecelot") != 1 ||
+		!strings.Contains(responseBody, `"skillFiles":["SKILLS.md"]`) {
+		t.Fatalf("legacy copy should load once: %s / %s", providerRequest, responseBody)
 	}
 }

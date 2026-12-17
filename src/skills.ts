@@ -2,19 +2,26 @@
 // and the small wording/path rules the tab shares with tests.
 
 export interface AgentSkillFile {
+  // id is the path for written files; the virtual bundled entry uses
+  // "bundled:CODECELOT.md" so it stays apart from a written copy with
+  // the same display name.
+  id: string;
   path: string;
   label: string;
   kind: string;
   enabled: boolean;
   bytes: number;
-  // bundled: the Codecelot editor skill. written: false while it is
-  // listed from the server and SKILLS.md is not in the project yet.
+  // bundled: the virtual Codecelot editor skill (written false, it
+  // lives in the server). copy: a written duplicate of it. Bundled
+  // and copy are one group; only one loads at a time.
   bundled: boolean;
+  copy: boolean;
   written: boolean;
 }
 
 // skillKindIcons picks one Font Awesome icon per skill kind.
 export const skillKindIcons: Record<string, string> = {
+  codecelot: "fa-book-open",
   skills: "fa-book-open",
   agents: "fa-robot",
   claude: "fa-message",
@@ -31,28 +38,51 @@ export function normalizeSkillFiles(raw: unknown): AgentSkillFile[] {
       typeof entry === "object" && entry !== null &&
       typeof (entry as Record<string, unknown>).path === "string")
     .map((entry) => ({
+      id: typeof entry.id === "string" ? entry.id : String(entry.path),
       path: String(entry.path),
       label: typeof entry.label === "string" ? entry.label : "Skill",
       kind: typeof entry.kind === "string" ? entry.kind : "skill",
       enabled: entry.enabled !== false,
       bytes: typeof entry.bytes === "number" ? entry.bytes : 0,
       bundled: entry.bundled === true,
+      copy: entry.copy === true,
       written: entry.written !== false,
     }));
 }
 
+// isEditorSkillGroup: bundled entry or a written copy of it.
+export function isEditorSkillGroup(file: AgentSkillFile): boolean {
+  return file.bundled || file.copy;
+}
+
+// allSkillsLoaded drives the Load all skills switch. The editor
+// group counts as loaded when exactly one member is on (bundled or
+// copy), since the two never load together.
+export function allSkillsLoaded(files: AgentSkillFile[]): boolean {
+  if (files.length === 0) return false;
+  const group = files.filter(isEditorSkillGroup);
+  const rest = files.filter((file) => !isEditorSkillGroup(file));
+  return rest.every((file) => file.enabled) &&
+    (group.length === 0 || group.filter((file) => file.enabled).length === 1);
+}
+
+// someSkillsLoaded drives the switch's in-between state.
+export function someSkillsLoaded(files: AgentSkillFile[]): boolean {
+  return files.some((file) => file.enabled);
+}
+
 // enabledSkillPaths is the harness read list, in server order: only
-// written files can be read from disk. The unwritten bundled skill
-// travels as text instead (bundledSkillNeedsEmbed).
+// written files can be read from disk. The bundled entry travels as
+// text instead (bundledSkillNeedsEmbed).
 export function enabledSkillPaths(files: AgentSkillFile[]): string[] {
   return files.filter((file) => file.enabled && file.written).map((file) => file.path);
 }
 
 // bundledSkillNeedsEmbed reports whether the enabled bundled editor
-// skill is still unwritten, so harness chat must carry its text in
-// the prompt rather than tell the agent to read SKILLS.md.
+// skill must ride in the harness prompt as text, since there is no
+// project file for the agent to read.
 export function bundledSkillNeedsEmbed(files: AgentSkillFile[]): boolean {
-  return files.some((file) => file.bundled && !file.written && file.enabled);
+  return files.some((file) => file.bundled && file.enabled);
 }
 
 // newSkillPath validates the Add form: a plain name becomes
@@ -63,7 +93,8 @@ export function newSkillPath(input: string): { path: string } | { error: string 
   if (trimmed.includes("..") || trimmed.startsWith("/")) {
     return { error: "Skill path must stay inside the project" };
   }
-  if (/^(skills|agents|claude)\.md$/i.test(trimmed)) return { path: trimmed };
+  const rootSkill = /^(codecelot|skills|agents|claude)\.md$/i.exec(trimmed);
+  if (rootSkill) return { path: `${rootSkill[1].toUpperCase()}.md` };
   if (!trimmed.includes("/")) {
     const name = trimmed.replace(/\.md$/i, "");
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) {
@@ -73,12 +104,12 @@ export function newSkillPath(input: string): { path: string } | { error: string 
   }
   const lower = trimmed.toLowerCase();
   const shaped =
-    /(^|\/)(skills|agents|claude)\.md$/.test(lower) ||
+    /(^|\/)(codecelot|skills|agents|claude)\.md$/.test(lower) ||
     lower.endsWith(".github/muse-instructions.md") ||
     (lower.includes(".cursor/rules/") && (lower.endsWith(".md") || lower.endsWith(".mdc"))) ||
     /(^|\/)skills\/[^/]+\.md$/.test(lower);
   if (!shaped) {
-    return { error: "Path must be SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules/*.md, .github/muse-instructions.md, or skills/*.md" };
+    return { error: "Path must be CODECELOT.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules/*.md, .github/muse-instructions.md, or skills/*.md" };
   }
   return { path: trimmed };
 }
@@ -89,10 +120,10 @@ export function skillTemplate(path: string): string {
   return `# ${name}\n\nInstructions for agents working in this project.\n\n- \n`;
 }
 
-// skillsSummaryLine words the tab header count.
-export function skillsSummaryLine(files: AgentSkillFile[], loadingEnabled: boolean): string {
+// skillsSummaryLine words the tab header count. A skill whose switch
+// is on is loaded; there is no separate master gate.
+export function skillsSummaryLine(files: AgentSkillFile[]): string {
   if (files.length === 0) return "No skills listed yet";
   const enabled = files.filter((file) => file.enabled).length;
-  if (!loadingEnabled) return `${files.length} skill${files.length === 1 ? "" : "s"}; loading is off`;
   return `${files.length} skill${files.length === 1 ? "" : "s"}, ${enabled} loaded with chat`;
 }
