@@ -273,9 +273,17 @@ Draft turns ask for exactly one proposal for a known target:
   `contract-generated`/`contract-bounded` (pre/post/invariant/domain),
   `contract-proof` (post, domain, and model). Fill every field the
   request implies; never send only plain language when a checkable
-  kind fits. Accepting stores the rule object in
-  `.codecelot/project.json`, shows it in the Rules list, and checks
-  it at once. The same shape works with `propose_change`.
+  kind fits — a sentence with no kind/fields checks as "not
+  checked". Scope: omit `blockName` only for project-wide promises
+  (static text rules); rules over `result`, a domain, or a model
+  belong on their block via `blockName`. Accepting stores the rule
+  object in `.codecelot/project.json`, shows it in the Rules list,
+  and checks it at once; then verify with `list_rules` and
+  `check_rules` and report the verdict (held / broken / not
+  checked) instead of assuming it worked. The same shape works with
+  `propose_change`. Full examples (static, generated, proof) and
+  required fields per kind are in the bundled `RULE.md` skill under
+  "Sending a rule to Codecelot" — follow it whenever you add a rule.
 
 Structured output: on draft and fix turns, Codecelot may force your
 reply into the shape `{"reply":"...","proposals":[...]}` with the same
