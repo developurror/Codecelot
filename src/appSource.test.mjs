@@ -417,3 +417,36 @@ test("language support wiring: detection, effective lint, connections", () => {
   assert.match(styles, /\.completionPopup \{/);
   assert.match(styles, /\.block\.hasDiagnostics \{/);
 });
+
+// History + Git: persistent undo stacks, timeline snapshots, and local
+// Git share the History tab and the one DiffView. No remote operations.
+test("history tab, persistent undo, and local git wiring", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(app, /"Run project", "History", "Chat with your agent"/);
+  assert.match(app, /History: "fa-clock-rotate-left"/);
+  assert.match(app, /activeTab === "History"/);
+  assert.match(app, /\/api\/history\?project=/);
+  assert.match(app, /\/api\/history\/restore/);
+  assert.match(app, /\/api\/history\/snapshot/);
+  assert.match(app, /\/api\/git\?project=/);
+  assert.match(app, /\/api\/git\/diff\?project=/);
+  assert.match(app, /runGitAction\("stage"/);
+  assert.match(app, /runGitAction\("unstage"/);
+  assert.match(app, /runGitAction\("commit"/);
+  assert.match(app, /runGitAction\("branch-create-switch"/);
+  assert.match(app, /runGitAction\("init"\)/);
+  assert.match(app, /No push or pull, no credentials/);
+  assert.match(app, /<DiffView diff=\{timelineDiff\.diff\} \/>/);
+  assert.match(app, /<DiffView diff=\{gitDiffView\.diff\} \/>/);
+  // Undo stacks persist in the browser and bind Ctrl+Z / Ctrl+Shift+Z.
+  assert.match(app, /parseHistories\(localStorage\.getItem\("codecelot\.undo"\)\)/);
+  assert.match(app, /serializeHistories\(Object\.fromEntries\(editHistoriesRef\.current\)\)/);
+  assert.match(app, /recordEdit\(current, displayText, caret, Date\.now\(\)\)/);
+  assert.match(app, /reconcileHistory\(editHistoriesRef\.current\.get\(undoKey\), displayText\)/);
+  assert.match(app, /event\.key\.toLowerCase\(\) === "z"/);
+  assert.match(app, /disabled=\{!undoAvailable\} onClick=\{doUndo\}/);
+  assert.match(app, /disabled=\{!redoAvailable\} onClick=\{doRedo\}/);
+  assert.match(styles, /\.historySection \{/);
+  assert.match(styles, /\.gitBadge\.staged \{/);
+});

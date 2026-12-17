@@ -658,6 +658,8 @@ Tool list, grouped by what the user sees:
 | Performance | `performance_report`, `network_performance` | read |
 | Run project | `project_status`, `install_project`, `run_command`, `stop_command`, `monitor_health` | run |
 | Console | `run_terminal_command` (argv, no shell, checkpoint first) | run |
+| History | `git_status`, `git_diff`, `git_log`, `file_history` (timeline snapshots, read-only for the agent) | read |
+| History | `git_stage`, `git_unstage`, `git_commit`, `git_branch`, `git_init` (local Git only; no push/pull, no credentials, hooks not run) | write |
 
 Every tool result returns the same shapes the UI shows — a test run
 returns pass/fail per test with durations, a chain run returns
@@ -915,7 +917,10 @@ surprises. Done when: Semy stops thinking about which model answers.
   model option).
 - Git integration and the diff/compare tool (noted 2026-12-16) meet
   this spec at checkpoint diffs (Slice 7); whichever is built first
-  should build the diff view once.
+  should build the diff view once. Built 2026-12-17 together with
+  timeline snapshots and persistent editor undo: one diff view serves
+  proposals, approvals, checkpoints, timeline, and Git; Git tools are
+  local-only with no credentials (see `docs/architecture.md`).
 
 ## Not in this spec
 

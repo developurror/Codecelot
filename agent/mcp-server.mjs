@@ -212,6 +212,51 @@ const builtInTools = [
   { name: "restore_checkpoint", annotations: destructiveAnnotations,
     description: "Restore the project to one checkpoint by id, undoing changes since it.",
     inputSchema: objectSchema({ id: ["string", "Checkpoint id."] }, ["id"]) },
+  { name: "git_status", annotations: checkAnnotations,
+    description: "Git status: branch, staged/unstaged/untracked files, branches, recent log. Local only; no remote/push/pull tools, no credentials.",
+    inputSchema: objectSchema({}) },
+  { name: "git_diff", annotations: checkAnnotations,
+    description: "Unified diff for one project file; staged true diffs the index. Untracked files diff against empty.",
+    inputSchema: objectSchema({
+      path: fileProperty,
+      staged: ["boolean", "Diff the staged index instead of the working tree."],
+    }, ["path"]) },
+  { name: "git_log", annotations: checkAnnotations,
+    description: "Recent Git commits (hash, author, date, subject).",
+    inputSchema: objectSchema({ limit: ["integer", "How many commits, default 30."] }) },
+  { name: "file_history", annotations: checkAnnotations,
+    description: "Timeline snapshots saved for one file, newest first. With id, returns that snapshot's diff against the current file. Restoring is a user action in the History tab.",
+    inputSchema: objectSchema({
+      path: fileProperty,
+      id: ["string", "Optional snapshot id from a previous file_history call."],
+    }, ["path"]) },
+  { name: "git_stage", annotations: writeAnnotations,
+    description: "Stage project files for the next commit (git add). Secret files are refused.",
+    inputSchema: objectSchema({
+      paths: ["array", "Project-relative file paths to stage.", { items: { type: "string" } }],
+    }, ["paths"]) },
+  { name: "git_unstage", annotations: writeAnnotations,
+    description: "Unstage project files, keeping working-tree content.",
+    inputSchema: objectSchema({
+      paths: ["array", "Project-relative file paths to unstage.", { items: { type: "string" } }],
+    }, ["paths"]) },
+  { name: "git_commit", annotations: writeAnnotations,
+    description: "Commit staged files with a message. Hooks/signing not run; identity from authorName/authorEmail or repo local config; no push, no credentials.",
+    inputSchema: objectSchema({
+      message: ["string", "Commit message."],
+      authorName: ["string", "Commit author name, when the repo has none configured."],
+      authorEmail: ["string", "Commit author email, when the repo has none configured."],
+    }, ["message"]) },
+  { name: "git_branch", annotations: writeAnnotations,
+    description: "Create a branch (create true, switch true to also switch), or switch to an existing one (name alone).",
+    inputSchema: objectSchema({
+      name: ["string", "Branch name."],
+      create: ["boolean", "Create the branch."],
+      switch: ["boolean", "Switch to it after creating."],
+    }, ["name"]) },
+  { name: "git_init", annotations: writeAnnotations,
+    description: "Start a Git repository in the project folder (git init -b main). No remote is added.",
+    inputSchema: objectSchema({}) },
 ].map((tool) => ({ ...tool, annotations: { ...tool.annotations } }));
 
 const toolNames = new Set(builtInTools.map((tool) => tool.name));

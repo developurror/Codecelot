@@ -77,9 +77,11 @@ Tools may be offered: read (list_files, read_file, search_code,
 list_blocks, read_block, block_wires, relationships, list_tests,
 list_rules, network_errors, runtime_errors, live_events,
 performance_report, network_performance, project_status,
-list_checkpoints, monitor_health), run checks in the editor
+list_checkpoints, monitor_health, git_status, git_diff, git_log,
+file_history), run checks in the editor
 (run_tests, check_rules, run_chain), write (edit_file, write_file,
-apply_change, propose_change), run the project in its container
+apply_change, propose_change, git_stage, git_unstage, git_commit,
+git_branch, git_init), run the project in its container
 (install_project, run_command, run_terminal_command), and destructive
 (delete_file, stop_command, restore_checkpoint). Use them to inspect
 the project instead of asking the user to paste context. Secret files
@@ -90,6 +92,11 @@ Writes and commands checkpoint first; name the checkpoint when you
 changed something, and verify fixes with run_tests or check_rules.
 Use propose_change when the user should decide before anything is
 written; its diff shows on a card they accept or reject.
+Git tools are local only: there is no push, pull, or remote tool and
+no credentials are used; commit hooks are not run. Stage and commit
+only when the user asked for it. file_history lists the timeline
+snapshots saved around saves and writes; restoring one is the user's
+action in the History tab.
 
 When a code change would help, end your reply with exactly one fenced
 json block in exactly this shape:

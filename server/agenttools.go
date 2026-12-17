@@ -50,9 +50,13 @@ var toolClass = map[string]string{
 	"network_errors": "read", "runtime_errors": "read", "live_events": "read",
 	"performance_report": "read", "network_performance": "read",
 	"project_status": "read", "list_checkpoints": "read", "monitor_health": "read",
-	"run_tests": "runChecks", "check_rules": "runChecks", "run_chain": "runChecks",
+	"git_status": "read", "git_diff": "read", "git_log": "read",
+	"file_history": "read",
+	"run_tests":    "runChecks", "check_rules": "runChecks", "run_chain": "runChecks",
 	"edit_file": "write", "write_file": "write", "propose_change": "write",
-	"apply_change":    "write",
+	"apply_change": "write",
+	"git_stage":    "write", "git_unstage": "write", "git_commit": "write",
+	"git_branch": "write", "git_init": "write",
 	"install_project": "runProject", "run_command": "runProject",
 	"run_terminal_command": "runProject",
 	"delete_file":          "destructive", "stop_command": "destructive",
@@ -187,6 +191,53 @@ func agentToolDefinitions() []readToolDef {
 		readToolDef{Name: "restore_checkpoint", Annotations: destructiveAnnotations,
 			Description: "Restore the project to one checkpoint by id, undoing changes made since it.",
 			InputSchema: toolSchema(map[string]any{"id": stringArg("Checkpoint id")}, "id")},
+		readToolDef{Name: "git_status", Annotations: checkAnnotations,
+			Description: "Git status for the project: branch, staged/unstaged/untracked files, branches, recent log. Local only; there are no remote, push, or pull tools and no credentials are used.",
+			InputSchema: toolSchema(map[string]any{})},
+		readToolDef{Name: "git_diff", Annotations: checkAnnotations,
+			Description: "Unified diff for one project file: working tree by default, staged index with staged true. Untracked files diff against empty.",
+			InputSchema: toolSchema(map[string]any{
+				"path":   pathArg,
+				"staged": boolArgSchema("Diff the staged index instead of the working tree"),
+			}, "path")},
+		readToolDef{Name: "git_log", Annotations: checkAnnotations,
+			Description: "Recent Git commits for the project (hash, author, date, subject).",
+			InputSchema: toolSchema(map[string]any{
+				"limit": intArg("How many commits, default 30, max 100"),
+			})},
+		readToolDef{Name: "file_history", Annotations: checkAnnotations,
+			Description: "Timeline snapshots Codecelot saved for one file (on save and before agent writes), newest first. With id, returns that snapshot's diff against the current file. Restoring is a user action in the History tab.",
+			InputSchema: toolSchema(map[string]any{
+				"path": pathArg,
+				"id":   stringArg("Optional snapshot id from a previous file_history call"),
+			}, "path")},
+		readToolDef{Name: "git_stage", Annotations: writeAnnotations,
+			Description: "Stage project files for the next commit (git add). Secret files are refused.",
+			InputSchema: toolSchema(map[string]any{
+				"paths": stringListSchema("Project-relative file paths to stage"),
+			}, "paths")},
+		readToolDef{Name: "git_unstage", Annotations: writeAnnotations,
+			Description: "Unstage project files, keeping their working-tree content (git restore --staged).",
+			InputSchema: toolSchema(map[string]any{
+				"paths": stringListSchema("Project-relative file paths to unstage"),
+			}, "paths")},
+		readToolDef{Name: "git_commit", Annotations: writeAnnotations,
+			Description: "Commit the staged files with a message. Hooks and signing are not run. Identity comes from authorName/authorEmail or the repo's local git config; no credentials, no push.",
+			InputSchema: toolSchema(map[string]any{
+				"message":     stringArg("Commit message"),
+				"authorName":  stringArg("Commit author name, when the repo has none configured"),
+				"authorEmail": stringArg("Commit author email, when the repo has none configured"),
+			}, "message")},
+		readToolDef{Name: "git_branch", Annotations: writeAnnotations,
+			Description: "Create a branch, or switch to an existing one. Give name plus create true to create (and switch with switch true), or name alone to switch. Git refuses a switch that would overwrite local changes.",
+			InputSchema: toolSchema(map[string]any{
+				"name":   stringArg("Branch name"),
+				"create": boolArgSchema("Create the branch"),
+				"switch": boolArgSchema("Switch to it after creating"),
+			}, "name")},
+		readToolDef{Name: "git_init", Annotations: writeAnnotations,
+			Description: "Start a Git repository in the project folder (git init -b main), when it is not in one yet.",
+			InputSchema: toolSchema(map[string]any{})},
 	)
 	for index := range defs {
 		defs[index].Permission = toolClass[defs[index].Name]
@@ -1152,6 +1203,12 @@ func (config serverConfig) applyFileChange(ctx context.Context, project, project
 		_ = os.Remove(tempPath)
 		return readToolResult{}, err
 	}
+	// Timeline snapshots bracket the agent write, same as a user save:
+	// the state before and the state after both stay restorable.
+	if change.exists {
+		config.snapshotFileHistory(project, change.path, change.oldText, "before agent write")
+	}
+	config.snapshotFileHistory(project, change.path, change.newText, "agent write")
 	verb := "Wrote"
 	if !change.exists {
 		verb = "Created"
@@ -1437,6 +1494,7 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 				if err := os.Remove(absolute); err != nil {
 					return readToolResult{}, err
 				}
+				config.snapshotFileHistory(project, path, current, "before agent delete")
 				return readToolResult{
 					Tool: name,
 					Summary: fmt.Sprintf("Deleted %s. Checkpoint %s made first; Restore brings it back.",
@@ -1671,6 +1729,190 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 					Data:    map[string]any{"restored": reply["restored"]},
 					Edited:  true, Checkpoint: reply["restored"],
 				}, nil
+			},
+		}, nil
+
+	case "git_status", "git_log":
+		return preparedTool{
+			summary: "Read Git status",
+			run: func() (readToolResult, error) {
+				status, err := config.gitStatus(ctx, project)
+				if err != nil {
+					return readToolResult{}, err
+				}
+				if name == "git_log" {
+					limit := argInt(args, "limit", 30, 1, 100)
+					entries := status.Log
+					if len(entries) > limit {
+						entries = entries[:limit]
+					}
+					return readToolResult{
+						Tool:    name,
+						Summary: fmt.Sprintf("%d recent commits on %s", len(entries), status.Branch),
+						Data:    map[string]any{"branch": status.Branch, "log": entries},
+					}, nil
+				}
+				summary := status.Note
+				if status.IsRepo {
+					summary = fmt.Sprintf("On %s: %d changed files", status.Branch, len(status.Files))
+				}
+				return readToolResult{Tool: name, Summary: summary, Data: status}, nil
+			},
+		}, nil
+
+	case "git_diff":
+		path := argString(args, "path")
+		if path == "" {
+			return preparedTool{}, errors.New("git_diff needs path")
+		}
+		staged := argBool(args, "staged")
+		return preparedTool{
+			summary: "Read Git diff for " + path,
+			run: func() (readToolResult, error) {
+				diff, err := config.gitDiff(ctx, project, path, staged)
+				if err != nil {
+					return readToolResult{}, err
+				}
+				summary := "No diff for " + path
+				if diff != "" {
+					summary = "Diff for " + path
+				}
+				return readToolResult{
+					Tool: name, Summary: summary,
+					Data:  map[string]any{"path": path, "staged": staged, "diff": diff},
+					Files: []string{path}, Diff: diff,
+				}, nil
+			},
+		}, nil
+
+	case "file_history":
+		path := argString(args, "path")
+		if path == "" {
+			return preparedTool{}, errors.New("file_history needs path")
+		}
+		id := argString(args, "id")
+		return preparedTool{
+			summary: "Read timeline history for " + path,
+			run: func() (readToolResult, error) {
+				if id != "" {
+					entry, diff, err := config.fileHistoryEntry(project, projectRoot, path, id)
+					if err != nil {
+						return readToolResult{}, err
+					}
+					return readToolResult{
+						Tool:    name,
+						Summary: fmt.Sprintf("Snapshot %s of %s (%s)", entry.ID, path, entry.Reason),
+						Data: map[string]any{
+							"path": path, "id": entry.ID, "at": entry.At,
+							"reason": entry.Reason, "diff": diff,
+						},
+						Files: []string{path}, Diff: diff,
+					}, nil
+				}
+				entries, err := config.fileHistoryList(project, path)
+				if err != nil {
+					return readToolResult{}, err
+				}
+				return readToolResult{
+					Tool:    name,
+					Summary: fmt.Sprintf("%d timeline snapshots for %s", len(entries), path),
+					Data:    map[string]any{"path": path, "entries": entries},
+					Files:   []string{path},
+				}, nil
+			},
+		}, nil
+
+	case "git_stage", "git_unstage":
+		paths := argStringList(args, "paths")
+		if len(paths) == 0 {
+			return preparedTool{}, errors.New(name + " needs paths: [\"src/main.js\", ...]")
+		}
+		action := "stage"
+		verb := "Stage"
+		if name == "git_unstage" {
+			action = "unstage"
+			verb = "Unstage"
+		}
+		return preparedTool{
+			summary: verb + " " + strings.Join(paths, ", "),
+			detail:  "Local Git only. Nothing is pushed; no credentials are used.",
+			run: func() (readToolResult, error) {
+				summary, err := config.gitAction(ctx, project, action, paths, "", "", "", "")
+				if err != nil {
+					return readToolResult{}, err
+				}
+				return readToolResult{
+					Tool: name, Summary: summary,
+					Data:  map[string]any{"paths": paths},
+					Files: paths, Edited: true,
+				}, nil
+			},
+		}, nil
+
+	case "git_commit":
+		message := strings.TrimSpace(argString(args, "message"))
+		if message == "" {
+			return preparedTool{}, errors.New("git_commit needs a message")
+		}
+		authorName := argString(args, "authorName")
+		authorEmail := argString(args, "authorEmail")
+		return preparedTool{
+			summary: "Commit staged files: " + message,
+			detail:  "Hooks and signing are not run. Nothing is pushed; no credentials are used.",
+			run: func() (readToolResult, error) {
+				summary, err := config.gitAction(ctx, project, "commit", nil,
+					message, "", authorName, authorEmail)
+				if err != nil {
+					return readToolResult{}, err
+				}
+				return readToolResult{
+					Tool: name, Summary: summary,
+					Data: map[string]any{"message": message}, Edited: true,
+				}, nil
+			},
+		}, nil
+
+	case "git_branch":
+		branch := strings.TrimSpace(argString(args, "name"))
+		if branch == "" {
+			return preparedTool{}, errors.New("git_branch needs name")
+		}
+		create := argBool(args, "create")
+		alsoSwitch := argBool(args, "switch")
+		action := "branch-switch"
+		summary := "Switch to branch " + branch
+		if create && alsoSwitch {
+			action = "branch-create-switch"
+			summary = "Create and switch to branch " + branch
+		} else if create {
+			action = "branch-create"
+			summary = "Create branch " + branch
+		}
+		return preparedTool{
+			summary: summary,
+			detail:  "Local Git only. Git refuses a switch that would overwrite local changes.",
+			run: func() (readToolResult, error) {
+				result, err := config.gitAction(ctx, project, action, nil, "", branch, "", "")
+				if err != nil {
+					return readToolResult{}, err
+				}
+				return readToolResult{
+					Tool: name, Summary: result,
+					Data: map[string]any{"branch": branch}, Edited: true,
+				}, nil
+			},
+		}, nil
+
+	case "git_init":
+		return preparedTool{
+			summary: "Start a Git repository in this project",
+			detail:  "Creates .git in the project folder. No remote is added.",
+			run: func() (readToolResult, error) {
+				summary, err := config.gitAction(ctx, project, "init", nil, "", "", "", "")
+				if err != nil {
+					return readToolResult{}, err
+				}
+				return readToolResult{Tool: name, Summary: summary, Edited: true}, nil
 			},
 		}, nil
 	}
