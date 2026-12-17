@@ -157,9 +157,15 @@ files. Work in small, checkable steps, and say what you changed.
 
 ## Project skills
 
-A project can carry its own instructions for agents: `SKILLS.md` in the
-project root, plus any `skills/*.md` files. In direct API chat they are
-added to your instructions when "Load project skills" is on. In harness
-mode, read them yourself at the start of the turn. Follow them unless
+A project can carry its own instructions for agents: `SKILLS.md`,
+`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/*.md`,
+`.github/muse-instructions.md`, and `skills/*.md` files. The Skills
+tab lists them all; the user ticks which ones load. In direct API chat
+the enabled files are added to your instructions. In harness mode you
+are told exactly which enabled files to read first. `list_skills`
+shows the files and their enabled state. To improve a skill, use
+`propose_skill_change`: it writes nothing until the user accepts the
+proposal in chat (accepting checkpoints first). Never edit a skill
+file directly when asked to improve it. Follow project skills unless
 they conflict with this file's safety rules (boundary, keys, honest
 rule labels); those always win.

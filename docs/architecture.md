@@ -325,8 +325,42 @@ clicking outside closes), hover, and go to
 definition use the same session; shortcuts are remappable. Without
 the agent container, or for other languages, the strip says so
 plainly and the built-in save-time checks still run. Secret files
-are never sent to a server. Running project lint tools is the next
-slice; see `docs/design-notes.md`.
+are never sent to a server.
+
+Slice 3 (2026-12-17) runs the project's own ESLint in the agent
+container (`agent/eslint.mjs`, proxied as `POST /api/agent/eslint`).
+Only a project-installed ESLint runs — no bundled substitute, because
+a different version or plugin set would report different rules. The
+nearest `node_modules/eslint` and config (flat `eslint.config.*`,
+legacy `.eslintrc*`, or a `package.json` `eslintConfig` key) win, so
+nested packages use their own. Editor text, unsaved edits included,
+is linted through stdin on the same timing rule as language
+diagnostics (after typing pauses, or on save in save mode; frozen
+while typing) and merges into the same strip, graph badges,
+annotation, and status counts, each entry labelled ESLint with its
+rule. Fixing is explicit: the Fix with ESLint button applies
+`--fix-dry-run` output to the editor text (unsaved until Save, scroll
+and caret kept), and fix-on-save is opt-in, off by default. No
+config, ESLint not installed, an ignored file, a config/plugin
+failure, or the agent container being down each say so plainly in
+the strip; none of them blocks saving. Prettier, Biome, and
+Stylelint are still detected only.
+
+The Skills tab (same slice) is the one home for agent markdown:
+`server/agent_skills.go` discovers `SKILLS.md`, `AGENTS.md`,
+`CLAUDE.md` (nested copies included), `.cursor/rules/*.md|mdc`,
+`.github/muse-instructions.md`, and `skills/*.md`, skipping
+dependency/output folders and symlinks that escape the project.
+Per-file enable/disable lives in the config folder
+(`agent-skills.json`), never in the project. Enabled files are what
+direct chat loads (32 KiB cap, root instruction files first) and
+what harness chat is told to read; the master load toggle, Add
+editor skill, and the skill list moved here from Settings, the
+Project panel, and Chat, with no duplicates left behind. Edits and
+adds snapshot the old version into the timeline first. Agents get
+`list_skills` (read) and `propose_skill_change` (write class, skill
+paths only): a proposal writes nothing until the user accepts it in
+chat, and accepting checkpoints first, like every agent write.
 
 ## History: undo, timeline, and Git
 

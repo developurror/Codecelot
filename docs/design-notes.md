@@ -9,9 +9,12 @@ idea is, why it came up, and what to check first when it is unshelved.
 Shelved 2026-12-16, after the live error-catching tests. Unshelved
 2026-12-17 by Semy; slice 1 (detection + EditorConfig/tsconfig basics
 + import/export connections) and slice 2 (LSP language servers for
-TypeScript/JavaScript/Vue, completion first) are built. Running
-project lint tools (ESLint next) and loading the other agent
-markdown files are still to come.
+TypeScript/JavaScript/Vue, completion first) are built. Slice 3
+(2026-12-17) runs project ESLint in the agent container (diagnostics,
+explicit fix, opt-in fix-on-save) and adds the Skills tab: every
+agent markdown file listed, editable, enable/disable per file, agent
+improvements by proposal only. Still to come: Prettier/Biome/Stylelint
+running, more language servers.
 
 ### What is it?
 

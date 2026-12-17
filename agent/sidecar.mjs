@@ -10,6 +10,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LspManager } from "./lsp.mjs";
+import { EslintRunner } from "./eslint.mjs";
 
 const workspaceRoot = process.env.CODECELOT_WORKSPACE_ROOT || "/workspace";
 const agentHome = process.env.AGENT_HOME || "/agent-home";
@@ -308,10 +309,10 @@ const codecelotToolClasses = {
   performance_report: "read", network_performance: "read",
   project_status: "read", list_checkpoints: "read", monitor_health: "read",
   git_status: "read", git_diff: "read", git_log: "read",
-  file_history: "read",
+  file_history: "read", list_skills: "read",
   run_tests: "runChecks", check_rules: "runChecks", run_chain: "runChecks",
   edit_file: "write", write_file: "write", propose_change: "write",
-  apply_change: "write",
+  apply_change: "write", propose_skill_change: "write",
   git_stage: "write", git_unstage: "write", git_commit: "write",
   git_branch: "write", git_init: "write",
   install_project: "runProject", run_command: "runProject",
@@ -1451,6 +1452,13 @@ const lspManager = new LspManager({
   childEnv,
 });
 
+// Project ESLint also runs here: it executes project config/plugins.
+const eslintRunner = new EslintRunner({
+  workspaceRoot,
+  projectDirFor: projectDir,
+  childEnv,
+});
+
 function sendJson(response, status, value) {
   response.writeHead(status, { "Content-Type": "application/json" });
   response.end(JSON.stringify(value));
@@ -1481,6 +1489,11 @@ const server = createServer(async (request, response) => {
       // edits are what the server sees; cap matches the editor's.
       const body = await readBody(request, 3 * 1024 * 1024);
       sendJson(response, 200, await lspManager.handle(body));
+    } else if (request.method === "POST" && url.pathname === "/eslint") {
+      // One ESLint run on the text sent (unsaved edits included);
+      // fix:true is the opt-in fix-dry-run, nothing is written here.
+      const body = await readBody(request, 3 * 1024 * 1024);
+      sendJson(response, 200, await eslintRunner.handle(body));
     } else if (request.method === "POST" && url.pathname === "/acp/prompt") {
       const body = await readBody(request);
       if (!body.project || !body.prompt) throw new Error("project and prompt are required");
