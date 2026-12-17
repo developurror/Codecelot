@@ -4,6 +4,9 @@
 
 export interface ToolCall {
   id?: string | number;
+  // The model's own call id. Live running/completed events and the
+  // final result share it even when the stored event id differs.
+  toolCallId?: string;
   title: string;
   status?: string;
   locations?: string[];
@@ -44,6 +47,7 @@ function isPathTitle(title: string): boolean {
 // toolCallKey identifies one call across its status updates. Prefer the
 // ACP toolCallId; fall back to the file it touches, then its title.
 export function toolCallKey(call: ToolCall): string {
+  if (call.toolCallId) return `call:${call.toolCallId}`;
   if (call.id) return `id:${call.id}`;
   const location = call.locations?.[0];
   if (location) return `loc:${normalizePath(location)}`;
@@ -58,6 +62,7 @@ function mergeToolCall(previous: ToolCall, next: ToolCall): ToolCall {
   if (isPathTitle(next.title) && !locations.includes(next.title)) locations.push(next.title);
   return {
     id: next.id || previous.id,
+    toolCallId: next.toolCallId || previous.toolCallId,
     title: isPathTitle(previous.title) && !isPathTitle(next.title) ? next.title : previous.title,
     status: next.status || previous.status,
     locations,
@@ -208,4 +213,43 @@ export function segmentsFromText(text: string): ChatPart[] {
 export function checkpointIdOf(call: ToolCall): string {
   if (!call.checkpoint) return "";
   return typeof call.checkpoint === "string" ? call.checkpoint : call.checkpoint.id ?? "";
+}
+
+// ChatStreamEvent is one NDJSON event from a streaming direct turn:
+// delta (live text), tool, attempt (fallback/quota/cooldown skip),
+// notice, done (final result), or error.
+export interface ChatStreamEvent {
+  type: string;
+  text?: string;
+  tool?: ToolCall;
+  attempt?: { model?: string; reason?: string; skipped?: boolean };
+  message?: string;
+  error?: string;
+  result?: unknown;
+  [key: string]: unknown;
+}
+
+// parseChatStreamChunk splits an NDJSON chunk stream into whole
+// events, keeping a partial last line in the returned buffer. Bad
+// lines are skipped, never fatal: the final done event decides.
+export function parseChatStreamChunk(
+  buffer: string,
+  chunk: string,
+): { events: ChatStreamEvent[]; buffer: string } {
+  const events: ChatStreamEvent[] = [];
+  let rest = buffer + chunk;
+  let newline = rest.indexOf("\n");
+  while (newline >= 0) {
+    const line = rest.slice(0, newline).trim();
+    rest = rest.slice(newline + 1);
+    newline = rest.indexOf("\n");
+    if (!line) continue;
+    try {
+      const parsed = JSON.parse(line) as ChatStreamEvent;
+      if (parsed && typeof parsed.type === "string") events.push(parsed);
+    } catch {
+      // Partial or foreign line: skip it.
+    }
+  }
+  return { events, buffer: rest };
 }

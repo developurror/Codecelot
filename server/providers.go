@@ -187,24 +187,31 @@ func (config serverConfig) saveProviders(providers []storedProvider) error {
 	return os.Rename(tempPath, path)
 }
 
-
 // Model cache: fetched entries + last test, config folder, owner-only.
 func (config serverConfig) modelCachePath() string {
 	dir := config.configDir
-	if dir == "" { dir = configDirPath() }
+	if dir == "" {
+		dir = configDirPath()
+	}
 	return filepath.Join(dir, "provider-models.json")
 }
 func (config serverConfig) loadModelCache() map[string]providerModelCache {
 	out := map[string]providerModelCache{}
 	data, err := os.ReadFile(config.modelCachePath())
-	if err == nil { _ = json.Unmarshal(data, &out) }
+	if err == nil {
+		_ = json.Unmarshal(data, &out)
+	}
 	return out
 }
 func (config serverConfig) saveModelCache(cache map[string]providerModelCache) {
 	path := config.modelCachePath()
-	if os.MkdirAll(filepath.Dir(path), 0o700) != nil { return }
+	if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
+		return
+	}
 	data, err := json.MarshalIndent(cache, "", "  ")
-	if err != nil { return }
+	if err != nil {
+		return
+	}
 	temp := path + ".tmp"
 	if os.WriteFile(temp, append(data, '\n'), 0o600) == nil {
 		_ = os.Chmod(temp, 0o600)
@@ -235,7 +242,9 @@ func (config serverConfig) publicWithCache(provider storedProvider) publicProvid
 		public.ModelEntries, public.ModelCount = cached.Entries, cached.Count
 		public.ModelsFetchedAt = cached.FetchedAt
 		public.LastTestAt, public.LastTestOk, public.LastTestMessage = cached.TestAt, cached.TestOk, cached.TestNote
-		for _, entry := range cached.Entries { public.Models = append(public.Models, entry.ID) }
+		for _, entry := range cached.Entries {
+			public.Models = append(public.Models, entry.ID)
+		}
 	}
 	return public
 }
@@ -377,7 +386,9 @@ func normalizeAPIStyle(value string) string {
 func normalizeDataUse(value string, local bool) string {
 	value = strings.ToLower(strings.TrimSpace(value))
 	if value == "" {
-		if local { return "local-private" }
+		if local {
+			return "local-private"
+		}
 		return "unknown"
 	}
 	return value
@@ -569,8 +580,15 @@ func (config serverConfig) findProvider(id string) (storedProvider, error) {
 // providerHTTPClient is shared; redirects stay on http/https and re-check
 // the private-address rule for the provider's category.
 func providerHTTPClient(local bool) *http.Client {
+	return providerHTTPClientTimeout(local, providerRequestTimeout)
+}
+
+// providerHTTPClientTimeout is providerHTTPClient with a chosen cap.
+// Streaming calls get a longer one: tokens arriving is progress, and
+// the Stop button cancels through the request context.
+func providerHTTPClientTimeout(local bool, timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout: providerRequestTimeout,
+		Timeout: timeout,
 		CheckRedirect: func(request *http.Request, via []*http.Request) error {
 			if len(via) >= 3 {
 				return fmt.Errorf("too many redirects")
@@ -590,23 +608,25 @@ func callProvider(ctx context.Context, provider storedProvider, method, path str
 
 // callProviderWithHeaders also returns response headers, so a capacity
 // failure can read Retry-After for the model cooldown.
-func callProviderWithHeaders(ctx context.Context, provider storedProvider, method, path string, payload any) (int, []byte, http.Header, error) {
+// providerRequest builds one authenticated provider request. The key
+// is only ever in the Authorization header, never in errors.
+func providerRequest(ctx context.Context, provider storedProvider, method, path string, payload any) (*http.Request, *url.URL, error) {
 	base, err := parseProviderBaseURL(provider.BaseURL, provider.Local)
 	if err != nil {
-		return 0, nil, nil, err
+		return nil, nil, err
 	}
 	target := strings.TrimRight(base.String(), "/") + path
 	var bodyReader io.Reader
 	if payload != nil {
 		data, err := json.Marshal(payload)
 		if err != nil {
-			return 0, nil, nil, err
+			return nil, nil, err
 		}
 		bodyReader = bytes.NewReader(data)
 	}
 	request, err := http.NewRequestWithContext(ctx, method, target, bodyReader)
 	if err != nil {
-		return 0, nil, nil, err
+		return nil, nil, err
 	}
 	key, _ := providerKey(provider)
 	if key != "" {
@@ -614,6 +634,14 @@ func callProviderWithHeaders(ctx context.Context, provider storedProvider, metho
 	}
 	if payload != nil {
 		request.Header.Set("Content-Type", "application/json")
+	}
+	return request, base, nil
+}
+
+func callProviderWithHeaders(ctx context.Context, provider storedProvider, method, path string, payload any) (int, []byte, http.Header, error) {
+	request, base, err := providerRequest(ctx, provider, method, path, payload)
+	if err != nil {
+		return 0, nil, nil, err
 	}
 	response, err := providerHTTPClient(provider.Local).Do(request)
 	if err != nil {
@@ -782,16 +810,22 @@ func parseProviderModelEntries(data []byte) ([]providerModelEntry, int) {
 	entries := []providerModelEntry{}
 	for _, model := range models.Data {
 		id := strings.TrimSpace(model.ID)
-		if id == "" || seen[id] { continue }
+		if id == "" || seen[id] {
+			continue
+		}
 		seen[id] = true
 		contextTokens := model.ContextLength
-		if contextTokens == 0 { contextTokens = model.ContextTokens }
+		if contextTokens == 0 {
+			contextTokens = model.ContextTokens
+		}
 		free := model.Pricing != nil && isZeroPrice(model.Pricing.Prompt) && isZeroPrice(model.Pricing.Completion)
 		entries = append(entries, providerModelEntry{ID: id, ContextTokens: contextTokens, PricingFree: free})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
 	total := len(entries)
-	if len(entries) > maxProviderModels { entries = entries[:maxProviderModels] }
+	if len(entries) > maxProviderModels {
+		entries = entries[:maxProviderModels]
+	}
 	return entries, total
 }
 func isZeroPrice(value string) bool {
@@ -1254,6 +1288,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		ExpectedProposal   *expectedProposal `json:"expectedProposal,omitempty"`
 		Structured         bool              `json:"structured,omitempty"`
 		Tools              *bool             `json:"tools,omitempty"` // absent means tools on
+		Stream             bool              `json:"stream,omitempty"` // NDJSON events as they arrive
 	}
 	if err := decodeJSONBody(request, &body); err != nil {
 		writeError(response, http.StatusBadRequest, err)
@@ -1358,6 +1393,13 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	estimatedInput := estimateTokens(inputText)
 	wantStructured := body.ExpectedProposal != nil || body.Structured
 
+	// Streaming turns answer with NDJSON events (delta/tool/attempt)
+	// and one final done event carrying the usual result object.
+	stream := &chatStreamWriter{}
+	if body.Stream {
+		stream.sink = ndjsonChatSink(response)
+		stream.emit(map[string]any{"type": "start", "provider": provider.Name, "model": provider.Model, "tier": tier})
+	}
 	attempts := []chatAttempt{}
 	quotaWarnings := []string{}
 	var lastPlainError string
@@ -1386,10 +1428,12 @@ candidateLoop:
 			if len(decision.BlockedBy) > 0 {
 				reason = "quota reached: " + strings.Join(decision.BlockedBy, "; ")
 			}
-			attempts = append(attempts, chatAttempt{
+			attempt := chatAttempt{
 				ProviderID: current.ID, Provider: current.Name, Model: current.Model,
 				Tier: candidate.tier, Reason: reason, Skipped: true,
-			})
+			}
+			attempts = append(attempts, attempt)
+			stream.emit(map[string]any{"type": "attempt", "attempt": attempt})
 			if body.Automatic {
 				lastPlainError = "Automatic task paused: " + reason + "."
 			} else {
@@ -1399,11 +1443,13 @@ candidateLoop:
 			continue
 		}
 		if cooldown, cooling := config.cooldownFor(current.ID, current.Model, time.Now().UTC()); cooling {
-			attempts = append(attempts, chatAttempt{
+			attempt := chatAttempt{
 				ProviderID: current.ID, Provider: current.Name, Model: current.Model,
 				Tier: candidate.tier, Status: cooldown.Status,
 				Reason: cooldown.Reason + " (cooling down)", RetryAt: cooldown.Until, Skipped: true,
-			})
+			}
+			attempts = append(attempts, attempt)
+			stream.emit(map[string]any{"type": "attempt", "attempt": attempt})
 			lastPlainError = fmt.Sprintf("%s model %s is %s and cooling down until %s.", current.Name, current.Model, cooldown.Reason, cooldown.Until)
 			continue
 		}
@@ -1420,6 +1466,8 @@ candidateLoop:
 		structuredUsed := false
 		structuredFallback := false
 		toolsFallback := false
+		streamEnabled := body.Stream && !streamKnownUnsupported(current)
+		streamFallback := false
 		toolEvents := []map[string]any{}
 		toolProposals := []proposal{}
 		toolUsage := []usageEntry{}
@@ -1429,19 +1477,25 @@ candidateLoop:
 				"role": message.Role, "content": message.Content,
 			})
 		}
-		send := func(structured, withTools bool) (int, []byte, http.Header, error) {
+		// send makes one provider call. Streaming calls forward text
+		// deltas to the browser as they land and fold back into the
+		// same reply shape; the returned text is what streamed, for
+		// honest usage when a turn is stopped mid-reply.
+		send := func(structured, withTools bool) (int, []byte, http.Header, string, error) {
+			path := "/chat/completions"
+			var payload map[string]any
 			if effectiveAPIStyle(current) == "responses" {
 				instructions, input := responsesPrompt(messages)
-				payload := map[string]any{
+				path = "/responses"
+				payload = map[string]any{
 					"model": current.Model, "instructions": instructions,
-					"input": input, "stream": false,
+					"input": input, "stream": streamEnabled,
 				}
 				if structured {
 					payload["text"] = structuredResponsesText()
 				}
-				return callProviderWithHeaders(request.Context(), current, http.MethodPost, "/responses", payload)
-			}
-			payload := map[string]any{
+			} else {
+				payload = map[string]any{
 				"model": current.Model, "messages": toolMessages, "temperature": 0.2,
 			}
 			if structured {
@@ -1451,7 +1505,34 @@ candidateLoop:
 				payload["tools"] = directToolDefinitions()
 				payload["tool_choice"] = "auto"
 			}
-			return callProviderWithHeaders(request.Context(), current, http.MethodPost, "/chat/completions", payload)
+				if streamEnabled {
+					payload["stream"] = true
+					payload["stream_options"] = map[string]any{"include_usage": true}
+				}
+			}
+			if !streamEnabled {
+				status, data, headers, err := callProviderWithHeaders(request.Context(), current, http.MethodPost, path, payload)
+				return status, data, headers, "", err
+			}
+			filter := &streamDisplayFilter{structured: structured}
+			emitDelta := func(delta string) {
+				if shown := filter.push(delta); shown != "" {
+					stream.emit(map[string]any{
+						"type": "delta", "text": shown,
+						"provider": current.Name, "model": current.Model, "tier": candidate.tier,
+					})
+				}
+			}
+			result := callProviderStreaming(request.Context(), current, path, payload, emitDelta)
+			if result.err == nil && result.status >= 200 && result.status < 300 {
+				if shown := filter.flush(); shown != "" {
+					stream.emit(map[string]any{
+						"type": "delta", "text": shown,
+						"provider": current.Name, "model": current.Model, "tier": candidate.tier,
+					})
+				}
+			}
+			return result.status, result.data, result.headers, result.text, result.err
 		}
 		record := func(status int, data []byte, reply string, ok bool, started time.Time) usageEntry {
 			input, output, total, measured := providerUsageTokens(data)
@@ -1478,13 +1559,22 @@ candidateLoop:
 		var status int
 		var data []byte
 		var headers http.Header
+		var partialText string
 		var callErr error
 		var started time.Time
 		toolRounds := 0
 		toolCallsMade := 0
 		for {
 			started = time.Now()
-			status, data, headers, callErr = send(useStructured, useTools)
+			status, data, headers, partialText, callErr = send(useStructured, useTools)
+			if callErr == nil && streamEnabled && partialText == "" && streamRejected(status, data) {
+				record(status, data, "", false, started)
+				rememberStreamUnsupported(current)
+				streamFallback = true
+				streamEnabled = false
+				stream.emit(map[string]any{"type": "notice", "message": current.Name + " rejected streaming; retrying without it."})
+				continue
+			}
 			if callErr == nil && useTools && toolRounds == 0 && toolsRejected(status, data) {
 				record(status, data, "", false, started)
 				rememberToolsUnsupported(current)
@@ -1518,6 +1608,10 @@ candidateLoop:
 				event := map[string]any{
 					"id": call.ID, "name": call.Name, "title": call.Name, "status": "completed",
 				}
+				stream.emit(map[string]any{"type": "tool", "tool": map[string]any{
+					"id": call.ID, "toolCallId": call.ID, "name": call.Name,
+					"title": call.Name, "status": "running",
+				}})
 				var content string
 				if toolCallsMade > maxToolCalls {
 					content = `{"error":"tool call limit for this turn reached; answer with what you have"}`
@@ -1560,6 +1654,7 @@ candidateLoop:
 					}
 				}
 				toolEvents = append(toolEvents, event)
+				stream.emit(map[string]any{"type": "tool", "tool": event})
 				toolMessages = append(toolMessages, map[string]any{
 					"role": "tool", "tool_call_id": call.ID, "name": call.Name, "content": content,
 				})
@@ -1576,7 +1671,7 @@ candidateLoop:
 				EstimatedTokens: estimatedInput,
 			}, time.Now().UTC(), tzOffset)
 			if !decision.Allowed && !body.QuotaOverride {
-				writeJSON(response, http.StatusTooManyRequests, map[string]any{
+				stream.fail(response, http.StatusTooManyRequests, map[string]any{
 					"error": "Quota reached during tool calls: " + strings.Join(decision.BlockedBy, "; ") +
 						". Raise the quota in Settings ▸ Agent, or send anyway for one turn.",
 					"attempts": attempts, "toolEvents": toolEvents,
@@ -1586,9 +1681,18 @@ candidateLoop:
 			}
 		}
 		if callErr != nil {
-			record(0, nil, "", false, started)
-			writeJSON(response, http.StatusBadGateway, map[string]any{
-				"error":    fmt.Sprintf("Could not reach %s. Check the provider address and your connection, then try again.", current.Name),
+			record(0, data, partialText, false, started)
+			message := fmt.Sprintf("Could not reach %s. Check the provider address and your connection, then try again.", current.Name)
+			if status >= 200 && status < 300 {
+				// The stream broke mid-reply; partial text already
+				// shown stays, and usage above counts it estimated.
+				message = "The reply stream was interrupted: " + callErr.Error()
+			}
+			if request.Context().Err() != nil {
+				message = "Stopped."
+			}
+			stream.fail(response, http.StatusBadGateway, map[string]any{
+				"error":    message,
 				"attempts": attempts, "cooldowns": config.activeCooldowns(time.Now().UTC()),
 			})
 			return
@@ -1603,15 +1707,17 @@ candidateLoop:
 					ProviderID: current.ID, Provider: current.Name, Model: current.Model,
 					Until: retryAt.Format(time.RFC3339), Reason: capacityReason(status), Status: status,
 				})
-				attempts = append(attempts, chatAttempt{
+				attempt := chatAttempt{
 					ProviderID: current.ID, Provider: current.Name, Model: current.Model,
 					Tier: candidate.tier, Status: status, Reason: capacityReason(status),
 					RetryAt: retryAt.Format(time.RFC3339),
-				})
+				}
+				attempts = append(attempts, attempt)
+				stream.emit(map[string]any{"type": "attempt", "attempt": attempt})
 				continue candidateLoop
 			}
 			// Not capacity: a bad key or refused prompt fails everywhere.
-			writeJSON(response, http.StatusBadGateway, map[string]any{
+			stream.fail(response, http.StatusBadGateway, map[string]any{
 				"error": plain, "attempts": attempts,
 				"cooldowns": config.activeCooldowns(time.Now().UTC()),
 			})
@@ -1619,8 +1725,8 @@ candidateLoop:
 		}
 		reply, replyErr := providerReplyText(current, data)
 		if replyErr != nil {
-			record(status, data, "", false, started)
-			writeJSON(response, http.StatusBadGateway, map[string]any{
+			record(status, data, partialText, false, started)
+			stream.fail(response, http.StatusBadGateway, map[string]any{
 				"error":    fmt.Sprintf("%s answered, but the reply was not in the expected shape. Try again or pick another model.", current.Name),
 				"attempts": attempts, "cooldowns": config.activeCooldowns(time.Now().UTC()),
 			})
@@ -1673,8 +1779,9 @@ candidateLoop:
 			"toolEvents": toolEvents, "toolsFallback": toolsFallback,
 			"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
 		})
-		writeJSON(response, http.StatusOK, map[string]any{
+		stream.done(response, map[string]any{
 			"reply": cleanReply, "proposals": proposals, "events": events,
+			"streamed": streamEnabled, "streamFallback": streamFallback,
 			"provider": current.Name, "providerId": current.ID, "model": current.Model,
 			"answeredBy": answeredBy, "fallbackUsed": fallbackUsed,
 			"fallbackNote": fallbackNote, "attempts": attempts, "usage": usage,
@@ -1704,7 +1811,7 @@ candidateLoop:
 	if message == "" {
 		message = "No model could answer right now. Try again shortly."
 	}
-	writeJSON(response, http.StatusBadGateway, map[string]any{
+	stream.fail(response, http.StatusBadGateway, map[string]any{
 		"error": message, "attempts": attempts, "quotaWarnings": quotaWarnings,
 		"cooldowns": config.activeCooldowns(time.Now().UTC()),
 	})

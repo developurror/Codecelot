@@ -344,3 +344,26 @@ test("agent write/run tools are wired in the UI", () => {
   assert.match(app, /agentPollRef\.current\.jobs\(\), 1000\)/);
   assert.match(app, /agentPollRef\.current\.events\(\), 2000\)/);
 });
+
+// Chat streaming: direct turns ask for NDJSON events and render
+// deltas/tool events live; Stop aborts either route and keeps the
+// partial entry; the final event carries badge and proposals.
+test("chat streaming and stop are wired in the UI", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /stream: true,/);
+  assert.match(app, /contentType\.includes\("application\/x-ndjson"\)/);
+  assert.match(app, /parseChatStreamChunk\(buffer, decoder\.decode\(value, \{ stream: true \}\)\)/);
+  assert.match(app, /event\.type === "delta" && event\.text/);
+  assert.match(app, /event\.type === "tool" && event\.tool/);
+  assert.match(app, /event\.type === "attempt" && event\.attempt\?\.model/);
+  assert.match(app, /result = event\.result as DirectChatResult;/);
+  assert.match(app, /answeredBy: result\.answeredBy,/);
+  // Stop: one AbortController per turn, both routes, partial kept.
+  assert.match(app, /const chatAbortRef = useRef<AbortController \| null>\(null\);/);
+  assert.match(app, /function stopChat\(\) \{[\s\S]*?chatAbortRef\.current\.abort\(\);/);
+  assert.equal((app.match(/signal: controller\.signal,/g) ?? []).length, 2);
+  assert.match(app, /title="Stop this turn\. Partial text and finished tool calls stay in the chat\."/);
+  assert.match(app, /onClick=\{stopChat\}/);
+  assert.match(app, /const stopped = controller\.signal\.aborted/);
+  assert.match(app, /appendLine\(stopped \? "Stopped\."/);
+});

@@ -34,7 +34,16 @@ the same tools on the direct loop, so Slice 8 is built for chat-style
 providers. Check tools run in the open editor through its own runner
 (browser jobs), so agent results land in the tabs and light the graph
 exactly like the user's clicks; without the project open they time
-out plainly. Per-message override and the rest are not built except
+out plainly. Chat streaming is built 2026-12-16: direct turns stream
+provider tokens and tool events to the chat as NDJSON events (delta,
+tool, attempt, notice), with the final done event carrying the same
+result object as before (proposals, answered-by badge, usage, quota
+warnings); capacity fallback, quota checks, and the tool loop are
+unchanged, structured replies stream only their reply field, and a
+provider that rejects streaming retries plain once and is remembered
+for the session. Harness turns already streamed ACP events; both
+routes now have a Stop button that aborts the turn and keeps partial
+text and finished tool calls. Per-message override and the rest are not built except
 where "today" is stated. It updates the agent part of the
 main spec sheets and the agent providers draft with what live testing
 taught us: free tiers are small, models differ a lot in strength and
