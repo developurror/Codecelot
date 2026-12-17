@@ -249,11 +249,48 @@ test("tree wires run in the tree gutter and hide on a slim panel", () => {
   assert.equal(importWire.targetY, 20);
   assert.ok(importWire.focused);
   // Angular path: out of the source row, lane run, into the importer.
-  assert.match(importWire.path, /^M 344 200 H \d+ V 20 H 353$/);
+  assert.match(importWire.path, /^M 348 200 H \d+ V 20 H 355$/);
   // Overlapping spans take different lanes.
   const testWire = wires.find((wire) => wire.kind === "test");
   assert.notEqual(testWire.laneX, importWire.laneX);
+  assert.ok(Math.abs(testWire.laneX - importWire.laneX) >= 7);
   // Slim panel: no wires at all (badges remain in the rows).
   assert.deepEqual(treeWirePaths(rows, centers, treeWireMinWidth - 1, "src/main.js"), []);
   assert.ok(treeWirePaths(rows, centers, treeWireMinWidth, "src/main.js").length > 0);
+});
+
+test("tree wire lanes hug row content in a wide panel, not the far edge", () => {
+  const rows = [
+    { key: "a", kind: "import", label: "Feed.vue imports api", fromFile: "views/Feed.vue", toFile: "api.ts", blockName: "api" },
+    { key: "b", kind: "import", label: "router.ts imports Feed", fromFile: "router.ts", toFile: "views/Feed.vue", blockName: "default" },
+    { key: "c", kind: "import", label: "main.ts imports router", fromFile: "main.ts", toFile: "router.ts", blockName: "default" },
+  ];
+  // Screenshot shape: wide panel, deepest rows' badges end near 390px,
+  // shallower rows end sooner. Depth is already in contentRight.
+  const anchors = new Map([
+    ["views/Feed.vue", { y: 300, contentRight: 390 }],
+    ["api.ts", { y: 520, contentRight: 250 }],
+    ["router.ts", { y: 580, contentRight: 300 }],
+    ["main.ts", { y: 550, contentRight: 260 }],
+  ]);
+  const wires = treeWirePaths(rows, anchors, 770, "views/Feed.vue");
+  assert.equal(wires.length, 3);
+  for (const wire of wires) {
+    // Every lane sits beside its wider endpoint, nowhere near 770.
+    assert.ok(wire.laneX <= 390 + 14 + 7, `${wire.key} lane ${wire.laneX}`);
+    assert.ok(wire.laneX < 770 - 300, `${wire.key} lane ${wire.laneX}`);
+  }
+  const feedWire = wires.find((wire) => wire.key === "a");
+  assert.equal(feedWire.sourceRight, 250);
+  assert.equal(feedWire.targetRight, 390);
+  assert.match(feedWire.path, /^M 254 520 H \d+ V 300 H 401$/);
+  // A wire between two short rows stays beside those rows.
+  const mainWire = wires.find((wire) => wire.key === "c");
+  assert.ok(mainWire.laneX <= 300 + 14 + 7, `main lane ${mainWire.laneX}`);
+  // Overlapping lanes still keep readable separation.
+  const overlapping = wires.filter((wire) =>
+    Math.min(wire.sourceY, wire.targetY) <= 550 && Math.max(wire.sourceY, wire.targetY) >= 550);
+  for (let index = 1; index < overlapping.length; index += 1) {
+    assert.ok(Math.abs(overlapping[index].laneX - overlapping[index - 1].laneX) >= 7);
+  }
 });

@@ -385,7 +385,11 @@ test("language support wiring: detection, effective lint, connections", () => {
   // Connections draw as angular wires inside the tree, not a list;
   // they hide on a slim panel while the count badges stay.
   assert.match(app, /function TreeWires\(/);
-  assert.match(app, /treeWirePaths\(rows, geometry\.centers, geometry\.width, currentFile\)/);
+  assert.match(app, /treeWirePaths\(rows, geometry\.anchors, geometry\.width, currentFile\)/);
+  // Lanes hug each row's measured content edge (name/badges), so a
+  // wide panel does not push arrows to the far right.
+  assert.match(app, /querySelectorAll<HTMLElement>\("\.treeMain > \*"\)/);
+  assert.match(app, /wire\.targetRight \+ 2/);
   assert.match(app, /data-tree-path=\{node\.kind === "file" \? node\.path : undefined\}/);
   assert.match(app, /wrap\.dataset\.wires = wires\.length > 0 \? "shown" : "hidden"/);
   assert.doesNotMatch(app, /relationshipWires/);
