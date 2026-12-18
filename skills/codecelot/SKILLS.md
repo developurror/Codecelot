@@ -270,22 +270,14 @@ Draft turns ask for exactly one proposal for a known target:
   `blockName` is the block the rule scopes to (omit it for a
   project-wide rule), `newCode` is the plain-language rule text, and
   `rule` is the structured check: `{"text":"...","kind":"...","pattern":"...","pre":"...","post":"result >= 1","invariant":"...","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score))","cases":100,"seed":1}`.
-  Kinds: `static-forbids`/`static-contains` (pattern),
-  `runtime-no-throw`, `generated-no-throw`,
-  `contract-generated`/`contract-bounded` (pre/post/invariant/domain),
-  `contract-proof` (post, domain, and model). Fill every field the
-  request implies; never send only plain language when a checkable
-  kind fits — a sentence with no kind/fields checks as "not
-  checked". Scope: omit `blockName` only for project-wide promises
-  (static text rules); rules over `result`, a domain, or a model
-  belong on their block via `blockName`. Accepting stores the rule
-  object in `.codecelot/project.json`, shows it in the Rules list,
-  and checks it at once; then verify with `list_rules` and
-  `check_rules` and report the verdict (held / broken / not
-  checked) instead of assuming it worked. The same shape works with
-  `propose_change`. Full examples (static, generated, proof) and
-  required fields per kind are in the bundled `RULE.md` skill under
-  "Sending a rule to Codecelot" — follow it whenever you add a rule.
+  Fill every field the request implies; never send only plain
+  language when a checkable kind fits. Omit `blockName` only for
+  project-wide promises; result/domain/model rules belong on their
+  block. Accepting stores, lists, and checks it; verify with
+  `list_rules`/`check_rules` and report the verdict. Same shape with
+  `propose_change`. Kinds, examples, and required fields: bundled
+  `RULE.md`, "Sending a rule to Codecelot". Invalid definitions
+  block checking/Accept; `validationIssues` names plain fixes.
 
 Structured output: on draft and fix turns, Codecelot may force your
 reply into the shape `{"reply":"...","proposals":[...]}` with the same

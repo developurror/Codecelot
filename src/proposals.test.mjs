@@ -248,3 +248,23 @@ test("general chat replies drop echoed instructions and repeats", () => {
     stripEchoedInstructions("The feed loads page 1 first. It appends later pages."),
     "The feed loads page 1 first. It appends later pages.");
 });
+
+
+test("normalizeProposal carries rule definition errors for drafts", () => {
+  const bad = normalizeProposal({
+    title: "Page rule", file: ".codecelot/rules", mode: "append",
+    newCode: "The page result is never below 1.",
+    rule: { text: "The page result is never below 1.", kind: "contract-generated",
+      pre: "score >= 0", post: "result >= 1", invariant: "balance >= 0",
+      domain: {}, model: "result == min(100, max(0, score))", cases: 100, seed: 1 },
+  });
+  assert.ok(bad.ruleIssues.some((issue) => issue.severity === "error" && issue.field === "domain"));
+  assert.ok(bad.ruleIssues.some((issue) => /pre uses score/.test(issue.message)));
+  const good = normalizeProposal({
+    title: "Page rule", file: ".codecelot/rules", mode: "append",
+    blockName: "loadFeed", newCode: "The page result is never below 1.",
+    rule: { text: "The page result is never below 1.", kind: "contract-generated",
+      post: "result >= 1", domain: { page: { min: 0, max: 200 } }, cases: 100, seed: 1 },
+  });
+  assert.equal(good.ruleIssues, undefined);
+});

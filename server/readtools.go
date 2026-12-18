@@ -98,7 +98,7 @@ func readToolDefinitions() []readToolDef {
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional file scope")})},
 		{Name: "list_tests", Description: "Unit tests in the project (spec cards and test() calls), optionally for one file or block.",
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional source or test file"), "block": stringArg("Optional block name")})},
-		{Name: "list_rules", Description: "Rules blocks must obey, with honest check labels, contract clauses (pre/post/invariant/domain/model), template id, and saved counterexamples replayed first. Project rules plus per-block rules.",
+		{Name: "list_rules", Description: "Rules blocks must obey, with honest check labels, contract clauses (pre/post/invariant/domain/model), template id, saved counterexamples replayed first, and validationIssues for poorly defined rules (empty domain, identifiers outside the domain, model mismatch) with plain fixes. Project rules plus per-block rules.",
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional file scope"), "block": stringArg("Optional block name")})},
 		{Name: "rule_templates", Description: "List one-click contract rule templates (range, conservation, idempotence, sorted, no-duplicates, never-deletes, sequence-state, string-boundary). With template and optional input name, returns one editable rule object for that block input; templates are starting points, not claims, and adding/saving a rule stays a user/editor action.",
 			InputSchema: toolSchema(map[string]any{"template": stringArg("Optional template id"), "input": stringArg("Optional block input name the rule should name")})},
@@ -1070,7 +1070,7 @@ func collectToolRules(metadata map[string]any, onlyFile, onlyBlock string) []map
 			if !enabled {
 				label = "disabled"
 			}
-			rules = append(rules, map[string]any{
+			entry := map[string]any{
 				"scope": scope, "file": file, "block": block,
 				"text": rule["text"], "kind": kind, "pattern": rule["pattern"],
 				"enabled": enabled,
@@ -1080,7 +1080,16 @@ func collectToolRules(metadata map[string]any, onlyFile, onlyBlock string) []map
 				"template":             rule["template"],
 				"savedCounterexamples": rule["savedCounterexamples"],
 				"label":                label,
-			})
+			}
+			if encoded, err := json.Marshal(rule); err == nil {
+				var parsed ruleProposal
+				if json.Unmarshal(encoded, &parsed) == nil {
+					if issues := validateRuleProposal(&parsed, block); len(issues) > 0 {
+						entry["validationIssues"] = issues
+					}
+				}
+			}
+			rules = append(rules, entry)
 		}
 	}
 	if onlyBlock == "" {

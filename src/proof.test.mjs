@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   boundedInputs, contractHolds, domainCount, domainSize, generatedInputs,
   parseDomain, proofObligation, ruleFromTemplate, ruleTemplates,
+  ruleValidationErrors, validateRuleDefinition,
   shrinkCounterexample,
 } from "./proof.ts";
 import { checkRules } from "./runner.ts";
@@ -224,4 +225,69 @@ test("SMT export covers strings, object fields, and array lengths honestly", () 
   });
   assert.doesNotMatch(invariantObligation, /\(assert \(>= result 0\)\)\n\(assert \(= result/);
   assert.match(invariantObligation, /\(assert \(not \(and/);
+});
+
+
+// Regression: a page rule carrying leftover score/balance template
+// fields and domain {} ran against an unrelated user input. The
+// definition itself is invalid, so checking must not run.
+test("validateRuleDefinition names inconsistent identifiers and empty domain", () => {
+  const issues = validateRuleDefinition({
+    text: "The page result is never below 1.", kind: "contract-generated",
+    pre: "score >= 0", post: "result >= 1", invariant: "balance >= 0",
+    domain: "{}", model: "result == min(100, max(0, score))",
+    cases: 100, seed: 1, savedCounterexamples: [{ user: 0 }],
+  });
+  const errors = ruleValidationErrors(issues);
+  assert.deepEqual(errors.map((issue) => issue.field), ["domain", "pre", "invariant", "model"]);
+  assert.match(errors[0].message, /Domain is empty/);
+  assert.match(errors[0].suggestion, /"page"/);
+  assert.match(errors[1].message, /pre uses score/);
+  assert.match(errors[1].suggestion, /Rename score to page/);
+  assert.match(errors[2].message, /invariant uses balance/);
+  assert.match(errors[3].message, /model uses score/);
+  const warning = issues.find((issue) => issue.severity === "warning" && issue.field === "model");
+  assert.match(warning.message, /Model can return 0\.\.100.*result >= 1/);
+  assert.match(warning.suggestion, /Align the model clamp bounds/);
+  assert.ok(issues.some((issue) => /saved counterexample/.test(issue.message)));
+});
+
+test("validateRuleDefinition accepts valid rules and templates", () => {
+  assert.deepEqual(validateRuleDefinition({
+    text: "The page result is never below 1.", kind: "contract-generated",
+    post: "result >= 1", domain: { page: { min: 0, max: 200 } },
+    cases: 100, seed: 1,
+  }, { scope: "block", blockName: "loadFeed", blockInputs: ["page"] }), []);
+  for (const template of ruleTemplates) {
+    const rule = ruleFromTemplate(template.id, template.input);
+    assert.deepEqual(ruleValidationErrors(validateRuleDefinition(rule)), [], template.id);
+  }
+  assert.deepEqual(validateRuleDefinition({
+    text: "No console.log", kind: "static-forbids", pattern: "console.log",
+  }), []);
+});
+
+test("validateRuleDefinition catches shape, type, and bound mistakes", () => {
+  const fields = (rule) => validateRuleDefinition(rule).map(
+    (issue) => `${issue.severity}:${issue.field}:${issue.message}`);
+  assert.ok(fields({ text: "x", kind: "static-forbids", pattern: "" })
+    .some((line) => line.startsWith("error:pattern:")));
+  assert.ok(fields({ text: "x", kind: "contract-proof", post: "result >= 0",
+    domain: { score: { min: 0, max: 10 } } })
+    .some((line) => line.startsWith("error:model:") && /no result model/.test(line)));
+  assert.ok(fields({ text: "x", kind: "contract-generated", pre: "result >= 0",
+    post: "result >= 0", domain: { score: { min: 0, max: 10 } } })
+    .some((line) => /Precondition uses result/.test(line)));
+  assert.ok(fields({ text: "x", kind: "contract-generated", post: "length(score) >= 1",
+    domain: { score: { min: 0, max: 10 } } })
+    .some((line) => /length\(\) on a number/.test(line)));
+  assert.ok(fields({ text: "x", kind: "contract-generated",
+    post: "result >= 10 && result <= 5", domain: { score: { min: 0, max: 10 } } })
+    .some((line) => /at least 10 and at most 5/.test(line)));
+  assert.ok(fields({ text: "x", kind: "contract-generated", pre: "score > 20",
+    post: "result >= 0", domain: { score: { min: 0, max: 10 } } })
+    .some((line) => /can never hold/.test(line)));
+  assert.ok(fields({ text: "x", kind: "contract-generated", post: "result >= 0",
+    domain: { user: { min: 0, max: 10 } } })
+    .some((line) => line.startsWith("warning:domain:") && /not used/.test(line)));
 });

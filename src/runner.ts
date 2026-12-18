@@ -7,9 +7,10 @@ import { chainInputValues } from "./chain.ts";
 import { displayValue } from "./displayValue.ts";
 import {
   boundedInputs, contractHolds, contractValuesEqual, domainSize,
-  generatedInputs as contractInputs, modelResult, parseDomain,
-  proofObligation, shrinkCounterexample, validateModel,
-  type DriftEvidence, type ProofEvidence,
+  formatRuleValidationIssues, generatedInputs as contractInputs, modelResult, parseDomain,
+  proofObligation, ruleValidationErrors, shrinkCounterexample, validateModel,
+  validateRuleDefinition,
+  type DriftEvidence, type ProofEvidence, type RuleValidationIssue,
 } from "./proof.ts";
 import {
   buildMockEnvironment,
@@ -103,7 +104,8 @@ export interface Rule {
   savedCounterexamples?: Record<string, unknown>[];
 }
 
-export type { ProofEvidence } from "./proof.ts";
+export type { ProofEvidence, RuleValidationIssue } from "./proof.ts";
+export { validateRuleDefinition } from "./proof.ts";
 
 // ProofChecker sends one SMT-LIB obligation to a solver (the server's
 // Z3 endpoint). Absent or failing means unchecked, never proven.
@@ -135,6 +137,7 @@ export interface RuleResult {
   detail: string;
   locations?: RuleLocation[]; // first places found, capped for display
   locationCount?: number; // total places found, when locations is capped
+  validationIssues?: RuleValidationIssue[]; // definition errors/warnings, plain fixes included
   evidence?: ProofEvidence;
 }
 
@@ -1587,16 +1590,32 @@ function generatedInputs(): unknown[] {
   ];
 }
 
-// savedInputs reads the rule's saved counterexamples: plain input
-// objects replayed first on every re-check, capped so a long history
-// cannot slow checking down. Malformed entries are ignored here and
-// never counted as evidence.
-function savedInputs(rule: Rule): Record<string, unknown>[] {
-  if (!Array.isArray(rule.savedCounterexamples)) return [];
-  return rule.savedCounterexamples
-    .filter((entry) => entry && typeof entry === "object" && !Array.isArray(entry))
+// savedCounterexampleState reads the rule's saved counterexamples:
+// plain input objects replayed first on every re-check, capped so a
+// long history cannot slow checking down. A saved case is stale when
+// its keys do not exactly match the inputs this check generates:
+// replaying it would feed names the domain never stated (a page rule
+// replaying {user: 0} against an unrelated block), so stale entries
+// are reported for the caller to clear from the saved rule.
+function savedCounterexampleState(
+  rule: Rule,
+  expectedKeys: string[],
+): { valid: Record<string, unknown>[]; cleared: number } {
+  if (!Array.isArray(rule.savedCounterexamples)) return { valid: [], cleared: 0 };
+  const expected = [...new Set(expectedKeys)].sort();
+  const valid = rule.savedCounterexamples
+    .filter((entry) => entry && typeof entry === "object" && !Array.isArray(entry)
+      && JSON.stringify(Object.keys(entry).sort()) === JSON.stringify(expected))
     .slice(0, 20)
     .map((entry) => structuredClone(entry));
+  return { valid, cleared: rule.savedCounterexamples.length - valid.length };
+}
+
+function savedEvidence(state: { valid: Record<string, unknown>[]; cleared: number }) {
+  return {
+    savedCounterexamples: state.valid,
+    clearedSavedCounterexamples: state.cleared,
+  };
 }
 
 // BlockCaller runs one block for contract/drift/runtime cases.
@@ -1818,13 +1837,34 @@ async function runDriftGuard(
     validateModel(rule);
     contractHolds(rule.pre, {}); contractHolds(rule.invariant, {});
   } catch (error) {
+    const domainKeys = domain ? Object.keys(domain) : [];
+    const state = domain
+      ? savedCounterexampleState(
+        rule,
+        domainKeys.every((name) => block.inputs.includes(name))
+          ? [...domainKeys, ...block.inputs]
+          : domainKeys,
+      )
+      : undefined;
     return {
       status: "not checked", casesRun: 0, discarded: 0, replayedSavedCounterexamples: 0,
+      ...(state ? savedEvidence(state) : {}),
       detail: `drift guard not checked: ${error instanceof Error ? error.message : "bad model or domain"}`,
     };
   }
   const seed = rule.seed ?? 1;
-  const saved = savedInputs(rule);
+  const domainKeys = Object.keys(domain);
+  const unknownKeys = domainKeys.filter((name) => !block.inputs.includes(name));
+  if (unknownKeys.length) {
+    const state = savedCounterexampleState(rule, domainKeys);
+    return {
+      status: "not checked", casesRun: 0, discarded: 0, replayedSavedCounterexamples: 0,
+      ...savedEvidence(state),
+      detail: `drift guard not checked: domain names ${unknownKeys.join(", ")}, but ${block.name} takes ${block.inputs.join(", ") || "no inputs"}; domain names are never substituted onto other inputs`,
+    };
+  }
+  const state = savedCounterexampleState(rule, [...domainKeys, ...block.inputs]);
+  const saved = state.valid;
   const generated = contractInputs(
     domain, block.inputs, Math.min(1000, Math.max(1, rule.cases ?? 100)), seed,
   );
@@ -1839,6 +1879,7 @@ async function runDriftGuard(
   if (unavailable) {
     return {
       status: "not checked", casesRun: 0, discarded: 0, replayedSavedCounterexamples: 0,
+      ...savedEvidence(state),
       detail: `drift guard not checked: ${unavailable}`,
     };
   }
@@ -1851,6 +1892,7 @@ async function runDriftGuard(
       return {
         status: "not checked", casesRun: run, discarded,
         replayedSavedCounterexamples: replayed,
+        ...savedEvidence(state),
         detail: `drift guard not checked: ${outcome.detail}`,
       };
     }
@@ -1868,6 +1910,7 @@ async function runDriftGuard(
         casesRun: run,
         discarded,
         replayedSavedCounterexamples: replayed,
+        ...savedEvidence(state),
         detail: `${fromSaved ? "replayed saved counterexample: " : ""}${finalOutcome.detail}`,
         counterexample,
         modelResult: finalOutcome.modelResult,
@@ -1878,6 +1921,7 @@ async function runDriftGuard(
   if (run === 0) {
     return {
       status: "not checked", casesRun: 0, discarded, replayedSavedCounterexamples: 0,
+      ...savedEvidence(state),
       detail: `drift guard not checked: every case was discarded by the precondition (${discarded} discarded)`,
     };
   }
@@ -1886,6 +1930,7 @@ async function runDriftGuard(
     casesRun: run,
     discarded,
     replayedSavedCounterexamples: replayed,
+    ...savedEvidence(state),
     detail: `model matched ${block.name} on ${run} generated cases (seed ${seed}${replayed ? `, including ${replayed} replayed saved counterexample${replayed === 1 ? "" : "s"}` : ""}${discarded ? `, ${discarded} discarded by precondition` : ""}); generated cases are not a proof the model always matches`,
   };
 }
@@ -1911,24 +1956,58 @@ async function checkContractRule(
     contractHolds(rule.pre, {}); contractHolds(rule.post, {}); contractHolds(rule.invariant, {});
     validateModel(rule);
   } catch (error) {
+    const domainKeys = domain ? Object.keys(domain) : [];
+    const state = domain
+      ? savedCounterexampleState(
+        rule,
+        !bounded && domainKeys.every((name) => block.inputs.includes(name))
+          ? [...domainKeys, ...block.inputs]
+          : domainKeys,
+      )
+      : undefined;
     return {
       ok: null,
       detail: `not checked: ${error instanceof Error ? error.message : "bad contract"}`,
-      evidence: { level: "not checked yet", casesRun: 0, discarded: 0 },
+      evidence: {
+        level: "not checked yet", casesRun: 0, discarded: 0,
+        ...(state ? savedEvidence(state) : {}),
+      },
     };
   }
   const size = domainSize(domain);
-  if (bounded && (Object.keys(domain).length === 0 || size > 10000)) {
+  const domainKeys = Object.keys(domain);
+  const blockInputs = [...new Set(block.inputs)];
+  const unknownKeys = domainKeys.filter((name) => !blockInputs.includes(name));
+  if (unknownKeys.length) {
+    const state = savedCounterexampleState(rule, domainKeys);
     return {
       ok: null,
-      detail: Object.keys(domain).length === 0
+      detail: `not checked: domain names ${unknownKeys.join(", ")}, but ${block.name} takes ${blockInputs.join(", ") || "no inputs"}; domain names are never substituted onto other inputs`,
+      evidence: {
+        level: "not checked yet", casesRun: 0, discarded: 0, domainSize: bounded ? size : undefined,
+        ...savedEvidence(state),
+      },
+    };
+  }
+  if (bounded && (domainKeys.length === 0 || size > 10000
+    || domainKeys.length !== blockInputs.length)) {
+    const state = savedCounterexampleState(rule, domainKeys);
+    return {
+      ok: null,
+      detail: domainKeys.length === 0 || domainKeys.length !== blockInputs.length
         ? "not checked: bounded checking needs a domain naming every input's values or range"
         : `not checked: domain has ${size} combinations, over the 10000 cap; narrow it or use generated cases`,
-      evidence: { level: "not checked yet", casesRun: 0, discarded: 0, domainSize: size },
+      evidence: {
+        level: "not checked yet", casesRun: 0, discarded: 0, domainSize: size,
+        ...savedEvidence(state),
+      },
     };
   }
   const seed = rule.seed ?? 1;
-  const saved = savedInputs(rule);
+  const state = savedCounterexampleState(
+    rule, bounded ? domainKeys : [...domainKeys, ...blockInputs],
+  );
+  const saved = state.valid;
   const fresh = bounded
     ? boundedInputs(domain)
     : contractInputs(domain, block.inputs, Math.min(1000, Math.max(1, rule.cases ?? 100)), seed);
@@ -1944,7 +2023,10 @@ async function checkContractRule(
     return {
       ok: null,
       detail: `not checked: ${unavailable}`,
-      evidence: { level: "not checked yet", casesRun: 0, discarded: 0, seed, domainSize: bounded ? size : undefined },
+      evidence: {
+        level: "not checked yet", casesRun: 0, discarded: 0, seed,
+        domainSize: bounded ? size : undefined, ...savedEvidence(state),
+      },
     };
   }
   let run = 0;
@@ -1956,7 +2038,10 @@ async function checkContractRule(
       return {
         ok: null,
         detail: `not checked: ${outcome.detail}`,
-        evidence: { level: "not checked yet", casesRun: run, discarded, seed, domainSize: bounded ? size : undefined },
+        evidence: {
+          level: "not checked yet", casesRun: run, discarded, seed,
+          domainSize: bounded ? size : undefined, ...savedEvidence(state),
+        },
       };
     }
     if (outcome.state === "discard") { discarded += 1; continue; }
@@ -1976,11 +2061,13 @@ async function checkContractRule(
           casesRun: run, discarded, seed, domainSize: bounded ? size : undefined,
           counterexample, originalCounterexample: input,
           savedCounterexample: counterexample,
+          ...savedEvidence(state),
           replayedSavedCounterexamples: replayed,
           warning: finalOutcome.drift ? "stale model: update the model or the code, then re-check both" : undefined,
           drift: hasModel ? {
             status: finalOutcome.drift ? "broken" : "held",
             casesRun: run, discarded, replayedSavedCounterexamples: replayed,
+            ...savedEvidence(state),
             detail: finalOutcome.drift ? finalOutcome.detail : "model matched until the contract failure",
             counterexample: finalOutcome.drift ? counterexample : undefined,
             modelResult: finalOutcome.modelResult,
@@ -1994,7 +2081,10 @@ async function checkContractRule(
     return {
       ok: null,
       detail: `not checked: every case was discarded by the precondition (${discarded} discarded)`,
-      evidence: { level: "not checked yet", casesRun: 0, discarded, seed, domainSize: bounded ? size : undefined },
+      evidence: {
+        level: "not checked yet", casesRun: 0, discarded, seed,
+        domainSize: bounded ? size : undefined, ...savedEvidence(state),
+      },
     };
   }
   const replayNote = replayed
@@ -2008,9 +2098,11 @@ async function checkContractRule(
       + (caller.description ? `; ran through the ${caller.description}` : ""),
     evidence: {
       level, casesRun: run, discarded, seed, domainSize: bounded ? size : undefined,
+      ...savedEvidence(state),
       replayedSavedCounterexamples: replayed,
       drift: hasModel ? {
         status: "held", casesRun: run, discarded, replayedSavedCounterexamples: replayed,
+        ...savedEvidence(state),
         detail: bounded
           ? "model matched the block on every domain combination"
           : "model matched the block on the generated cases; that is not a proof it always matches",
@@ -2034,15 +2126,19 @@ async function checkProofRule(
 ): Promise<{ ok: boolean | null; detail: string; evidence: ProofEvidence }> {
   const seed = rule.seed ?? 1;
   let drift: DriftEvidence;
-  if (!block || !caller) {
+  if (!block || !caller || !rule.model?.trim()) {
+    let state: { valid: Record<string, unknown>[]; cleared: number } | undefined;
+    try {
+      state = savedCounterexampleState(rule, Object.keys(parseDomain(rule.domain)));
+    } catch {
+      state = undefined;
+    }
     drift = {
       status: "not checked", casesRun: 0, discarded: 0, replayedSavedCounterexamples: 0,
-      detail: "drift guard not checked: this proof rule is not tied to one runnable block, so the model was not compared with code",
-    };
-  } else if (!rule.model?.trim()) {
-    drift = {
-      status: "not checked", casesRun: 0, discarded: 0, replayedSavedCounterexamples: 0,
-      detail: "drift guard not checked: no result model to compare with the block",
+      ...(state ? savedEvidence(state) : {}),
+      detail: !block || !caller
+        ? "drift guard not checked: this proof rule is not tied to one runnable block, so the model was not compared with code"
+        : "drift guard not checked: no result model to compare with the block",
     };
   } else {
     drift = await runDriftGuard(rule, block, caller);
@@ -2051,6 +2147,8 @@ async function checkProofRule(
     drift,
     replayedSavedCounterexamples: drift.replayedSavedCounterexamples,
     savedCounterexample: drift.counterexample,
+    savedCounterexamples: drift.savedCounterexamples,
+    clearedSavedCounterexamples: drift.clearedSavedCounterexamples,
     warning: drift.status === "broken"
       ? "stale model: update the model or the code, then re-check both"
       : drift.status === "not checked"
@@ -2262,11 +2360,59 @@ function checkProjectStaticRule(
     : { ok: true, detail: `no "${rule.pattern}" in ${fileCount}` };
 }
 
+// invalidRuleOutcome is the not-checked result for a rule definition
+// with errors. No code runs: a broken definition must not manufacture
+// a held/broken verdict. Stale saved counterexamples are pruned here
+// too, so the screenshot's {user: 0} cannot keep replaying.
+function invalidRuleOutcome(
+  rule: Rule,
+  issues: RuleValidationIssue[],
+  expectedSavedKeys: string[],
+): { ok: null; detail: string; evidence: ProofEvidence; validationIssues: RuleValidationIssue[] } {
+  const state = savedCounterexampleState(rule, expectedSavedKeys);
+  return {
+    ok: null,
+    detail: `not checked: rule definition needs fixing. ${formatRuleValidationIssues(ruleValidationErrors(issues))}`
+      + (state.cleared ? ` ${state.cleared} stale saved counterexample${state.cleared === 1 ? "" : "s"} cleared.` : ""),
+    evidence: {
+      level: "not checked yet", casesRun: 0, discarded: 0,
+      ...savedEvidence(state), validationIssues: issues,
+    },
+    validationIssues: issues,
+  };
+}
+
+function savedKeysForRule(rule: Rule, blockInputs: string[] = []): string[] {
+  try {
+    return [...Object.keys(parseDomain(rule.domain)), ...blockInputs];
+  } catch {
+    return blockInputs;
+  }
+}
+
+// withValidationWarnings keeps definition warnings on a checked
+// result without changing its verdict.
+function withValidationWarnings<T extends { detail: string; evidence?: ProofEvidence }>(
+  checked: T,
+  issues: RuleValidationIssue[],
+): T & { validationIssues?: RuleValidationIssue[] } {
+  if (!issues.length) return checked;
+  const warnings = issues.filter((issue) => issue.severity === "warning");
+  return {
+    ...checked,
+    detail: warnings.length
+      ? `${checked.detail}; definition warning: ${formatRuleValidationIssues(warnings)}`
+      : checked.detail,
+    evidence: checked.evidence ? { ...checked.evidence, validationIssues: issues } : checked.evidence,
+    validationIssues: issues,
+  };
+}
+
 // checkOneRule checks one rule against one block. JavaScript blocks
 // run in the editor registry; TS/Vue pure functions run through the
 // agent container adapter. Impure blocks, imports, and side effects
 // report not checked with the adapter's reason, never a false break.
-async function checkOneRule(
+async function checkOneRuleUnchecked(
   rule: Rule,
   block: CodeBlock,
   registry: Registry,
@@ -2337,6 +2483,33 @@ async function checkOneRule(
   return { ok: true, detail: `held on ${generatedInputs().length} generated inputs` };
 }
 
+// checkOneRule validates the definition against this block first.
+// Errors block checking; warnings ride along on the checked result.
+async function checkOneRule(
+  rule: Rule,
+  block: CodeBlock,
+  registry: Registry,
+  runInput: unknown,
+  proofChecker?: ProofChecker,
+  file = "",
+  pureExecutor?: PureBlockExecutor,
+): Promise<{
+  ok: boolean | null; detail: string; evidence?: ProofEvidence;
+  locations?: RuleLocation[]; locationCount?: number;
+  validationIssues?: RuleValidationIssue[];
+}> {
+  const issues = validateRuleDefinition(rule, {
+    scope: "block", blockName: block.name, blockInputs: block.inputs,
+  });
+  if (ruleValidationErrors(issues).length) {
+    return invalidRuleOutcome(rule, issues, savedKeysForRule(rule, block.inputs));
+  }
+  const checked = await checkOneRuleUnchecked(
+    rule, block, registry, runInput, proofChecker, file, pureExecutor,
+  );
+  return withValidationWarnings(checked, issues);
+}
+
 // checkRules checks block rules per block and project rules once each,
 // aggregated into one Held/Broken/Unchecked result. files is the
 // runnable JavaScript set for the registry; options.sourceFiles is
@@ -2374,6 +2547,7 @@ export async function checkRules(
           rule, scope: block.name, ...identity, ok: checked.ok,
           label: checked.evidence?.level ?? ruleLabels[rule.kind],
           detail: checked.detail, evidence: checked.evidence,
+          validationIssues: checked.validationIssues,
           locations: checked.locations ?? (checked.ok === false
             ? [blockRuleLocation(file, block)] : undefined),
           locationCount: checked.locationCount
@@ -2402,52 +2576,94 @@ export async function checkRules(
       });
       continue;
     }
+    const validationIssues = validateRuleDefinition(rule, { scope: "project" });
+    if (ruleValidationErrors(validationIssues).length) {
+      const invalid = invalidRuleOutcome(rule, validationIssues, savedKeysForRule(rule));
+      results.push({
+        rule, scope: "project", ...identity, ok: null, label: "not checked yet",
+        detail: invalid.detail, evidence: invalid.evidence,
+        validationIssues,
+      });
+      continue;
+    }
     if (rule.kind === "static-contains" || rule.kind === "static-forbids") {
-      const checked = checkProjectStaticRule(rule, options.sourceFiles ?? files);
+      const checked = withValidationWarnings(
+        checkProjectStaticRule(rule, options.sourceFiles ?? files), validationIssues,
+      );
       results.push({
         rule, scope: "project", ...identity, ok: checked.ok,
         label: ruleLabels[rule.kind], detail: checked.detail,
         locations: checked.locations, locationCount: checked.locationCount,
+        validationIssues: checked.validationIssues,
       });
       continue;
     }
     if (rule.kind === "contract-proof") {
-      const checked = await checkProofRule(rule, proofChecker);
+      const checked = withValidationWarnings(
+        await checkProofRule(rule, proofChecker), validationIssues,
+      );
       results.push({
         rule, scope: "project", ...identity, ok: checked.ok,
         label: checked.evidence?.level ?? ruleLabels[rule.kind],
         detail: checked.detail, evidence: checked.evidence,
+        validationIssues: checked.validationIssues,
       });
       continue;
     }
     let candidates = everyBlock;
     if (rule.kind === "contract-generated" || rule.kind === "contract-bounded") {
-      let domainKeys: string[] = [];
+      let domainKeys: string[];
       try {
         domainKeys = Object.keys(parseDomain(rule.domain));
-      } catch {
-        domainKeys = [];
-      }
-      if (domainKeys.length) {
-        candidates = everyBlock.filter(({ block }) => {
-          const inputs = [...new Set(block.inputs)];
-          if (inputs.length === 1 && ["input", "data", "options", "props"].includes(inputs[0])) return true;
-          return inputs.length === domainKeys.length
-            && inputs.every((name) => domainKeys.includes(name));
+      } catch (error) {
+        results.push({
+          rule, scope: "project", ...identity, ok: null, label: "not checked yet",
+          detail: `not checked: ${error instanceof Error ? error.message : "bad domain"}`,
+          evidence: { level: "not checked yet", casesRun: 0, discarded: 0 },
         });
-        if (candidates.length === 0) {
-          results.push({
-            rule, scope: "project", ...identity, ok: null, label: "not checked yet",
-            detail: `not checked: no runnable or pure TS/Vue block takes exactly the domain input${domainKeys.length === 1 ? "" : "s"} ${domainKeys.join(", ")}; add the rule to the block it promises about`,
-          });
-          continue;
-        }
+        continue;
+      }
+      if (domainKeys.length === 0) {
+        const state = savedCounterexampleState(rule, domainKeys);
+        results.push({
+          rule, scope: "project", ...identity, ok: null, label: "not checked yet",
+          detail: "not checked: a project contract rule needs a domain naming the exact block inputs it promises about",
+          evidence: {
+            level: "not checked yet", casesRun: 0, discarded: 0,
+            ...savedEvidence(state), validationIssues,
+          },
+          validationIssues,
+        });
+        continue;
+      }
+      // Exact names only: a page domain matches a block taking page,
+      // never a generic input/data/options/props parameter or an
+      // unrelated user parameter. Those match only when the domain
+      // itself names input/data/options/props/user.
+      candidates = everyBlock.filter(({ block }) => {
+        const inputs = [...new Set(block.inputs)];
+        return inputs.length === domainKeys.length
+          && inputs.every((name) => domainKeys.includes(name));
+      });
+      if (candidates.length === 0) {
+        const state = savedCounterexampleState(rule, domainKeys);
+        results.push({
+          rule, scope: "project", ...identity, ok: null, label: "not checked yet",
+          detail: `not checked: no runnable or pure TS/Vue block takes exactly the domain input${domainKeys.length === 1 ? "" : "s"} ${domainKeys.join(", ")}; add the rule to the block it promises about`,
+          evidence: {
+            level: "not checked yet", casesRun: 0, discarded: 0,
+            ...savedEvidence(state), validationIssues,
+          },
+          validationIssues,
+        });
+        continue;
       }
     }
     if (candidates.length === 0) {
       results.push({
         rule, scope: "project", ...identity, ok: null, label: "not checked yet",
         detail: "not checked: no runnable blocks in the project",
+        validationIssues: validationIssues.length ? validationIssues : undefined,
       });
       continue;
     }
@@ -2457,7 +2673,7 @@ export async function checkRules(
     let unchecked = 0;
     let evidence: ProofEvidence | undefined;
     for (const { file, block } of candidates) {
-      const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file, options.pureExecutor);
+      const checked = await checkOneRuleUnchecked(rule, block, registry, runInput, proofChecker, file, options.pureExecutor);
       if (checked.ok === false) {
         breakers.push(block.name);
         breakerLocations.push(...(checked.locations?.length
@@ -2474,12 +2690,7 @@ export async function checkRules(
         evidence = checked.evidence;
       }
     }
-    results.push({
-      rule,
-      scope: "project",
-      ...identity,
-      ok: breakers.length ? false : unchecked === candidates.length ? null : true,
-      label: evidence?.level ?? ruleLabels[rule.kind],
+    const aggregate = withValidationWarnings({
       detail: breakers.length
         ? `broken by ${breakers.join(", ")}`
         : unchecked === candidates.length
@@ -2488,6 +2699,16 @@ export async function checkRules(
             ? `held where checked; ${unchecked} block(s) not checked (${uncheckedDetails.join("; ")})`
             : `held on ${candidates.length} block${candidates.length === 1 ? "" : "s"}`,
       evidence,
+    }, validationIssues);
+    results.push({
+      rule,
+      scope: "project",
+      ...identity,
+      ok: breakers.length ? false : unchecked === candidates.length ? null : true,
+      label: evidence?.level ?? ruleLabels[rule.kind],
+      detail: aggregate.detail,
+      evidence: aggregate.evidence,
+      validationIssues: aggregate.validationIssues,
       locations: breakerLocations.length
         ? breakerLocations.slice(0, 50) : undefined,
       locationCount: breakerLocations.length || undefined,

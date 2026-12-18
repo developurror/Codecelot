@@ -130,3 +130,17 @@ test("first chain values map by name, whole input for one parameter", () => {
   assert.deepEqual(firstChainValues(["input"], { input: 3 }), { input: 3 });
   assert.deepEqual(firstChainValues(["title"], {}), {});
 });
+
+
+test("ruleJobResult exposes invalid definitions with fixes", () => {
+  const out = ruleJobResult([{ scope: "project",
+    rule: { text: "The page result is never below 1.", kind: "contract-generated" },
+    ok: null, label: "not checked yet", detail: "definition needs fixing",
+    validationIssues: [{ severity: "error", field: "domain",
+      message: "Domain is empty.", suggestion: "Add page to the domain." }] }], () => undefined);
+  assert.equal(out.data.unchecked, 1);
+  assert.equal(out.data.invalid.length, 1);
+  assert.equal(out.data.invalid[0].validationIssues[0].field, "domain");
+  assert.equal(out.data.results[0].validationIssues[0].severity, "error");
+  assert.match(out.summary, /1 invalid definition/);
+});

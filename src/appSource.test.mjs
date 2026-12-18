@@ -576,6 +576,13 @@ test("project static rules scan all sources; rule cards expand with a switch", (
   assert.match(app, /jumpToFileLine\(location\.line, location\.column, true\);/);
   assert.match(styles, /\.ruleLocations \{/);
   assert.match(styles, /\.ruleShowButton \{/);
+  // Definition validation shows live on the card and blocks draft Accept.
+  assert.match(app, /validateRuleDefinition\(rule, \{/);
+  assert.match(app, /definition error/);
+  assert.match(app, /ruleValidationIssues/);
+  assert.match(app, /proposalRuleErrors\.length > 0/);
+  assert.match(app, /Fix the rule definition errors above/);
+  assert.match(styles, /\.ruleValidationError \{/);
 });
 
 
@@ -586,7 +593,10 @@ test("rule templates, saved counterexamples, and drift guard are wired", () => {
   const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
   assert.match(app, /ruleFromTemplate\(ruleTemplateId, selectedBlock\?\.inputs\[0\]\)/);
   assert.match(app, /Add template/);
-  assert.match(app, /savedCounterexamples: \[\.\.\.existing, input\]\.slice\(-20\)/);
+  assert.match(app, /\[\.\.\.existing, input\]\.slice\(-20\)/);
+  assert.match(app, /result\.evidence\?\.savedCounterexamples/);
+  assert.match(app, /clearedSavedCounterexampleCount/);
+  assert.match(app, /stale saved counterexample/);
   assert.match(app, /counterexample\$\{savedCounterexampleCount === 1 \? "" : "s"\} saved for replay/);
   assert.match(app, /clearSavedCounterexamples/);
   assert.match(app, /saved counterexample/);

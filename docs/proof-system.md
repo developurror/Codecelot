@@ -70,6 +70,23 @@ checked. Contract rules add three clauses and a domain:
 - An *invariant* must hold before and after every call: the standing
   promise of a data shape, checked on the input and on the result.
 
+Before any code runs, the definition itself is validated
+(`validateRuleDefinition` in `src/proof.ts`). A poorly defined rule is
+**not checked**, with each problem and a plain fix named, instead of
+manufacturing a held/broken verdict: an empty project domain, clause
+or model identifiers outside the domain (the classic leftover-template
+rule — `pre: score >= 0`, `invariant: balance >= 0`, `domain: {}` on a
+page promise), a missing postcondition/invariant or proof model,
+`result` in a precondition, contradictory bounds, a precondition no
+domain case can satisfy, and type mistakes like `length(score)` on a
+numeric domain. Warnings do not block checking: a clamp model whose
+bounds disagree with the postcondition, an unused project domain input
+that narrows matching, or stale saved counterexamples. The Rules tab
+shows the same issues live on the card; agent drafts show them on the
+proposal card and definition errors block Accept (`propose_change`
+refuses them with the fixes so the agent can redraft). `list_rules`
+and `check_rules` return `validationIssues` for the same reason.
+
 Expressions use a small safe language (`src/proof.ts`): arithmetic,
 comparisons, `&&`, `||`, `!`, field access, and `length()`, `abs()`,
 `min()`, `max()`, `sum()`, `sorted()`, `unique()`, `contains()`,
@@ -367,8 +384,13 @@ kept slice is transpiled (types stripped) and run on each input in
 a fresh context with no console, process, require, fetch, or
 timers, under a per-call time cap. Project contract rules only
 aggregate blocks whose inputs match the rule domain exactly, so a
-`page` rule does not run against every function in the project;
-when nothing matches, the result says which inputs were sought.
+`page` rule does not run against every function in the project —
+not against a generic `input`/`data`/`options`/`props` parameter
+and not against an unrelated `user` parameter; those blocks match
+only when the domain itself names that input. Saved counterexamples
+whose keys no longer match the domain are stale: they are not
+replayed and are cleared from the rule on the next check. When
+nothing matches, the result says which inputs were sought.
 
 ```ts
 // Runs: pure, same-file helper only.

@@ -114,7 +114,10 @@ import {
 } from "./layoutSlots.ts";
 import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, captureStatusLabel, capturedBodyBytes, codeErrorForEvent, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, isRuntimeEvent, liveEventLabel, matchLiveEvent, mergeCapturedEvents, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type CaptureStatus, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
 import { displayValue, truncateDisplayText } from "./displayValue.ts";
-import { proofObligation, ruleFromTemplate, ruleTemplates } from "./proof.ts";
+import {
+  formatRuleValidationIssues, proofObligation, ruleFromTemplate, ruleTemplates,
+  ruleValidationErrors, validateRuleDefinition, type RuleValidationIssue,
+} from "./proof.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 import {
   applyFileBasics,
@@ -242,6 +245,7 @@ interface Proposal {
   title: string; file: string; blockName?: string; mode?: ProposalMode;
   newCode: string; code?: string; description?: string; diff?: string;
   rule?: Rule;
+  ruleIssues?: RuleValidationIssue[];
   state: "pending" | "applied" | "rejected";
 }
 interface ExpectedProposal {
@@ -3075,36 +3079,52 @@ export function App() {
         },
       );
       // Persist new counterexamples on their rules so the next check
-      // replays them first. Only input counterexamples are saved;
-      // a solver model string is evidence, not a replayable input.
+      // replays them first, and clear stale saved cases whose keys no
+      // longer match the rule domain. Only input counterexamples are
+      // saved; a solver model string is evidence, not a replayable input.
       let savedCounterexampleCount = 0;
+      let clearedSavedCounterexampleCount = 0;
       {
         let nextMeta = meta;
-        const withCounterexample = (rules: Rule[], index: number, input: Record<string, unknown>) => {
+        const withCounterexamples = (
+          rules: Rule[],
+          index: number,
+          cleaned: Record<string, unknown>[] | undefined,
+          input: Record<string, unknown> | undefined,
+          cleared: number,
+        ) => {
           const rule = rules[index];
           if (!rule) return rules;
-          const existing = rule.savedCounterexamples ?? [];
-          if (existing.some((entry) => JSON.stringify(entry) === JSON.stringify(input))) return rules;
-          savedCounterexampleCount += 1;
+          const existing = cleaned ?? rule.savedCounterexamples ?? [];
+          const next = input && !existing.some((entry) => JSON.stringify(entry) === JSON.stringify(input))
+            ? [...existing, input].slice(-20)
+            : existing;
+          if (JSON.stringify(next) === JSON.stringify(rule.savedCounterexamples ?? [])) return rules;
+          if (input && next.length > existing.length) savedCounterexampleCount += 1;
+          clearedSavedCounterexampleCount += cleared;
           return rules.map((entry, at) => at === index
-            ? { ...entry, savedCounterexamples: [...existing, input].slice(-20) }
+            ? { ...entry, savedCounterexamples: next }
             : entry);
         };
         for (const result of results) {
+          const cleaned = result.evidence?.savedCounterexamples;
           const input = result.evidence?.savedCounterexample;
-          if (!input || result.ruleIndex === undefined || !result.ruleKey) continue;
+          if ((!cleaned && !input) || result.ruleIndex === undefined || !result.ruleKey) continue;
+          const cleared = result.evidence?.clearedSavedCounterexamples ?? 0;
           if (result.ruleKey === "project") {
-            const rules = withCounterexample(nextMeta.projectRules, result.ruleIndex, input);
+            const rules = withCounterexamples(
+              nextMeta.projectRules, result.ruleIndex, cleaned, input, cleared,
+            );
             if (rules !== nextMeta.projectRules) nextMeta = { ...nextMeta, projectRules: rules };
           } else {
             const current = nextMeta.blockRules[result.ruleKey] ?? [];
-            const rules = withCounterexample(current, result.ruleIndex, input);
+            const rules = withCounterexamples(current, result.ruleIndex, cleaned, input, cleared);
             if (rules !== current) {
               nextMeta = { ...nextMeta, blockRules: { ...nextMeta.blockRules, [result.ruleKey]: rules } };
             }
           }
         }
-        if (savedCounterexampleCount > 0) {
+        if (savedCounterexampleCount > 0 || clearedSavedCounterexampleCount > 0) {
           const draftMatchesSaved = JSON.stringify(ruleDraft) === JSON.stringify(savedScopeRules());
           await saveMetadata(nextMeta);
           if (draftMatchesSaved) refreshRuleDraftFromMeta(nextMeta, true);
@@ -3114,7 +3134,7 @@ export function App() {
       const held = results.filter((result) => result.ok === true).length;
       const disabled = results.filter((result) => result.label === "disabled").length;
       const unchecked = results.filter((result) => result.ok === null && result.label !== "disabled").length;
-      log(`Rules: ${held} held, ${results.length - held - unchecked - disabled} broken${unchecked ? `, ${unchecked} not checked` : ""}${disabled ? `, ${disabled} skipped (disabled)` : ""}${savedCounterexampleCount ? `; ${savedCounterexampleCount} counterexample${savedCounterexampleCount === 1 ? "" : "s"} saved for replay` : ""}. Labels say how strong each check is.`);
+      log(`Rules: ${held} held, ${results.length - held - unchecked - disabled} broken${unchecked ? `, ${unchecked} not checked` : ""}${disabled ? `, ${disabled} skipped (disabled)` : ""}${savedCounterexampleCount ? `; ${savedCounterexampleCount} counterexample${savedCounterexampleCount === 1 ? "" : "s"} saved for replay` : ""}${clearedSavedCounterexampleCount ? `; ${clearedSavedCounterexampleCount} stale saved counterexample${clearedSavedCounterexampleCount === 1 ? "" : "s"} cleared` : ""}. Labels say how strong each check is.`);
       if (!options.fromAgent && results.some((result) => result.ok === false)) maybeAutoFix(`Rules broken: ${results.filter((result) => result.ok === false).map((result) => `${result.rule.text}: ${result.detail}`).join("; ")}`);
       return results;
     } catch (error) {
@@ -6577,6 +6597,18 @@ export function App() {
     if (proposal.file === ".codecelot/rules") {
       const rule = ruleFromProposal(proposal);
       if (!rule) throw new Error("The agent proposal did not carry a usable structured rule; nothing was added.");
+      const targetBlock = proposal.blockName
+        ? blocks.flatMap((block) => [block, ...block.memberBlocks])
+          .find((block) => block.name === proposal.blockName)
+        : undefined;
+      const ruleIssues = validateRuleDefinition(rule, {
+        scope: proposal.blockName ? "block" : "project",
+        blockName: proposal.blockName,
+        blockInputs: targetBlock?.inputs,
+      });
+      if (ruleValidationErrors(ruleIssues).length) {
+        throw new Error(`Rule definition needs fixing before it can be added: ${formatRuleValidationIssues(ruleValidationErrors(ruleIssues))}`);
+      }
       const currentMeta = metadataRef.current;
       const key = proposal.blockName ? metaKey(currentFile, proposal.blockName) : "project";
       const existing = proposal.blockName
@@ -8250,6 +8282,14 @@ export function App() {
                 {ruleDraft.map((rule, index) => {
                   const expanded = expandedRules.has(index);
                   const enabled = rule.enabled !== false;
+                  const ruleIssues = validateRuleDefinition(rule, {
+                    scope: scopeName ? "block" : "project",
+                    blockName: scopeName || undefined,
+                    blockInputs: scopeName
+                      ? (selectedMemberBlock?.inputs ?? selectedBlock?.inputs ?? [])
+                      : undefined,
+                  });
+                  const ruleErrors = ruleValidationErrors(ruleIssues);
                   return (
                   <div key={index} className={`ruleCard${enabled ? "" : " ruleCardOff"}`}>
                     <div className="ruleCardHeader">
@@ -8267,6 +8307,15 @@ export function App() {
                         <i className={`fa-solid fa-chevron-${expanded ? "down" : "right"}`} aria-hidden="true" />
                         <span>{rule.text.trim() || "Untitled rule"}</span>
                         {!enabled ? <span className="ruleOffLabel">off</span> : null}
+                        {ruleErrors.length ? (
+                          <span className="ruleIssueLabel" title="This rule definition needs fixing before checking can run. Expand the card for plain fixes.">
+                            {ruleErrors.length} definition error{ruleErrors.length === 1 ? "" : "s"}
+                          </span>
+                        ) : ruleIssues.length ? (
+                          <span className="ruleWarningLabel" title="This rule can be checked, but its definition may be imprecise. Expand the card for details.">
+                            {ruleIssues.length} warning{ruleIssues.length === 1 ? "" : "s"}
+                          </span>
+                        ) : null}
                       </button>
                       <label
                         className="switchControl"
@@ -8347,6 +8396,21 @@ export function App() {
                             </label>
                           </div>
                         ) : null}
+                      </div>
+                    ) : null}
+                    {ruleIssues.length ? (
+                      <div className="ruleValidationIssues" role={ruleErrors.length ? "alert" : undefined}>
+                        <strong>{ruleErrors.length
+                          ? "Fix this rule definition before checking:"
+                          : "Rule definition warnings:"}</strong>
+                        <ul>
+                          {ruleIssues.map((issue, issueIndex) => (
+                            <li key={issueIndex} className={issue.severity === "error" ? "ruleValidationError" : "ruleValidationWarning"}>
+                              <i className={`fa-solid ${issue.severity === "error" ? "fa-circle-exclamation" : "fa-triangle-exclamation"}`} aria-hidden="true" />{" "}
+                              <strong>{issue.field}:</strong> {issue.message} <span>Fix: {issue.suggestion}</span>
+                            </li>
+                          ))}
+                        </ul>
                       </div>
                     ) : null}
                     {(rule.savedCounterexamples?.length ?? 0) > 0 ? (
@@ -8942,7 +9006,22 @@ export function App() {
                               </button>
                             </div>
                           ) : null}
-                          {entry.proposals?.map((proposal, proposalIndex) => (
+                          {entry.proposals?.map((proposal, proposalIndex) => {
+                            const proposalBlockMatches = proposal.blockName
+                              ? allBlocksByFile.flatMap((entry) => entry.blocks)
+                                .flatMap((block) => [block, ...block.memberBlocks])
+                                .filter((block) => block.name === proposal.blockName)
+                              : [];
+                            const proposalRuleIssues = proposal.rule
+                              ? validateRuleDefinition(proposal.rule, {
+                                scope: proposal.blockName ? "block" : "project",
+                                blockName: proposal.blockName,
+                                blockInputs: proposalBlockMatches.length === 1
+                                  ? proposalBlockMatches[0].inputs : undefined,
+                              })
+                              : proposal.ruleIssues ?? [];
+                            const proposalRuleErrors = ruleValidationErrors(proposalRuleIssues);
+                            return (
                             <div key={proposalIndex} className="proposalCard">
                               <strong>{proposal.state === "pending" ? "Proposal ready — not applied yet" : `Proposal ${proposal.state}`}: {proposal.title}</strong>
                               <span className="proposalMeta">{proposalActionLabel(proposal)}</span>
@@ -8953,20 +9032,43 @@ export function App() {
                                   <DiffView diff={proposal.diff} />
                                 </details>
                               ) : null}
+                              {proposalRuleIssues.length ? (
+                                <div className="ruleValidationIssues" role={proposalRuleErrors.length ? "alert" : undefined}>
+                                  <strong>{proposalRuleErrors.length
+                                    ? "This drafted rule needs fixing before Accept:"
+                                    : "Drafted rule warnings:"}</strong>
+                                  <ul>
+                                    {proposalRuleIssues.map((issue, issueIndex) => (
+                                      <li key={issueIndex} className={issue.severity === "error" ? "ruleValidationError" : "ruleValidationWarning"}>
+                                        <i className={`fa-solid ${issue.severity === "error" ? "fa-circle-exclamation" : "fa-triangle-exclamation"}`} aria-hidden="true" />{" "}
+                                        <strong>{issue.field}:</strong> {issue.message} <span>Fix: {issue.suggestion}</span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              ) : null}
                               <details>
                                 <summary>{proposal.file === ".codecelot/rules" ? "Structured rule" : "Code"}</summary>
                                 <pre className="stackTrace">{proposal.rule ? JSON.stringify(proposal.rule, null, 2) : proposal.newCode}</pre>
                               </details>
                               {proposal.state === "pending" ? (
                                 <div className="panelActions">
-                                  <button type="button" disabled={Boolean(busy)} onClick={() => void resolveProposal(entryIndex, proposalIndex, true)}>
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(busy) || proposalRuleErrors.length > 0}
+                                    title={proposalRuleErrors.length
+                                      ? "Fix the rule definition errors above, or Reject and ask the agent to redraft it."
+                                      : undefined}
+                                    onClick={() => void resolveProposal(entryIndex, proposalIndex, true)}
+                                  >
                                     {busy === "Applying proposal" ? <span className="spinner" /> : null} Accept and apply
                                   </button>
                                   <button type="button" disabled={Boolean(busy)} onClick={() => void resolveProposal(entryIndex, proposalIndex, false)}>Reject</button>
                                 </div>
                               ) : null}
                             </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       ))}
                       {chatBusy ? <p className="panelText"><span className="spinner" /> {chatStopping ? "Stopping…" : "Your agent is working…"}</p> : null}

@@ -125,7 +125,7 @@ func agentToolDefinitions() []readToolDef {
 				"createOnly": boolArgSchema("Refuse when the file already exists"),
 			}, "path", "content")},
 		readToolDef{Name: "propose_change", Annotations: writeAnnotations,
-			Description: "Propose a change for the user to Accept or Reject in chat, with a diff. Nothing is written until the user accepts. Use file+mode+newCode, path+content, or path+oldText+newText. For a rule, file is .codecelot/rules, mode append, newCode is the rule text, and rule is the structured rule object (kind, pattern, pre/post/invariant, domain, model, cases, seed); Accept stores it in .codecelot/project.json, shows it in the Rules list, and checks it.",
+			Description: "Propose a change for the user to Accept or Reject in chat, with a diff. Nothing is written until the user accepts. Use file+mode+newCode, path+content, or path+oldText+newText. For a rule, file is .codecelot/rules, mode append, newCode is the rule text, and rule is the structured rule object (kind, pattern, pre/post/invariant, domain, model, cases, seed); Accept stores it in .codecelot/project.json, shows it in the Rules list, and checks it. Poorly defined rules (empty domain, clause/model identifiers outside the domain, missing promise/model) are refused with plain fixes to redraft.",
 			InputSchema: toolSchema(proposalProperties)},
 		readToolDef{Name: "apply_change", Annotations: writeAnnotations,
 			Description: "Apply a change now: file+mode+newCode, path+content, or path+oldText+newText. A checkpoint is made before writing and the result carries the diff. Rules are the exception: use propose_change with file .codecelot/rules and a structured rule object, so Accept stores and checks the rule in the editor.",
@@ -137,7 +137,7 @@ func agentToolDefinitions() []readToolDef {
 			Description: "Run the project's unit tests in the editor (same runner as the Unit tests tab), optionally for one file or block. Results light the graph.",
 			InputSchema: toolSchema(map[string]any{"file": fileArg, "block": blockArg})},
 		readToolDef{Name: "check_rules", Annotations: checkAnnotations,
-			Description: "Check the project's rules in the editor (same checker as the Rules tab), optionally for one file or block. Saved counterexamples replay first and new ones are saved on the rule. Broken results carry structured locations (file, line, column, snippet) to fix from. Contract rules return evidence: cases run, seed, shrunk counterexample, drift guard, or the SMT obligation. Generated cases are never a proof; only a Z3 unsat on the stated model earns proof checked (model), and a model that disagrees with the block is a stale-model failure.",
+			Description: "Check the project's rules in the editor (same checker as the Rules tab), optionally for one file or block. Saved counterexamples replay first and new ones are saved on the rule. Broken results carry structured locations (file, line, column, snippet) to fix from. Poorly defined rules do not run; they return validationIssues with plain fixes and count as unchecked. Contract rules return evidence: cases run, seed, shrunk counterexample, drift guard, or the SMT obligation. Generated cases are never a proof; only a Z3 unsat on the stated model earns proof checked (model), and a model that disagrees with the block is a stale-model failure.",
 			InputSchema: toolSchema(map[string]any{"file": fileArg, "block": blockArg})},
 		readToolDef{Name: "proof_obligation", Annotations: checkAnnotations,
 			Description: "Export SMT-LIB proof obligations for contract-proof rules in the editor, optionally for one file or block. Exporting is not proving; check_rules runs Z3 and the generated drift guard (unsat proves the stated result model, sat returns a counterexample, drift means the model is stale).",
@@ -1097,7 +1097,7 @@ func proposalChange(projectRoot string, args map[string]any) (fileChange, propos
 		item := proposal{
 			Title: title, File: path, BlockName: blockName, Mode: "append",
 			NewCode: rule.Text, Description: argString(args, "description"),
-			Diff: diff, Rule: rule,
+			Diff: diff, Rule: rule, RuleIssues: validateRuleProposal(rule, blockName),
 		}
 		sanitizeProposalText(&item)
 		return change, item, nil
@@ -2116,6 +2116,11 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 		change, item, err := changeFromArgs(projectRoot, args)
 		if err != nil {
 			return finish(readToolResult{}, err)
+		}
+		if item != nil && len(ruleValidationErrors(item.RuleIssues)) > 0 {
+			return finish(readToolResult{}, fmt.Errorf(
+				"rule definition needs fixing; no proposal was made. %s Redraft the structured rule with those fixes and propose again",
+				formatRuleValidationIssues(ruleValidationErrors(item.RuleIssues))))
 		}
 		return finish(readToolResult{
 			Tool:    name,
