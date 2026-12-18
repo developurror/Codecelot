@@ -660,3 +660,28 @@ test("rules tab offers language scope and code-subset proof wording", () => {
   assert.match(app, /proof \(Z3 code subset or model\)/);
   assert.match(app, /code-body proof:/);
 });
+
+// Debugger depth: gutter/block breakpoints, pause controls, watch
+// pins, snapshot scrubber, evaluate, lit call path, honest limits.
+test("debugger depth surface is wired with honest pause limits", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(app, /Breakpoints, watches, snapshots/);
+  assert.match(app, /toggleLineBreakpoint\(fileLine\)/);
+  assert.match(app, /toggleBlockBreakpoint\(block\)/);
+  assert.match(app, /resumeDebug\("continue"\)/);
+  assert.match(app, /resumeDebug\("step"\)/);
+  assert.match(app, /resumeDebug\("stop"\)/);
+  assert.match(app, /Pause on error/);
+  assert.match(app, /Pin watch/);
+  assert.match(app, /Snapshot scrubber/);
+  assert.match(app, /Evaluate in snapshot/);
+  assert.match(app, /callPathWireKeys/);
+  assert.match(app, /codecelot\.debugger\.\$\{project\}/);
+  assert.match(app, /pauses before its containing block runs, not mid-line/);
+  assert.match(app, /debug: debugRunOptions\(\)/);
+  assert.match(app, /args\.breakpoints/);
+  assert.match(styles, /\.wire\.callPathWire/);
+  assert.match(styles, /\.gutterLine/);
+  assert.match(styles, /\.debugPause/);
+});

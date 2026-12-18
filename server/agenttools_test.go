@@ -569,3 +569,43 @@ func TestProposeStructuredRuleWritesNothingAndApplyRefuses(t *testing.T) {
 		t.Fatalf("apply_change rule must refuse plainly: %v", err)
 	}
 }
+
+func TestChainDebugArgsValidation(t *testing.T) {
+	good := map[string]any{
+		"breakpoints": []any{map[string]any{
+			"file": "main.js", "blockName": "loadFeed",
+			"condition": "page > 1", "logpoint": "page={page}",
+		}},
+		"watches":      []any{"length(result.posts)", map[string]any{"expression": "result.total"}},
+		"evaluate":     []any{"length(result.posts)"},
+		"pauseOnError": true,
+	}
+	if err := chainDebugArgs(good); err != nil {
+		t.Fatalf("good debugger args refused: %v", err)
+	}
+	for name, args := range map[string]map[string]any{
+		"breakpoint without file": {"breakpoints": []any{map[string]any{"blockName": "x"}}},
+		"too many watches":        {"watches": make([]any, 21)},
+		"evaluate object":         {"evaluate": []any{map[string]any{"expression": "x"}}},
+		"pauseOnError text":       {"pauseOnError": "yes"},
+	} {
+		if err := chainDebugArgs(args); err == nil {
+			t.Fatalf("%s must be refused", name)
+		}
+	}
+	// The run_chain definition advertises the debugger options.
+	for _, def := range agentToolDefinitions() {
+		if def.Name != "run_chain" {
+			continue
+		}
+		properties, _ := def.InputSchema["properties"].(map[string]any)
+		for _, field := range []string{"breakpoints", "watches", "evaluate", "pauseOnError"} {
+			if properties[field] == nil {
+				t.Fatalf("run_chain schema missing %s", field)
+			}
+		}
+		if !strings.Contains(def.Description, "between blocks") {
+			t.Fatal("run_chain description must state the pause limit plainly")
+		}
+	}
+}

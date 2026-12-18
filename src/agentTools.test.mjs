@@ -144,3 +144,26 @@ test("ruleJobResult exposes invalid definitions with fixes", () => {
   assert.equal(out.data.results[0].validationIssues[0].severity, "error");
   assert.match(out.summary, /1 invalid definition/);
 });
+
+test("chain job result carries debugger snapshots, hits, watches, evaluations", () => {
+  const result = chainJobResult([
+    {
+      file: "main.js", name: "loadFeed", ok: true, input: { page: 1 },
+      output: { posts: [1] }, error: "", durationMs: 1,
+      snapshot: { phase: "after", blockName: "loadFeed" },
+      callPath: [{ label: "loadFeed" }],
+      breakpointHits: [{ file: "main.js", block: "loadFeed", message: "hit" }],
+      logpoints: [{ message: "[loadFeed] page=1" }],
+      watches: [{ expression: "length(result.posts)", value: 1 }],
+    },
+  ], 1, {
+    snapshots: [{ phase: "after" }],
+    evaluations: [{ expression: "length(result.posts)", ok: true, value: 1, error: "" }],
+    breakpointHits: [{ message: "hit" }],
+    note: "Agent run: hits recorded, execution continued.",
+  });
+  assert.equal(result.data.steps[0].snapshot.phase, "after");
+  assert.equal(result.data.steps[0].watches[0].value, 1);
+  assert.equal(result.data.evaluations[0].value, 1);
+  assert.match(result.data.debuggerNote, /continued/);
+});

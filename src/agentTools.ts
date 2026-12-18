@@ -270,10 +270,28 @@ export interface ChainJobStep {
   output: unknown;
   error: string;
   durationMs: number;
+  input?: unknown;
+  snapshot?: unknown;
+  callPath?: unknown;
+  breakpointHits?: unknown;
+  logpoints?: unknown;
+  watches?: unknown;
+}
+
+export interface ChainJobDebug {
+  snapshots?: unknown[];
+  evaluations?: { expression: string; ok: boolean; value: unknown; error: string }[];
+  breakpointHits?: unknown[];
+  logpoints?: unknown[];
+  note?: string;
 }
 
 // chainJobResult shapes run_chain output, outputs capped to plain JSON.
-export function chainJobResult(steps: ChainJobStep[], total = steps.length): JobResult {
+export function chainJobResult(
+  steps: ChainJobStep[],
+  total = steps.length,
+  debug: ChainJobDebug = {},
+): JobResult {
   const passed = steps.filter((step) => step.ok).length;
   const failed = steps.find((step) => !step.ok);
   return {
@@ -285,10 +303,23 @@ export function chainJobResult(steps: ChainJobStep[], total = steps.length): Job
         file: step.file,
         name: step.name,
         ok: step.ok,
+        input: cappedJson(step.input),
         output: cappedJson(step.output),
         error: step.error ? String(step.error).slice(0, 1000) : "",
         durationMs: Math.round(step.durationMs * 10) / 10,
+        ...(step.snapshot !== undefined ? { snapshot: cappedJson(step.snapshot) } : {}),
+        ...(step.callPath !== undefined ? { callPath: step.callPath } : {}),
+        ...(step.breakpointHits !== undefined ? { breakpointHits: step.breakpointHits } : {}),
+        ...(step.logpoints !== undefined ? { logpoints: step.logpoints } : {}),
+        ...(step.watches !== undefined ? { watches: cappedJson(step.watches) } : {}),
       })),
+      ...(debug.snapshots ? { snapshots: debug.snapshots.map((entry) => cappedJson(entry)) } : {}),
+      ...(debug.evaluations ? { evaluations: debug.evaluations.map((entry) => ({
+        ...entry, value: cappedJson(entry.value),
+      })) } : {}),
+      ...(debug.breakpointHits ? { breakpointHits: debug.breakpointHits } : {}),
+      ...(debug.logpoints ? { logpoints: debug.logpoints } : {}),
+      ...(debug.note ? { debuggerNote: debug.note } : {}),
     },
     blocks: uniqueRefs(steps.map((step) => ({ file: step.file, name: step.name }))),
     files: [...new Set(steps.map((step) => step.file))],

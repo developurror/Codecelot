@@ -143,7 +143,7 @@ func agentToolDefinitions() []readToolDef {
 			Description: "Export SMT-LIB proof obligations for contract-proof rules in the editor, optionally for one file or block. Exporting is not proving; check_rules runs Z3: a simple pure JavaScript/TypeScript/Vue body is translated first (proof checked, code subset), otherwise unsat proves the stated result model with the generated drift guard, sat returns a counterexample, drift means the model is stale.",
 			InputSchema: toolSchema(map[string]any{"file": fileArg, "block": blockArg})},
 		readToolDef{Name: "run_chain", Annotations: checkAnnotations,
-			Description: "Run a graph chain in the editor debugger: blocks in order, each output feeding the next input, with mocks or captured real inputs. One block is a chain of one.",
+			Description: "Run a graph chain in the editor debugger: blocks in order, each output feeding the next input, with mocks or captured real inputs. One block is a chain of one. Debugger depth: breakpoints (block or line, optional safe-expression condition, optional logpoint message), watches (safe expressions), evaluate (safe expressions against the last snapshot), and pauseOnError. Agent runs record breakpoint hits, logpoints, per-block plain-data snapshots, watch values, and the lit call path, then continue — only the editor UI holds a pause. Pauses are between blocks; a line breakpoint pauses before its containing block, not mid-line. Expressions name input fields plus input/result/output/instance/previous and length()/contains(); no project calls, no mutation, no locals from inside a running block.",
 			InputSchema: toolSchema(map[string]any{
 				"blocks": map[string]any{
 					"type": "array", "description": "Blocks to run, in order",
@@ -157,6 +157,26 @@ func agentToolDefinitions() []readToolDef {
 					},
 				},
 				"input": map[string]any{"type": "object", "description": "Input values for the first block", "additionalProperties": true},
+				"breakpoints": map[string]any{
+					"type": "array", "description": "Breakpoints to record hits for (max 50): {file, blockName or block, line for a line breakpoint, condition, logpoint, enabled}",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"file": stringArg("Project-relative file"), "blockName": stringArg("Block name"),
+							"block": stringArg("Block name (alias)"), "line": intArg("Whole-file line for a line breakpoint"),
+							"kind": stringArg("block or line"), "condition": stringArg("Safe expression; pause only when true"),
+							"logpoint": stringArg("Message template with {expression} parts; prints instead of pausing"),
+							"enabled":  boolArgSchema("False records nothing"),
+						},
+						"additionalProperties": false,
+					},
+				},
+				"watches": map[string]any{
+					"type": "array", "description": "Watch expressions evaluated per snapshot (max 20), strings or {expression, label}",
+					"items": map[string]any{"type": []string{"string", "object"}},
+				},
+				"evaluate":     stringListSchema("Safe expressions evaluated against the last snapshot (max 20)"),
+				"pauseOnError": boolArgSchema("Record an error snapshot and call path when a block fails"),
 			}, "blocks")},
 		readToolDef{Name: "project_status", Annotations: checkAnnotations,
 			Description: "Project run status: processes running in the agent container and recent checkpoints.",
@@ -1581,6 +1601,9 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 			if err != nil {
 				return preparedTool{}, err
 			}
+			if err := chainDebugArgs(args); err != nil {
+				return preparedTool{}, err
+			}
 			names := []string{}
 			for _, block := range blocks {
 				names = append(names, block.Name)
@@ -2025,6 +2048,78 @@ func chainBlockArgs(args map[string]any) ([]blockRef, error) {
 		blocks = append(blocks, blockRef{File: file, Name: name})
 	}
 	return blocks, nil
+}
+
+// chainDebugArgs validates run_chain debugger options before a job
+// exists: caps and shapes only. Expression parsing happens in the
+// editor's safe evaluator, which reports unreadable expressions plainly.
+func chainDebugArgs(args map[string]any) error {
+	if raw, present := args["breakpoints"]; present {
+		list, ok := raw.([]any)
+		if !ok {
+			return errors.New("run_chain breakpoints must be an array of {file, blockName, line, condition, logpoint}")
+		}
+		if len(list) > 50 {
+			return errors.New("run_chain is limited to 50 breakpoints")
+		}
+		for _, item := range list {
+			entry, ok := item.(map[string]any)
+			if !ok {
+				return errors.New("each run_chain breakpoint needs {file, blockName} or {file, line}")
+			}
+			file, _ := entry["file"].(string)
+			blockName, _ := entry["blockName"].(string)
+			if blockName == "" {
+				blockName, _ = entry["block"].(string)
+			}
+			_, hasLine := entry["line"].(float64)
+			if strings.TrimSpace(file) == "" || (strings.TrimSpace(blockName) == "" && !hasLine) {
+				return errors.New("each run_chain breakpoint needs {file, blockName} or {file, line}")
+			}
+			for _, field := range []string{"condition", "logpoint"} {
+				if value, present := entry[field]; present {
+					text, ok := value.(string)
+					if !ok || len(text) > 500 {
+						return fmt.Errorf("run_chain breakpoint %s must be text up to 500 characters", field)
+					}
+				}
+			}
+		}
+	}
+	for _, field := range []string{"watches", "evaluate"} {
+		raw, present := args[field]
+		if !present {
+			continue
+		}
+		list, ok := raw.([]any)
+		if !ok || len(list) > 20 {
+			return fmt.Errorf("run_chain %s must be an array of at most 20 expressions", field)
+		}
+		for _, item := range list {
+			switch value := item.(type) {
+			case string:
+				if len(value) > 500 {
+					return fmt.Errorf("run_chain %s expressions are limited to 500 characters", field)
+				}
+			case map[string]any:
+				if field == "evaluate" {
+					return errors.New("run_chain evaluate entries must be expression strings")
+				}
+				expression, _ := value["expression"].(string)
+				if strings.TrimSpace(expression) == "" || len(expression) > 500 {
+					return errors.New("each run_chain watch needs an expression up to 500 characters")
+				}
+			default:
+				return fmt.Errorf("run_chain %s entries must be expression strings", field)
+			}
+		}
+	}
+	if raw, present := args["pauseOnError"]; present {
+		if _, ok := raw.(bool); !ok {
+			return errors.New("run_chain pauseOnError must be true or false")
+		}
+	}
+	return nil
 }
 
 // startProjectProcess starts one script/manual command through the
