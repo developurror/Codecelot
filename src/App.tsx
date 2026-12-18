@@ -13,7 +13,8 @@ import { applyChainClick, chainCandidates } from "./chain.ts";
 import {
   appendSnapshot, blockForLine, debugContext, emptyDebuggerState,
   evaluateDebugExpression, litWireKeys, sanitizeDebuggerState,
-  toggleBreakpoint, validateDebugExpression, watchValues,
+  toggleBreakpoint, trackDataWatches, trackedDataValuesAt,
+  validateDebugExpression, watchRowsForSnapshots, watchValues,
   type Breakpoint, type DebugPause, type DebugResume,
   type DebugSnapshot, type DebuggerState,
 } from "./debugger.ts";
@@ -3684,6 +3685,36 @@ export function App() {
     ?? null;
   const selectedSnapshotIndex = selectedSnapshot
     ? debugSnapshots.findIndex((entry) => entry.id === selectedSnapshot.id) : -1;
+  // snapshotWatchRows is shared by the snapshot list, watch list, and
+  // graph box: current pins (including tracked data) per moment, so
+  // pins added after a run still show against recorded snapshots.
+  const snapshotWatchRows = watchRowsForSnapshots(
+    debugSnapshots, debuggerState.watches,
+  );
+  const selectedSnapshotWatchRows = snapshotWatchRows[selectedSnapshotIndex]
+    ?? selectedSnapshot?.watches ?? [];
+  // Selected data nodes: the single selected block plus every data
+  // block in a Shift-clicked multi-selection (the graph chain).
+  const selectedDataBlocks = [...new Map(
+    [...chainBlocks, ...(selectedBlock ? [selectedBlock] : [])]
+      .filter((block) => block.kind === "data")
+      .map((block) => [block.id, block]),
+  ).values()];
+  const untrackedDataBlocks = selectedDataBlocks.filter((block) =>
+    !debuggerState.watches.some((watch) => watch.dataName === block.name
+      && (watch.dataFile ?? currentFile) === currentFile));
+
+  // trackSelectedData adds selected data nodes to the watch list.
+  function trackSelectedData() {
+    if (untrackedDataBlocks.length === 0) return;
+    const names = untrackedDataBlocks.map((block) => block.name);
+    setDebuggerState((previous) => ({
+      ...previous,
+      watches: trackDataWatches(previous.watches, currentFile, names),
+    }));
+    setWatchError("");
+    log(`Tracking data: ${names.join(", ")}`);
+  }
 
   // evaluateInSnapshot runs one safe expression against the selected
   // moment. Read-only by construction: the expression language has no
@@ -3696,7 +3727,13 @@ export function App() {
     const values = selectedSnapshot.input && typeof selectedSnapshot.input === "object"
       ? selectedSnapshot.input as Record<string, unknown> : {};
     const checked = evaluateDebugExpression(evaluateDraft, debugContext({
-      values, output: selectedSnapshot.output, instance: selectedSnapshot.instance,
+      values: {
+        ...values,
+        ...trackedDataValuesAt(
+          debugSnapshots, debuggerState.watches, selectedSnapshotIndex,
+        ),
+      },
+      output: selectedSnapshot.output, instance: selectedSnapshot.instance,
       previous: selectedSnapshot.previous,
       blockName: selectedSnapshot.blockName, file: selectedSnapshot.file,
     }));
@@ -4771,6 +4808,11 @@ export function App() {
     const selectedEvent = allEvents.find((event) =>
       networkEventKey(event) === selectedNetworkKey) ?? null;
     const noBodies = settings.captureLiveBodies && diagnostics.eventsSeen > 0 && diagnostics.bodiesCaptured === 0;
+    const networkStatus = captureStatusLabel(
+      captureStatus, settings.captureLiveBodies, runningCapturePorts(),
+    );
+    const networkDisconnected = networkStatus === "No network connected"
+      && allEvents.length === 0;
     const filters: { id: NetworkFilter; label: string }[] = [
       { id: "all", label: "All" },
       { id: "errors", label: "Errors" },
@@ -4784,32 +4826,33 @@ export function App() {
           <span
             className="lightbulb"
             title={mode === "debugger"
-              ? "Failed requests and browser runtime errors related to the active file or selected node/chain only. Click a row to inspect headers and bodies and jump to the faulty block/line; click it again to collapse. The full request list lives in Run project ▸ Monitor, response times in Performance."
-              : "Requests from the running app, like a browser network tab. Click a row to inspect headers and bodies and jump to the faulty block/line; click it again to collapse. Body and header capture is opt-in in Settings ▸ General; cookie/auth values are redacted, bodies stay in memory."}
+              ? `Errors for ${debuggerScopeLabel}. Click a row to inspect. Full list: Run project ▸ Monitor.`
+              : "Click a row to inspect. Capture: Settings ▸ General."}
           >
             <i className="fa-solid fa-lightbulb" aria-hidden="true" />
           </span>
         </div>
-        {mode === "debugger" ? (
-          <p className="panelText">
-            Scope: {debuggerScopeLabel} · {scopedErrors.length} error{scopedErrors.length === 1 ? "" : "s"}
-            {" "}· capture {settings.captureLiveBodies ? "on" : "off"}
-          </p>
+        {networkDisconnected ? (
+          <p className="panelText">No network connected</p>
+        ) : mode === "debugger" ? (
+          scopedErrors.length > 0 || !networkStatus.startsWith("Connected") ? (
+            <p className="panelText">
+              {scopedErrors.length} error{scopedErrors.length === 1 ? "" : "s"}
+              {networkStatus.startsWith("Connected") ? "" : ` · ${networkStatus}`}
+            </p>
+          ) : null
         ) : (
           <p className="panelText">
-            Capture {settings.captureLiveBodies ? "on" : "off"} · {diagnostics.eventsSeen} events · {diagnostics.bodiesCaptured} with bodies
+            {networkStatus} · {diagnostics.eventsSeen} events · {diagnostics.bodiesCaptured} with bodies
             {" "}· {liveMatched.events} matched / {liveMatched.blocks} block hits
             {noBodies ? " · no bodies yet" : ""}
-            {lastLive ? <> · last {liveEventLabel(lastLive.event)} → {lastLive.matches.map((match) => match.blockName).join(", ")}</> : " · no graph match yet"}
+            {lastLive ? <> · last {liveEventLabel(lastLive.event)} → {lastLive.matches.map((match) => match.blockName).join(", ")}</> : ""}
           </p>
         )}
-        <p className="panelText">
-          {captureStatusLabel(captureStatus, settings.captureLiveBodies, runningCapturePorts())}
-        </p>
         {livePollError ? (
           <p className="runFieldError">Capture poll failing: {livePollError}</p>
         ) : null}
-        {mode === "monitor" ? (
+        {mode === "monitor" && !networkDisconnected ? (
           <div className="panelActions networkFilters" role="group" aria-label="Network filter">
             {filters.map((filter) => (
               <button
@@ -4824,18 +4867,18 @@ export function App() {
             ))}
           </div>
         ) : null}
-        {visibleEvents.length === 0 ? (
+        {visibleEvents.length === 0 && !networkDisconnected ? (
           <p className="panelText">
             {mode === "debugger"
-              ? `No network or runtime errors for ${debuggerScopeLabel} yet. Run the project, open the agent preview, and poke the app. The full request list is in Run project ▸ Monitor.`
-              : `No ${networkFilter === "all" ? "" : `${networkFilter} `}requests yet. Run the project, open the agent preview, and poke the app.`}
+              ? "No errors."
+              : `No ${networkFilter === "all" ? "" : `${networkFilter} `}requests yet.`}
           </p>
         ) : (
           <ul className="networkEventList">
             {visibleEvents.map((event) => renderNetworkRow(event))}
           </ul>
         )}
-        {mode === "monitor" ? (
+        {mode === "monitor" && !networkDisconnected ? (
           <>
             <details className="captureDetails">
               <summary>Capture detail</summary>
@@ -4859,6 +4902,9 @@ export function App() {
     const allEvents = allNetworkEvents();
     const routes = networkPerformance(allEvents);
     const slowest = slowestNetworkEvents(allEvents, 10);
+    const networkStatus = captureStatusLabel(
+      captureStatus, settings.captureLiveBodies, runningCapturePorts(),
+    );
     const formatMs = (value: number) => value ? `${Math.round(value)} ms` : "—";
     return (
       <div className="captureStatus networkInspector networkPerformance">
@@ -4866,13 +4912,15 @@ export function App() {
           <span>Network performance</span>
           <span
             className="lightbulb"
-            title="Response times for captured requests from the running app, grouped by route. Avg/p95/max use requests that carry a duration; error rate counts every request in the route. Click a slowest request to inspect it, click again to collapse. Full request list: Run project ▸ Monitor."
+            title="Response times by route. Click a request to inspect."
           >
             <i className="fa-solid fa-lightbulb" aria-hidden="true" />
           </span>
         </div>
         {allEvents.length === 0 ? (
-          <p className="panelText">No requests captured yet. Run the project, open the agent preview, and poke the app.</p>
+          <p className="panelText">
+            {networkStatus === "No network connected" ? networkStatus : "No requests captured yet."}
+          </p>
         ) : (
           <>
             <table className="perfTable networkPerfTable">
@@ -4902,7 +4950,7 @@ export function App() {
                 </ul>
               </>
             ) : (
-              <p className="panelText">No timed requests yet, so there are no response times to rank.</p>
+              <p className="panelText">No timed requests yet.</p>
             )}
           </>
         )}
@@ -4916,13 +4964,23 @@ export function App() {
   function renderInputSource(block: CodeBlock | null, focus: CodeBlock[] = block ? [block] : []) {
     const diagnosis = block ? realDiagnosisFor(focus.length ? focus : [block]) : null;
     const real = diagnosis?.choice ?? null;
+    const networkStatus = captureStatusLabel(
+      captureStatus, settings.captureLiveBodies, runningCapturePorts(),
+    );
     return (
       <div className="inputSource">
         <label className="runField">
-          Input source
+          <span>
+            Input source{" "}
+            <span
+              className="lightbulb"
+              title="Mock: guessed. Real: latest captured body. Run the project and open the preview to connect."
+            >
+              <i className="fa-solid fa-lightbulb" aria-hidden="true" />
+            </span>
+          </span>
           <select
             value={inputSource}
-            title="Mock inputs are guessed from how the code uses each name. Real input is the latest captured request/response body from the running app (opt-in capture in Settings)."
             onChange={(event) => setInputSource(event.target.value as "mock" | "real")}
           >
             <option value="mock">Mock (guessed)</option>
@@ -4933,12 +4991,13 @@ export function App() {
         </label>
         {real ? (
           <p className="panelText">Matched: {real.matchReason}.</p>
-        ) : diagnosis ? (
-          <p className="panelText">{diagnosis.reason}</p>
-        ) : null}
-        <p className="panelText">
-          {captureStatusLabel(captureStatus, settings.captureLiveBodies, runningCapturePorts())}
-        </p>
+        ) : (
+          <p className="panelText">
+            {networkStatus.startsWith("Connected")
+              ? "No matching real input."
+              : networkStatus}
+          </p>
+        )}
       </div>
     );
   }
@@ -4962,8 +5021,9 @@ export function App() {
     if (specs.length === 0) return null;
     return (
       <details className="mocksPanel">
-        <summary>Mocks used ({specs.length})</summary>
-        <p className="panelText">Guessed from how the code uses each name. Override any mock with JSON; empty keeps the guess.</p>
+        <summary title="Guessed mocks. Override with JSON; empty keeps the guess.">
+          Mocks used ({specs.length})
+        </summary>
         {specs.map((spec: MockSpec) => (
           <div key={spec.name} className="mockRow">
             <p className="mockHead">
@@ -5029,25 +5089,35 @@ export function App() {
   function renderDebuggerPanel() {
     const snapshot = selectedSnapshot;
     const watchRows = snapshot
-      ? debuggerState.watches.map((watch) => {
-          const stored = snapshot.watches.find((entry) => entry.id === watch.id);
-          if (stored) return stored;
-          return watchValues([watch], debugContext({
-            values: snapshot.input && typeof snapshot.input === "object"
-              ? snapshot.input as Record<string, unknown> : {},
-            output: snapshot.output, instance: snapshot.instance,
-            previous: snapshot.previous,
-            blockName: snapshot.blockName, file: snapshot.file,
-          }))[0];
-        })
+      ? snapshotWatchRows[selectedSnapshotIndex]
+        ?? watchValues(debuggerState.watches, debugContext({
+          values: {
+            ...(snapshot.input && typeof snapshot.input === "object"
+              ? snapshot.input as Record<string, unknown> : {}),
+            ...trackedDataValuesAt(
+              debugSnapshots, debuggerState.watches, selectedSnapshotIndex,
+            ),
+          },
+          output: snapshot.output, instance: snapshot.instance,
+          previous: snapshot.previous,
+          blockName: snapshot.blockName, file: snapshot.file,
+        }))
       : [];
+    const sectionLabel = (label: string, title: string) => (
+      <div className="runPanelLabel debugSectionLabel">
+        <span>{label}</span>
+        <span className="lightbulb" title={title}>
+          <i className="fa-solid fa-lightbulb" aria-hidden="true" />
+        </span>
+      </div>
+    );
     return (
       <div className="runPanel debuggerPanel">
         <div className="panelHeading">
           <span><i className="fa-solid fa-bug" aria-hidden="true" /> Breakpoints, watches, snapshots</span>
           <span
             className="lightbulb"
-            title="Click a line number in the editor gutter for a line breakpoint, or the dot on a graph box / chain step for a block breakpoint. Pauses hold between blocks: a line breakpoint pauses before its containing block runs and points at the line, because browser JavaScript cannot freeze a running function mid-line. Conditions, watches, and evaluate use safe expressions over input names plus input, result, output, instance, previous — no calls into project code, no mutation."
+            title="Gutter line or block dot toggles a breakpoint. Pauses between blocks, not mid-line. Safe expressions only."
           >
             <i className="fa-solid fa-lightbulb" aria-hidden="true" />
           </span>
@@ -5080,9 +5150,7 @@ export function App() {
           />
           Pause on error
         </label>
-        {debuggerState.breakpoints.length === 0 ? (
-          <p className="panelText">No breakpoints yet. Click a gutter line number or a block dot.</p>
-        ) : (
+        {debuggerState.breakpoints.length === 0 ? null : (
           <ul className="breakpointList">
             {debuggerState.breakpoints.map((breakpoint) => (
               <li key={breakpoint.id} className={breakpoint.enabled ? "" : "breakpointOff"}>
@@ -5163,19 +5231,37 @@ export function App() {
             ))}
           </ul>
         )}
-        <p className="runPanelLabel">Watch pins</p>
-        {debuggerState.watches.length === 0 ? (
-          <p className="panelText">Pin an expression to watch it change per snapshot, for example length(todos) or result.total.</p>
-        ) : (
+        {sectionLabel("Watch pins", "Pin an expression, e.g. length(todos). Shown per snapshot.")}
+        <div className="debugAddRow">
+          <button
+            type="button"
+            disabled={untrackedDataBlocks.length === 0}
+            title={selectedDataBlocks.length === 0
+              ? "Select one or more data nodes in the graph (Shift-click for several)."
+              : untrackedDataBlocks.length === 0
+                ? "Selected data already tracked."
+                : `Track ${untrackedDataBlocks.map((block) => block.name).join(", ")} in the watch list.`}
+            onClick={trackSelectedData}
+          >
+            <i className="fa-solid fa-database" aria-hidden="true" /> Track selected data
+            {selectedDataBlocks.length ? ` (${selectedDataBlocks.length})` : ""}
+          </button>
+        </div>
+        {debuggerState.watches.length === 0 ? null : (
           <ul className="watchList">
             {debuggerState.watches.map((watch) => {
               const row = watchRows.find((entry) => entry.id === watch.id);
               return (
                 <li key={watch.id} className={row?.changed ? "watchChanged" : ""}>
-                  <code>{watch.label || watch.expression}</code>
+                  <code title={watch.dataName ? `Tracked data · ${watch.dataFile ?? currentFile}` : undefined}>
+                    {watch.dataName ? (
+                      <i className="fa-solid fa-database" aria-hidden="true" />
+                    ) : null}{" "}
+                    {watch.label || watch.expression}
+                  </code>
                   <span>{row
                     ? row.ok ? displayValue(row.value, 500) : `✕ ${row.error}`
-                    : "no snapshot yet"}</span>
+                    : "—"}</span>
                   <button
                     type="button"
                     className="iconButton"
@@ -5196,7 +5282,7 @@ export function App() {
         <div className="debugAddRow">
           <input
             value={watchDraft}
-            placeholder="length(todos)"
+            placeholder="length(todos) or result.total"
             aria-label="Watch expression"
             onChange={(event) => setWatchDraft(event.target.value)}
             onKeyDown={(event) => { if (event.key === "Enter") (event.currentTarget.nextElementSibling as HTMLButtonElement | null)?.click(); }}
@@ -5218,9 +5304,9 @@ export function App() {
           </button>
         </div>
         {watchError ? <p className="runFieldError">{watchError}</p> : null}
-        <p className="runPanelLabel">Snapshots</p>
+        {sectionLabel("Snapshots", "Click a snapshot to inspect. Scrubbing does not re-run.")}
         {debugSnapshots.length === 0 ? (
-          <p className="panelText">Run a chain or the graph; each block records a plain-data snapshot you can scrub without re-running.</p>
+          <p className="panelText">No snapshots yet.</p>
         ) : (
           <>
             <div className="debugAddRow">
@@ -5251,6 +5337,47 @@ export function App() {
                 <i className="fa-solid fa-forward-step" aria-hidden="true" />
               </button>
             </div>
+            <ol className="snapshotList" aria-label="Snapshots in call order">
+              {debugSnapshots.map((entry, index) => (
+                <li key={entry.id}>
+                  <button
+                    type="button"
+                    className={[
+                      "snapshotListItem",
+                      index === selectedSnapshotIndex ? "snapshotListSelected" : "",
+                      entry.phase === "error" ? "snapshotListError" : "",
+                    ].join(" ")}
+                    aria-current={index === selectedSnapshotIndex ? "true" : undefined}
+                    title={`Inspect snapshot ${index + 1}: ${entry.phase} ${entry.blockName}`}
+                    onClick={() => setSelectedSnapshotId(entry.id)}
+                  >
+                    <span className="snapshotListHead">
+                      <span className="chainBadge">{index + 1}</span>
+                      <strong>{entry.phase} {entry.blockName}</strong>
+                      {entry.durationMs !== undefined ? (
+                        <span className="snapshotListTime">
+                          {entry.durationMs.toFixed(1)} ms
+                        </span>
+                      ) : null}
+                    </span>
+                    {snapshotWatchRows[index]?.length ? (
+                      <span className="snapshotWatchValues">
+                        {snapshotWatchRows[index].map((row) => (
+                          <span
+                            key={row.id}
+                            className={row.changed ? "watchChanged" : ""}
+                          >
+                            <code>{row.expression}</code>
+                            {": "}
+                            {row.ok ? displayValue(row.value, 200) : `✕ ${row.error}`}
+                          </span>
+                        ))}
+                      </span>
+                    ) : null}
+                  </button>
+                </li>
+              ))}
+            </ol>
             {snapshot ? (
               <div className="snapshotDetail">
                 <p className="panelText">
@@ -5258,16 +5385,6 @@ export function App() {
                   {snapshot.line ? ` · line ${snapshot.line}` : ""}
                   {snapshot.durationMs !== undefined ? ` · ${snapshot.durationMs.toFixed(1)} ms` : ""}
                 </p>
-                {snapshot.callPath.length ? (
-                  <p className="callPathLine">
-                    {snapshot.callPath.map((entry, index) => (
-                      <span key={`${entry.blockId}-${index}`}>
-                        {index > 0 ? " → " : ""}
-                        <span className="chainBadge">{index + 1}</span> {entry.label}
-                      </span>
-                    ))}
-                  </p>
-                ) : null}
                 <span className="runPanelLabel">Input</span>
                 <pre className="previewOutput">{displayValue(snapshot.input, 2000)}</pre>
                 {snapshot.error ? (
@@ -5294,7 +5411,10 @@ export function App() {
             ) : null}
           </>
         )}
-        <p className="runPanelLabel">Evaluate in snapshot</p>
+        {sectionLabel(
+          "Evaluate in snapshot",
+          "Safe expressions: input names, result, previous, length(), contains(). No project calls or mutation.",
+        )}
         <div className="debugAddRow">
           <input
             value={evaluateDraft}
@@ -5310,11 +5430,6 @@ export function App() {
         {evaluateResult ? (
           <pre className={evaluateResult.ok ? "previewOutput" : "runFieldError"}>{evaluateResult.text}</pre>
         ) : null}
-        <p className="panelText">
-          Safe expressions only: input names, input, result, output, instance, previous,
-          length(), contains(), arithmetic and comparisons. No project calls, no mutation,
-          no locals from inside a running block.
-        </p>
       </div>
     );
   }
@@ -5325,7 +5440,7 @@ export function App() {
         <span>Graph chain</span>
         <span
           className="lightbulb"
-          title="Click a block to start a chain of one. Hold Shift to highlight connected next blocks, then Shift-click one to add it; repeat to extend. Each output feeds the next block. Shift-click a chained block to remove its tail; Escape or Clear chain returns to the selected block."
+          title="Shift-click connected blocks to extend the chain. Output feeds the next block."
         >
           <i className="fa-solid fa-lightbulb" aria-hidden="true" />
         </span>
@@ -6720,9 +6835,17 @@ export function App() {
       if (!lastSnapshot) {
         return { expression, ok: false, value: undefined, error: "no snapshot was recorded" };
       }
+      const agentSnapshots = shapedSteps
+        .map((step) => step.snapshot as DebugSnapshot | undefined)
+        .filter((entry): entry is DebugSnapshot => entry !== undefined);
       const checked = evaluateDebugExpression(expression, debugContext({
-        values: lastSnapshot.input && typeof lastSnapshot.input === "object"
-          ? lastSnapshot.input as Record<string, unknown> : {},
+        values: {
+          ...(lastSnapshot.input && typeof lastSnapshot.input === "object"
+            ? lastSnapshot.input as Record<string, unknown> : {}),
+          ...trackedDataValuesAt(
+            agentSnapshots, agentDebug.watches, agentSnapshots.length - 1,
+          ),
+        },
         output: lastSnapshot.output, instance: lastSnapshot.instance,
         previous: lastSnapshot.previous,
         blockName: lastSnapshot.blockName, file: lastSnapshot.file,
@@ -10469,9 +10592,9 @@ export function App() {
                       <span>in: {saved?.inputs ?? (block.inputs.join(", ") || "—")}</span>
                       <span>out: {saved?.outputs ?? (block.outputs.join(", ") || "—")}</span>
                     </div>
-                    {selectedSnapshot?.blockId === block.id && selectedSnapshot.watches.length ? (
+                    {selectedSnapshot?.blockId === block.id && selectedSnapshotWatchRows.length ? (
                       <div className="blockWatchPins">
-                        {selectedSnapshot.watches.map((watch) => (
+                        {selectedSnapshotWatchRows.map((watch) => (
                           <span key={watch.id} className={watch.changed ? "watchPinChanged" : ""}>
                             <i className="fa-solid fa-thumbtack" aria-hidden="true" /> {watch.expression} = {watch.ok ? displayValue(watch.value, 200) : `✕ ${watch.error}`}
                           </span>

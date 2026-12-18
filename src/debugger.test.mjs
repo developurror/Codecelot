@@ -5,7 +5,8 @@ import {
   appendSnapshot, blockForLine, callPathFromBlocks, callPathFromStack,
   debugContext, evaluateDebugExpression, litWireKeys, makeSnapshot,
   matchingBreakpoints, renderLogpoint, sanitizeDebuggerState,
-  snapshotValue, toggleBreakpoint, validateDebugExpression, watchValues,
+  snapshotValue, toggleBreakpoint, trackDataWatches, trackedDataValuesAt,
+  validateDebugExpression, watchRowsForSnapshots, watchValues,
 } from "./debugger.ts";
 
 const source = [
@@ -73,6 +74,60 @@ test("watch pins evaluate per snapshot and mark changes", () => {
   assert.deepEqual(first.map((entry) => [entry.value, entry.changed]), [[1, false], [1, false]]);
   const second = watchValues(watches, debugContext({ values: { todos: [1, 2] }, output: { total: 1 } }), first);
   assert.deepEqual(second.map((entry) => [entry.value, entry.changed]), [[2, true], [1, false]]);
+});
+
+test("tracked data pins dedupe, upgrade manual pins, and carry values per snapshot", () => {
+  const dataSource = [
+    "const total = { value: 1 };",
+    "const posts = { value: [] };",
+    "export function loadFeed() { return total.value; }",
+  ].join("\n");
+  const dataBlocks = parseBlocks(dataSource, "feed.js");
+  const total = dataBlocks.find((block) => block.name === "total");
+  const loadFeed = dataBlocks.find((block) => block.name === "loadFeed");
+  assert.equal(total.kind, "data");
+
+  let watches = trackDataWatches(
+    [{ id: "watch:total", expression: "total" }],
+    "Feed.vue",
+    ["total", "posts", "total", "not a name"],
+  );
+  assert.deepEqual(watches.map((watch) => [watch.expression, watch.dataName]), [
+    ["total", "total"],
+    ["posts", "posts"],
+  ]);
+  assert.equal(trackDataWatches(watches, "Feed.vue", ["total", "posts"]), watches);
+
+  const snapshots = [
+    makeSnapshot({ file: "Feed.vue", block: total, phase: "before", values: {} }),
+    makeSnapshot({
+      file: "Feed.vue", block: total, phase: "after",
+      values: { total: 999 }, output: { value: 1 },
+    }),
+    makeSnapshot({
+      file: "Feed.vue", block: loadFeed, phase: "after",
+      values: { total: 999 }, output: 1,
+    }),
+    makeSnapshot({
+      file: "Feed.vue", block: total, phase: "after",
+      values: {}, output: { value: 2 },
+    }),
+  ];
+  const rows = watchRowsForSnapshots(snapshots, watches);
+  assert.equal(rows[0][0].ok, false);
+  assert.deepEqual(rows[1][0].value, { value: 1 });
+  assert.deepEqual(rows[2][0].value, { value: 1 });
+  assert.deepEqual(rows[3][0].value, { value: 2 });
+  assert.equal(rows[3][0].changed, true);
+  assert.deepEqual(
+    trackedDataValuesAt(snapshots, watches, 2).total,
+    { value: 1 },
+  );
+  const restored = sanitizeDebuggerState({ watches });
+  assert.deepEqual(
+    restored.watches.map((watch) => [watch.dataFile, watch.dataName]),
+    [["Feed.vue", "total"], ["Feed.vue", "posts"]],
+  );
 });
 
 test("snapshots copy plain data, cap history, and name live values", () => {
@@ -166,6 +221,24 @@ test("runChain pauses at breakpoints, steps, logs, snapshots, watches", async ()
   assert.equal(steps[0].watches[0].value, "hi");
   assert.deepEqual(steps[1].callPath.map((entry) => entry.label), ["validateTitle", "createTodo"]);
   assert.equal(snapshots.filter((entry) => entry.phase === "after").length, 2);
+});
+
+test("runChain tracked data watch shows in later steps", async () => {
+  const dataSource = [
+    "export const total = { value: 3 };",
+    "export function loadFeed() { return { total: total.value }; }",
+  ].join("\n");
+  const dataBlocks = parseBlocks(dataSource, "feed.js");
+  const total = dataBlocks.find((block) => block.name === "total");
+  const loadFeed = dataBlocks.find((block) => block.name === "loadFeed");
+  const registry = loadRegistry([{ path: "feed.js", text: dataSource }], () => {});
+  const steps = await runChain(
+    registry, [total, loadFeed], {}, {}, "feed.js", undefined,
+    { debug: { watches: trackDataWatches([], "feed.js", ["total"]) } },
+  );
+  assert.deepEqual(steps[0].watches[0].value, { value: 3 });
+  assert.deepEqual(steps[1].watches[0].value, { value: 3 });
+  assert.deepEqual(steps[1].snapshot.watches[0].value, { value: 3 });
 });
 
 test("runChain stop at a breakpoint runs nothing after it; error pause snapshots", async () => {

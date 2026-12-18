@@ -509,7 +509,7 @@ export function captureStatusLabel(
   captureEnabled: boolean,
   runningPorts: number[] = [],
 ): string {
-  if (!captureEnabled) return "capture off (Settings ▸ General)";
+  if (!captureEnabled) return "Capture off";
   const ports = status?.ports ?? [];
   const relevant = runningPorts.length
     ? ports.filter((entry) => runningPorts.includes(entry.port))
@@ -517,15 +517,15 @@ export function captureStatusLabel(
   const connected = relevant.find((entry) => entry.pageConnected);
   if (connected) {
     return connected.pageCapture
-      ? `capture armed · page connected (port ${connected.port}, interceptor v${connected.interceptorVersion})`
-      : `capture armed · page connected but not capturing yet (port ${connected.port}) — it switches on within a few seconds, or reopen the agent preview`;
+      ? `Connected · port ${connected.port}`
+      : `Connected · capture starting · port ${connected.port}`;
   }
   const armed = relevant.find((entry) => entry.armed && entry.capture)
     ?? (runningPorts.length ? { port: runningPorts[0] } : null);
   if (armed) {
-    return `capture armed for port ${armed.port} · waiting for the app page — open the agent preview`;
+    return `Waiting for preview · port ${armed.port}`;
   }
-  return "capture on · waiting for a running project port to arm";
+  return "No network connected";
 }
 
 // eventKeepScore ranks events when the buffer must prune: bodies,
@@ -2635,22 +2635,13 @@ export function diagnoseRealInputForBlocks(
   }
 
   const names = focus.map((block) => block.name).join(" / ") || base || "this block";
-  const lookingFor = [
-    ...calls.map((call) => `${call.client}.${call.method}()`),
-    ...wantedTokens.map((token) => `/${token}`),
-  ];
   let reason: string;
   if (events.length === 0) {
-    reason = "No preview events seen yet. Open the agent preview and poke the app; requests should appear in Capture status.";
+    reason = "No network connected.";
   } else if (withBodies.length === 0) {
-    reason = `${events.length} preview event${events.length === 1 ? "" : "s"} seen, but none carried a body. `
-      + "Check the capture status above: if the page is not connected, open the agent preview; "
-      + "if it is connected, poke the part of the app that makes a fetch/XHR API call.";
+    reason = "No captured bodies yet.";
   } else {
-    const seen = [...new Set(withBodies.slice(0, 4).map((event) => liveEventLabel(event)))].join(", ");
-    reason = `Captured bodies exist (${seen}), but none match ${names}`
-      + (lookingFor.length ? ` (looking for ${[...new Set(lookingFor)].join(", ")})` : "")
-      + ". Poke the part of the app that calls it, or check the path in Capture status.";
+    reason = `No captured body matches ${names}.`;
   }
   return { choice: null, reason, apiMethods, wantedTokens };
 }
