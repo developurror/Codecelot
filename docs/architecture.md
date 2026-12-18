@@ -392,8 +392,15 @@ freeze while typing, so unfinished code gets no new highlights.
 Completion (Ctrl+Space, or typing a dot after a short configurable
 pause; popup anchored to the measured caret, arrow keys, Enter/Tab,
 Esc or clicking outside closes; auto-import side edits apply with the
-item), hover, and go to definition use the same session; shortcuts
-are remappable. Without
+item), hover, go to definition, and peek definition use the same
+session; shortcuts are remappable. Ctrl-hover (Cmd on macOS) a
+called function underlines its name; Ctrl-click sandwiches a
+read-only preview editor under the call line, pushing following
+code down. Peek never navigates by itself: its Jump button opens
+the definition, Close/Escape/editing hides it, and multiple
+definitions page with previous/next. Outside-project definitions
+show that plainly plus hover text when available; secret files are
+never previewed. Without
 the agent container, or for other languages, the strip says so
 plainly and the built-in save-time checks still run. Secret files
 are never sent to a server.
@@ -422,9 +429,12 @@ caps named when trimmed, stale documents closed) on the same
 idle/save timing, so project diagnostics cover other files: a Project
 chip in the strip opens the grouped list, rows jump explicitly, and
 the status bar tooltip carries project totals. Rename (prepare +
-dialog), references with snippets, and code actions (edit, resolve,
-command) run through the same sessions; workspace edits apply as
-unsaved text — open file in the editor, other files as whole-file
+dialog), references with snippets, and code actions (Alt+Enter by
+default, remappable in Settings ▸ Shortcuts; a saved Ctrl+. from the
+old default migrates once to Alt+Enter because Ctrl+. also zooms the
+browser; edit, resolve, command) run through the same sessions;
+workspace edits apply as unsaved text — open file in the editor,
+other files as whole-file
 drafts — and refuse whole when the server asks for file
 create/rename/delete, an outside/secret target, or a target with an
 unsaved block draft. Command `workspace/applyEdit` requests are

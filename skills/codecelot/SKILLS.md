@@ -200,8 +200,10 @@ Rules for tests:
   aliases read statically) and honours EditorConfig/tsconfig basics
   on save. Edit config files only when asked, like any file.
 - The editor has TS/JS/Vue language-server diagnostics (file and
-  project), completion, hover, definition, rename, references, code
-  actions, plus project ESLint and explicit Prettier/Biome/Stylelint
+  project), completion, hover, definition, peek definition
+  (Ctrl-hover/click a called function; sandwiched preview, explicit
+  Jump), rename, references, code actions (Alt+Enter), plus project
+  ESLint and explicit Prettier/Biome/Stylelint
   runs. No agent tool calls these; verify with the project's own
   type-check/lint/test command, or ask what the strip shows.
 - Diagnostics refresh after typing pauses or on save, by design. Do

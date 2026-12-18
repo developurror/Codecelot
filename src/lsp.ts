@@ -343,6 +343,22 @@ export function wordAtCaret(
   return { word: text.slice(start, end), start, end };
 }
 
+// definitionPreviewLines cuts the context window shown in the peek
+// panel. Args: target file text and its 0-based definition line.
+// Returns the window lines plus where the definition sits inside it.
+export function definitionPreviewLines(
+  text: string,
+  line: number,
+  before = 35,
+  after = 75,
+): { startLine: number; targetLine: number; lines: string[] } {
+  const allLines = text.split("\n");
+  const targetLine = Math.max(0, Math.min(line, allLines.length - 1));
+  const startLine = Math.max(0, targetLine - Math.max(0, before));
+  const endLine = Math.min(allLines.length, targetLine + Math.max(0, after) + 1);
+  return { startLine, targetLine, lines: allLines.slice(startLine, endLine) };
+}
+
 // flattenProjectDiagnostics lists project diagnostics as jump rows,
 // errors first inside each file, files in path order.
 export function flattenProjectDiagnostics(
