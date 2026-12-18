@@ -177,8 +177,8 @@ and re-check, never report it as working).
 
 ## Performance: measure, then change
 
-- Read `performance_report` before optimizing: last, average, run
-  count, slowest block, change against the baseline. Read
+- Read `performance_report` before optimizing: calls, self-time
+  average/total/p95, heat share, regressions, budget breaches. Read
   `network_performance` for per-route average, p95, max, calls, and
   errors. A block can be a problem because each call is slow or
   because it is called far more often; the numbers say which.

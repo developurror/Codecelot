@@ -150,9 +150,20 @@ and side effects are not checked, with the reason named. Project
 contract rules aggregate only blocks whose inputs match the domain
 exactly (no generic-parameter substitution), and saved
 counterexamples with mismatched keys are cleared instead of replayed.
-See `docs/proof-system.md`. Graph and test runs record per-block timings (last 50 runs);
-the Performance panel marks the slowest block and compares against a
-saved baseline. Debugger runs the Todo blocks as a small app when a
+See `docs/proof-system.md`. Graph, chain, step, and test runs record
+measured per-block calls (last 50 runs in `.codecelot/project.json`):
+`src/performance.ts` is the pure model (legacy timings read as one
+call), and the runner wraps block functions/classes so nested calls
+count on the called block and parent time is self time. The
+Performance panel shows calls, average/total/last/p95 self time,
+share, errors, per-block budgets (max average/calls/total, checked on
+the last run), and baseline regressions (average or call count up
+more than 20% with a real absolute change, so timer noise does not
+cry wolf). The graph Heat toggle colours boxes by last-run share.
+Heap memory is reported only where measurable (`performance.memory`
+in Chromium, process heap in Node) as an approximate delta; other
+browsers say not measured. `performance_report` returns the same
+rows to agents. Debugger runs the Todo blocks as a small app when a
 project has them, with the toast hook when present. Its graph chain
 panel runs one selected block as a chain of one, or several connected
 blocks picked with Shift-click, each output feeding the next.
@@ -226,7 +237,8 @@ Breakpoints/watches persist per project in the browser, never in the
 project folder. Agent `run_chain` accepts the same options and returns
 recorded hits/logpoints/snapshots/watches/evaluations/call path, but
 continues past hits: only the editor UI holds a pause. **Performance**
-shows **Network performance** under call stack performance — per-route
+shows block calls/self time/heat/budgets/regressions, then **Network
+performance** — per-route
 average/p95/max response time, call count, and error rate, plus the
 slowest individual requests. All three share one per-request detail
 (status meaning, safe headers with cookie/auth values redacted, pretty

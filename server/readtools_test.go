@@ -441,3 +441,40 @@ func TestDirectChatResponsesToolsRejectedRetriesStructured(t *testing.T) {
 			recorder.Code, len(bodies), bodies, recorder.Body.String())
 	}
 }
+
+// Performance depth: new block samples, baseline object, budgets, heat,
+// regression, and heap memory in performance_report.
+func TestPerformanceReportDepth(t *testing.T) {
+	config, _ := readToolFixture(t)
+	metadataPath := filepath.Join(config.workspaceRoot, "demo", ".codecelot", "project.json")
+	metadata := `{"performance":{` +
+		`"runs":[{"at":"2026-12-18T00:00:00Z","source":"graph",` +
+		`"blocks":{"main.js::loadFeed":{"calls":20,"totalMs":300,"inclusiveMs":320,"maxMs":25,"errors":1,"memoryDeltaBytes":2048},` +
+		`"main.js::fetchPage":{"calls":20,"totalMs":100,"inclusiveMs":100,"maxMs":8,"errors":0}},` +
+		`"memory":{"beforeBytes":1000,"afterBytes":3000,"source":"performance.memory"}}],` +
+		`"baseline":{"savedAt":"2026-12-17T00:00:00Z","blocks":{"main.js::loadFeed":{"averageMs":10,"calls":10,"totalMs":100}}},` +
+		`"budgets":{"main.js::loadFeed":{"maxAverageMs":12,"maxCalls":15}}}}`
+	if err := os.WriteFile(metadataPath, []byte(metadata), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result, err := config.executeReadTool(context.Background(), "demo", "performance_report", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(result)
+	for _, want := range []string{
+		`"calls":20`, `"lastCalls":20`, `"lastAverageMs":15`,
+		`"p95AverageMs":15`, `"heat":`, `"regression":"regression"`,
+		`"budgetBreaches"`, `"memoryDeltaBytes":2048`,
+		`"deltaBytes":2000`, `"baselineSavedAt":"2026-12-17T00:00:00Z"`,
+		`"regressions":1`, `"overBudget":1`,
+	} {
+		if !strings.Contains(string(encoded), want) {
+			t.Fatalf("performance_report depth missing %s: %s", want, encoded)
+		}
+	}
+	if !strings.Contains(result.Summary, "1 regressions") ||
+		!strings.Contains(result.Summary, "1 over budget") {
+		t.Fatalf("performance_report summary: %s", result.Summary)
+	}
+}

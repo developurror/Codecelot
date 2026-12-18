@@ -452,10 +452,53 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .savedCounterexamples { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 8px; color: var(--muted); font-size: 12px; }
 .savedCounterexamples details { flex-basis: 100%; }
 .resultUnchecked { color: var(--muted); }
-.perfTable { width: calc(100% - 28px); margin: 0 14px; border-collapse: collapse; font-size: 12px; font-family: ui-monospace, monospace; }
-.perfTable th, .perfTable td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--border); }
+.perfTable { width: calc(100% - 28px); margin: 0 14px; border-collapse: collapse; font-size: 11.5px; font-family: ui-monospace, monospace; }
+.perfTable th, .perfTable td { text-align: left; padding: 4px 4px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.perfTable td:first-child { white-space: normal; word-break: break-word; }
 .perfTable th { color: var(--muted); font-weight: 600; }
 .perfTable tr.bottleneck td { color: var(--amber); }
+.perfTable tr.perfRegression td { color: #e06c6c; }
+.perfSummary { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 14px 10px; font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); }
+.perfSummary span { border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px; }
+.perfSummary .perfBad { color: #e06c6c; border-color: rgba(224, 108, 108, 0.65); }
+.perfHeatSwitch { margin-left: auto; font-size: 12px; color: var(--muted); }
+.heatDot {
+  --heat: 0; display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+  margin-right: 6px; vertical-align: baseline;
+  background: hsl(calc(140 - var(--heat) * 140) 70% 55%);
+}
+.perfBadge {
+  display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 999px;
+  border: 1px solid var(--amber); color: var(--amber); font-size: 10px; line-height: 16px;
+}
+.perfBadgeBad { border-color: #e06c6c; color: #e06c6c; }
+.perfBadgeGood { border-color: var(--okGreen); color: var(--okGreen); }
+.perfBudgetRow td { padding-top: 2px; padding-bottom: 7px; color: var(--muted); }
+.perfBudgetRow label { display: inline-flex; align-items: center; gap: 4px; margin-right: 10px; }
+.perfBudgetRow input {
+  width: 58px; box-sizing: border-box; padding: 2px 5px;
+  background: var(--background); color: var(--text);
+  border: 1px solid var(--border); border-radius: 5px; font: inherit;
+}
+/* Graph heat view: border and bar colour follow last-run share. */
+.block.heatBlock {
+  --heat: 0;
+  border-color: hsl(calc(140 - var(--heat) * 140) 65% 52%);
+  box-shadow: inset 0 3px 0 hsl(calc(140 - var(--heat) * 140) 65% 45%),
+    0 0 calc(var(--heat) * 14px) hsl(calc(140 - var(--heat) * 140) 65% 40% / 0.45);
+}
+.heatLine {
+  display: flex; align-items: center; gap: 7px;
+  font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted);
+}
+.heatBar {
+  flex: 0 0 72px; height: 6px; border-radius: 999px; overflow: hidden;
+  background: var(--background); border: 1px solid var(--border);
+}
+.heatBar span {
+  display: block; height: 100%;
+  background: hsl(calc(140 - var(--heat, 0) * 140) 70% 52%);
+}
 .errorBanner {
   margin: 10px 14px;
   padding: 10px 12px;

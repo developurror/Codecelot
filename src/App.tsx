@@ -99,6 +99,11 @@ import {
   type TestResult,
 } from "./runner.ts";
 import { createPureBlockExecutor } from "./pureBlocks.ts";
+import {
+  PerformanceCollector, baselineFromRows, emptyPerformance, formatBytes,
+  normalizePerformance, summarizePerformance,
+  type PerfBudget, type PerformanceData,
+} from "./performance.ts";
 import type { PureBlockBatchResult } from "./runner.ts";
 import type { StepRun } from "./runner.ts";
 import { agentPreviewUrl, detectInstallTargets, detectRunConfigs, filterRunConfigs, installStatusOf, isRunConfigPath, portFromUrl, runStatusOf, type InstallTarget, type ManualRunCommand, type RunConfig, type RunStatus } from "./projectRun.ts";
@@ -224,20 +229,19 @@ interface ProjectInfo { name: string; fileCount: number }
 interface FileEntry { path: string; kind: "file" | "folder" }
 interface TreeNode { name: string; path: string; kind: "file" | "folder"; children: TreeNode[] }
 interface BlockMeta { description?: string; inputs?: string; outputs?: string; x?: number; y?: number }
-interface PerfRun { at: string; source: string; timings: Record<string, number> }
 interface VisualGroup { id: string; name: string; color: string; file: string; members: string[] }
 interface ProjectMeta {
   blocks: Record<string, BlockMeta>;
   blockRules: Record<string, Rule[]>;
   projectRules: Rule[];
-  performance: { runs: PerfRun[]; baseline: Record<string, number> };
+  performance: PerformanceData;
   groups: VisualGroup[];
 }
 const emptyMeta = (): ProjectMeta => ({
   blocks: {},
   blockRules: {},
   projectRules: [],
-  performance: { runs: [], baseline: {} },
+  performance: emptyPerformance(),
   groups: [],
 });
 interface Provider {
@@ -451,7 +455,7 @@ const tabHelp: Record<InspectorTab, string> = {
   Project: "Project tree. Click a file to open it, manage files and folders, edit the selected block's description and ports.",
   "Unit tests": "Unit tests for the open file or selected block. Write test(\"block\", \"what it should do\", { input, expected }) or test(\"name\", () => { assertEqual(a, b); assertTrue(x); assertThrows(fn); }) in a .test.js file.",
   Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Contract rules state preconditions, postconditions, and invariants over a domain (numbers, text, lists, objects, operation sequences); results are labelled by strength: static, runtime, generated cases, bounded exhaustive, or proof checked (code subset) when Z3 proves a translated simple pure JS/TS/Vue body, or proof checked (model) when Z3 proves the stated result model. A model is also compared with the actual block on generated cases (drift guard); a mismatch is a stale-model warning. Counterexamples are saved on the rule and replayed first. Generated cases are never a proof.",
-  Performance: "Speed numbers from graph and test runs, plus network response times per route. Slowest block is marked; save a baseline to see changes.",
+  Performance: "Calls, self time, heat, budgets, and baseline regressions from graph, chain, and test runs. Heap delta only where the browser exposes it.",
   Preview: "Run and Debug: visual debugger. Run a graph chain (one selected block, or Shift-click connected blocks to add steps) and watch inputs, outputs, errors, mocks, and live capture from the running app.",
   "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
   History: "Timeline snapshots of the open file (automatic on edit pauses, save, and around agent writes; restore or diff any of them) and Git: branch, stage, discard, commit, push, pull, log, diff. No credentials are stored; a remote that needs a login fails plainly.",
@@ -645,6 +649,9 @@ export function App() {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [fitOn, setFitOn] = useState(false);
+  const [heatView, setHeatView] = useState(() => {
+    try { return localStorage.getItem("codecelot.heatView") === "on"; } catch { return false; }
+  });
   const [propertyDraft, setPropertyDraft] = useState({ description: "", inputs: "", outputs: "" });
   const [projectFiles, setProjectFiles] = useState<ProjectFile[]>([]);
   // Every source file (Vue/TS included) for live-traffic matching.
@@ -875,6 +882,7 @@ export function App() {
     })(),
   ));
   const stepRunRef = useRef<StepRun | null>(null);
+  const stepCollectorRef = useRef<PerformanceCollector | null>(null);
   const runPanelKeyRef = useRef("");
   const toastTimerRef = useRef(0);
   const duplicateWarnedRef = useRef("");
@@ -1346,10 +1354,7 @@ export function App() {
         blocks: parsed.blocks ?? {},
         blockRules: parsed.blockRules ?? {},
         projectRules: parsed.projectRules ?? [],
-        performance: {
-          runs: parsed.performance?.runs ?? [],
-          baseline: parsed.performance?.baseline ?? {},
-        },
+        performance: normalizePerformance(parsed.performance),
         groups: parsed.groups ?? [],
       };
       metadataRef.current = loaded;
@@ -2503,14 +2508,31 @@ export function App() {
     }
   }
 
-  // recordPerformance appends one run's timings to metadata history (cap 50).
+  // recordPerformance appends one measured run to metadata history
+  // (cap 50). Fallback entries cover data/component results the
+  // collector could not wrap; wrapped blocks are never double-counted.
   const recordPerformance = useCallback(
-    async (source: string, timings: Record<string, number>) => {
-      if (Object.keys(timings).length === 0) return;
-      const runs = [...metadata.performance.runs, { at: new Date().toISOString(), source, timings }].slice(-50);
-      await saveMetadata({ ...metadata, performance: { ...metadata.performance, runs } });
+    async (
+      source: string,
+      collector: PerformanceCollector,
+      fallback: { key: string; durationMs: number; ok: boolean }[] = [],
+    ) => {
+      for (const entry of fallback) collector.recordResult(entry.key, entry.durationMs, entry.ok);
+      const measured = collector.snapshot();
+      if (Object.keys(measured.blocks).length === 0) return;
+      const current = metadataRef.current;
+      const run = {
+        at: new Date().toISOString(), source,
+        timings: Object.fromEntries(
+          Object.entries(measured.blocks).map(([key, sample]) => [key, sample.totalMs]),
+        ),
+        blocks: measured.blocks,
+        memory: measured.memory,
+      };
+      const runs = [...current.performance.runs, run].slice(-50);
+      await saveMetadata({ ...current, performance: { ...current.performance, runs } });
     },
-    [metadata, saveMetadata],
+    [saveMetadata],
   );
 
   async function runGraphAction() {
@@ -2521,13 +2543,12 @@ export function App() {
     setDebugSnapshots([]);
     setSelectedSnapshotId("");
     try {
-      const results = await runGraph(projectFiles, currentFile, blocks, input, consoleSink, debugRunOptions());
+      const collector = new PerformanceCollector();
+      const results = await runGraph(projectFiles, currentFile, blocks, input, consoleSink, debugRunOptions(), collector);
       const byId: Record<string, RunResult> = {};
-      const timings: Record<string, number> = {};
       for (const result of results) {
         const block = blocks.find((entry) => entry.name === result.blockName);
         if (block) byId[block.id] = result;
-        timings[metaKey(currentFile, result.blockName)] = result.durationMs;
       }
       setBlockResults(byId);
       const failed = results.find((result) => !result.ok);
@@ -2540,7 +2561,9 @@ export function App() {
       );
       log(failed ? `Run failed in ${failed.blockName}: ${failed.error}` : `Graph run finished: ${results.length} blocks.`);
       if (failed) maybeAutoFix(`Graph run failed in ${failed.blockName}: ${failed.error}`);
-      await recordPerformance("graph", timings);
+      await recordPerformance("graph", collector, results.map((result) => ({
+        key: metaKey(currentFile, result.blockName), durationMs: result.durationMs, ok: result.ok,
+      })));
     } catch (error) {
       log(error instanceof Error ? error.message : "graph run failed");
     } finally {
@@ -2558,7 +2581,8 @@ export function App() {
       try {
         setDebugSnapshots([]);
         setSelectedSnapshotId("");
-        stepRunRef.current = createStepRun(projectFiles, currentFile, blocks, input, consoleSink, debugRunOptions());
+        stepCollectorRef.current = new PerformanceCollector();
+        stepRunRef.current = createStepRun(projectFiles, currentFile, blocks, input, consoleSink, debugRunOptions(), stepCollectorRef.current);
       } catch (error) {
         log(error instanceof Error ? error.message : "step run could not start");
         return;
@@ -2612,17 +2636,21 @@ export function App() {
       setFailedBlockId((previous) => (previous === block?.id ? "" : previous));
     }
     if (stepRun.results.length >= stepRun.order.length) {
-      const timings: Record<string, number> = {};
-      for (const entry of stepRun.results) timings[metaKey(currentFile, entry.blockName)] = entry.durationMs;
       stepRunRef.current = null;
       log(`Step run finished: ${stepRun.results.length} blocks.`);
-      await recordPerformance("step run", timings);
+      if (stepCollectorRef.current) {
+        await recordPerformance("step run", stepCollectorRef.current, stepRun.results.map((entry) => ({
+          key: metaKey(currentFile, entry.blockName), durationMs: entry.durationMs, ok: entry.ok,
+        })));
+        stepCollectorRef.current = null;
+      }
     }
   }
 
   function resetStepRun() {
     if (debugResumeRef.current) resumeDebug("stop");
     stepRunRef.current = null;
+    stepCollectorRef.current = null;
     setStepState(null);
     setHighlightBlockId("");
     setFailedBlockId("");
@@ -2795,18 +2823,21 @@ export function App() {
       const realTests = collectTests(files, consoleSink).filter((test) =>
         wanted.has(`${test.file}::${test.blockName}::${test.description}`),
       );
-      const results = await runTests(files, realTests, consoleSink);
+      const collector = new PerformanceCollector();
+      const results = await runTests(files, realTests, consoleSink, collector);
       setTestResults((previous) => {
         const merged = new Map(previous.map((result) => [`${result.test.file}::${result.test.blockName}::${result.test.description}`, result]));
         for (const result of results) merged.set(`${result.test.file}::${result.test.blockName}::${result.test.description}`, result);
         return [...merged.values()];
       });
-      const timings: Record<string, number> = {};
+      const fallback = new Map<string, { key: string; durationMs: number; ok: boolean }>();
       for (const result of results) {
-        if (result.test.blockName) {
-          const key = metaKey(currentFile, result.test.blockName);
-          timings[key] = (timings[key] ?? 0) + result.durationMs;
-        }
+        if (!result.test.blockName) continue;
+        const key = metaKey(blockFileIn(files, result.test.blockName) ?? currentFile, result.test.blockName);
+        const entry = fallback.get(key) ?? { key, durationMs: 0, ok: true };
+        entry.durationMs += result.durationMs;
+        entry.ok = entry.ok && result.ok;
+        fallback.set(key, entry);
       }
       const firstFailure = results.find((result) => !result.ok);
       if (firstFailure?.test.blockName) {
@@ -2823,7 +2854,7 @@ export function App() {
       const passed = results.filter((result) => result.ok).length;
       log(`Unit tests (${scopeLabel}): ${passed}/${results.length} passed.`);
       if (!options.fromAgent && passed < results.length) maybeAutoFix(`Unit tests failing: ${results.filter((result) => !result.ok).map((result) => `${result.test.description}: ${result.error}`).join("; ")}`);
-      await recordPerformance("unit tests", timings);
+      await recordPerformance("unit tests", collector, [...fallback.values()]);
       return results;
     } catch (error) {
       log(error instanceof Error ? error.message : "unit tests failed to run");
@@ -3497,6 +3528,7 @@ export function App() {
     fileBlocks: CodeBlock[] = blocks,
     sourceText = fileText,
     baseFiles: ProjectFile[] = projectFiles,
+    collector?: PerformanceCollector,
   ) {
     const { overrides, error } = parseMockOverrides();
     if (error) throw new Error(error);
@@ -3514,6 +3546,7 @@ export function App() {
         realBlockValues: real && firstBlock && firstBlock.kind === "data"
           ? { [firstBlock.name]: real.body }
           : undefined,
+        collector,
       },
       consoleSink,
     );
@@ -3765,7 +3798,10 @@ export function App() {
     setPreviewError(null);
     setBusy("Debugger");
     try {
-      const { registry, real } = previewRegistryFor(chainBlocks, chainBlocks[0]);
+      const collector = new PerformanceCollector();
+      const { registry, real } = previewRegistryFor(
+        chainBlocks, chainBlocks[0], currentFile, blocks, fileText, projectFiles, collector,
+      );
       const firstValues = real
         ? Object.fromEntries(Object.entries(fields.values).map(([name, value]) => [
             name, real.values[name] !== undefined ? real.values[name] : value,
@@ -3808,6 +3844,9 @@ export function App() {
           debug: debugRunOptions(),
         },
       );
+      await recordPerformance("chain", collector, steps.map((step) => ({
+        key: metaKey(currentFile, step.block.name), durationMs: step.result.durationMs, ok: step.result.ok,
+      })));
       const failed = steps.find((step) => !step.result.ok);
       if (!failed) {
         // A clean isolated chain does not fix a live/type error in
@@ -6576,7 +6615,7 @@ export function App() {
           blocks: parsed.blocks ?? {},
           blockRules: parsed.blockRules ?? {},
           projectRules: parsed.projectRules ?? [],
-          performance: parsed.performance ?? { runs: [], baseline: {} },
+          performance: normalizePerformance(parsed.performance),
           groups: parsed.groups ?? [],
         };
         metadataRef.current = meta;
@@ -6712,12 +6751,13 @@ export function App() {
     // overlay logic (mocks, Vue component, sibling state) per file,
     // runnable JS from the whole project underneath.
     let registry: Record<string, unknown> = {};
+    const collector = new PerformanceCollector();
     let firstReal: ReturnType<typeof realChoiceFor> = null;
     for (const file of [...new Set(refs.map((ref) => ref.file))]) {
       const focus = targets.filter((target) => target.file === file).map((target) => target.block);
       const built = previewRegistryFor(
         focus, focus[0] ?? null, file,
-        parseBlocks(fileTexts.get(file) ?? "", file), fileTexts.get(file) ?? "", files,
+        parseBlocks(fileTexts.get(file) ?? "", file), fileTexts.get(file) ?? "", files, collector,
       );
       registry = { ...registry, ...built.registry };
       if (file === refs[0].file) firstReal = built.real;
@@ -6824,6 +6864,10 @@ export function App() {
           },
         },
       );
+      await recordPerformance("agent chain", collector, steps.map((step, index) => ({
+        key: metaKey(targets[index].file, step.block.name),
+        durationMs: step.result.durationMs, ok: step.result.ok,
+      })));
       if (!steps.some((step) => !step.result.ok)) {
         setErrorAnnotation((previous) =>
           previous && (previous.source === "live" || previous.source === "type") ? previous : null);
@@ -8561,6 +8605,31 @@ export function App() {
   const viewVisible = (view: ViewId) => singleView ? singleView === view : layout.slots[view] !== null;
 
 
+  // Performance rows drive the panel table and the graph heat view.
+  const perfRows = summarizePerformance(metadata.performance);
+  const perfRowByKey = new Map(perfRows.map((row) => [row.key, row]));
+  const lastPerfRun = metadata.performance.runs[metadata.performance.runs.length - 1];
+  const toggleHeatView = () => {
+    setHeatView((previous) => {
+      try { localStorage.setItem("codecelot.heatView", previous ? "off" : "on"); } catch { /* convenience only */ }
+      return !previous;
+    });
+  };
+  // updateBudget saves one budget limit; empty or invalid clears it.
+  const updateBudget = (key: string, field: keyof PerfBudget, text: string) => {
+    const value = Number(text);
+    const budget: PerfBudget = { ...(metadata.performance.budgets[key] ?? {}) };
+    if (text.trim() && Number.isFinite(value) && value > 0) {
+      budget[field] = field === "maxCalls" ? Math.round(value) : value;
+    } else {
+      delete budget[field];
+    }
+    const budgets = { ...metadata.performance.budgets };
+    if (Object.keys(budget).length) budgets[key] = budget;
+    else delete budgets[key];
+    void saveMetadata({ ...metadata, performance: { ...metadata.performance, budgets } });
+  };
+
   const inspector = (
     <aside
       className={`inspector slot-${toolsSlot}${toolsCollapsed ? " collapsed" : ""}`}
@@ -9238,42 +9307,120 @@ export function App() {
                   <span className="lightbulb" title={tabHelp.Performance}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 <div className="panelHeading">
-                  <span>Call stack performance</span>
+                  <span>Blocks</span>
+                  <span className="lightbulb" title="Self time per block; nested measured calls count on the called block. Budgets and regressions check the last run."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                  <label className="switchRow perfHeatSwitch" title="Colour graph boxes by last-run share">
+                    <span className="switchControl">
+                      <input type="checkbox" role="switch" aria-label="Heat view" checked={heatView} onChange={toggleHeatView} />
+                      <span className="switchTrack" aria-hidden="true" />
+                    </span>
+                    Heat
+                  </label>
                 </div>
                 {metadata.performance.runs.length === 0 ? (
-                  <p className="panelText">No runs yet. Run the graph or the unit tests.</p>
+                  <p className="panelText">No runs yet.</p>
                 ) : (
                   <>
+                    <div className="perfSummary">
+                      <span title="Saved runs (last 50)">{metadata.performance.runs.length} runs</span>
+                      <span title="Measured calls in the last run">{Object.values(lastPerfRun?.blocks ?? {}).reduce((sum, sample) => sum + sample.calls, 0)} calls</span>
+                      <span title="Last-run self time">{Object.values(lastPerfRun?.blocks ?? {}).reduce((sum, sample) => sum + sample.totalMs, 0).toFixed(2)} ms</span>
+                      <span title={lastPerfRun?.memory ? `JS heap change (${lastPerfRun.memory.source}); GC makes this approximate` : "This browser does not expose JS heap size"}>
+                        heap {lastPerfRun?.memory ? formatBytes(lastPerfRun.memory.deltaBytes) : "not measured"}
+                      </span>
+                      {perfRows.some((row) => row.regression === "regression") ? (
+                        <span className="perfBad" title="Blocks slower or called more than baseline">
+                          {perfRows.filter((row) => row.regression === "regression").length} regressions
+                        </span>
+                      ) : null}
+                      {perfRows.some((row) => row.budgetBreaches.length) ? (
+                        <span className="perfBad" title="Blocks over budget on the last run">
+                          {perfRows.filter((row) => row.budgetBreaches.length).length} over budget
+                        </span>
+                      ) : null}
+                    </div>
                     <table className="perfTable">
                       <thead>
-                        <tr><th>Block</th><th>Last</th><th>Avg</th><th>Runs</th><th>vs base</th></tr>
+                        <tr><th>Block</th><th>Calls</th><th title="Average self ms per call, last run">Avg ms</th><th title="Total self ms, last run">Total ms</th><th title="p95 average ms across saved runs">p95</th><th>vs base</th></tr>
                       </thead>
                       <tbody>
-                        {performanceRows(metadata).map((row) => (
-                          <tr key={row.key} className={row.slowest ? "bottleneck" : ""}>
-                            <td>{row.name}{row.slowest ? " · slowest" : ""}</td>
-                            <td>{row.last.toFixed(2)} ms</td>
-                            <td>{row.average.toFixed(2)} ms</td>
-                            <td>{row.count}</td>
-                            <td>{row.delta === null ? "—" : `${row.delta >= 0 ? "+" : ""}${row.delta.toFixed(2)} ms`}</td>
-                          </tr>
+                        {perfRows.map((row) => (
+                          <Fragment key={row.key}>
+                            <tr className={[row.slowest ? "bottleneck" : "", row.regression === "regression" || row.budgetBreaches.length ? "perfRegression" : ""].filter(Boolean).join(" ")}>
+                              <td title={`${row.file} · ${row.runs} runs · max ${row.maxMs.toFixed(2)} ms${row.errors ? ` · ${row.errors} errors` : ""}${row.memoryDeltaBytes !== null ? ` · heap ${formatBytes(row.memoryDeltaBytes)}` : ""}`}>
+                                <span className="heatDot" style={{ "--heat": row.heat } as React.CSSProperties} aria-hidden="true" />
+                                {row.name}
+                                {row.slowest ? <span className="perfBadge">slowest</span> : null}
+                                {row.regression === "regression" ? <span className="perfBadge perfBadgeBad" title={row.regressionReasons.join("; ")}>regression</span> : null}
+                                {row.regression === "improved" ? <span className="perfBadge perfBadgeGood" title={row.regressionReasons.join("; ")}>faster</span> : null}
+                                {row.budgetBreaches.length ? <span className="perfBadge perfBadgeBad" title={row.budgetBreaches.join("; ")}>budget</span> : null}
+                              </td>
+                              <td title={`${row.calls} calls across saved runs`}>{row.lastCalls}</td>
+                              <td>{row.lastAverageMs.toFixed(2)}</td>
+                              <td>{row.lastMs.toFixed(2)}</td>
+                              <td>{row.p95AverageMs.toFixed(2)}</td>
+                              <td>{row.deltaPercent === null ? "—" : `${row.deltaPercent >= 0 ? "+" : ""}${row.deltaPercent.toFixed(0)}%`}</td>
+                            </tr>
+                            <tr className="perfBudgetRow">
+                              <td colSpan={6}>
+                                <label title="Budget: max average ms per call on a run">
+                                  avg ≤ <input key={`avg-${row.budget.maxAverageMs ?? ""}`} type="number" min="0" step="0.1" placeholder="ms" defaultValue={row.budget.maxAverageMs ?? ""} onBlur={(event) => updateBudget(row.key, "maxAverageMs", event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} />
+                                </label>
+                                <label title="Budget: max calls on a run">
+                                  calls ≤ <input key={`calls-${row.budget.maxCalls ?? ""}`} type="number" min="0" step="1" placeholder="n" defaultValue={row.budget.maxCalls ?? ""} onBlur={(event) => updateBudget(row.key, "maxCalls", event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} />
+                                </label>
+                                <label title="Budget: max total self ms on a run">
+                                  total ≤ <input key={`total-${row.budget.maxTotalMs ?? ""}`} type="number" min="0" step="0.1" placeholder="ms" defaultValue={row.budget.maxTotalMs ?? ""} onBlur={(event) => updateBudget(row.key, "maxTotalMs", event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} />
+                                </label>
+                              </td>
+                            </tr>
+                          </Fragment>
                         ))}
                       </tbody>
                     </table>
                     <div className="panelActions">
                       <button
                         type="button"
+                        title="Use the last run as the regression baseline"
                         onClick={() => {
-                          const baseline: Record<string, number> = {};
-                          for (const row of performanceRows(metadata)) baseline[row.key] = row.average;
-                          void saveMetadata({ ...metadata, performance: { ...metadata.performance, baseline } });
+                          void saveMetadata({
+                            ...metadata,
+                            performance: { ...metadata.performance, baseline: baselineFromRows(perfRows) },
+                          });
                           log("Performance baseline saved.");
                         }}
                       >
-                        Save baseline
+                        <i className="fa-solid fa-bookmark" aria-hidden="true" /> Save baseline
+                      </button>
+                      {Object.keys(metadata.performance.baseline.blocks).length ? (
+                        <button
+                          type="button"
+                          title={metadata.performance.baseline.savedAt ? `Baseline saved ${metadata.performance.baseline.savedAt}` : "Clear the saved baseline"}
+                          onClick={() => {
+                            void saveMetadata({
+                              ...metadata,
+                              performance: { ...metadata.performance, baseline: { blocks: {} } },
+                            });
+                            log("Performance baseline cleared.");
+                          }}
+                        >
+                          <i className="fa-solid fa-trash-can" aria-hidden="true" /> Clear baseline
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        title="Delete saved performance runs; budgets stay"
+                        onClick={() => {
+                          void saveMetadata({
+                            ...metadata,
+                            performance: { ...metadata.performance, runs: [] },
+                          });
+                          log("Performance history cleared.");
+                        }}
+                      >
+                        <i className="fa-solid fa-eraser" aria-hidden="true" /> Clear history
                       </button>
                     </div>
-                    <p className="panelText">{metadata.performance.runs.length} runs kept (last 50).</p>
                   </>
                 )}
                 {renderNetworkPerformance()}
@@ -10471,7 +10618,7 @@ export function App() {
                           onPointerDown={(event) => { event.stopPropagation(); selectMember(classBlock, member.name); }}
                         >
                           <header className="blockHeader"><span>{member.name}</span><span className="blockKind">{member.name === "constructor" ? "constructor" : "method"}</span></header>
-                          <p className="blockDescription">{metadata.blocks[metaKey(currentFile, `${classBlock.name}.${member.name}`)]?.description || (member.name === "constructor" ? `Receives what ${classBlock.name} receives; its outputs feed the methods.` : `Part of the ${classBlock.name} API.`)}</p>
+                    <p className="blockDescription">{metadata.blocks[metaKey(currentFile, `${classBlock.name}.${member.name}`)]?.description || (member.name === "constructor" ? `Receives what ${classBlock.name} receives; its outputs feed the methods.` : `Part of the ${classBlock.name} API.`)}</p>
                           <div className="blockPorts"><span>in: {member.inputs.join(", ") || "—"}</span><span>out: {member.name}</span></div>
                           <div className="blockStatus"><span>inside {classBlock.name}</span><span>lines {member.startLine}–{member.endLine}</span><span>click to edit this method</span></div>
                         </article>
@@ -10487,6 +10634,7 @@ export function App() {
                 const liveHit = liveHits[`${currentFile}::${block.id}`];
                 const blockDiagnostics = lspByBlock.get(block.id) ?? [];
                 const blockWorst = worstSeverity(blockDiagnostics);
+                const perfRow = perfRowByKey.get(metaKey(currentFile, block.name));
                 return (
                   <article
                     key={block.id}
@@ -10503,8 +10651,12 @@ export function App() {
                       stepState?.currentId === block.id ? "stepping" : "",
                       callPathIndex.has(block.id) ? "inCallPath" : "",
                       debugPause?.block.id === block.id ? "debugPaused" : "",
+                      heatView && perfRow ? "heatBlock" : "",
                     ].filter(Boolean).join(" ")}
-                    style={{ left: position.x, top: position.y }}
+                    style={{
+                      left: position.x, top: position.y,
+                      ...(heatView && perfRow ? { "--heat": perfRow.heat } as React.CSSProperties : {}),
+                    }}
                     title={blockDiagnostics.length
                       ? `${block.name}: ${blockDiagnostics.map((entry) => `line ${entry.line + 1} ${entry.message}`).join(" · ").slice(0, 300)}`
                       : chainCandidateIds.includes(block.id)
@@ -10590,6 +10742,17 @@ export function App() {
                         {block.kind === "import" && block.source ? ` · ${block.source}` : ""}
                       </span>
                     </header>
+                    {heatView && perfRow ? (
+                      <div
+                        className="heatLine"
+                        title={`Last run: ${perfRow.lastCalls} calls, ${perfRow.lastMs.toFixed(2)} ms self (${Math.round(perfRow.share * 100)}% share), avg ${perfRow.lastAverageMs.toFixed(2)} ms${perfRow.regressionReasons.length ? ` · ${perfRow.regressionReasons.join("; ")}` : ""}${perfRow.budgetBreaches.length ? ` · ${perfRow.budgetBreaches.join("; ")}` : ""}`}
+                      >
+                        <span className="heatBar" aria-hidden="true"><span style={{ width: `${Math.max(4, perfRow.heat * 100)}%` }} /></span>
+                        <span>{perfRow.lastCalls} calls · {perfRow.lastMs.toFixed(2)} ms · {Math.round(perfRow.share * 100)}%</span>
+                        {perfRow.regression === "regression" ? <span className="perfBadge perfBadgeBad">regression</span> : null}
+                        {perfRow.budgetBreaches.length ? <span className="perfBadge perfBadgeBad">budget</span> : null}
+                      </div>
+                    ) : null}
                     <p className="blockDescription">
                       {saved?.description || "No description yet. Select the box and write one in the Project panel."}
                     </p>
@@ -10658,6 +10821,14 @@ export function App() {
                 }}
               >
                 <i className="fa-solid fa-expand" aria-hidden="true" /> Fit view{fitOn ? <> <i className="fa-solid fa-check" aria-hidden="true" /></> : null}
+              </button>
+              <button
+                type="button"
+                title="Heat view: colour boxes by last-run performance share"
+                className={heatView ? "active" : ""}
+                onClick={toggleHeatView}
+              >
+                <i className="fa-solid fa-fire" aria-hidden="true" /> Heat
               </button>
               {popOutButton("graph", "the Graph view")}
               {!singleView ? (
@@ -12179,31 +12350,6 @@ export function App() {
   );
 }
 
-// performanceRows summarises timing history per block, slowest last-run first.
-function performanceRows(metadata: ProjectMeta) {
-  const byKey = new Map<string, number[]>();
-  for (const run of metadata.performance.runs) {
-    for (const [key, ms] of Object.entries(run.timings)) {
-      byKey.set(key, [...(byKey.get(key) ?? []), ms]);
-    }
-  }
-  const rows = [...byKey.entries()].map(([key, values]) => {
-    const average = values.reduce((sum, value) => sum + value, 0) / values.length;
-    const baseline = metadata.performance.baseline[key];
-    return {
-      key,
-      name: key.split("::").pop() ?? key,
-      last: values[values.length - 1],
-      average,
-      count: values.length,
-      delta: baseline === undefined ? null : average - baseline,
-      slowest: false,
-    };
-  });
-  rows.sort((a, b) => b.last - a.last);
-  if (rows.length > 0) rows[0].slowest = true;
-  return rows;
-}
 
 
 // TreeWires draws the import/export/test connections as angular wires
