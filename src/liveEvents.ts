@@ -785,7 +785,7 @@ export interface DebuggerNetworkScope {
 // the active file, a matched block is in the chain, a Vite/code error
 // loc or stack frame points into the active file, or the failed module
 // path itself is the active file. The full list stays in
-// Run project ▸ Monitor; timings stay in Performance.
+// Performance ▸ Monitor, beside the route timings.
 export function debuggerNetworkErrors(
   events: LiveRequestEvent[],
   files: LiveFile[],

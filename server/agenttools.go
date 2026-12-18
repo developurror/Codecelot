@@ -31,7 +31,7 @@ var permissionClasses = []map[string]any{
 	{"id": "read", "label": "Read", "description": "List and read files, blocks, tests, rules, errors, and performance."},
 	{"id": "runChecks", "label": "Run checks", "description": "Run unit tests, check rules, and run graph chains in the editor."},
 	{"id": "write", "label": "Write files", "description": "Edit or write project files directly. A checkpoint is made first. Proposals always wait for your Accept."},
-	{"id": "runProject", "label": "Run project", "description": "Install dependencies and run project or terminal commands inside the agent container. A checkpoint is made first."},
+	{"id": "runProject", "label": "Build / Run", "description": "Install dependencies and run project or terminal commands inside the agent container. A checkpoint is made first."},
 	{"id": "destructive", "label": "Destructive", "description": "Delete files, stop processes, and restore checkpoints."},
 }
 
@@ -1415,7 +1415,7 @@ func tailText(text string, limit int) string {
 	return "[earlier output trimmed]\n" + text[len(text)-limit:]
 }
 
-// installManager picks the package manager the way the Run project tab
+// installManager picks the package manager the way the Build tab
 // does: packageManager field first, then the lockfile.
 func installManager(dir string) string {
 	if data, err := os.ReadFile(filepath.Join(dir, "package.json")); err == nil {

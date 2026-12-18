@@ -423,8 +423,46 @@ function DiffView({ diff }: { diff: string }) {
   );
 }
 
-const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Run project", "History", "Skills", "Chat with your agent", "Console", "About"] as const;
+// Switch is the one on/off control used in tabs and config panels.
+// The native checkbox stays underneath for keyboard and form behaviour.
+function Switch({
+  checked, onChange, label, ariaLabel, title, disabled = false, className = "",
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  label?: React.ReactNode;
+  ariaLabel?: string;
+  title?: string;
+  disabled?: boolean;
+  className?: string;
+}) {
+  return (
+    <label className={`switchRow ${className}`.trim()} title={title}>
+      <span className="switchControl">
+        <input
+          type="checkbox"
+          role="switch"
+          aria-label={ariaLabel}
+          checked={checked}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.checked)}
+        />
+        <span className="switchTrack" aria-hidden="true" />
+      </span>
+      {label ? <span>{label}</span> : null}
+    </label>
+  );
+}
+
+const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Build", "Run", "History", "Skills", "Chat with your agent", "Console", "About"] as const;
 type InspectorTab = (typeof inspectorTabs)[number];
+
+// Saved sessions from before the Build/Run split name the old combined
+// tab; land those users on Run instead of an unknown tab.
+function normalizeInspectorTab(value: unknown): InspectorTab {
+  if (value === "Run project") return "Run";
+  return inspectorTabs.includes(value as InspectorTab) ? value as InspectorTab : "Project";
+}
 
 // Internal tab id stays "Preview" so saved sessions keep working; the
 // visible name is Debugger, which is what the tab has become.
@@ -434,7 +472,8 @@ const tabLabels: Record<InspectorTab, string> = {
   Rules: "Rules",
   Performance: "Performance",
   Preview: "Debugger",
-  "Run project": "Run project",
+  Build: "Build",
+  Run: "Run",
   History: "History",
   Skills: "Skills",
   "Chat with your agent": "Chat with your agent",
@@ -448,7 +487,8 @@ const tabIcons: Record<InspectorTab, string> = {
   Rules: "fa-shield-halved",
   Performance: "fa-gauge-high",
   Preview: "fa-bug",
-  "Run project": "fa-rocket",
+  Build: "fa-screwdriver-wrench",
+  Run: "fa-rocket",
   History: "fa-clock-rotate-left",
   Skills: "fa-book-open",
   "Chat with your agent": "fa-comments",
@@ -464,7 +504,8 @@ const tabColors: Record<InspectorTab, string> = {
   Rules: "#57c98a",
   Performance: "#e0a83e",
   Preview: "#e06c6c",
-  "Run project": "#4fc3c7",
+  Build: "#d98c5f",
+  Run: "#4fc3c7",
   History: "#8b7cf6",
   Skills: "#f2a65a",
   "Chat with your agent": "#c792ea",
@@ -476,9 +517,10 @@ const tabHelp: Record<InspectorTab, string> = {
   Project: "Project tree. Click a file to open it, manage files and folders, edit the selected block's description and ports.",
   "Unit tests": "Unit tests for the open file or selected block. Write test(\"block\", \"what it should do\", { input, expected }) or test(\"name\", () => { assertEqual(a, b); assertTrue(x); assertThrows(fn); }) in a .test.js file.",
   Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Contract rules state preconditions, postconditions, and invariants over a domain (numbers, text, lists, objects, operation sequences); results are labelled by strength: static, runtime, generated cases, bounded exhaustive, or proof checked (code subset) when Z3 proves a translated simple pure JS/TS/Vue body, or proof checked (model) when Z3 proves the stated result model. A model is also compared with the actual block on generated cases (drift guard); a mismatch is a stale-model warning. Counterexamples are saved on the rule and replayed first. Generated cases are never a proof.",
-  Performance: "Calls, self time, heat, budgets, and baseline regressions from graph, chain, and test runs. Heap delta only where the browser exposes it.",
+  Performance: "Block calls, self time, heat, budgets, regressions, live Monitor health and preview, and network timings. Heap delta only where the browser exposes it.",
   Preview: "Run and Debug: visual debugger. Run a graph chain (one selected block, or Shift-click connected blocks to add steps) and watch inputs, outputs, errors, mocks, and live capture from the running app.",
-  "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
+  Build: "Install project dependencies in the agent container. The lockfile picks the manager; node_modules lands in the workspace.",
+  Run: "Run package and manual commands in the agent container, or copy host commands for compose and Dockerfile projects. Monitor lives in Performance.",
   History: "Timeline snapshots of the open file (automatic on edit pauses, save, and around agent writes; restore or diff any of them) and Git: branch, stage, discard, commit, push, pull, log, diff. No credentials are stored; a remote that needs a login fails plainly.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API and Harness (OpenCode) share the same tools over MCP: read, write, and run checks, each allowed, asked, or denied in Settings ▸ Agent ▸ Tool permissions. Edits take a checkpoint first; proposals wait for your Accept.",
   Skills: "Two bundled skills, always listed and on by default, loading as-is with no file needed: CODECELOT.md (working in the editor) and RULE.md (clean, safe, fast code and effective rules). Plus every agent skill file here: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. Load all skills switches every skill on or off; each skill also has its own switch. Writing a copy of a bundled skill creates an editable file you can use instead — only one version of each loads. Ask the agent to improve a written skill and it proposes a change for your Accept.",
@@ -721,7 +763,7 @@ export function App() {
   const [renamingTodo, setRenamingTodo] = useState<{ id: number; title: string } | null>(null);
   const [stepState, setStepState] = useState<{ index: number; total: number; currentId: string } | null>(null);
   const [previewOutput, setPreviewOutput] = useState("");
-  // Project run/monitor: configs detected from package.json/compose/
+  // Build/Run/Performance Monitor: configs detected from package.json/compose/
   // Dockerfile, localhost health, agent-container script processes.
   const [runConfigs, setRunConfigs] = useState<RunConfig[]>([]);
   const [installTargets, setInstallTargets] = useState<InstallTarget[]>([]);
@@ -782,7 +824,7 @@ export function App() {
   const [capturedEvents, setCapturedEvents] = useState<LiveRequestEvent[]>([]);
   // Capture diagnostics: total preview events the sidecar has recorded
   // (its latest id) and the last poll error, so "none captured" is
-  // verifiable in Debugger / Run project instead of a guess.
+  // verifiable in Debugger / Performance instead of a guess.
   const [liveEventsSeen, setLiveEventsSeen] = useState(0);
   const [livePollError, setLivePollError] = useState("");
   const [captureStatus, setCaptureStatus] = useState<CaptureStatus | null>(null);
@@ -1361,7 +1403,7 @@ export function App() {
         const sync = JSON.parse(event.newValue) as { project: string; file: string; tab: InspectorTab; stamp: number };
         if (sync.stamp <= syncStampRef.current) return;
         syncStampRef.current = sync.stamp;
-        setActiveTab(sync.tab);
+        setActiveTab(normalizeInspectorTab(sync.tab));
         if (sync.project && sync.project !== project) {
           void openProject(sync.project, sync.file).catch(() => {});
         } else if (sync.file && sync.file !== currentFile && !isDirty) {
@@ -2883,7 +2925,7 @@ export function App() {
         const startProject =
           result.projects.find((entry) => entry.name === wanted)?.name ?? result.projects[0]?.name ?? "";
         if (restore) {
-          setActiveTab(savedSession.tab);
+          setActiveTab(normalizeInspectorTab(savedSession.tab));
           setZoom(savedSession.zoom || 1);
           setPan({ x: savedSession.panX || 0, y: savedSession.panY || 0 });
         }
@@ -5032,9 +5074,10 @@ export function App() {
     }
   }, [project]);
 
-  // Poll monitor health and agent processes while Run project is open.
+  // Poll monitor health and agent processes while Build, Run, or the
+  // Performance Monitor is open.
   useEffect(() => {
-    if (activeTab !== "Run project" || !project) return;
+    if (!["Build", "Run", "Performance"].includes(activeTab) || !project) return;
     let cancelled = false;
     const poll = async () => {
       if (monitorUrl.trim()) {
@@ -5083,6 +5126,7 @@ export function App() {
   // view, and scrolls it into sight so the click has visible feedback.
   function openMonitor(url: string) {
     if (!url) return;
+    setActiveTab("Performance");
     setMonitorUrl(url);
     localStorage.setItem(`codecelot.monitorUrl.${project}`, url);
     setMonitorFrame(true);
@@ -5092,6 +5136,7 @@ export function App() {
   // showAgentPreview embeds one agent-run dev server through the preview
   // proxy and scrolls the Monitor section into sight.
   function showAgentPreview(port: number, label: string) {
+    setActiveTab("Performance");
     setAgentPreview({ port, label });
     window.setTimeout(() => monitorSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
   }
@@ -5111,7 +5156,7 @@ export function App() {
         setMonitorUrl(config.url);
         localStorage.setItem(`codecelot.monitorUrl.${project}`, config.url);
       }
-      log(`Running ${config.label} in the agent container (checkpoint saved). Open agent preview on its card to see it; the monitor watches ${config.url || "the address you enter"} for a host-run app.`);
+      log(`Running ${config.label} in the agent container (checkpoint saved). Open Agent preview on its card to see it in Performance; the monitor watches ${config.url || "the address you enter"} for a host-run app.`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setRunStartErrors((previous) => ({ ...previous, [config.id]: message }));
@@ -5154,7 +5199,7 @@ export function App() {
         setMonitorUrl(entry.url);
         localStorage.setItem(`codecelot.monitorUrl.${project}`, entry.url);
       }
-      log(`Running "${entry.command}" in the agent container (checkpoint saved). Monitor watches ${entry.url || "the address you enter"}.`);
+      log(`Running "${entry.command}" in the agent container (checkpoint saved). Performance Monitor watches ${entry.url || "the address you enter"}.`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setRunStartErrors((previous) => ({ ...previous, [entry.id]: message }));
@@ -5215,10 +5260,11 @@ export function App() {
     }
   }
 
-  // renderProjectRun lists dev-first run configs, manual commands, the
-  // localhost monitor, and agent processes. Docker configs are host
-  // commands to copy: Codecelot has no Docker socket, by design.
-  function renderProjectRun() {
+  // renderProjectRun is split by job: Build installs dependencies;
+  // Run starts dev-first configs and manual commands. Monitor lives
+  // in Performance. Docker configs are host commands to copy:
+  // Codecelot has no Docker socket, by design.
+  function renderProjectRun(mode: "build" | "run") {
     if (!project) return null;
     const visibleConfigs = filterRunConfigs(runConfigs, { devOnly: runDevOnly, query: runSearch });
     const hiddenCount = runConfigs.length - visibleConfigs.length;
@@ -5260,7 +5306,7 @@ export function App() {
       const previewUrl = agentPreviewUrl(port, window.location, settings.captureLiveBodies);
       return (
         <>
-          <button type="button" title="Show the agent-run app embedded in the Monitor section below." onClick={() => showAgentPreview(port, label)}>
+          <button type="button" title="Show the agent-run app in Performance ▸ Monitor." onClick={() => showAgentPreview(port, label)}>
             <i className="fa-solid fa-eye runPlayIcon" aria-hidden="true" /> Agent preview
           </button>
           <button type="button" title="Open the agent-run app in a separate browser window." onClick={() => window.open(previewUrl, "_blank", "noopener")}>
@@ -5269,11 +5315,17 @@ export function App() {
         </>
       );
     };
+    const isInstallProcess = (entry: AgentProcess) => installTargets.some((target) =>
+      entry.command === target.command && entry.dir === target.dir);
+    const visibleProcesses = agentProcesses.filter((entry) =>
+      mode === "build" ? isInstallProcess(entry) : !isInstallProcess(entry));
     return (
       <div className="projectRun">
+        {mode === "build" ? (
+          <>
         <div className="panelHeading">
-          <span><i className="fa-solid fa-screwdriver-wrench runPlayIcon" aria-hidden="true" /> Project install</span>
-          <span className="lightbulb" title="Install dependencies before running. The lockfile picks the manager; installs run in the agent container and node_modules lands in the workspace folder on disk. A custom install command can go in Manual dev commands below."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+          <span><i className="fa-solid fa-screwdriver-wrench runPlayIcon" aria-hidden="true" /> Build / install</span>
+          <span className="lightbulb" title="Install dependencies before running. The lockfile picks the manager; installs run in the agent container and node_modules lands in the workspace folder on disk. A custom install command can go in Run ▸ Manual dev commands."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
         </div>
         {installTargets.length === 0 ? (
           <p className="panelText">No package.json found in this project, nothing to install.</p>
@@ -5317,9 +5369,12 @@ export function App() {
             })}
           </>
         )}
+          </>
+        ) : (
+          <>
         <div className="panelHeading">
-          <span>Project run</span>
-          <span className="lightbulb" title="Development commands first. Package and manual commands run in the agent container; compose and Dockerfile commands run on your host, then the monitor watches the localhost address."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+          <span>Run commands</span>
+          <span className="lightbulb" title="Development commands first. Package and manual commands run in the agent container; compose and Dockerfile commands run on your host, Performance ▸ Monitor watches the localhost address."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
         </div>
         <div className="runFilter">
           <input
@@ -5328,17 +5383,16 @@ export function App() {
             aria-label="Filter run commands"
             onChange={(event) => setRunSearch(event.target.value)}
           />
-          <label className="checkRow runDevToggle" title="Show development commands only">
-            <input
-              type="checkbox"
-              checked={runDevOnly}
-              onChange={(event) => {
-                setRunDevOnly(event.target.checked);
-                localStorage.setItem(`codecelot.runDevOnly.${project}`, event.target.checked ? "on" : "off");
-              }}
-            />
-            Dev only
-          </label>
+          <Switch
+            className="runDevToggle"
+            title="Show development commands only"
+            label="Dev only"
+            checked={runDevOnly}
+            onChange={(checked) => {
+              setRunDevOnly(checked);
+              localStorage.setItem(`codecelot.runDevOnly.${project}`, checked ? "on" : "off");
+            }}
+          />
         </div>
         {runConfigs.length === 0 ? (
           <p className="panelText">No package.json script, compose file, or Dockerfile found in this project.</p>
@@ -5373,7 +5427,7 @@ export function App() {
                 )}
                 {config.kind === "package" ? agentPreviewButtons(config.url, config.label, running) : null}
                 {config.url ? (
-                  <button type="button" title="Watch this localhost address in the Monitor section below, with the app embedded." onClick={() => openMonitor(config.url)}>Monitor {config.url}</button>
+                  <button type="button" title="Watch this localhost address in Performance ▸ Monitor, with the app embedded." onClick={() => openMonitor(config.url)}>Monitor {config.url}</button>
                 ) : null}
               </div>
               <code className="hostCommand">{config.hostCommand}</code>
@@ -5385,7 +5439,7 @@ export function App() {
         ) : null}
         <div className="panelHeading">
           <span>Manual dev commands</span>
-          <span className="lightbulb" title="Your own command, run in the agent container in the chosen project folder. Checkpoint first, logs and Stop below. Saved for this project."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+          <span className="lightbulb" title="Your own command, run in the agent container in the chosen project folder. Checkpoint first; logs and Stop are below. Saved for this project."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
         </div>
         {manualCommands.map((entry) => {
           const latest = latestProcess((item) => item.command === entry.command && item.dir === entry.dir);
@@ -5406,7 +5460,7 @@ export function App() {
                 {runButtons(entry.id, running, () => void startManualCommand(entry))}
                 {agentPreviewButtons(entry.url, entry.command, running)}
                 {entry.url ? (
-                  <button type="button" title="Watch this localhost address in the Monitor section below, with the app embedded." onClick={() => openMonitor(entry.url)}>Monitor {entry.url}</button>
+                  <button type="button" title="Watch this localhost address in Performance ▸ Monitor, with the app embedded." onClick={() => openMonitor(entry.url)}>Monitor {entry.url}</button>
                 ) : null}
                 <button type="button" onClick={() => saveManualCommands(manualCommands.filter((item) => item.id !== entry.id))}>Delete</button>
               </div>
@@ -5440,9 +5494,17 @@ export function App() {
           />
           <button type="button" disabled={!manualDraft.command.trim()} onClick={addManualCommand}>Add command</button>
         </div>
-        {agentProcesses.length > 0 ? (
+          </>
+        )}
+        {visibleProcesses.length > 0 ? (
+          <div className="panelHeading">
+            <span>Logs</span>
+            <span className="lightbulb" title={mode === "build" ? "Install process output." : "Run process output."}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+          </div>
+        ) : null}
+        {visibleProcesses.length > 0 ? (
           <div className="agentProcesses">
-            {agentProcesses.map((entry) => (
+            {visibleProcesses.map((entry) => (
               <details key={entry.id} open={entry.status === "running"}>
                 <summary>{entry.dir ? `${entry.dir}/` : ""}{entry.command || `npm run ${entry.script}`} · {entry.status === "running" && runStatusOf(entry).kind === "crashed" ? "crashed (watcher still running)" : entry.status}{entry.exitCode !== null ? ` · exit ${entry.exitCode}` : ""}</summary>
                 <pre className="previewOutput processLogs">{entry.logs || "(no output yet)"}</pre>
@@ -5450,6 +5512,17 @@ export function App() {
             ))}
           </div>
         ) : null}
+      </div>
+    );
+  }
+
+  // renderMonitor is the live-app half of Performance: agent preview,
+  // localhost health/latency, embedded host app, and the full network
+  // inspector. Run cards jump here instead of duplicating it.
+  function renderMonitor() {
+    if (!project) return null;
+    return (
+      <div className="projectRun monitorPanel">
         <div className="panelHeading" ref={monitorSectionRef}>
           <span>Monitor</span>
           <span className="lightbulb" title="Watches a localhost address where your app runs on the host, and embeds agent-run apps through the preview proxy. Only localhost addresses are allowed."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
@@ -5490,6 +5563,7 @@ export function App() {
             <p className="panelText">Blank frame usually means the app sends X-Frame-Options or frame-ancestors; use Open in new window then.</p>
           </>
         ) : null}
+
       </div>
     );
   }
@@ -5767,8 +5841,8 @@ export function App() {
     );
   }
 
-  // renderCaptureStatus is tab-specific on purpose. Monitor (Run
-  // project) keeps the full Network inspector: capture summary,
+  // renderCaptureStatus is tab-specific on purpose. Monitor
+  // (Performance) keeps the full Network inspector: capture summary,
   // filterable request list, capture detail. Debugger shows only
   // network errors related to the active file or selected node/chain,
   // so the same list is not duplicated in two tabs.
@@ -5808,7 +5882,7 @@ export function App() {
           <span
             className="lightbulb"
             title={mode === "debugger"
-              ? `Errors for ${debuggerScopeLabel}. Click a row to inspect. Full list: Run project ▸ Monitor.`
+              ? `Errors for ${debuggerScopeLabel}. Click a row to inspect. Full list: Performance ▸ Monitor.`
               : "Click a row to inspect. Capture: Settings ▸ General."}
           >
             <i className="fa-solid fa-lightbulb" aria-hidden="true" />
@@ -5879,7 +5953,7 @@ export function App() {
 
   // renderNetworkPerformance is the Performance tab's network view:
   // response-time evidence per route, under call stack performance.
-  // Detail inspection is shared; the full list stays in Monitor.
+  // Detail inspection is shared; the full list is in Monitor above.
   function renderNetworkPerformance() {
     const allEvents = allNetworkEvents();
     const routes = networkPerformance(allEvents);
@@ -6192,16 +6266,14 @@ export function App() {
                 {breakpoint.condition && validateDebugExpression(breakpoint.condition) ? (
                   <p className="runFieldError">{validateDebugExpression(breakpoint.condition)}</p>
                 ) : null}
-                <label className="debugSwitch">
-                  <input
-                    type="checkbox"
-                    checked={breakpoint.logpoint !== undefined}
-                    onChange={(event) => updateBreakpoint(breakpoint.id, {
-                      logpoint: event.target.checked ? "{input}" : undefined,
-                    })}
-                  />
-                  Logpoint (print, do not pause)
-                </label>
+                <Switch
+                  className="debugSwitch"
+                  label="Logpoint (print, do not pause)"
+                  checked={breakpoint.logpoint !== undefined}
+                  onChange={(checked) => updateBreakpoint(breakpoint.id, {
+                    logpoint: checked ? "{input}" : undefined,
+                  })}
+                />
                 {breakpoint.logpoint !== undefined ? (
                   <label className="runField">
                     Message, {"{expression}"} parts are filled in
@@ -9211,7 +9283,7 @@ export function App() {
         }
         // Baseline does not skip: recent events and the latest error
         // light/annotate right away; only old history stays quiet.
-        // Keep the process list fresh outside Run project too, so a
+        // Keep the process list fresh outside Build/Run too, so a
         // runner started before a Codecelot reload still auto-arms.
         polls += 1;
         if (polls % 5 === 1) {
@@ -10343,6 +10415,7 @@ export function App() {
                     </div>
                   </>
                 )}
+                {renderMonitor()}
                 {renderNetworkPerformance()}
               </div>
             ) : activeTab === "Preview" ? (
@@ -10386,14 +10459,11 @@ export function App() {
                     <ul className="todoList">
                       {previewTodos.map((todo) => (
                         <li key={todo.id}>
-                          <label>
-                            <input
-                              type="checkbox"
-                              checked={todo.done}
-                              onChange={() => void previewTodoOperation("toggleTodo", { id: todo.id }, "toggle")}
-                            />
-                            <span className={todo.done ? "todoDone" : ""}>{todo.title}</span>
-                          </label>
+                          <Switch
+                            label={<span className={todo.done ? "todoDone" : ""}>{todo.title}</span>}
+                            checked={todo.done}
+                            onChange={() => void previewTodoOperation("toggleTodo", { id: todo.id }, "toggle")}
+                          />
                           {renamingTodo?.id === todo.id ? (
                             <>
                               <input
@@ -10451,13 +10521,13 @@ export function App() {
                 {renderChainPanel()}
                 {renderCaptureStatus("debugger")}
               </div>
-            ) : activeTab === "Run project" ? (
+            ) : activeTab === "Build" || activeTab === "Run" ? (
               <div>
                 <div className="panelHeading stickyPanelHeader">
-                  <span>Run project</span>
-                  <span className="lightbulb" title={tabHelp["Run project"]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                  <span>{tabLabels[activeTab]}</span>
+                  <span className="lightbulb" title={tabHelp[activeTab]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
-                {renderProjectRun()}
+                {renderProjectRun(activeTab === "Build" ? "build" : "run")}
               </div>
             ) : activeTab === "Skills" ? (
               <div className="skillsPanel">
@@ -11262,7 +11332,7 @@ export function App() {
                   project (hidden from the tree). Settings and last session live in this browser for now.
                 </p>
                 <p className="panelText">Icons: Font Awesome Free solid, by Fonticons, Inc. (CC BY 4.0 icons, SIL OFL 1.1 font).</p>
-                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Debugger, Run project, and Console work. Agent chat uses direct model APIs (proposals) or the OpenCode harness in its own container (checkpoint first, then direct edits). Keys and harness logins live outside the workspace. Rules are labelled by check strength; generated cases are not a proof, and only a Z3-checked model earns the proof label.</p>
+                <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Debugger, Build, Run, and Console work. Agent chat uses direct model APIs (proposals) or the OpenCode harness in its own container (checkpoint first, then direct edits). Keys and harness logins live outside the workspace. Rules are labelled by check strength; generated cases are not a proof, and only a Z3-checked model earns the proof label.</p>
               </>
             ) : (
               <>
@@ -11852,9 +11922,9 @@ export function App() {
                 <span className="findCount">{matches.length ? `${Math.min(findIndex + 1, matches.length)}/${matches.length}` : "0/0"}</span>
                 <button type="button" className="iconButton" title="Previous match" onClick={() => goToMatch(findIndex - 1)}><i className="fa-solid fa-arrow-up" aria-hidden="true" /></button>
                 <button type="button" className="iconButton" title="Next match" onClick={() => goToMatch(findIndex + 1)}><i className="fa-solid fa-arrow-down" aria-hidden="true" /></button>
-                <label title="Match case"><input type="checkbox" checked={findOptions.caseSensitive} onChange={(event) => setFindOptions({ ...findOptions, caseSensitive: event.target.checked })} /> Aa</label>
-                <label title="Whole word"><input type="checkbox" checked={findOptions.wholeWord} onChange={(event) => setFindOptions({ ...findOptions, wholeWord: event.target.checked })} /> word</label>
-                <label title="Regular expression"><input type="checkbox" checked={findOptions.regex} onChange={(event) => setFindOptions({ ...findOptions, regex: event.target.checked })} /> .*</label>
+                <Switch className="findSwitch" title="Match case" label="Aa" checked={findOptions.caseSensitive} onChange={(checked) => setFindOptions({ ...findOptions, caseSensitive: checked })} />
+                <Switch className="findSwitch" title="Whole word" label="word" checked={findOptions.wholeWord} onChange={(checked) => setFindOptions({ ...findOptions, wholeWord: checked })} />
+                <Switch className="findSwitch" title="Regular expression" label=".*" checked={findOptions.regex} onChange={(checked) => setFindOptions({ ...findOptions, regex: checked })} />
                 {replaceOpen ? (
                   <>
                     <input value={replaceText} placeholder="Replace with" onChange={(event) => setReplaceText(event.target.value)} />
@@ -12665,26 +12735,20 @@ export function App() {
                 Reset layout
               </button>
             </fieldset>
-            <label className="checkRow">
-              <input
-                type="checkbox"
-                checked={settings.rememberSession}
-                onChange={(event) =>
-                  setSettings((previous) => ({ ...previous, rememberSession: event.target.checked }))
-                }
-              />
-              Remember last session
-            </label>
-            <label className="checkRow">
-              <input
-                type="checkbox"
-                checked={settings.captureLiveBodies}
-                onChange={(event) =>
-                  setSettings((previous) => ({ ...previous, captureLiveBodies: event.target.checked }))
-                }
-              />
-              Capture live request/response bodies and headers <span className="lightbulb" title="Opt-in. The agent preview interceptor also reports JSON request/response bodies and safe headers (16 KiB bodies, memory only, never written to disk; cookie/auth values redacted) so Debugger Network can inspect requests and feed real captured inputs instead of mocks. Bodies can contain tokens or passwords; only enable for your own local app. Capture arms automatically when a project command is running, and an open preview page switches on by heartbeat."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
-            </label>
+            <Switch
+              className="settingsSwitch"
+              label="Remember last session"
+              checked={settings.rememberSession}
+              onChange={(checked) =>
+                setSettings((previous) => ({ ...previous, rememberSession: checked }))
+              }
+            />
+            <Switch
+              className="settingsSwitch"
+              label={<>Capture live request/response bodies and headers <span className="lightbulb" title="Opt-in. The agent preview interceptor also reports JSON request/response bodies and safe headers (16 KiB bodies, memory only, never written to disk; cookie/auth values redacted) so Debugger Network can inspect requests and feed real captured inputs instead of mocks. Bodies can contain tokens or passwords; only enable for your own local app. Capture arms automatically when a project command is running, and an open preview page switches on by heartbeat."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></>}
+              checked={settings.captureLiveBodies}
+              onChange={(checked) => setSettings((previous) => ({ ...previous, captureLiveBodies: checked }))}
+            />
 
               </>
             ) : null}
@@ -12764,23 +12828,19 @@ export function App() {
                       );
                     })}
                     <h3>Automatic fallback</h3>
-                    <label className="checkRow">
-                      <input
-                        type="checkbox"
-                        checked={settings.fallbackEnabled}
-                        onChange={(event) => setSettings((previous) => ({ ...previous, fallbackEnabled: event.target.checked }))}
-                      />
-                      Fall back to the next smaller tier on 429/503 <span className="lightbulb" title="Only capacity failures fall back: rate-limited (429) or busy/unavailable (503). Heavy falls to Standard then Light; Standard falls to Light. A bad key or refused prompt stops and shows the real error. The answer badge names the model that actually answered, and a busy model cools down before it is tried again."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
-                    </label>
-                    <label className="checkRow">
-                      <input
-                        type="checkbox"
-                        checked={settings.fallbackCrossProvider}
-                        disabled={!settings.fallbackEnabled}
-                        onChange={(event) => setSettings((previous) => ({ ...previous, fallbackCrossProvider: event.target.checked }))}
-                      />
-                      Allow fallback to another saved provider <span className="lightbulb" title="Off by default: fallback stays on the same provider. Turn this on only if the smaller tiers use a provider you are happy to spend on when the first provider is busy."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
-                    </label>
+                    <Switch
+                      className="settingsSwitch"
+                      label={<>Fall back to the next smaller tier on 429/503 <span className="lightbulb" title="Only capacity failures fall back: rate-limited (429) or busy/unavailable (503). Heavy falls to Standard then Light; Standard falls to Light. A bad key or refused prompt stops and shows the real error. The answer badge names the model that actually answered, and a busy model cools down before it is tried again."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></>}
+                      checked={settings.fallbackEnabled}
+                      onChange={(checked) => setSettings((previous) => ({ ...previous, fallbackEnabled: checked }))}
+                    />
+                    <Switch
+                      className="settingsSwitch"
+                      label={<>Allow fallback to another saved provider <span className="lightbulb" title="Off by default: fallback stays on the same provider. Turn this on only if the smaller tiers use a provider you are happy to spend on when the first provider is busy."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></>}
+                      checked={settings.fallbackCrossProvider}
+                      disabled={!settings.fallbackEnabled}
+                      onChange={(checked) => setSettings((previous) => ({ ...previous, fallbackCrossProvider: checked }))}
+                    />
                   </>
                 )}
               </>
@@ -12922,10 +12982,7 @@ export function App() {
                           <p className={status.exceeded || status.warning ? "providerWarning" : "panelText"}>{quotaStatusLabel(status)}</p>
                         </>
                       ) : null}
-                      <label className="checkRow">
-                        <input type="checkbox" checked={quota.enabled} onChange={(event) => update({ enabled: event.target.checked })} />
-                        Enabled
-                      </label>
+                      <Switch className="settingsSwitch" label="Enabled" checked={quota.enabled} onChange={(checked) => update({ enabled: checked })} />
                       <label>Max requests<input type="number" min={0} value={quota.maxRequests ?? ""} placeholder="no cap" onChange={(event) => update({ maxRequests: Number(event.target.value) || undefined })} /></label>
                       <label>Max tokens<input type="number" min={0} value={quota.maxTokens ?? ""} placeholder="no cap" onChange={(event) => update({ maxTokens: Number(event.target.value) || undefined })} /></label>
                       <label>Max estimated cost<input type="number" min={0} step="0.01" value={quota.maxEstimatedCost ?? ""} placeholder="no cap" onChange={(event) => update({ maxEstimatedCost: Number(event.target.value) || undefined })} /></label>
@@ -13198,10 +13255,7 @@ export function App() {
                   </select>
                 </label>
                 {form.hasKey ? (
-                  <label className="checkRow">
-                    <input type="checkbox" checked={Boolean(form.clearKey)} onChange={(event) => updateProviderForm(form.id, { clearKey: event.target.checked, apiKey: "" })} />
-                    Remove stored key on save
-                  </label>
+                  <Switch className="settingsSwitch" label="Remove stored key on save" checked={Boolean(form.clearKey)} onChange={(checked) => updateProviderForm(form.id, { clearKey: checked, apiKey: "" })} />
                 ) : null}
                 </details>
                 </details>
@@ -13264,22 +13318,10 @@ export function App() {
             {settingsTab === "Linting" ? (
               <div className="settingsSection">
             <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Language servers (TypeScript, Vue) and the project's own ESLint run in the agent container for diagnostics. Project Prettier, Biome, and Stylelint run there too, only when you click Format/Check/Fix in the editor tools. tsconfig extends chains and Vite aliases (read statically, never executed) feed import wires. Agent skill files live in the Skills tab."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
-            <label className="checkRow">
-              <input type="checkbox" checked={settings.honourProjectConfigs} onChange={(event) => setSettings((previous) => ({ ...previous, honourProjectConfigs: event.target.checked }))} />
-              Honour project configs (EditorConfig, tsconfig, VS Code settings)
-            </label>
-            <label className="checkRow">
-              <input type="checkbox" checked={settings.languageServer} onChange={(event) => setSettings((previous) => ({ ...previous, languageServer: event.target.checked }))} />
-              Language server in the agent container (diagnostics, completion, hover, definition, rename, references, code actions for TypeScript, JavaScript, and Vue)
-            </label>
-            <label className="checkRow">
-              <input type="checkbox" checked={settings.eslintEnabled} onChange={(event) => setSettings((previous) => ({ ...previous, eslintEnabled: event.target.checked }))} />
-              Project ESLint in the agent container (diagnostics for JavaScript, TypeScript, and Vue; uses the project's own ESLint and config)
-            </label>
-            <label className="checkRow">
-              <input type="checkbox" checked={settings.eslintFixOnSave} disabled={!settings.eslintEnabled} onChange={(event) => setSettings((previous) => ({ ...previous, eslintFixOnSave: event.target.checked }))} />
-              ESLint fix on save (opt-in; off by default. The Fix with ESLint button in the editor always asks first by being clicked)
-            </label>
+            <Switch className="settingsSwitch" label="Honour project configs (EditorConfig, tsconfig, VS Code settings)" checked={settings.honourProjectConfigs} onChange={(checked) => setSettings((previous) => ({ ...previous, honourProjectConfigs: checked }))} />
+            <Switch className="settingsSwitch" label="Language server in the agent container (diagnostics, completion, hover, definition, rename, references, code actions for TypeScript, JavaScript, and Vue)" checked={settings.languageServer} onChange={(checked) => setSettings((previous) => ({ ...previous, languageServer: checked }))} />
+            <Switch className="settingsSwitch" label="Project ESLint in the agent container (diagnostics for JavaScript, TypeScript, and Vue; uses the project's own ESLint and config)" checked={settings.eslintEnabled} onChange={(checked) => setSettings((previous) => ({ ...previous, eslintEnabled: checked }))} />
+            <Switch className="settingsSwitch" label="ESLint fix on save (opt-in; off by default. The Fix with ESLint button in the editor always asks first by being clicked)" checked={settings.eslintFixOnSave} disabled={!settings.eslintEnabled} onChange={(checked) => setSettings((previous) => ({ ...previous, eslintFixOnSave: checked }))} />
             <p className="panelText">
               {eslintStatusLabel(eslintResult, settings.eslintEnabled, Boolean(currentFile) && eslintFileSupported(currentFile))}
             </p>
@@ -13401,38 +13443,26 @@ export function App() {
                 onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, indentWidth: Math.min(8, Math.max(1, Number(event.target.value) || 2)) } }))}
               />
             </label>
-            <label className="checkRow">
-              <input type="checkbox" checked={settings.lint.importsFirst} onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, importsFirst: event.target.checked } }))} />
-              Imports first
-            </label>
-            <label className="checkRow">
-              <input type="checkbox" checked={settings.lint.trimTrailing} onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, trimTrailing: event.target.checked } }))} />
-              Trim trailing whitespace
-            </label>
-            <label className="checkRow">
-              <input type="checkbox" checked={settings.lint.applyWhileTyping} onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, applyWhileTyping: event.target.checked } }))} />
-              Apply while typing (off by default; the editor should not yank control)
-            </label>
+            <Switch className="settingsSwitch" label="Imports first" checked={settings.lint.importsFirst} onChange={(checked) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, importsFirst: checked } }))} />
+            <Switch className="settingsSwitch" label="Trim trailing whitespace" checked={settings.lint.trimTrailing} onChange={(checked) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, trimTrailing: checked } }))} />
+            <Switch className="settingsSwitch" label="Apply while typing (off by default; the editor should not yank control)" checked={settings.lint.applyWhileTyping} onChange={(checked) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, applyWhileTyping: checked } }))} />
               </div>
             ) : null}
             {settingsTab === "Agent" ? (
               <>
             <h3>Auto-fix</h3>
-            <label className="checkRow">
-              <input
-                type="checkbox"
-                checked={settings.autoFixEnabled}
-                onChange={(event) => {
-                  const enabled = event.target.checked;
+            <Switch
+              className="settingsSwitch"
+              label="Automatically report and fix errors"
+              checked={settings.autoFixEnabled}
+              onChange={(enabled) => {
                   setSettings((previous) => ({ ...previous, autoFixEnabled: enabled }));
                   if (enabled && quotaData && !quotaData.quotas.some((quota) => quota.scope === "automatic" || quota.automaticOnly)
                     && window.confirm("Add a starter automatic-task budget? 30 requests / 200k tokens / USD 1.00 estimated per day. Automatic work pauses at the limit; you can edit it in Settings ▸ Agent ▸ Quotas.")) {
                     void saveQuotas({ ...quotaData, quotas: [...quotaData.quotas, starterAutomaticQuota()] });
                   }
-                }}
-              />
-              Automatically report and fix errors
-            </label>
+              }}
+            />
             <label>
               Maximum fix attempts per error
               <input

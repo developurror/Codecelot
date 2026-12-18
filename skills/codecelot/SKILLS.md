@@ -169,11 +169,10 @@ Rules for tests:
   project's own command, whichever matches the change. Report what
   actually ran and what it returned.
 
-## Run the project
+## Build, run, and monitor
 
-- `install_project` installs dependencies in the agent container,
-  choosing the package manager from the lockfile. A checkpoint is made
-  first.
+- Build installs (`install_project`, lockfile manager, checkpoint
+  first); Run starts commands; Performance monitors.
 - `run_command` runs a package script, a manual command line, or an
   argv list in the agent container. Scripts and manual commands can
   keep running as project processes; use `project_status` to see them
@@ -186,8 +185,7 @@ Rules for tests:
 - `monitor_health` checks a localhost-style URL. The running app can
   light graph blocks and feed `live_events`, `network_errors`, and
   `runtime_errors` when it is reached through Codecelot's preview or
-  monitor. If no events arrive, say capture may not be connected
-  instead of claiming the app is healthy.
+  monitor. No events may mean capture is not connected.
 - Commands run inside the agent container, not on the user's host.
   A dev server port there is reached through Codecelot's agent
   preview; do not tell the user to open a container-only address as if

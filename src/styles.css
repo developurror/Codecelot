@@ -353,7 +353,7 @@ button.active { border-color: var(--accent); color: var(--accent); }
 .modal h4 { margin: 14px 0 6px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
 .modal fieldset { border: 1px solid var(--border); border-radius: 8px; display: flex; gap: 18px; }
 .modal label { display: flex; gap: 6px; align-items: center; }
-.checkRow { display: inline-flex; align-items: center; gap: 8px; margin-top: 14px; cursor: pointer; }
+.settingsSwitch { display: flex; align-items: flex-start; margin-top: 14px; }
 input[type="checkbox"], input[type="radio"] { width: auto; flex: 0 0 auto; margin: 0; }
 .savedNote { color: var(--okGreen); }
 .projectList { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -545,7 +545,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .presetRow { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 .providerForm { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
 .providerForm label { flex-direction: column; align-items: stretch; gap: 4px; font-size: 12px; color: var(--muted); }
-.providerForm label.checkRow { flex-direction: row; align-items: center; justify-content: flex-start; gap: 8px; color: inherit; font-size: inherit; }
+.providerForm label.settingsSwitch { flex-direction: row; align-items: center; justify-content: flex-start; color: inherit; font-size: inherit; }
 .providerForm input:not([type="checkbox"]):not([type="radio"]) { width: 100%; }
 .chatPanel { display: flex; flex-direction: column; min-height: 0; }
 .providerPicker { display: flex; flex-direction: column; gap: 4px; padding: 10px 14px 0; font-size: 12px; color: var(--muted); }
@@ -614,6 +614,10 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .editorHelp { display: flex; gap: 14px; flex-wrap: wrap; padding: 6px 12px; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--border); background: var(--surface); }
 .findBar input { padding: 4px 8px; font-size: 12px; }
 .findBar label { font-size: 11px; color: var(--muted); display: inline-flex; gap: 3px; align-items: center; }
+.findSwitch { gap: 5px; white-space: nowrap; }
+.findSwitch .switchControl, .findSwitch .switchTrack { width: 30px; height: 18px; }
+.findSwitch .switchTrack::after { width: 12px; height: 12px; }
+.findSwitch .switchControl input:checked + .switchTrack::after { transform: translateX(12px); }
 .findCount { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); min-width: 36px; text-align: center; }
 .editorStack { position: relative; flex: 1; min-width: 0; display: flex; overflow: hidden; }
 .editorHighlight {
@@ -892,7 +896,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .settingsSection h3 { margin-top: 4px; }
 .settingsSection .settingsRow { display: grid; grid-template-columns: 140px 180px; align-items: center; gap: 10px; margin-top: 10px; }
 .settingsSection .settingsRow select, .settingsSection .settingsRow input { width: 100%; box-sizing: border-box; }
-.settingsSection .checkRow { display: flex; margin-top: 14px; }
+.settingsSection .settingsSwitch { display: flex; margin-top: 14px; }
 
 /* Sticky inspector tab headers: controls stay visible while the tab scrolls. */
 .stickyPanelHeader, .chatStickyHeader {
@@ -976,7 +980,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .sampleInputPanel label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
 .sampleInputPanel .runInput { width: 100%; box-sizing: border-box; resize: vertical; }
 
-/* Project run/monitor in Run project */
+/* Build installs, Run starts commands, Performance monitors. */
 .projectRun { border-bottom: 1px solid var(--border); padding-bottom: 10px; }
 .runConfig { margin: 6px 14px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; }
 .runConfigHead { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
@@ -1017,6 +1021,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .monitorStatus.up { color: #7ee2a8; }
 .monitorStatus.down { color: #ff9d9d; }
 .monitorFrame { width: calc(100% - 28px); height: 420px; margin: 0 14px; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
+.monitorPanel { border-top: 1px solid var(--border); margin-top: 8px; }
 
 /* Flexible view slots: editor, graph, tools in centre/left/right/top/bottom. */
 .slotWorkspace {
@@ -1157,7 +1162,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .mockHead { display: flex; gap: 8px; align-items: baseline; margin: 0 0 2px; }
 .mockRow .previewOutput { margin: 4px 0; max-height: 140px; }
 
-/* Live capture diagnostics (Debugger + Run project Monitor) */
+/* Live capture diagnostics (Debugger + Performance Monitor) */
 .captureStatus { margin: 8px 14px 0; }
 .captureStatus .panelText { margin-left: 0; margin-right: 0; }
 .captureEventList { list-style: none; margin: 4px 0 8px; padding: 0; display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
@@ -1415,6 +1420,8 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .skillsSummary, .skillsEmpty, .skillsNote, .skillsEditorNote { margin: 0 0 12px; color: var(--muted); }
 .skillsLoadRow { display: flex; align-items: center; gap: 8px; margin: 0 0 14px; }
 .switchRow { display: inline-flex; align-items: center; gap: 9px; cursor: pointer; }
+.switchRow > span:last-child { min-width: 0; }
+.switchRow:has(input:disabled) { cursor: not-allowed; opacity: .72; }
 .switchControl { position: relative; display: inline-flex; flex: 0 0 auto; width: 38px; height: 22px; cursor: pointer; }
 .switchControl input {
   position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%;
