@@ -142,8 +142,11 @@ test("network inspector lists, filters, inspects, and jumps to faulty line", () 
   assert.match(app, /renderCaptureStatus\("debugger"\)/);
   assert.match(app, /debuggerNetworkErrors\(allEvents, liveFiles/);
   assert.match(app, /Network \+ runtime errors/);
-  assert.match(app, /Scope: \{debuggerScopeLabel\}/);
-  assert.match(app, /No network or runtime errors for/);
+  assert.match(app, /Errors for \$\{debuggerScopeLabel\}\. Click a row to inspect\./);
+  assert.match(app, /No network connected/);
+  assert.match(app, /"No errors\."/);
+  assert.doesNotMatch(app, /No network or runtime errors for/);
+  assert.doesNotMatch(app, /No preview events seen yet/);
   assert.match(app, /Call stack performance/);
   assert.match(app, /Network performance/);
   assert.match(app, /networkPerformance\(allEvents\)/);
@@ -189,7 +192,7 @@ test("auto capture arming, heartbeat status, and live annotation are wired", () 
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   assert.match(app, /\/api\/agent\/capture\/arm/);
   assert.match(app, /runningCapturePorts/);
-  assert.match(app, /captureStatusLabel\(captureStatus, settings\.captureLiveBodies, runningCapturePorts\(\)\)/);
+  assert.match(app, /captureStatusLabel\(\s*captureStatus, settings\.captureLiveBodies, runningCapturePorts\(\),?\s*\)/);
   assert.match(app, /mergeCapturedEvents\(previous, incoming\)/);
   assert.match(app, /listed\.bootId/);
   assert.match(app, /liveIdOffsetRef/);
@@ -678,10 +681,28 @@ test("debugger depth surface is wired with honest pause limits", () => {
   assert.match(app, /Evaluate in snapshot/);
   assert.match(app, /callPathWireKeys/);
   assert.match(app, /codecelot\.debugger\.\$\{project\}/);
-  assert.match(app, /pauses before its containing block runs, not mid-line/);
+  assert.match(app, /Pauses between blocks, not mid-line\. Safe expressions only\./);
   assert.match(app, /debug: debugRunOptions\(\)/);
   assert.match(app, /args\.breakpoints/);
+  // Concise UI: explanations live in tooltips, not repeated subtexts.
+  assert.doesNotMatch(app, /No breakpoints yet\. Click a gutter/);
+  assert.doesNotMatch(app, /Pin an expression to watch it change per snapshot/);
+  assert.doesNotMatch(app, /Safe expressions only: input names/);
+  assert.match(app, /Pin an expression, e\.g\. length\(todos\)\. Shown per snapshot\./);
+  assert.match(app, /Track selected data/);
+  assert.match(app, /selectedDataBlocks/);
+  assert.match(app, /trackDataWatches\(previous\.watches, currentFile, names\)/);
+  assert.match(app, /Shift-click for several/);
+  assert.match(app, /Safe expressions: input names, result, previous/);
+  // Vertical snapshot/call list, watched key: value under each title.
+  assert.match(app, /className="snapshotList" aria-label="Snapshots in call order"/);
+  assert.match(app, /snapshotWatchRows\[index\]/);
+  assert.match(app, /className="snapshotWatchValues"/);
+  assert.match(app, /setSelectedSnapshotId\(entry\.id\)/);
+  assert.doesNotMatch(app, /callPathLine/);
   assert.match(styles, /\.wire\.callPathWire/);
   assert.match(styles, /\.gutterLine/);
   assert.match(styles, /\.debugPause/);
+  assert.match(styles, /\.snapshotList \{[^}]*flex-direction: column/);
+  assert.match(styles, /\.snapshotWatchValues \{[^}]*flex-direction: column/);
 });

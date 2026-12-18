@@ -18,8 +18,15 @@ Step pauses before the next block, Stop ends the run, and pause-on-error
 holds the error snapshot. The editor gutter toggles line breakpoints,
 graph boxes and chain steps toggle block breakpoints, the Debugger
 panel lists breakpoints (enable, condition, logpoint, remove, Show),
-watch pins with changed marking, a snapshot scrubber with manual Show,
-and an evaluate box. The selected snapshot numbers its call-path boxes
+watch pins with changed marking (Track selected data adds the single
+selected data node, or every data node in a Shift-clicked selection,
+to the watch list; tracked values carry forward per snapshot), a
+snapshot scrubber plus a vertical
+snapshot/call list (each item shows pinned `expression: value` pairs
+under its title, changed values marked) with manual Show, and an
+evaluate box. Panel explanations stay in concise lightbulb tooltips,
+not repeated subtexts; a disconnected network reads simply
+"No network connected". The selected snapshot numbers its call-path boxes
 and lights their wires. Breakpoints/watches persist per project in the
 browser. Agent `run_chain` takes `breakpoints`, `watches`, `evaluate`,
 and `pauseOnError` and returns recorded hits, logpoints, snapshots,

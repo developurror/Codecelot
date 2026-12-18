@@ -217,13 +217,12 @@ test("chain blocks match captured api route via api method call", async () => {
   // No-match reasons distinguish no bodies from wrong route.
   const noBodies = diagnoseRealInputForBlocks([feed, loadFeed], chainFiles[0].file, [events[0]], chainFiles);
   assert.equal(noBodies.choice, null);
-  assert.match(noBodies.reason, /none carried a body/);
+  assert.equal(noBodies.reason, "No captured bodies yet.");
   const wrongRoute = diagnoseRealInputForBlocks([feed, loadFeed], chainFiles[0].file, [
     { ...events[1], id: 3, path: "/api/widgets", responseBody: { widgets: [] } },
   ], chainFiles);
   assert.equal(wrongRoute.choice, null);
-  assert.match(wrongRoute.reason, /none match Feed \/ loadFeed/);
-  assert.match(wrongRoute.reason, /api\.feed\(\)/);
+  assert.equal(wrongRoute.reason, "No captured body matches Feed / loadFeed.");
 });
 
 test("api feed lights Feed component and loadFeed caller plus server handler", async () => {
@@ -837,8 +836,12 @@ test("merged bodies survive polls and module floods; capture status labels", asy
   assert.ok(pruned.some((event) => event.path === "/api/feed" && event.responseBody));
   assert.ok(pruned.some((event) => event.path === "/src/views/Feed.vue" && event.status === 500));
 
-  assert.match(captureStatusLabel(null, false, [5173]), /capture off/);
-  assert.match(captureStatusLabel(null, true, [5173]), /armed for port 5173.*waiting/);
+  assert.equal(captureStatusLabel(null, false, [5173]), "Capture off");
+  assert.equal(
+    captureStatusLabel(null, true, [5173]),
+    "Waiting for preview · port 5173",
+  );
+  assert.equal(captureStatusLabel(null, true, []), "No network connected");
   const connected = {
     bootId: "b", interceptorVersion: 2,
     ports: [{
@@ -846,7 +849,7 @@ test("merged bodies survive polls and module floods; capture status labels", asy
       pageCapture: true, interceptorVersion: 2, lastSeenAt: "", path: "/",
     }],
   };
-  assert.match(captureStatusLabel(connected, true, [5173]), /page connected \(port 5173, interceptor v2\)/);
+  assert.equal(captureStatusLabel(connected, true, [5173]), "Connected · port 5173");
 
   // Real input from a sibling's api call, stale-labelled by capture time.
   const files = buildLiveFiles([{

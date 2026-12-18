@@ -16,7 +16,7 @@ import {
 import { translateCodeBody, type CodeProofSource } from "./codeProof.ts";
 import {
   callPathFromBlocks, callPathFromStack, debugContext, makeSnapshot,
-  matchingBreakpoints, watchValues,
+  matchingBreakpoints, watchRowsForSnapshots,
   type Breakpoint, type BreakpointHit, type CallPathEntry,
   type DebugPause, type DebugResume, type DebugSnapshot, type WatchPin,
   type WatchValue,
@@ -867,10 +867,21 @@ export async function runChain(
 ): Promise<ChainStepResult[]> {
   const steps: ChainStepResult[] = [];
   const debug = options.debug ?? {};
+  const snapshots: DebugSnapshot[] = [];
   let values = firstValues;
   let previous: unknown;
-  let previousWatches: WatchValue[] = [];
   let pauseNext = false;
+  // recordSnapshot fills watch values (tracked data carried forward)
+  // before the UI/agent sees the moment.
+  const recordSnapshot = (snapshot: DebugSnapshot) => {
+    const rows = watchRowsForSnapshots(
+      [...snapshots, snapshot], debug.watches ?? [],
+    );
+    snapshot.watches = rows[rows.length - 1] ?? [];
+    snapshots.push(snapshot);
+    debug.onSnapshot?.(snapshot);
+    return snapshot.watches;
+  };
   for (const [index, block] of blocks.entries()) {
     const blockFile = options.blockFiles?.[index] || file;
     const beforeContext = debugContext({
@@ -884,9 +895,8 @@ export async function runChain(
         line: hits.pauses.find((hit) => hit.breakpoint.line)?.breakpoint.line,
         callPath: callPathFromBlocks(blockFile, blocks, index),
         breakpointIds: hits.pauses.map((hit) => hit.breakpoint.id),
-        watches: watchValues(debug.watches ?? [], beforeContext, previousWatches),
       });
-      debug.onSnapshot?.(snapshot);
+      recordSnapshot(snapshot);
       const resume = await debug.onPause({
         reason: hits.pauses.length ? "breakpoint" : "step",
         file: blockFile, block,
@@ -910,12 +920,6 @@ export async function runChain(
       result.stack, blocks.map((entry, entryIndex) => ({ file: options.blockFiles?.[entryIndex] || file, block: entry })),
     );
     const callPath = stackPath.length ? stackPath : callPathFromBlocks(blockFile, blocks, index);
-    const afterContext = debugContext({
-      values, output: result.output, instance: result.instance,
-      previous, blockName: block.name, file: blockFile,
-    });
-    const watches = watchValues(debug.watches ?? [], afterContext, previousWatches);
-    previousWatches = watches;
     const snapshot = makeSnapshot({
       file: blockFile, block, phase: result.ok ? "after" : "error", values,
       output: result.output, instance: result.instance, previous,
@@ -923,9 +927,8 @@ export async function runChain(
       durationMs: result.durationMs,
       callPath,
       breakpointIds: hits.pauses.map((hit) => hit.breakpoint.id),
-      watches,
     });
-    debug.onSnapshot?.(snapshot);
+    const watches = recordSnapshot(snapshot);
     const step: ChainStepResult = {
       block, inputValues: values, result, mocksUsed: result.mocksUsed ?? [],
       snapshot, callPath, breakpointHits: hits.pauses,
@@ -1516,7 +1519,14 @@ export function createStepRun(
   const snapshots: DebugSnapshot[] = [];
   let index = 0;
   let previous: unknown;
-  let previousWatches: WatchValue[] = [];
+  const recordSnapshot = (snapshot: DebugSnapshot) => {
+    const rows = watchRowsForSnapshots(
+      [...snapshots, snapshot], debug.watches ?? [],
+    );
+    snapshot.watches = rows[rows.length - 1] ?? [];
+    snapshots.push(snapshot);
+    debug.onSnapshot?.(snapshot);
+  };
   const stepRun: StepRun = {
     order,
     results,
@@ -1550,10 +1560,8 @@ export function createStepRun(
           line: hits.pauses.find((hit) => hit.breakpoint.line)?.breakpoint.line,
           callPath: callPathFromBlocks(filePath, order, index),
           breakpointIds: hits.pauses.map((hit) => hit.breakpoint.id),
-          watches: watchValues(debug.watches ?? [], beforeContext, previousWatches),
         });
-        snapshots.push(snapshot);
-        debug.onSnapshot?.(snapshot);
+        recordSnapshot(snapshot);
         const resume = await debug.onPause({
           reason: "breakpoint", file: filePath, block, line: snapshot.line,
           breakpoints: hits.pauses.map((hit) => hit.breakpoint), snapshot,
@@ -1572,18 +1580,13 @@ export function createStepRun(
         result.stack, blocks.map((entry) => ({ file: filePath, block: entry })),
       );
       const callPath = stackPath.length ? stackPath : callPathFromBlocks(filePath, order, index - 1);
-      const watches = watchValues(debug.watches ?? [], debugContext({
-        values, output: result.output, previous, blockName: block.name, file: filePath,
-      }), previousWatches);
-      previousWatches = watches;
       const snapshot = makeSnapshot({
         file: filePath, block, phase: result.ok ? "after" : "error", values,
         output: result.output, previous, error: result.ok ? undefined : result.error,
         durationMs: result.durationMs, callPath,
-        breakpointIds: hits.pauses.map((hit) => hit.breakpoint.id), watches,
+        breakpointIds: hits.pauses.map((hit) => hit.breakpoint.id),
       });
-      snapshots.push(snapshot);
-      debug.onSnapshot?.(snapshot);
+      recordSnapshot(snapshot);
       sink(
         result.ok
           ? `${block.name}(${displayValue(input)}) -> ${displayValue(result.output)} (${result.durationMs.toFixed(1)} ms)`

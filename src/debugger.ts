@@ -26,10 +26,15 @@ export interface Breakpoint {
 }
 
 // WatchPin is one pinned safe expression, re-evaluated per snapshot.
+// A tracked data pin also names its data block: its value is captured
+// from that block's snapshots and carried into later snapshots, so
+// selecting data nodes and tracking them shows their values per step.
 export interface WatchPin {
   id: string;
   expression: string;
   label?: string;
+  dataFile?: string;
+  dataName?: string;
 }
 
 // DebuggerState is what the editor persists per project (localStorage).
@@ -308,6 +313,101 @@ export function watchValues(
   });
 }
 
+// trackDataWatches adds one pin per selected data block, deduped by
+// file + name. A manual pin with the same expression is upgraded in
+// place instead of duplicated. Returns the new list (same reference
+// when nothing changed, so callers can tell).
+export function trackDataWatches(
+  watches: WatchPin[],
+  file: string,
+  dataNames: string[],
+): WatchPin[] {
+  let next = watches;
+  for (const dataName of dataNames) {
+    if (!/^[A-Za-z_$][\w$]*$/.test(dataName)) continue;
+    if (next.some((entry) => entry.dataName === dataName
+      && (entry.dataFile ?? file) === file)) continue;
+    const manual = next.findIndex((entry) => !entry.dataName
+      && entry.expression === dataName);
+    if (manual >= 0) {
+      next = next.map((entry, index) => index === manual
+        ? { ...entry, label: entry.label ?? dataName, dataFile: file, dataName }
+        : entry);
+    } else if (next.length < maxWatches) {
+      next = [...next, {
+        id: `data:${file}:${dataName}`,
+        expression: dataName,
+        label: dataName,
+        dataFile: file,
+        dataName,
+      }];
+    }
+  }
+  return next;
+}
+
+// captureTrackedData records tracked data values from one snapshot:
+// only the data block's own finished ("after") moment counts, so an
+// error or a before-pause never overwrites the last good value.
+function captureTrackedData(
+  values: Record<string, unknown>,
+  snapshot: DebugSnapshot,
+  watches: WatchPin[],
+): void {
+  if (snapshot.phase !== "after") return;
+  for (const watch of watches) {
+    if (watch.dataName === snapshot.blockName
+      && (watch.dataFile === undefined || watch.dataFile === snapshot.file)) {
+      values[watch.dataName] = snapshot.output;
+    }
+  }
+}
+
+// trackedDataValuesAt is the tracked data state at one snapshot index,
+// for evaluate boxes that name a tracked data block directly.
+export function trackedDataValuesAt(
+  snapshots: DebugSnapshot[],
+  watches: WatchPin[],
+  index: number,
+): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
+  for (const snapshot of snapshots.slice(0, index + 1)) {
+    captureTrackedData(values, snapshot, watches);
+  }
+  return values;
+}
+
+// watchRowsForSnapshots evaluates every pin against every snapshot in
+// order. Tracked data values carry forward from their block's last
+// finished snapshot and win over a same-named input field, because
+// the pin promises the data node's value, not an argument shadow.
+export function watchRowsForSnapshots(
+  snapshots: DebugSnapshot[],
+  watches: WatchPin[],
+): WatchValue[][] {
+  const dataValues: Record<string, unknown> = {};
+  const rows: WatchValue[][] = [];
+  for (const snapshot of snapshots) {
+    captureTrackedData(dataValues, snapshot, watches);
+    const input = snapshot.input && typeof snapshot.input === "object"
+      ? snapshot.input as Record<string, unknown> : {};
+    const evaluated = watchValues(watches, debugContext({
+      values: { ...input, ...dataValues },
+      output: snapshot.output, instance: snapshot.instance,
+      previous: snapshot.previous,
+      blockName: snapshot.blockName, file: snapshot.file,
+    }), rows[rows.length - 1] ?? []);
+    rows.push(evaluated.map((row, index) => {
+      const watch = watches[index];
+      return watch.dataName && watch.expression === watch.dataName
+        && !(watch.dataName in dataValues)
+        ? { ...row, ok: false, value: undefined, error: "not recorded yet" }
+        : row;
+    }));
+  }
+  return rows;
+}
+
 let snapshotCounter = 0;
 
 // makeSnapshot records one moment with plain-data copies.
@@ -478,10 +578,16 @@ export function sanitizeDebuggerState(raw: unknown): DebuggerState {
         ? ((item as Record<string, unknown>).expression as string).trim() : "";
     if (!expression) continue;
     const entry = item && typeof item === "object" ? item as Record<string, unknown> : {};
+    const dataName = typeof entry.dataName === "string"
+      && /^[A-Za-z_$][\w$]*$/.test(entry.dataName.trim())
+      ? entry.dataName.trim() : undefined;
     watches.push({
       id: typeof entry.id === "string" && entry.id ? entry.id : `watch:${expression}`,
       expression: expression.slice(0, 500),
       label: typeof entry.label === "string" ? entry.label.slice(0, 80) : undefined,
+      dataFile: dataName && typeof entry.dataFile === "string" && entry.dataFile.trim()
+        ? entry.dataFile.trim().slice(0, 500) : undefined,
+      dataName,
     });
   }
   return {
