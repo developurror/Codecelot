@@ -11,6 +11,13 @@ import {
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
 import { applyChainClick, chainCandidates } from "./chain.ts";
 import {
+  appendSnapshot, blockForLine, debugContext, emptyDebuggerState,
+  evaluateDebugExpression, litWireKeys, sanitizeDebuggerState,
+  toggleBreakpoint, validateDebugExpression, watchValues,
+  type Breakpoint, type DebugPause, type DebugResume,
+  type DebugSnapshot, type DebuggerState,
+} from "./debugger.ts";
+import {
   buildFallbackChain, dataUseLabels, defaultTierModel, estimateTokenCount, fetchedAgeLabel,
   filterModelRows, harnessModelOptions, isLocalProvider, knownModelFor, migrateSavedProvider,
   modelPickerOptions, overlayModels, providerCategoryOf, providerHost, resolveAgentTierChoices,
@@ -711,6 +718,18 @@ export function App() {
   const [chainFieldTexts, setChainFieldTexts] = useState<Record<string, string>>({});
   const [chainFieldError, setChainFieldError] = useState("");
   const [chainResults, setChainResults] = useState<ChainStepResult[]>([]);
+  // Debugger depth: breakpoints/watch pins persist per project in this
+  // browser; snapshots and the current pause are run state only.
+  const [debuggerState, setDebuggerState] = useState<DebuggerState>(emptyDebuggerState);
+  const [debuggerProject, setDebuggerProject] = useState("");
+  const [debugSnapshots, setDebugSnapshots] = useState<DebugSnapshot[]>([]);
+  const [selectedSnapshotId, setSelectedSnapshotId] = useState("");
+  const [debugPause, setDebugPause] = useState<DebugPause | null>(null);
+  const debugResumeRef = useRef<((resume: DebugResume) => void) | null>(null);
+  const [watchDraft, setWatchDraft] = useState("");
+  const [watchError, setWatchError] = useState("");
+  const [evaluateDraft, setEvaluateDraft] = useState("");
+  const [evaluateResult, setEvaluateResult] = useState<{ ok: boolean; text: string } | null>(null);
   // Isolated-run mocks: JSON overrides per mock name, and whether chain /
   // selected runs feed from mocks or the latest captured real input.
   const [mockOverrideTexts, setMockOverrideTexts] = useState<Record<string, string>>({});
@@ -2498,8 +2517,10 @@ export function App() {
     const input = parsedRunInput();
     if (input === null) return;
     setBusy("Running graph");
+    setDebugSnapshots([]);
+    setSelectedSnapshotId("");
     try {
-      const results = await runGraph(projectFiles, currentFile, blocks, input, consoleSink);
+      const results = await runGraph(projectFiles, currentFile, blocks, input, consoleSink, debugRunOptions());
       const byId: Record<string, RunResult> = {};
       const timings: Record<string, number> = {};
       for (const result of results) {
@@ -2529,12 +2550,14 @@ export function App() {
   // stepGraphAction runs one block per click, in dependency order, so the
   // graph shows values arriving block by block. Reset starts over.
   async function stepGraphAction() {
-    if (!currentFile || blocks.length === 0) return;
+    if (!currentFile || blocks.length === 0 || debugPause) return;
     if (!stepRunRef.current) {
       const input = parsedRunInput();
       if (input === null) return;
       try {
-        stepRunRef.current = createStepRun(projectFiles, currentFile, blocks, input, consoleSink);
+        setDebugSnapshots([]);
+        setSelectedSnapshotId("");
+        stepRunRef.current = createStepRun(projectFiles, currentFile, blocks, input, consoleSink, debugRunOptions());
       } catch (error) {
         log(error instanceof Error ? error.message : "step run could not start");
         return;
@@ -2597,6 +2620,7 @@ export function App() {
   }
 
   function resetStepRun() {
+    if (debugResumeRef.current) resumeDebug("stop");
     stepRunRef.current = null;
     setStepState(null);
     setHighlightBlockId("");
@@ -3337,6 +3361,25 @@ export function App() {
     };
   }, [selectedBlockId]);
 
+  // Breakpoints and watch pins load per project and persist in this
+  // browser (like undo stacks): they are the user's marks, not project
+  // files, so they never travel with the folder or reach Git.
+  useEffect(() => {
+    if (!project || debuggerProject === project) return;
+    setDebuggerProject(project);
+    let loaded: unknown = null;
+    try { loaded = JSON.parse(localStorage.getItem(`codecelot.debugger.${project}`) ?? "null"); } catch { loaded = null; }
+    setDebuggerState(sanitizeDebuggerState(loaded));
+    setDebugSnapshots([]);
+    setSelectedSnapshotId("");
+    if (debugResumeRef.current) resumeDebug("stop");
+    setDebugPause(null);
+  }, [project, debuggerProject]);
+  useEffect(() => {
+    if (!project || debuggerProject !== project) return;
+    localStorage.setItem(`codecelot.debugger.${project}`, JSON.stringify(debuggerState));
+  }, [project, debuggerProject, debuggerState]);
+
   // Chain first-block fields prefill from Sample input, like the Run panel.
   useEffect(() => {
     const first = chainBlocks[0];
@@ -3564,6 +3607,104 @@ export function App() {
     }
   }
 
+  // --- Debugger depth helpers ---
+  // resumeDebug answers a held pause from the Debugger panel buttons.
+  function resumeDebug(resume: DebugResume) {
+    const resolve = debugResumeRef.current;
+    debugResumeRef.current = null;
+    setDebugPause(null);
+    resolve?.(resume);
+  }
+
+  // debugRunOptions wires stored breakpoints/watches into a run. The
+  // pause holds between blocks; jumping the editor to the line is the
+  // explicit debugger action the user asked for by setting the mark.
+  function debugRunOptions() {
+    return {
+      breakpoints: debuggerState.breakpoints,
+      watches: debuggerState.watches,
+      pauseOnError: debuggerState.pauseOnError,
+      onLogpoint: (hit: { message: string }) => log(hit.message),
+      onSnapshot: (snapshot: DebugSnapshot) => {
+        setDebugSnapshots((previous) => appendSnapshot(previous, snapshot));
+        setSelectedSnapshotId(snapshot.id);
+      },
+      onPause: (pause: DebugPause) => new Promise<DebugResume>((resolve) => {
+        debugResumeRef.current = resolve;
+        setDebugPause(pause);
+        setSelectedSnapshotId(pause.snapshot.id);
+        setStepState({ index: 0, total: 0, currentId: pause.block.id });
+        log(pause.message);
+        if (pause.file === currentFile) {
+          if (editorMode !== "whole") showWholeFile();
+          setSelectedBlockId(pause.block.id);
+          jumpToFileLine(pause.line ?? pause.block.startLine, 0, true);
+        }
+      }),
+    };
+  }
+
+  // toggleBlockBreakpoint / toggleLineBreakpoint are the graph, chain,
+  // and gutter marks. A line outside every block cannot pause a block
+  // run, so it says so instead of storing a mark that never fires.
+  function toggleBlockBreakpoint(block: CodeBlock) {
+    setDebuggerState((previous) => ({
+      ...previous,
+      breakpoints: toggleBreakpoint(previous.breakpoints, {
+        file: currentFile, blockName: block.name, kind: "block",
+      }),
+    }));
+  }
+  function toggleLineBreakpoint(line: number) {
+    const block = blockForLine(blocks, line);
+    if (!block) {
+      log(`Line ${line} is outside every block in ${currentFile}; a breakpoint there cannot pause a block run. Put it on a line inside a block.`);
+      return;
+    }
+    setDebuggerState((previous) => ({
+      ...previous,
+      breakpoints: toggleBreakpoint(previous.breakpoints, {
+        file: currentFile, blockName: block.name, line, kind: "line",
+      }),
+    }));
+  }
+  function updateBreakpoint(id: string, patch: Partial<Breakpoint>) {
+    setDebuggerState((previous) => ({
+      ...previous,
+      breakpoints: previous.breakpoints.map((entry) =>
+        entry.id === id ? { ...entry, ...patch } : entry),
+    }));
+  }
+
+  // selectedSnapshot is the scrubber moment; the pause snapshot wins
+  // while held, then the user's pick, then the newest recorded moment.
+  const selectedSnapshot = debugPause?.snapshot
+    ?? debugSnapshots.find((entry) => entry.id === selectedSnapshotId)
+    ?? debugSnapshots[debugSnapshots.length - 1]
+    ?? null;
+  const selectedSnapshotIndex = selectedSnapshot
+    ? debugSnapshots.findIndex((entry) => entry.id === selectedSnapshot.id) : -1;
+
+  // evaluateInSnapshot runs one safe expression against the selected
+  // moment. Read-only by construction: the expression language has no
+  // calls into project code and no assignment.
+  function evaluateInSnapshot() {
+    if (!selectedSnapshot) {
+      setEvaluateResult({ ok: false, text: "Run a chain or graph first; evaluate needs a recorded snapshot." });
+      return;
+    }
+    const values = selectedSnapshot.input && typeof selectedSnapshot.input === "object"
+      ? selectedSnapshot.input as Record<string, unknown> : {};
+    const checked = evaluateDebugExpression(evaluateDraft, debugContext({
+      values, output: selectedSnapshot.output, instance: selectedSnapshot.instance,
+      previous: selectedSnapshot.previous,
+      blockName: selectedSnapshot.blockName, file: selectedSnapshot.file,
+    }));
+    setEvaluateResult(checked.ok
+      ? { ok: true, text: displayValue(checked.value, 2000) }
+      : { ok: false, text: checked.error });
+  }
+
   // runChainAction runs the picked chain in order, updating each graph
   // box as its step lands and stopping at the first error.
   async function runChainAction() {
@@ -3581,6 +3722,8 @@ export function App() {
     setChainFieldError(fieldError);
     if (fieldError) return;
     setChainResults([]);
+    setDebugSnapshots([]);
+    setSelectedSnapshotId("");
     setChainNote("");
     setPreviewError(null);
     setBusy("Debugger");
@@ -3625,6 +3768,7 @@ export function App() {
         {
           firstMethodName: firstChainBlock?.kind === "class" ? runMethod : "",
           firstMethodValues: methodFields.values,
+          debug: debugRunOptions(),
         },
       );
       const failed = steps.find((step) => !step.result.ok);
@@ -4878,6 +5022,303 @@ export function App() {
     );
   }
 
+  // renderDebuggerPanel is the depth surface: pause controls,
+  // breakpoints, watch pins, snapshot scrubber, and evaluate. Manual
+  // Show/scrub only — nothing here moves the editor on its own except
+  // a breakpoint pause the user set.
+  function renderDebuggerPanel() {
+    const snapshot = selectedSnapshot;
+    const watchRows = snapshot
+      ? debuggerState.watches.map((watch) => {
+          const stored = snapshot.watches.find((entry) => entry.id === watch.id);
+          if (stored) return stored;
+          return watchValues([watch], debugContext({
+            values: snapshot.input && typeof snapshot.input === "object"
+              ? snapshot.input as Record<string, unknown> : {},
+            output: snapshot.output, instance: snapshot.instance,
+            previous: snapshot.previous,
+            blockName: snapshot.blockName, file: snapshot.file,
+          }))[0];
+        })
+      : [];
+    return (
+      <div className="runPanel debuggerPanel">
+        <div className="panelHeading">
+          <span><i className="fa-solid fa-bug" aria-hidden="true" /> Breakpoints, watches, snapshots</span>
+          <span
+            className="lightbulb"
+            title="Click a line number in the editor gutter for a line breakpoint, or the dot on a graph box / chain step for a block breakpoint. Pauses hold between blocks: a line breakpoint pauses before its containing block runs and points at the line, because browser JavaScript cannot freeze a running function mid-line. Conditions, watches, and evaluate use safe expressions over input names plus input, result, output, instance, previous — no calls into project code, no mutation."
+          >
+            <i className="fa-solid fa-lightbulb" aria-hidden="true" />
+          </span>
+        </div>
+        {debugPause ? (
+          <div className="debugPause" role="status">
+            <p><i className="fa-solid fa-circle-pause" aria-hidden="true" /> {debugPause.message}</p>
+            <div className="panelActions">
+              <button type="button" onClick={() => resumeDebug("continue")}>
+                <i className="fa-solid fa-play" aria-hidden="true" /> Continue
+              </button>
+              {debugPause.reason !== "error" ? (
+                <button type="button" onClick={() => resumeDebug("step")}>
+                  <i className="fa-solid fa-forward-step" aria-hidden="true" /> Step
+                </button>
+              ) : null}
+              <button type="button" onClick={() => resumeDebug("stop")}>
+                <i className="fa-solid fa-stop" aria-hidden="true" /> Stop
+              </button>
+            </div>
+          </div>
+        ) : null}
+        <label className="debugSwitch">
+          <input
+            type="checkbox"
+            checked={debuggerState.pauseOnError}
+            onChange={(event) => setDebuggerState((previous) => ({
+              ...previous, pauseOnError: event.target.checked,
+            }))}
+          />
+          Pause on error
+        </label>
+        {debuggerState.breakpoints.length === 0 ? (
+          <p className="panelText">No breakpoints yet. Click a gutter line number or a block dot.</p>
+        ) : (
+          <ul className="breakpointList">
+            {debuggerState.breakpoints.map((breakpoint) => (
+              <li key={breakpoint.id} className={breakpoint.enabled ? "" : "breakpointOff"}>
+                <span className="breakpointHead">
+                  <button
+                    type="button"
+                    className="breakpointDotButton"
+                    title={breakpoint.enabled ? "Disable breakpoint" : "Enable breakpoint"}
+                    aria-label={breakpoint.enabled ? "Disable breakpoint" : "Enable breakpoint"}
+                    onClick={() => updateBreakpoint(breakpoint.id, { enabled: !breakpoint.enabled })}
+                  >
+                    <i className={breakpoint.logpoint !== undefined
+                      ? "fa-solid fa-comment-dots breakpointLogpointIcon"
+                      : "fa-solid fa-circle breakpointIcon"} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="breakpointWhere"
+                    title="Show this breakpoint in the editor"
+                    onClick={() => void showRuleLocation({
+                      file: breakpoint.file,
+                      line: breakpoint.line ?? blocks.find((block) => block.name === breakpoint.blockName)?.startLine ?? 1,
+                      column: 0, snippet: "",
+                    })}
+                  >
+                    {breakpoint.file}:{breakpoint.line ?? breakpoint.blockName}
+                    {breakpoint.kind === "block" ? ` · ${breakpoint.blockName}` : ""}
+                  </button>
+                  <button
+                    type="button"
+                    className="iconButton breakpointRemove"
+                    title="Remove breakpoint"
+                    aria-label="Remove breakpoint"
+                    onClick={() => setDebuggerState((previous) => ({
+                      ...previous,
+                      breakpoints: previous.breakpoints.filter((entry) => entry.id !== breakpoint.id),
+                    }))}
+                  >
+                    <i className="fa-solid fa-trash-can" aria-hidden="true" />
+                  </button>
+                </span>
+                <label className="runField">
+                  Condition (optional)
+                  <input
+                    value={breakpoint.condition ?? ""}
+                    placeholder="length(todos) > 3"
+                    onChange={(event) => updateBreakpoint(breakpoint.id, {
+                      condition: event.target.value || undefined,
+                    })}
+                  />
+                </label>
+                {breakpoint.condition && validateDebugExpression(breakpoint.condition) ? (
+                  <p className="runFieldError">{validateDebugExpression(breakpoint.condition)}</p>
+                ) : null}
+                <label className="debugSwitch">
+                  <input
+                    type="checkbox"
+                    checked={breakpoint.logpoint !== undefined}
+                    onChange={(event) => updateBreakpoint(breakpoint.id, {
+                      logpoint: event.target.checked ? "{input}" : undefined,
+                    })}
+                  />
+                  Logpoint (print, do not pause)
+                </label>
+                {breakpoint.logpoint !== undefined ? (
+                  <label className="runField">
+                    Message, {"{expression}"} parts are filled in
+                    <input
+                      value={breakpoint.logpoint}
+                      placeholder="title={title}"
+                      onChange={(event) => updateBreakpoint(breakpoint.id, {
+                        logpoint: event.target.value,
+                      })}
+                    />
+                  </label>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="runPanelLabel">Watch pins</p>
+        {debuggerState.watches.length === 0 ? (
+          <p className="panelText">Pin an expression to watch it change per snapshot, for example length(todos) or result.total.</p>
+        ) : (
+          <ul className="watchList">
+            {debuggerState.watches.map((watch) => {
+              const row = watchRows.find((entry) => entry.id === watch.id);
+              return (
+                <li key={watch.id} className={row?.changed ? "watchChanged" : ""}>
+                  <code>{watch.label || watch.expression}</code>
+                  <span>{row
+                    ? row.ok ? displayValue(row.value, 500) : `✕ ${row.error}`
+                    : "no snapshot yet"}</span>
+                  <button
+                    type="button"
+                    className="iconButton"
+                    title="Remove watch pin"
+                    aria-label="Remove watch pin"
+                    onClick={() => setDebuggerState((previous) => ({
+                      ...previous,
+                      watches: previous.watches.filter((entry) => entry.id !== watch.id),
+                    }))}
+                  >
+                    <i className="fa-solid fa-xmark" aria-hidden="true" />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        <div className="debugAddRow">
+          <input
+            value={watchDraft}
+            placeholder="length(todos)"
+            aria-label="Watch expression"
+            onChange={(event) => setWatchDraft(event.target.value)}
+            onKeyDown={(event) => { if (event.key === "Enter") (event.currentTarget.nextElementSibling as HTMLButtonElement | null)?.click(); }}
+          />
+          <button
+            type="button"
+            onClick={() => {
+              const expression = watchDraft.trim();
+              const error = validateDebugExpression(expression);
+              if (!expression || error) { setWatchError(error || "Type an expression first."); return; }
+              setWatchError("");
+              setWatchDraft("");
+              setDebuggerState((previous) => previous.watches.some((entry) => entry.expression === expression)
+                ? previous
+                : { ...previous, watches: [...previous.watches, { id: `watch:${expression}`, expression }] });
+            }}
+          >
+            <i className="fa-solid fa-thumbtack" aria-hidden="true" /> Pin watch
+          </button>
+        </div>
+        {watchError ? <p className="runFieldError">{watchError}</p> : null}
+        <p className="runPanelLabel">Snapshots</p>
+        {debugSnapshots.length === 0 ? (
+          <p className="panelText">Run a chain or the graph; each block records a plain-data snapshot you can scrub without re-running.</p>
+        ) : (
+          <>
+            <div className="debugAddRow">
+              <button
+                type="button"
+                disabled={selectedSnapshotIndex <= 0}
+                title="Previous snapshot"
+                onClick={() => setSelectedSnapshotId(debugSnapshots[selectedSnapshotIndex - 1]?.id ?? "")}
+              >
+                <i className="fa-solid fa-backward-step" aria-hidden="true" />
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={debugSnapshots.length - 1}
+                value={Math.max(0, selectedSnapshotIndex)}
+                aria-label="Snapshot scrubber"
+                onChange={(event) => setSelectedSnapshotId(
+                  debugSnapshots[Number(event.target.value)]?.id ?? "",
+                )}
+              />
+              <button
+                type="button"
+                disabled={selectedSnapshotIndex >= debugSnapshots.length - 1}
+                title="Next snapshot"
+                onClick={() => setSelectedSnapshotId(debugSnapshots[selectedSnapshotIndex + 1]?.id ?? "")}
+              >
+                <i className="fa-solid fa-forward-step" aria-hidden="true" />
+              </button>
+            </div>
+            {snapshot ? (
+              <div className="snapshotDetail">
+                <p className="panelText">
+                  {selectedSnapshotIndex + 1}/{debugSnapshots.length} · {snapshot.phase} {snapshot.blockName}
+                  {snapshot.line ? ` · line ${snapshot.line}` : ""}
+                  {snapshot.durationMs !== undefined ? ` · ${snapshot.durationMs.toFixed(1)} ms` : ""}
+                </p>
+                {snapshot.callPath.length ? (
+                  <p className="callPathLine">
+                    {snapshot.callPath.map((entry, index) => (
+                      <span key={`${entry.blockId}-${index}`}>
+                        {index > 0 ? " → " : ""}
+                        <span className="chainBadge">{index + 1}</span> {entry.label}
+                      </span>
+                    ))}
+                  </p>
+                ) : null}
+                <span className="runPanelLabel">Input</span>
+                <pre className="previewOutput">{displayValue(snapshot.input, 2000)}</pre>
+                {snapshot.error ? (
+                  <p className="runFieldError">{snapshot.error}</p>
+                ) : snapshot.phase === "after" ? (
+                  <>
+                    <span className="runPanelLabel">Output</span>
+                    <pre className="previewOutput">{displayValue(snapshot.output, 2000)}</pre>
+                  </>
+                ) : null}
+                <button
+                  type="button"
+                  title="Show this snapshot's block line in the editor"
+                  onClick={() => void showRuleLocation({
+                    file: snapshot.file,
+                    line: snapshot.line
+                      ?? blocks.find((block) => block.id === snapshot.blockId)?.startLine ?? 1,
+                    column: 0, snippet: "",
+                  })}
+                >
+                  <i className="fa-solid fa-location-dot" aria-hidden="true" /> Show {snapshot.file}:{snapshot.line ?? snapshot.blockName}
+                </button>
+              </div>
+            ) : null}
+          </>
+        )}
+        <p className="runPanelLabel">Evaluate in snapshot</p>
+        <div className="debugAddRow">
+          <input
+            value={evaluateDraft}
+            placeholder="result.total - previous.total"
+            aria-label="Evaluate expression"
+            onChange={(event) => setEvaluateDraft(event.target.value)}
+            onKeyDown={(event) => { if (event.key === "Enter") evaluateInSnapshot(); }}
+          />
+          <button type="button" onClick={evaluateInSnapshot}>
+            <i className="fa-solid fa-calculator" aria-hidden="true" /> Evaluate
+          </button>
+        </div>
+        {evaluateResult ? (
+          <pre className={evaluateResult.ok ? "previewOutput" : "runFieldError"}>{evaluateResult.text}</pre>
+        ) : null}
+        <p className="panelText">
+          Safe expressions only: input names, input, result, output, instance, previous,
+          length(), contains(), arithmetic and comparisons. No project calls, no mutation,
+          no locals from inside a running block.
+        </p>
+      </div>
+    );
+  }
+
   function renderChainPanel() {
     const heading = (
       <div className="panelHeading">
@@ -4899,7 +5340,7 @@ export function App() {
         </button>
         <button
           type="button"
-          disabled={Boolean(busy) || blocks.length === 0}
+          disabled={Boolean(busy) || blocks.length === 0 || Boolean(debugPause)}
           title="Run one block at a time, in dependency order. Input comes from Sample input by the graph actions."
           onClick={() => void stepGraphAction()}
         >
@@ -4924,6 +5365,7 @@ export function App() {
             {graphRunControls}
             {chainNote ? <p className="runFieldError">{chainNote}</p> : null}
           </div>
+          {renderDebuggerPanel()}
           {renderAgentChainSteps()}
           {renderGroupPanel()}
           {renderTestFilePanel()}
@@ -4946,7 +5388,19 @@ export function App() {
               <li key={block.id} className={step && !step.result.ok ? "chainStepFailed" : ""}>
                 <span className="chainBadge">{index + 1}</span>
                 <span className="chainStepMain">
-                  <strong>{block.name}</strong>
+                  <strong>
+                    <button
+                      type="button"
+                      className="blockBreakpointButton"
+                      title={`Toggle breakpoint on ${block.name} (pauses before it runs)`}
+                      aria-label={`Toggle breakpoint on ${block.name}`}
+                      onClick={() => toggleBlockBreakpoint(block)}
+                    >
+                      <i className={`fa-solid fa-circle${debuggerState.breakpoints.some((entry) => entry.file === currentFile && entry.blockName === block.name && entry.kind === "block")
+                        ? " breakpointIcon" : " breakpointIconOff"}`} aria-hidden="true" />
+                    </button>
+                    {block.name}
+                  </strong>
                   <span className="usedByFile">{block.kind}</span>
                   {step ? (
                     <>
@@ -5049,6 +5503,7 @@ export function App() {
         {renderUsedBy()}
         {renderImporters()}
       </div>
+      {renderDebuggerPanel()}
       {renderAgentChainSteps()}
       {renderGroupPanel()}
       {renderTestFilePanel()}
@@ -6090,6 +6545,17 @@ export function App() {
       && (!args.input || typeof args.input !== "object" || Array.isArray(args.input))) {
       throw new Error("run_chain input must be an object of parameter values.");
     }
+    // Debugger depth for agents: breakpoints/watches/evaluate are
+    // recorded and returned; an agent run cannot hold a pause open, so
+    // breakpoint hits auto-continue and the result says so plainly.
+    const agentDebug = sanitizeDebuggerState({
+      breakpoints: args.breakpoints,
+      watches: args.watches,
+      pauseOnError: args.pauseOnError === true,
+    });
+    const evaluateExpressions = (Array.isArray(args.evaluate) ? args.evaluate : [])
+      .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      .slice(0, 20);
     const { files } = await freshProjectFiles();
     // Fetch each named file fresh: a Vue/TS file is not in the runnable
     // set, and the agent may have just edited it.
@@ -6164,6 +6630,8 @@ export function App() {
       log(`Chain input source: ${firstReal.label}`);
     }
     setChainResults([]);
+    setDebugSnapshots([]);
+    setSelectedSnapshotId("");
     setAgentChainSteps([]);
     if (targets.every((target) => target.file === currentFile)) {
       if (!editorStateRef.current.isDirty) await reloadAfterAgentEdit([currentFile]);
@@ -6182,8 +6650,20 @@ export function App() {
           const target = targets[index];
           const shaped: ChainJobStep = {
             file: target.file, name: target.name, ok: step.result.ok,
+            input: step.inputValues,
             output: step.result.output, error: step.result.error,
             durationMs: step.result.durationMs,
+            snapshot: step.snapshot,
+            callPath: step.callPath,
+            breakpointHits: step.breakpointHits.map((hit) => ({
+              file: hit.breakpoint.file, block: hit.breakpoint.blockName,
+              line: hit.breakpoint.line, message: hit.message,
+            })),
+            logpoints: step.logpoints.map((hit) => ({
+              file: hit.breakpoint.file, block: hit.breakpoint.blockName,
+              line: hit.breakpoint.line, message: hit.message,
+            })),
+            watches: step.watches,
           };
           shapedSteps.push(shaped);
           setAgentChainSteps([...shapedSteps]);
@@ -6209,6 +6689,19 @@ export function App() {
         {
           firstMethodName: first.memberName,
           firstMethodValues: member ? firstChainValues(member.inputs, sample) : {},
+          blockFiles: targets.map((target) => target.file),
+          debug: {
+            breakpoints: agentDebug.breakpoints,
+            watches: agentDebug.watches,
+            pauseOnError: agentDebug.pauseOnError,
+            onLogpoint: (hit) => log(hit.message),
+            onSnapshot: (snapshot) => {
+              setDebugSnapshots((previous) => appendSnapshot(previous, snapshot));
+              setSelectedSnapshotId(snapshot.id);
+            },
+            // No onPause: agent breakpoint hits are recorded above and
+            // execution continues; the job result states that plainly.
+          },
         },
       );
       if (!steps.some((step) => !step.result.ok)) {
@@ -6220,7 +6713,33 @@ export function App() {
       setStepState(null);
       setBusy("");
     }
-    const result = chainJobResult(shapedSteps, targets.length);
+    const lastSnapshot = [...shapedSteps].reverse()
+      .map((step) => step.snapshot as DebugSnapshot | undefined)
+      .find((entry) => entry !== undefined);
+    const evaluations = evaluateExpressions.map((expression) => {
+      if (!lastSnapshot) {
+        return { expression, ok: false, value: undefined, error: "no snapshot was recorded" };
+      }
+      const checked = evaluateDebugExpression(expression, debugContext({
+        values: lastSnapshot.input && typeof lastSnapshot.input === "object"
+          ? lastSnapshot.input as Record<string, unknown> : {},
+        output: lastSnapshot.output, instance: lastSnapshot.instance,
+        previous: lastSnapshot.previous,
+        blockName: lastSnapshot.blockName, file: lastSnapshot.file,
+      }));
+      return { expression, ok: checked.ok, value: checked.value, error: checked.error };
+    });
+    const result = chainJobResult(shapedSteps, targets.length, {
+      snapshots: shapedSteps.map((step) => step.snapshot).filter(Boolean),
+      evaluations: evaluateExpressions.length ? evaluations : undefined,
+      breakpointHits: shapedSteps.flatMap((step) =>
+        Array.isArray(step.breakpointHits) ? step.breakpointHits : []),
+      logpoints: shapedSteps.flatMap((step) =>
+        Array.isArray(step.logpoints) ? step.logpoints : []),
+      note: agentDebug.breakpoints.length
+        ? "Agent run: breakpoint hits were recorded and execution continued; only the editor UI holds a pause. Pauses are between blocks, line breakpoints pause before their containing block."
+        : "Snapshots are plain-data copies per block; evaluate/watch expressions are safe and read-only, with no locals from inside a running block.",
+    });
     lightJobBlocks("run_chain", result);
     log(result.summary);
     return result;
@@ -7081,6 +7600,13 @@ export function App() {
     : [];
   const chainWireKeys = new Set(
     effectiveChainIds.slice(1).map((id, index) => `${effectiveChainIds[index]}->${id}`),
+  );
+  // Lit call path from the selected/pause snapshot: numbered boxes and
+  // lit wires in call order, over the chain highlight.
+  const callPath = selectedSnapshot?.callPath ?? [];
+  const callPathIndex = new Map(callPath.map((entry, index) => [entry.blockId, index]));
+  const callPathWireKeys = litWireKeys(
+    callPath, wires.map((wire) => ({ fromId: wire.from.id, toId: wire.to.id })),
   );
 
   if (serverState === "missing") {
@@ -9758,6 +10284,7 @@ export function App() {
                         "wire",
                         wire.from.id === failedBlockId || wire.to.id === failedBlockId ? "failedWire" : "",
                         chainWireKeys.has(`${wire.from.id}->${wire.to.id}`) ? "chainWire" : "",
+                        callPathWireKeys.has(`${wire.from.id}->${wire.to.id}`) ? "callPathWire" : "",
                         shiftHeld && effectiveChainIds[effectiveChainIds.length - 1] === wire.from.id && chainCandidateIds.includes(wire.to.id) ? "chainCandidateWire" : "",
                         fromHit && !fromHit.ok || toHit && !toHit.ok ? "liveWireError" : fromHit || toHit ? "liveWire" : "",
                       ].filter(Boolean).join(" ")}
@@ -9846,6 +10373,8 @@ export function App() {
                       liveHit ? "liveHit" : "",
                       liveHit && !liveHit.ok ? "liveHitError" : "",
                       stepState?.currentId === block.id ? "stepping" : "",
+                      callPathIndex.has(block.id) ? "inCallPath" : "",
+                      debugPause?.block.id === block.id ? "debugPaused" : "",
                     ].filter(Boolean).join(" ")}
                     style={{ left: position.x, top: position.y }}
                     title={blockDiagnostics.length
@@ -9895,11 +10424,31 @@ export function App() {
                   >
                     <header className="blockHeader">
                       <span>
-                        {effectiveChainIds.includes(block.id) ? (
+                        {callPathIndex.has(block.id) ? (
+                          <span className="chainBadge callPathBadge" aria-label={`Call path step ${(callPathIndex.get(block.id) ?? 0) + 1}`}>
+                            {(callPathIndex.get(block.id) ?? 0) + 1}
+                          </span>
+                        ) : effectiveChainIds.includes(block.id) ? (
                           <span className="chainBadge" aria-label={`Graph chain step ${effectiveChainIds.indexOf(block.id) + 1}`}>
                             {effectiveChainIds.indexOf(block.id) + 1}
                           </span>
                         ) : null}
+                        <button
+                          type="button"
+                          className="blockBreakpointButton"
+                          title={debuggerState.breakpoints.some((entry) => entry.file === currentFile && entry.blockName === block.name && entry.kind === "block")
+                            ? `Remove breakpoint on ${block.name}`
+                            : `Pause before ${block.name} runs (block breakpoint)`}
+                          aria-label={`Toggle breakpoint on ${block.name}`}
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={(event) => { event.stopPropagation(); toggleBlockBreakpoint(block); }}
+                        >
+                          <i className={`fa-solid fa-circle${debuggerState.breakpoints.some((entry) => entry.file === currentFile && entry.blockName === block.name)
+                            ? " breakpointIcon" : " breakpointIconOff"}`} aria-hidden="true" />
+                          {debuggerState.breakpoints.filter((entry) => entry.file === currentFile && entry.blockName === block.name && entry.kind === "line").length
+                            ? <span className="breakpointCount">{debuggerState.breakpoints.filter((entry) => entry.file === currentFile && entry.blockName === block.name && entry.kind === "line").length}</span>
+                            : null}
+                        </button>
                         {block.name}
                       </span>
                       <span className="blockKind">
@@ -9920,6 +10469,15 @@ export function App() {
                       <span>in: {saved?.inputs ?? (block.inputs.join(", ") || "—")}</span>
                       <span>out: {saved?.outputs ?? (block.outputs.join(", ") || "—")}</span>
                     </div>
+                    {selectedSnapshot?.blockId === block.id && selectedSnapshot.watches.length ? (
+                      <div className="blockWatchPins">
+                        {selectedSnapshot.watches.map((watch) => (
+                          <span key={watch.id} className={watch.changed ? "watchPinChanged" : ""}>
+                            <i className="fa-solid fa-thumbtack" aria-hidden="true" /> {watch.expression} = {watch.ok ? displayValue(watch.value, 200) : `✕ ${watch.error}`}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
                     <div
                       className="blockStatus"
                       key={liveHit ? `${liveHit.at}-${liveHit.ok}` : (blockResults[block.id] ? `${blockResults[block.id].durationMs}-${blockResults[block.id].ok}` : "idle")}
@@ -10134,15 +10692,41 @@ export function App() {
               </div>
             ) : null}
             <div className="editorBody">
-              <div className="lineNumbers" ref={gutterRef} aria-hidden="true">
-                {displayText.split("\n").map((_, index) => (
-                  <Fragment key={index}>
-                    <span className={index + 1 === caretLine ? "currentLineNumber" : ""}>{index + 1}</span>
-                    {index + 1 === annotationDisplayLine ? (
-                      <span className="annotationGutterSpacer" />
-                    ) : null}
-                  </Fragment>
-                ))}
+              <div className="lineNumbers" ref={gutterRef}>
+                {displayText.split("\n").map((_, index) => {
+                  const fileLine = showingTests ? 0
+                    : lspSlice ? lspSlice.startLine + index : index + 1;
+                  const lineBreakpoint = fileLine
+                    ? debuggerState.breakpoints.find((entry) =>
+                        entry.file === currentFile && entry.kind === "line" && entry.line === fileLine)
+                    : undefined;
+                  return (
+                    <Fragment key={index}>
+                      <button
+                        type="button"
+                        className={`gutterLine${index + 1 === caretLine ? " currentLineNumber" : ""}${lineBreakpoint ? " hasBreakpoint" : ""}`}
+                        title={showingTests
+                          ? undefined
+                          : lineBreakpoint
+                            ? `Remove line breakpoint ${currentFile}:${fileLine} (pauses before its block runs)`
+                            : `Line breakpoint ${currentFile}:${fileLine} (pauses before its containing block runs, not mid-line)`}
+                        aria-label={lineBreakpoint ? `Remove breakpoint on line ${fileLine}` : `Add breakpoint on line ${fileLine}`}
+                        disabled={showingTests || !currentFile}
+                        onClick={() => toggleLineBreakpoint(fileLine)}
+                      >
+                        {lineBreakpoint ? (
+                          <i className={lineBreakpoint.logpoint !== undefined
+                            ? "fa-solid fa-comment-dots breakpointLogpointIcon"
+                            : `fa-solid fa-circle breakpointIcon${lineBreakpoint.enabled ? "" : " breakpointDisabled"}`} aria-hidden="true" />
+                        ) : null}
+                        {index + 1}
+                      </button>
+                      {index + 1 === annotationDisplayLine ? (
+                        <span className="annotationGutterSpacer" />
+                      ) : null}
+                    </Fragment>
+                  );
+                })}
               </div>
               <div className="editorStack">
                 <pre className="editorHighlight" ref={highlightRef} aria-hidden="true">

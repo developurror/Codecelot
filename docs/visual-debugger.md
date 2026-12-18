@@ -1,8 +1,50 @@
 # Visual debugger: classic features on the graph
 
-Design note, 2026-12-15. No code yet. Semy has more debugger ideas of
-his own still to give; this map is a starting point to react to, not a
-build order. Nothing here gets built until he says so.
+Design note, 2026-12-15. Debugger depth built 2026-12-18 (below);
+the rest of this map stays as the design record and future options.
+
+## Built: debugger depth (2026-12-18)
+
+**What it is.** Breakpoints, watch pins, snapshots, evaluate, and the
+lit call path on the graph chain / graph run / step run.
+
+**How it is made.** `src/debugger.ts` holds the pure logic (breakpoint
+matching, safe-expression evaluate/watch/conditions via the contract
+expression language, plain-data snapshots capped at 100, call path from
+run order or error stack, lit wire keys). `runner.ts` pauses between
+blocks: `runChain` and the graph step run check breakpoints before each
+block, logpoints print and continue, Continue runs to the next hit,
+Step pauses before the next block, Stop ends the run, and pause-on-error
+holds the error snapshot. The editor gutter toggles line breakpoints,
+graph boxes and chain steps toggle block breakpoints, the Debugger
+panel lists breakpoints (enable, condition, logpoint, remove, Show),
+watch pins with changed marking, a snapshot scrubber with manual Show,
+and an evaluate box. The selected snapshot numbers its call-path boxes
+and lights their wires. Breakpoints/watches persist per project in the
+browser. Agent `run_chain` takes `breakpoints`, `watches`, `evaluate`,
+and `pauseOnError` and returns recorded hits, logpoints, snapshots,
+watch values, evaluations, and call paths.
+
+**Why this way and not another.** Pausing inside a running function
+needs instrumentation or a Node inspector (CDP) connection; rewriting
+user code to inject pauses risks changing what the code does, and CDP
+only covers Node programs. Between-block pauses cover the graph/chain
+runner today with no code rewriting. Safe expressions instead of eval
+mean a condition/watch/evaluate can never mutate the paused program or
+call project code. Plain-data snapshots instead of live objects mean
+scrubbing never re-runs and never pretends to hold a live instance.
+
+**Pros and cons.** Pros: works for JS graph/chain/step runs now, honest
+labels, agent gets the same evidence, manual Show/scrub keeps the
+editor still unless the user asks. Cons: a line breakpoint pauses
+before its containing block, not mid-line; no locals from inside a
+block; caught errors inside a block stay invisible; snapshots cap
+values (long text, big lists, cycles, functions are named, not kept).
+
+**When another way makes more sense.** True line breakpoints, locals,
+step into/out inside a block, and caught-exception pauses belong to
+the CDP attach path (priority 8 below) when standalone runs real Node
+programs under the inspector.
 
 ## Where Codecelot stands today
 

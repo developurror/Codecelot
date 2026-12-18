@@ -1354,3 +1354,76 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .ruleValidationError { color: #ff9a9a; }
 .ruleValidationWarning { color: var(--amber); }
 .ruleValidationIssues span { color: var(--muted); }
+
+/* Debugger depth: breakpoints, watch pins, snapshots, lit call path */
+.breakpointIcon { color: #e06c6c; }
+.breakpointIconOff { color: var(--muted); opacity: 0.35; }
+.breakpointLogpointIcon { color: var(--amber); }
+.breakpointDisabled { opacity: 0.35; }
+.blockBreakpointButton {
+  background: none; border: none; padding: 0 4px 0 0; cursor: pointer;
+  font-size: 10px; vertical-align: 2px;
+}
+.breakpointCount { color: #e06c6c; font-size: 10px; margin-left: 2px; }
+.block.inCallPath { border-color: #82b4e0; box-shadow: 0 0 0 1px #82b4e0; }
+.block.debugPaused { outline: 2px solid #e06c6c; outline-offset: 2px; }
+.wire.callPathWire { stroke: #82b4e0; stroke-width: 4; opacity: 1; }
+.chainBadge.callPathBadge { background: #82b4e0; color: #0d1622; }
+.blockWatchPins {
+  display: flex; flex-direction: column; gap: 2px;
+  font-family: ui-monospace, monospace; font-size: 11px; color: var(--amber);
+}
+.watchPinChanged { color: var(--text); font-weight: 700; }
+.gutterLine {
+  background: none; border: none; padding: 0; margin: 0; cursor: pointer;
+  color: inherit; font: inherit; text-align: right; line-height: 1.55;
+  display: flex; align-items: center; justify-content: flex-end; gap: 4px;
+}
+.gutterLine:hover { color: var(--text); }
+.gutterLine:disabled { cursor: default; }
+.gutterLine .breakpointIcon, .gutterLine .breakpointLogpointIcon { font-size: 8px; }
+.debuggerPanel .panelHeading { margin: 0 14px; }
+.debugPause {
+  margin: 8px 14px; padding: 10px; border: 1px solid #e06c6c;
+  border-radius: 8px; background: rgba(224, 108, 108, 0.12);
+}
+.debugPause p { margin: 0 0 8px; }
+.debugSwitch {
+  display: flex; align-items: center; gap: 8px; margin: 8px 14px;
+  font-size: 13px; cursor: pointer;
+}
+.breakpointList, .watchList {
+  list-style: none; margin: 8px 14px; padding: 0;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.breakpointList > li {
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px;
+}
+.breakpointList > li.breakpointOff { opacity: 0.55; }
+.breakpointHead { display: flex; align-items: center; gap: 6px; }
+.breakpointDotButton, .breakpointWhere {
+  background: none; border: none; cursor: pointer; color: var(--text);
+  font-family: ui-monospace, monospace; font-size: 12px; padding: 2px;
+  text-align: left; overflow-wrap: anywhere;
+}
+.breakpointRemove { margin-left: auto; color: #e06c6c; }
+.breakpointList .runField { margin-top: 6px; }
+.breakpointList .debugSwitch { margin: 6px 0 0; }
+.watchList > li {
+  display: flex; align-items: baseline; gap: 8px; font-size: 12px;
+  font-family: ui-monospace, monospace; overflow-wrap: anywhere;
+}
+.watchList > li code { color: var(--amber); }
+.watchList > li.watchChanged { color: var(--text); font-weight: 700; }
+.watchList .iconButton { margin-left: auto; }
+.debugAddRow {
+  display: flex; gap: 8px; align-items: center; margin: 8px 14px;
+}
+.debugAddRow input[type="text"], .debugAddRow input:not([type]) {
+  flex: 1; min-width: 0;
+}
+.debugAddRow input[type="range"] { flex: 1; min-width: 0; }
+.snapshotDetail { margin: 0 14px; }
+.snapshotDetail .previewOutput { margin: 0 0 8px; }
+.snapshotDetail .runPanelLabel { margin-left: 0; }
+.callPathLine { font-size: 12px; margin: 4px 0; overflow-wrap: anywhere; }

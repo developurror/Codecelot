@@ -177,7 +177,7 @@ const builtInTools = [
     description: "Export SMT-LIB proof obligations for contract-proof rules. Exporting is not proving; check_rules runs Z3 on a translated simple pure JS/TS/Vue body (proof checked, code subset) or on the stated model with the drift guard.",
     inputSchema: objectSchema({ file: fileProperty, block: blockNameProperty }) },
   { name: "run_chain", annotations: checkAnnotations,
-    description: "Run a graph chain in the editor debugger: blocks in order, each output feeding the next input.",
+    description: "Run a graph chain in the editor debugger: blocks in order, each output feeding the next input. Optional breakpoints (block/line, condition, logpoint), watches, evaluate expressions, and pauseOnError return recorded hits, logpoints, per-block snapshots, watch values, and the lit call path; agent runs continue past hits, only the editor UI holds a pause between blocks (line breakpoints pause before their containing block, not mid-line). Expressions are safe and read-only.",
     inputSchema: objectSchema({
       blocks: ["array", "Blocks to run, in order, each {file, name}.", {
         items: {
@@ -190,6 +190,21 @@ const builtInTools = [
         },
       }],
       input: ["object", "Input values for the first block.", { additionalProperties: true }],
+      breakpoints: ["array", "Breakpoints {file, blockName, line, condition, logpoint, enabled}, max 50.", {
+        items: {
+          type: "object",
+          properties: {
+            file: { type: "string" }, blockName: { type: "string" }, block: { type: "string" },
+            line: { type: "integer" }, kind: { type: "string" },
+            condition: { type: "string" }, logpoint: { type: "string" },
+            enabled: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+      }],
+      watches: ["array", "Watch expressions per snapshot, max 20.", { items: { type: ["string", "object"] } }],
+      evaluate: ["array", "Safe expressions against the last snapshot, max 20.", { items: { type: "string" } }],
+      pauseOnError: ["boolean", "Record an error snapshot and call path on failure."],
     }, ["blocks"]) },
   { name: "project_status", annotations: checkAnnotations,
     description: "Project run status: processes in the agent container and recent checkpoints.",

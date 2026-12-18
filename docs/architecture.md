@@ -211,7 +211,21 @@ keeps the full **Network** inspector — filterable request list
 (all/errors/API/modules) and capture summary; **Debugger**, the visual
 debugger (one graph chain panel; a selected block is a chain of one,
 Shift-click connected blocks to extend it), shows **Network + runtime errors**
-only, scoped to the active file or selected node/chain; **Performance**
+only, scoped to the active file or selected node/chain. Debugger depth
+(`src/debugger.ts`, pure logic; `runner.ts` execution; App rendering):
+stored block/line breakpoints with optional safe-expression conditions
+and logpoints pause chain/graph/step runs between blocks (Continue /
+Step / Stop; a line breakpoint pauses before its containing block and
+points at the line — no mid-line freeze, no locals, stated in the UI),
+watch pins and evaluate use the contract expression language read-only
+(input names, input/result/output/instance/previous), each block records
+a capped plain-data snapshot for scrubbing without re-running, the call
+path (run order, or stack frames mapped to blocks on error) lights
+numbered boxes and wires, and pause-on-error holds the error snapshot.
+Breakpoints/watches persist per project in the browser, never in the
+project folder. Agent `run_chain` accepts the same options and returns
+recorded hits/logpoints/snapshots/watches/evaluations/call path, but
+continues past hits: only the editor UI holds a pause. **Performance**
 shows **Network performance** under call stack performance — per-route
 average/p95/max response time, call count, and error rate, plus the
 slowest individual requests. All three share one per-request detail

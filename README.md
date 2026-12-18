@@ -71,7 +71,15 @@ Early. This repo has:
 - Debugger: run a graph chain (one selected block, or Shift-click
   connected blocks to add steps), watch inputs and outputs per step,
   use guessed mocks or captured real inputs, and see network errors
-  for the open file or selected chain from the running app
+  for the open file or selected chain from the running app.
+  Breakpoints (click a gutter line number or a block dot; optional
+  condition or logpoint message) pause between blocks with Continue /
+  Step / Stop — a line breakpoint pauses before its containing block
+  runs and points at the line, since a running function cannot freeze
+  mid-line. Watch pins and an evaluate box use safe read-only
+  expressions, every block records a plain-data snapshot you can scrub
+  without re-running, the call path lights numbered boxes and wires,
+  and Pause on error holds the error snapshot
 - Run project: install dependencies, start a package script in the
   agent container and open its preview embedded or in a separate
   window, copy the host command for compose/Dockerfile projects, and

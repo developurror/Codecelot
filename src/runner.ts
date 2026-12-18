@@ -15,6 +15,13 @@ import {
 } from "./proof.ts";
 import { translateCodeBody, type CodeProofSource } from "./codeProof.ts";
 import {
+  callPathFromBlocks, callPathFromStack, debugContext, makeSnapshot,
+  matchingBreakpoints, watchValues,
+  type Breakpoint, type BreakpointHit, type CallPathEntry,
+  type DebugPause, type DebugResume, type DebugSnapshot, type WatchPin,
+  type WatchValue,
+} from "./debugger.ts";
+import {
   buildMockEnvironment,
   collectMockNames,
   mocksUsedBy,
@@ -815,6 +822,24 @@ export interface ChainStepResult {
   inputValues: Record<string, unknown>;
   result: ExampleRunResult;
   mocksUsed: MockSpec[];
+  snapshot: DebugSnapshot;
+  callPath: CallPathEntry[];
+  breakpointHits: BreakpointHit[];
+  logpoints: BreakpointHit[];
+  watches: WatchValue[];
+}
+
+// DebugRunOptions is the shared breakpoint/watch/snapshot wiring for
+// chain and graph runs. onPause holds execution between blocks until
+// the UI answers continue/step/stop; without it (agent runs) hits are
+// recorded and execution continues, which the result states plainly.
+export interface DebugRunOptions {
+  breakpoints?: Breakpoint[];
+  watches?: WatchPin[];
+  pauseOnError?: boolean;
+  onPause?: (pause: DebugPause) => Promise<DebugResume>;
+  onSnapshot?: (snapshot: DebugSnapshot) => void;
+  onLogpoint?: (hit: BreakpointHit, block: CodeBlock) => void;
 }
 
 // runChain runs blocks in the user's picked order. The first block gets
@@ -827,6 +852,8 @@ export interface RunChainOptions {
   // the next block, exactly like a one-block chain.
   firstMethodName?: string;
   firstMethodValues?: Record<string, unknown>;
+  debug?: DebugRunOptions;
+  blockFiles?: string[]; // per-block file, agent chains across files
 }
 
 export async function runChain(
@@ -839,17 +866,83 @@ export async function runChain(
   options: RunChainOptions = {},
 ): Promise<ChainStepResult[]> {
   const steps: ChainStepResult[] = [];
+  const debug = options.debug ?? {};
   let values = firstValues;
+  let previous: unknown;
+  let previousWatches: WatchValue[] = [];
+  let pauseNext = false;
   for (const [index, block] of blocks.entries()) {
+    const blockFile = options.blockFiles?.[index] || file;
+    const beforeContext = debugContext({
+      values, previous, blockName: block.name, file: blockFile,
+    });
+    const hits = matchingBreakpoints(debug.breakpoints ?? [], blockFile, block, beforeContext);
+    for (const hit of hits.logpoints) debug.onLogpoint?.(hit, block);
+    if ((hits.pauses.length > 0 || pauseNext) && debug.onPause) {
+      const snapshot = makeSnapshot({
+        file: blockFile, block, phase: "before", values,
+        line: hits.pauses.find((hit) => hit.breakpoint.line)?.breakpoint.line,
+        callPath: callPathFromBlocks(blockFile, blocks, index),
+        breakpointIds: hits.pauses.map((hit) => hit.breakpoint.id),
+        watches: watchValues(debug.watches ?? [], beforeContext, previousWatches),
+      });
+      debug.onSnapshot?.(snapshot);
+      const resume = await debug.onPause({
+        reason: hits.pauses.length ? "breakpoint" : "step",
+        file: blockFile, block,
+        line: snapshot.line,
+        breakpoints: hits.pauses.map((hit) => hit.breakpoint),
+        snapshot,
+        message: hits.pauses[0]?.message
+          ?? `Stepped to ${block.name} — paused before it runs.`,
+      });
+      if (resume === "stop") break;
+      pauseNext = resume === "step";
+    } else {
+      pauseNext = false;
+    }
     const result = await runExample(registry, block, {
       values,
       methodName: index === 0 ? options.firstMethodName : undefined,
       methodValues: index === 0 ? options.firstMethodValues : undefined,
-    }, file);
-    const step = { block, inputValues: values, result, mocksUsed: result.mocksUsed ?? [] };
+    }, blockFile);
+    const stackPath = result.ok ? [] : callPathFromStack(
+      result.stack, blocks.map((entry, entryIndex) => ({ file: options.blockFiles?.[entryIndex] || file, block: entry })),
+    );
+    const callPath = stackPath.length ? stackPath : callPathFromBlocks(blockFile, blocks, index);
+    const afterContext = debugContext({
+      values, output: result.output, instance: result.instance,
+      previous, blockName: block.name, file: blockFile,
+    });
+    const watches = watchValues(debug.watches ?? [], afterContext, previousWatches);
+    previousWatches = watches;
+    const snapshot = makeSnapshot({
+      file: blockFile, block, phase: result.ok ? "after" : "error", values,
+      output: result.output, instance: result.instance, previous,
+      error: result.ok ? undefined : result.error,
+      durationMs: result.durationMs,
+      callPath,
+      breakpointIds: hits.pauses.map((hit) => hit.breakpoint.id),
+      watches,
+    });
+    debug.onSnapshot?.(snapshot);
+    const step: ChainStepResult = {
+      block, inputValues: values, result, mocksUsed: result.mocksUsed ?? [],
+      snapshot, callPath, breakpointHits: hits.pauses,
+      logpoints: hits.logpoints, watches,
+    };
     steps.push(step);
     await onStep?.(step, index);
-    if (!result.ok) break;
+    if (!result.ok) {
+      if (debug.pauseOnError && debug.onPause) {
+        await debug.onPause({
+          reason: "error", file: blockFile, block, breakpoints: [], snapshot,
+          message: `${result.label} failed: ${result.error} — paused on the error snapshot.`,
+        });
+      }
+      break;
+    }
+    previous = result.output;
     const next = blocks[index + 1];
     if (next) values = chainInputValues(next.inputs, result.output, sampleInput);
   }
@@ -1386,6 +1479,8 @@ export function dependencyOrder(blocks: CodeBlock[]): CodeBlock[] {
 export interface StepRun {
   order: CodeBlock[];
   results: RunResult[];
+  snapshots: DebugSnapshot[];
+  stopped: boolean; // a breakpoint pause answered stop
   next: () => Promise<RunResult | null>; // null when finished
 }
 
@@ -1397,6 +1492,7 @@ export function createStepRun(
   blocks: CodeBlock[],
   runInput: unknown,
   sink: ConsoleSink,
+  debug: DebugRunOptions = {},
 ): StepRun {
   // The plain registry only holds runnable JS files, so stepping a Vue/TS
   // file found none of its blocks ("Block notify was not found"). Those
@@ -1417,14 +1513,18 @@ export function createStepRun(
   const order = dependencyOrder(blocks);
   const outputs = new Map<string, unknown>();
   const results: RunResult[] = [];
+  const snapshots: DebugSnapshot[] = [];
   let index = 0;
-  return {
+  let previous: unknown;
+  let previousWatches: WatchValue[] = [];
+  const stepRun: StepRun = {
     order,
     results,
+    snapshots,
+    stopped: false,
     async next() {
-      if (index >= order.length) return null;
+      if (index >= order.length || stepRun.stopped) return null;
       const block = order[index];
-      index += 1;
       const merged: Record<string, unknown> =
         runInput && typeof runInput === "object" && !Array.isArray(runInput)
           ? { ...(runInput as Record<string, unknown>) }
@@ -1436,17 +1536,70 @@ export function createStepRun(
         }
       }
       const input = runInput && typeof runInput === "object" ? merged : runInput;
+      const values = input && typeof input === "object" && !Array.isArray(input)
+        ? input as Record<string, unknown> : { input };
+      const beforeContext = debugContext({ values, previous, blockName: block.name, file: filePath });
+      const hits = matchingBreakpoints(debug.breakpoints ?? [], filePath, block, beforeContext);
+      for (const hit of hits.logpoints) {
+        debug.onLogpoint?.(hit, block);
+        sink(hit.message);
+      }
+      if (hits.pauses.length > 0 && debug.onPause) {
+        const snapshot = makeSnapshot({
+          file: filePath, block, phase: "before", values,
+          line: hits.pauses.find((hit) => hit.breakpoint.line)?.breakpoint.line,
+          callPath: callPathFromBlocks(filePath, order, index),
+          breakpointIds: hits.pauses.map((hit) => hit.breakpoint.id),
+          watches: watchValues(debug.watches ?? [], beforeContext, previousWatches),
+        });
+        snapshots.push(snapshot);
+        debug.onSnapshot?.(snapshot);
+        const resume = await debug.onPause({
+          reason: "breakpoint", file: filePath, block, line: snapshot.line,
+          breakpoints: hits.pauses.map((hit) => hit.breakpoint), snapshot,
+          message: hits.pauses[0].message,
+        });
+        if (resume === "stop") {
+          stepRun.stopped = true;
+          return null;
+        }
+      }
+      index += 1;
       const result = await callBlock(registry, block.name, adaptInput(block, input), filePath);
       results.push(result);
       if (result.ok) outputs.set(block.name, result.output);
+      const stackPath = result.ok ? [] : callPathFromStack(
+        result.stack, blocks.map((entry) => ({ file: filePath, block: entry })),
+      );
+      const callPath = stackPath.length ? stackPath : callPathFromBlocks(filePath, order, index - 1);
+      const watches = watchValues(debug.watches ?? [], debugContext({
+        values, output: result.output, previous, blockName: block.name, file: filePath,
+      }), previousWatches);
+      previousWatches = watches;
+      const snapshot = makeSnapshot({
+        file: filePath, block, phase: result.ok ? "after" : "error", values,
+        output: result.output, previous, error: result.ok ? undefined : result.error,
+        durationMs: result.durationMs, callPath,
+        breakpointIds: hits.pauses.map((hit) => hit.breakpoint.id), watches,
+      });
+      snapshots.push(snapshot);
+      debug.onSnapshot?.(snapshot);
       sink(
         result.ok
           ? `${block.name}(${displayValue(input)}) -> ${displayValue(result.output)} (${result.durationMs.toFixed(1)} ms)`
           : `${block.name} failed: ${result.error}`,
       );
+      if (!result.ok && debug.pauseOnError && debug.onPause) {
+        await debug.onPause({
+          reason: "error", file: filePath, block, breakpoints: [], snapshot,
+          message: `${block.name} failed: ${result.error} — paused on the error snapshot.`,
+        });
+      }
+      previous = result.output;
       return result;
     },
   };
+  return stepRun;
 }
 
 // runGraph executes one file's blocks in dependency order. Each block gets
@@ -1457,8 +1610,9 @@ export async function runGraph(
   blocks: CodeBlock[],
   runInput: unknown,
   sink: ConsoleSink,
+  debug: DebugRunOptions = {},
 ): Promise<RunResult[]> {
-  const stepRun = createStepRun(files, filePath, blocks, runInput, sink);
+  const stepRun = createStepRun(files, filePath, blocks, runInput, sink, debug);
   while ((await stepRun.next()) !== null) {
     // Drain the step session.
   }
