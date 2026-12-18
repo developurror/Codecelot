@@ -9,7 +9,8 @@ The idea in one line: tests check the cases someone thought of; rules
 state what must never happen, and the checker hunts for a case that
 breaks them — by generating cases, by trying every case in a small
 domain, or, at the top of the ladder, by asking a solver to prove no
-breaking case exists for a stated model.
+breaking case exists — for a translated code body when the body is
+simple and pure, otherwise for a stated model.
 
 ---
 
@@ -38,6 +39,14 @@ From weakest to strongest:
    block is **model drift (generated cases)**: a stale-model failure,
    even when Z3 proved the model. Proof with no drift comparison is
    not a pass for the code.
+6. **Proof checked (code subset)** — the block body itself, when it
+   is a simple pure JavaScript/TypeScript/Vue function, was translated
+   to the obligation automatically and Z3 proved no domain input can
+   break the postcondition. The label names the subset because the
+   translation covers mathematical numbers, not full JavaScript
+   semantics (no loops, effects, imports, async, mutation, or IEEE
+   floating-point edge cases). A body outside the subset falls back
+   to rung 5, with the refusal reason on the result.
 
 **Not checked yet** is also a label. A rule that could not be checked
 (missing domain, bad expression, no solver, every case discarded by
@@ -76,7 +85,8 @@ Before any code runs, the definition itself is validated
 manufacturing a held/broken verdict: an empty project domain, clause
 or model identifiers outside the domain (the classic leftover-template
 rule — `pre: score >= 0`, `invariant: balance >= 0`, `domain: {}` on a
-page promise), a missing postcondition/invariant or proof model,
+page promise), a missing postcondition/invariant, a proof model missing where the
+code body cannot be translated,
 `result` in a precondition, contradictory bounds, a precondition no
 domain case can satisfy, and type mistakes like `length(score)` on a
 numeric domain. Warnings do not block checking: a clamp model whose
@@ -428,6 +438,144 @@ the running app and use static forbids plus contract rules on the
 pure calculation extracted from it. Extracting that pure core is
 usually the right move anyway: it is the part a rule can protect.
 
+
+## Code-body proof adapter
+
+### What is it?
+
+A `contract-proof` rule no longer needs a hand-written model when the
+block is a simple pure JavaScript, TypeScript, or Vue function: the
+checker translates the function body itself into the result
+expression Z3 proves, and the result is labelled **proof checked
+(code subset)**. The subset is branches (`if`/`else`, ternary,
+`switch`, early returns), locals and assignments, arithmetic and
+comparisons, boolean logic, `Math.min`/`max`/`abs`, string
+length/search, object field reads and object-literal returns, and
+same-file pure helpers and constants inlined. Type annotations are
+stripped, Vue `<script>` sections are read, and class methods work.
+Project proof rules code-prove every block whose inputs match the
+domain exactly; all of them must hold for the code-subset label.
+
+```ts
+export function clampScore(score: number) {
+  if (score < 0) return 0;
+  if (score > 100) return 100;
+  return score;
+}
+// Translated automatically, no model field needed:
+// result == ((score < 0) ? 0 : (((!(score < 0)) && (score > 100)) ? 100 : score))
+```
+
+### How is it made?
+
+`src/codeProof.ts` is a small symbolic translator: it parses the
+body, runs it symbolically (each variable holds an expression, not a
+value), folds branch returns into one conditional expression, and
+hands that expression to the same `proofObligation` SMT export the
+model path uses. Division needs a denominator the domain proves
+nonzero; `%` needs a never-negative left side and positive right
+side, because JavaScript remainder differs from SMT `mod`. Loops,
+imports, unknown calls, callbacks, `this`, mutation, template
+literals, async, truthiness conditions, and loose-equality coercion
+refuse with the exact reason. A refusal falls back to the stated
+model plus drift guard when a model exists, and is **not checked**
+with the reason and fix when it does not. `sat` is broken with the
+solver counterexample; no solver is not checked. Evidence carries
+`codeProof` (status, translated model, inlined helpers, subset text)
+so the user and agent can see exactly what was proved.
+
+### Why this way and not another?
+
+The model path proved a hand-written copy of the code, and copies
+drift. Translating the body removes the copy for the common pure
+core, while refusing everything the translation cannot state
+honestly keeps the label true. A full JavaScript semantics model
+(IEEE floats, coercion, prototypes, effects) was rejected: it is a
+research project, and a wrong model would manufacture proofs. The
+subset covers mathematical numbers and says so on every result.
+
+### Pros and cons
+
+Pros: no model to write or keep in sync for simple pure functions;
+the proof is about the code that ships; refusals teach what to
+extract. Cons: loops and richer bodies still need a model; numbers
+are mathematical, so float edge cases (NaN, rounding, -0) are
+outside the claim; helper inlining stops at the same file.
+
+### When another way would make more sense
+
+For a loop-heavy or effectful core, state a model and let the drift
+guard sample the gap, or use generated/bounded cases. For a
+safety-critical core where float semantics matter, a proof assistant
+modelling the real semantics (Lean/Bend-style) is the stronger rung.
+
+---
+
+## Language applicability and rule language scope
+
+### What is it?
+
+A rule can promise something a language cannot even express: strict
+`uint` in JavaScript (numbers only), `console.log` in Python, `nil`
+in Rust. Checking those anyway manufactures false held/broken
+results, so applicability is validated before checking, and a rule
+may carry a **language scope** (`language`: javascript, typescript,
+vue, python, go, or rust; aliases like `ts`/`golang` normalize).
+Scoped project rules only aggregate matching files — JavaScript and
+TypeScript scopes also cover Vue files, whose script sections hold
+JS/TS — and a scoped rule on a mismatched block is not checked, with
+the mismatch named. Without a scope, the block file's language is
+used when known.
+
+### How is it made?
+
+`validateRuleDefinition` (`src/proof.ts`, mirrored in
+`server/rulevalidation.go` for agent drafts) checks concrete type
+names in the domain, explicit type demands in the rule text, clause
+type syntax, and static-contains patterns against the language's own
+types: `uint`/`uint8` in Go, `u32`/`usize` in Rust, `int` in
+Python/Go, `float64` in Go, `f64` in Rust, and so on. Generic domain
+shapes (integer, number, string, boolean, array, object) are checker
+concepts and apply everywhere. Foreign APIs (`console.log`,
+`fmt.Print`, `println!`, `print()`) and absence words (`undefined`,
+`None`, `nil`, `null`) flag when required; forbidding a foreign API
+stays legitimate. Semantics that differ enough to mislead warn
+instead of blocking: Go/Rust integer division and `%`, string-length
+units, exact float equality, and JS/TS/Vue domains past the safe
+integer range. Fixed-width domain types also carry their real bounds
+(`uint8` is 0..255; an out-of-range domain is an error). A proof rule
+without a model is a warning for JS/TS/Vue (the body may translate)
+and an error for Python/Go/Rust, whose bodies are not translated
+yet. The Rules tab has a language select per rule; proposals,
+`list_rules`, and `check_rules` carry the scope.
+
+### Why this way and not another?
+
+The alternative — check every rule against every file and let the
+verdicts fall where they may — is how a `page` rule once "broke" an
+unrelated block. A language-neutral checker core with per-language
+applicability at the edge keeps one rule format while refusing
+promises the target language cannot state. Separate rule systems per
+language were rejected: the promise, domain, and ladder are the same;
+only the vocabulary differs.
+
+### Pros and cons
+
+Pros: foreign-type rules fail at definition time with a plain fix
+("use an integer domain with min 0"), scoped rules stop scanning
+unrelated files, and no-file-matches is not checked instead of held.
+Cons: the type tables need care as languages evolve, and an unscoped
+project rule in a mixed repo can still be checked against several
+languages (scope it when the promise is language-specific).
+
+### When another way would make more sense
+
+For a single-language project, leaving the scope empty is fine: the
+file language still guards each block. Scope explicitly when one
+repo mixes languages or a promise names a concrete type.
+
+---
+
 ## The bundled RULE.md skill
 
 ### What is it?
@@ -488,14 +636,17 @@ it, or switch it off and rely on project skills alone.
    agent container: same-file pure slice, conservative purity check,
    transpiled batch runs for generated/bounded/drift cases, imports
    and side effects honestly not checked with the reason named.
-4. **Code-level proof adapters:** for pure cores, export laws to a
-   proof checker (Lean/Bend-style) or a Dafny-style verifier, so the
-   top label can become proof over the code, not only the model.
-   The rule record does not change; only the checker behind the
-   label gets stronger.
+4. **Done (step 4):** code-body proof adapter for simple pure
+   JavaScript/TypeScript/Vue functions (proof checked, code subset),
+   with model-plus-drift fallback, plus language applicability
+   validation and rule language scope for
+   JavaScript/TypeScript/Vue/Python/Go/Rust.
 5. **Richer proof export:** whole-array/sequence reasoning and
    `sum()`/`sorted()`/`unique()` in SMT where a theory can state
    them honestly, without weakening the label.
+6. **More code bodies:** Python/Go/Rust body translation and wider
+   JS/TS/Vue shapes (loops with invariants, richer strings/arrays),
+   each behind the same honest-subset refusal rule.
 
 ## Sources
 

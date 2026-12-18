@@ -115,9 +115,11 @@ import {
 import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, captureStatusLabel, capturedBodyBytes, codeErrorForEvent, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, isRuntimeEvent, liveEventLabel, matchLiveEvent, mergeCapturedEvents, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type CaptureStatus, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
 import { displayValue, truncateDisplayText } from "./displayValue.ts";
 import {
-  formatRuleValidationIssues, proofObligation, ruleFromTemplate, ruleTemplates,
+  formatRuleValidationIssues, parseDomain, proofObligation, ruleFromTemplate,
+  ruleLanguageForPath, ruleLanguageLabel, ruleLanguages, ruleTemplates,
   ruleValidationErrors, validateRuleDefinition, type RuleValidationIssue,
 } from "./proof.ts";
+import { translateCodeBody } from "./codeProof.ts";
 import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 import {
   applyFileBasics,
@@ -440,7 +442,7 @@ const tabColors: Record<InspectorTab, string> = {
 const tabHelp: Record<InspectorTab, string> = {
   Project: "Project tree. Click a file to open it, manage files and folders, edit the selected block's description and ports.",
   "Unit tests": "Unit tests for the open file or selected block. Write test(\"block\", \"what it should do\", { input, expected }) or test(\"name\", () => { assertEqual(a, b); assertTrue(x); assertThrows(fn); }) in a .test.js file.",
-  Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Contract rules state preconditions, postconditions, and invariants over a domain (numbers, text, lists, objects, operation sequences); results are labelled by strength: static, runtime, generated cases, bounded exhaustive, or proof checked (model) when Z3 proves the stated result model. A model is also compared with the actual block on generated cases (drift guard); a mismatch is a stale-model warning. Counterexamples are saved on the rule and replayed first. Generated cases are never a proof.",
+  Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Contract rules state preconditions, postconditions, and invariants over a domain (numbers, text, lists, objects, operation sequences); results are labelled by strength: static, runtime, generated cases, bounded exhaustive, or proof checked (code subset) when Z3 proves a translated simple pure JS/TS/Vue body, or proof checked (model) when Z3 proves the stated result model. A model is also compared with the actual block on generated cases (drift guard); a mismatch is a stale-model warning. Counterexamples are saved on the rule and replayed first. Generated cases are never a proof.",
   Performance: "Speed numbers from graph and test runs, plus network response times per route. Slowest block is marked; save a baseline to see changes.",
   Preview: "Run and Debug: visual debugger. Run a graph chain (one selected block, or Shift-click connected blocks to add steps) and watch inputs, outputs, errors, mocks, and live capture from the running app.",
   "Run project": "Install dependencies, run the project, watch it on localhost, and open agent-run apps. Package and manual commands run in the agent container.",
@@ -6024,10 +6026,31 @@ export function App() {
     const file = stringArg(args, "file");
     const block = stringArg(args, "block");
     const obligations: { scope: string; rule: string; obligation?: string; error?: string }[] = [];
-    const add = (scope: string, rule: Rule) => {
+    const add = (scope: string, rule: Rule, ruleFile = "", ruleBlock = "") => {
       if (rule.kind !== "contract-proof" || rule.enabled === false) return;
       try {
-        obligations.push({ scope, rule: rule.text, obligation: proofObligation(rule) });
+        if (rule.model?.trim() || !ruleBlock) {
+          obligations.push({ scope, rule: rule.text, obligation: proofObligation(rule) });
+          return;
+        }
+        const source = sourceFiles.find((candidate) => candidate.path === ruleFile)
+          ?? projectFiles.find((candidate) => candidate.path === ruleFile);
+        const fileBlocks = source ? parseBlocks(source.text, ruleFile) : [];
+        const target = fileBlocks.find((candidate) => candidate.name === ruleBlock);
+        if (!source || !target) throw new Error("no code body found to translate");
+        const translation = translateCodeBody(
+          { name: target.name, code: target.code, inputs: target.inputs },
+          [...fileBlocks.map((candidate) => ({
+            name: candidate.name, code: candidate.code, inputs: candidate.inputs,
+          })), { name: "", code: source.text }],
+          parseDomain(rule.domain),
+        );
+        obligations.push({
+          scope, rule: rule.text,
+          obligation: proofObligation({
+            ...rule, model: translation.model, resultFields: translation.resultFields,
+          }),
+        });
       } catch (error) {
         obligations.push({ scope, rule: rule.text, error: error instanceof Error ? error.message : "no obligation" });
       }
@@ -6037,7 +6060,7 @@ export function App() {
       const [ruleFile, ruleBlock] = key.split("::");
       if (file && ruleFile !== file) continue;
       if (block && ruleBlock !== block) continue;
-      for (const rule of rules) add(ruleBlock, rule);
+      for (const rule of rules) add(ruleBlock, rule, ruleFile, ruleBlock);
     }
     return {
       summary: obligations.length
@@ -8278,7 +8301,7 @@ export function App() {
                   <span>{scopeName ? `Rules · ${scopeName}` : "Project rules"}</span>
                   <span className="lightbulb" title={tabHelp.Rules}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
-                <p className="panelText">Labelled by how each was checked. Generated cases are not a proof. A Z3 proof covers the stated model; the drift guard also compares that model with the actual block on generated cases, and a mismatch is a stale-model warning. Counterexamples are saved and replayed first.</p>
+                <p className="panelText">Labelled by how each was checked. Generated cases are not a proof. A proof rule first tries to translate a simple pure JS/TS/Vue body for Z3 (proof checked, code subset); otherwise Z3 proves the stated model and the drift guard compares that model with the block. Scope a rule to one language when its promise only applies there (for example uint in Go/Rust, never JavaScript). Counterexamples are saved and replayed first.</p>
                 {ruleDraft.map((rule, index) => {
                   const expanded = expandedRules.has(index);
                   const enabled = rule.enabled !== false;
@@ -8288,6 +8311,7 @@ export function App() {
                     blockInputs: scopeName
                       ? (selectedMemberBlock?.inputs ?? selectedBlock?.inputs ?? [])
                       : undefined,
+                    fileLanguage: scopeName ? ruleLanguageForPath(currentFile) : null,
                   });
                   const ruleErrors = ruleValidationErrors(ruleIssues);
                   return (
@@ -8352,7 +8376,17 @@ export function App() {
                         <option value="generated-no-throw">generated inputs, no throw</option>
                         <option value="contract-generated">contract, generated cases</option>
                         <option value="contract-bounded">contract, bounded exhaustive</option>
-                        <option value="contract-proof">contract, proof (Z3 model)</option>
+                        <option value="contract-proof">contract, proof (Z3 code subset or model)</option>
+                      </select>
+                      <select
+                        value={rule.language ?? ""}
+                        title="Language scope. Any language checks matching files; a scoped rule only checks that language (JavaScript/TypeScript scopes also cover Vue script), and type promises the language cannot express are flagged."
+                        onChange={(event) => setRuleDraft(ruleDraft.map((entry, at) => (at === index ? { ...entry, language: event.target.value || undefined } : entry)))}
+                      >
+                        <option value="">any language</option>
+                        {ruleLanguages.map((language) => (
+                          <option key={language} value={language}>{ruleLanguageLabel(language)} only</option>
+                        ))}
                       </select>
                       {!rule.kind.startsWith("contract-") ? (
                         <input
@@ -8370,7 +8404,7 @@ export function App() {
                           ["invariant", "invariant (before and after)", "balance >= 0"],
                           ["domain", "domain JSON (numbers, text, lists, objects, sequences)", '{"items":{"type":"array","items":{"min":-5,"max":20},"minLength":0,"maxLength":6}}'],
                           ["model", rule.kind === "contract-proof"
-                            ? "result model (Z3 proves it; drift guard compares it with the block)"
+                            ? "result model (optional when the body translates; else Z3 proves it and drift guard compares it)"
                             : "result model (optional; drift guard compares it with the block)",
                             "result == min(100, max(0, score))"],
                         ] as const).map(([field, label, placeholder]) => (
@@ -8511,6 +8545,12 @@ export function App() {
                       {result.evidence?.warning ? (
                         <div className="ruleEvidence ruleWarning">
                           <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" /> {result.evidence.warning}
+                        </div>
+                      ) : null}
+                      {result.evidence?.codeProof ? (
+                        <div className="ruleEvidence">
+                          code-body proof: {result.evidence.codeProof.status}
+                          {result.evidence.codeProof.model ? ` · ${result.evidence.codeProof.model}` : ""}
                         </div>
                       ) : null}
                       {result.evidence?.drift ? (

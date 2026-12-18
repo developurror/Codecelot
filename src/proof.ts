@@ -10,6 +10,8 @@ export interface ContractRule {
   invariant?: string;
   domain?: string; // JSON object, see parseDomain
   model?: string; // result expression for SMT proof and drift guard
+  language?: string; // optional language scope: javascript, typescript, vue, python, go, or rust
+  resultFields?: Record<string, string>; // internal code-proof object fields, not a stored rule field
   seed?: number;
   cases?: number;
   template?: string; // template id when the checker needs special handling
@@ -39,6 +41,7 @@ export interface RuleValidationOptions {
   scope?: "project" | "block";
   blockName?: string;
   blockInputs?: string[];
+  fileLanguage?: string | null; // language of the block's file, when known
 }
 
 export interface DriftEvidence {
@@ -62,6 +65,7 @@ export interface ProofEvidence {
     | "bounded exhaustive + model drift guard"
     | "proof checked (model)"
     | "proof checked (model) + generated drift guard"
+    | "proof checked (code subset)"
     | "model drift (generated cases)"
     | "not checked yet";
   casesRun: number;
@@ -75,6 +79,13 @@ export interface ProofEvidence {
   clearedSavedCounterexamples?: number;
   replayedSavedCounterexamples?: number;
   drift?: DriftEvidence;
+  codeProof?: {
+    status: "translated" | "proved" | "counterexample" | "unknown" | "unsupported";
+    detail: string;
+    model?: string;
+    helpers?: string[];
+    subset?: string;
+  };
   validationIssues?: RuleValidationIssue[];
   warning?: string;
   obligation?: string;
@@ -88,9 +99,10 @@ type Node =
   | { type: "field"; object: Node; field: string }
   | { type: "call"; name: string; args: Node[] }
   | { type: "unary"; op: string; value: Node }
-  | { type: "binary"; op: string; left: Node; right: Node };
+  | { type: "binary"; op: string; left: Node; right: Node }
+  | { type: "conditional"; condition: Node; then: Node; otherwise: Node };
 
-const operators = ["&&", "||", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "!", "(", ")", ",", "."];
+const operators = ["&&", "||", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "!", "(", ")", ",", ".", "?", ":"];
 
 function tokenize(source: string): Token[] {
   const tokens: Token[] = [];
@@ -144,6 +156,14 @@ export function parseContractExpression(source: string): Node {
       throw new Error(`expected "${value}" in contract expression, got "${token.value || "end"}"`);
     }
     return token;
+  };
+  const parseConditional = (): Node => {
+    const condition = parseOr();
+    if (peek().value !== "?") return condition;
+    take("?");
+    const then = parseConditional();
+    take(":");
+    return { type: "conditional", condition, then, otherwise: parseConditional() };
   };
   const parseOr = (): Node => {
     let left = parseAnd();
@@ -201,7 +221,7 @@ export function parseContractExpression(source: string): Node {
     if (token.kind === "number") return { type: "literal", value: Number(token.value) };
     if (token.kind === "string") return { type: "literal", value: token.value };
     if (token.value === "(") {
-      const node = parseOr();
+      const node = parseConditional();
       take(")");
       return node;
     }
@@ -216,8 +236,8 @@ export function parseContractExpression(source: string): Node {
         take("(");
         const args: Node[] = [];
         if (peek().value !== ")") {
-          args.push(parseOr());
-          while (peek().value === ",") { take(","); args.push(parseOr()); }
+          args.push(parseConditional());
+          while (peek().value === ",") { take(","); args.push(parseConditional()); }
         }
         take(")");
         return { type: "call", name: token.value, args };
@@ -226,7 +246,7 @@ export function parseContractExpression(source: string): Node {
     }
     throw new Error(`unexpected "${token.value || "end"}" in contract expression`);
   };
-  const node = parseOr();
+  const node = parseConditional();
   if (peek().kind !== "end") throw new Error(`trailing "${peek().value}" in contract expression`);
   return node;
 }
@@ -240,6 +260,10 @@ function truthy(value: unknown): boolean {
 // except != which reports the difference honestly.
 export function evaluateContract(node: Node, context: Record<string, unknown>): unknown {
   switch (node.type) {
+    case "conditional":
+      return truthy(evaluateContract(node.condition, context))
+        ? evaluateContract(node.then, context)
+        : evaluateContract(node.otherwise, context);
     case "literal": return node.value;
     case "name": return context[node.name];
     case "field": {
@@ -303,6 +327,7 @@ export function evaluateContract(node: Node, context: Record<string, unknown>): 
           }
           return false;
         default:
+          if (node.op === "+" && typeof left === "string" && typeof right === "string") return left + right;
           if (typeof left !== "number" || typeof right !== "number") return undefined;
           if (node.op === "+") return left + right;
           if (node.op === "-") return left - right;
@@ -353,6 +378,9 @@ function modelExpression(source: string): Node {
     if (part.type === "call") return part.args.some(mentionsResult);
     if (part.type === "unary") return mentionsResult(part.value);
     if (part.type === "binary") return mentionsResult(part.left) || mentionsResult(part.right);
+    if (part.type === "conditional") {
+      return mentionsResult(part.condition) || mentionsResult(part.then) || mentionsResult(part.otherwise);
+    }
     return false;
   };
   if (mentionsResult(node)) {
@@ -384,7 +412,11 @@ export function modelResult(rule: ContractRule, input: Record<string, unknown>):
 // (operation values/spec + length bounds), boolean, integer, number,
 // or enum. Typed specs let generated and bounded checks cover text,
 // lists, records, and operation sequences without listing every value.
-export function parseDomain(source: string | undefined): DomainSpec {
+export function parseDomain(source: string | DomainSpec | undefined): DomainSpec {
+  if (source && typeof source === "object") {
+    for (const [name, spec] of Object.entries(source)) validateDomainSpec(spec, name);
+    return source;
+  }
   if (!source?.trim()) return {};
   const parsed = JSON.parse(source) as unknown;
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -401,9 +433,37 @@ function specRecord(spec: unknown): SpecRecord | null {
   return spec && typeof spec === "object" && !Array.isArray(spec) ? spec as SpecRecord : null;
 }
 
+// canonicalDomainType maps language type names (uint8, int, float64,
+// str, Vec, dict) onto the checker's value shapes. Applicability to a
+// specific language is validated separately; this only says what kind
+// of value generated cases and SMT export deal with.
+export function canonicalDomainType(raw: unknown): string {
+  const type = typeof raw === "string" ? raw.trim() : "";
+  if (["integer", "int", "uint", "int8", "int16", "int32", "int64", "int128",
+    "uint8", "uint16", "uint32", "uint64", "uint128", "i8", "i16", "i32", "i64", "i128",
+    "u8", "u16", "u32", "u64", "u128", "usize", "isize", "byte", "rune"].includes(type)) return "integer";
+  if (["number", "float", "float32", "float64", "f32", "f64", "double"].includes(type)) return "number";
+  if (["string", "str", "String", "char"].includes(type)) return "string";
+  if (["boolean", "bool"].includes(type)) return "boolean";
+  if (["array", "list", "Vec", "slice"].includes(type)) return "array";
+  if (["object", "dict", "map"].includes(type)) return "object";
+  return type;
+}
+
+const fixedIntegerBounds: Record<string, { min: number; max: number }> = {
+  int8: { min: -128, max: 127 }, i8: { min: -128, max: 127 },
+  uint8: { min: 0, max: 255 }, u8: { min: 0, max: 255 }, byte: { min: 0, max: 255 },
+  int16: { min: -32768, max: 32767 }, i16: { min: -32768, max: 32767 },
+  uint16: { min: 0, max: 65535 }, u16: { min: 0, max: 65535 },
+  int32: { min: -2147483648, max: 2147483647 }, i32: { min: -2147483648, max: 2147483647 },
+  uint32: { min: 0, max: 4294967295 }, u32: { min: 0, max: 4294967295 },
+  rune: { min: 0, max: 1114111 },
+};
+
 function lengthBounds(record: SpecRecord, name: string): { min: number; max: number } {
-  const min = record.minLength === undefined ? 0 : record.minLength;
-  const max = record.maxLength === undefined ? 4 : record.maxLength;
+  const char = record.type === "char";
+  const min = record.minLength === undefined ? (char ? 1 : 0) : record.minLength;
+  const max = record.maxLength === undefined ? (char ? 1 : 4) : record.maxLength;
   if (!Number.isInteger(min) || !Number.isInteger(max) || (min as number) < 0 || (max as number) < (min as number) || (max as number) > 32) {
     throw new Error(`domain ${name}: minLength/maxLength must be whole numbers with 0 <= minLength <= maxLength <= 32`);
   }
@@ -411,15 +471,21 @@ function lengthBounds(record: SpecRecord, name: string): { min: number; max: num
 }
 
 function rangeSpec(record: SpecRecord, name: string): { min: number; max: number; step: number } {
-  if (typeof record.min !== "number" || typeof record.max !== "number" || !Number.isFinite(record.min) || !Number.isFinite(record.max)) {
+  const fixed = typeof record.type === "string" ? fixedIntegerBounds[record.type] : undefined;
+  const min = typeof record.min === "number" ? record.min : fixed?.min;
+  const max = typeof record.max === "number" ? record.max : fixed?.max;
+  if (typeof min !== "number" || typeof max !== "number" || !Number.isFinite(min) || !Number.isFinite(max)) {
     throw new Error(`domain ${name}: a range needs numeric min and max`);
+  }
+  if (fixed && (min < fixed.min || max > fixed.max)) {
+    throw new Error(`domain ${name}: ${String(record.type)} only holds ${fixed.min}..${fixed.max}, so the domain range ${min}..${max} cannot apply`);
   }
   const step = record.step === undefined ? 1 : record.step;
   if (typeof step !== "number" || !Number.isFinite(step) || step <= 0) {
     throw new Error(`domain ${name}: step must be a positive number`);
   }
-  if (record.max < record.min) throw new Error(`domain ${name}: max must not be below min`);
-  return { min: record.min, max: record.max, step };
+  if (max < min) throw new Error(`domain ${name}: max must not be below min`);
+  return { min, max, step };
 }
 
 // validateDomainSpec rejects a malformed typed spec with a plain
@@ -435,7 +501,7 @@ export function validateDomainSpec(spec: unknown, name = "input"): void {
     if (record.values.length === 0) throw new Error(`domain ${name}: values must not be empty`);
     return;
   }
-  const type = typeof record.type === "string" ? record.type : "";
+  const type = canonicalDomainType(record.type);
   if (!type) {
     if ("min" in record || "max" in record) rangeSpec(record, name);
     return;
@@ -480,7 +546,7 @@ export function validateDomainSpec(spec: unknown, name = "input"): void {
       return;
     }
     default:
-      throw new Error(`domain ${name}: unknown domain type "${type}" (use string, array, object, sequence, boolean, integer, number, or enum)`);
+      throw new Error(`domain ${name}: unknown domain type "${String(record.type)}" (use string, array, object, sequence, boolean, integer, number, enum, or a language type such as uint8, int, float64, str, or Vec)`);
   }
 }
 
@@ -529,6 +595,11 @@ function expressionPaths(node: Node, paths: string[] = []): string[] {
     expressionPaths(node.left, paths);
     expressionPaths(node.right, paths);
   }
+  if (node.type === "conditional") {
+    expressionPaths(node.condition, paths);
+    expressionPaths(node.then, paths);
+    expressionPaths(node.otherwise, paths);
+  }
   return paths;
 }
 
@@ -543,6 +614,11 @@ function expressionCalls(node: Node, calls: { name: string; args: Node[] }[] = [
     expressionCalls(node.left, calls);
     expressionCalls(node.right, calls);
   }
+  if (node.type === "conditional") {
+    expressionCalls(node.condition, calls);
+    expressionCalls(node.then, calls);
+    expressionCalls(node.otherwise, calls);
+  }
   return calls;
 }
 
@@ -552,7 +628,7 @@ function domainValueType(spec: unknown): RuleValueType {
   const record = specRecord(spec);
   if (!record) return scalarType(spec);
   if (Array.isArray(record.values)) return homogeneousType(record.values);
-  const type = typeof record.type === "string" ? record.type : "";
+  const type = canonicalDomainType(record.type);
   if (type === "integer" || type === "number" || "min" in record || "max" in record) return "number";
   if (type === "string" || type === "boolean" || type === "array" || type === "object" || type === "sequence") {
     return type;
@@ -583,7 +659,7 @@ function domainPathType(domain: DomainSpec, path: string): RuleValueType {
   for (const field of parts.slice(1)) {
     if (field === "length") return "number";
     const record = specRecord(spec);
-    const fields = record && record.type === "object" ? specRecord(record.fields) : null;
+    const fields = record && canonicalDomainType(record.type) === "object" ? specRecord(record.fields) : null;
     if (!fields || !(field in fields)) return "unknown";
     spec = fields[field];
   }
@@ -604,6 +680,10 @@ function expressionType(node: Node, domain: DomainSpec): RuleValueType {
     if (node.name === "length" || node.name === "sum") return "number";
     if (["sorted", "unique", "contains", "startsWith", "endsWith"].includes(node.name)) return "boolean";
     return expressionType(node.args[0], domain);
+  }
+  if (node.type === "conditional") {
+    const thenType = expressionType(node.then, domain);
+    return thenType === expressionType(node.otherwise, domain) ? thenType : "unknown";
   }
   if (node.type === "unary") return node.op === "!" ? "boolean" : expressionType(node.value, domain);
   if (["&&", "||", "==", "!=", "<", "<=", ">", ">="].includes(node.op)) return "boolean";
@@ -701,6 +781,215 @@ function unknownNameSuggestion(
   return `Add "${name}" to the domain with its real range or values, or remove the ${field} clause if it is leftover template text.`;
 }
 
+// --- language applicability ------------------------------------------
+// A rule can state a promise a language cannot even express: strict
+// uint in JavaScript (numbers only), console.log in Python, nil in
+// Rust. Checking those anyway manufactures false held/broken results,
+// so applicability is validated before checking. A rule may name its
+// language scope; without one, the block file's language is used when
+// known, and project rules only aggregate matching files.
+
+export const ruleLanguages = [
+  "javascript", "typescript", "vue", "python", "go", "rust",
+] as const;
+export type RuleLanguage = typeof ruleLanguages[number];
+
+const ruleLanguageAliases: Record<string, RuleLanguage> = {
+  js: "javascript", javascript: "javascript", mjs: "javascript", cjs: "javascript",
+  ts: "typescript", typescript: "typescript", tsx: "typescript", jsx: "javascript",
+  vue: "vue", py: "python", python: "python", go: "go", golang: "go",
+  rs: "rust", rust: "rust",
+};
+
+// normalizeRuleLanguage maps aliases (js, ts, py, golang, rs) to the
+// stored language name. Null means the scope names no known language.
+export function normalizeRuleLanguage(value: string | null | undefined): RuleLanguage | null {
+  if (!value?.trim()) return null;
+  return ruleLanguageAliases[value.trim().toLowerCase()] ?? null;
+}
+
+// ruleLanguageForPath reads a file's language from its extension.
+export function ruleLanguageForPath(path: string): RuleLanguage | null {
+  const extension = path.replace(/\\/g, "/").split(".").pop()?.toLowerCase() ?? "";
+  return normalizeRuleLanguage(extension);
+}
+
+export function ruleLanguageLabel(language: string | null | undefined): string {
+  const normalized = normalizeRuleLanguage(language);
+  return normalized === "javascript" ? "JavaScript"
+    : normalized === "typescript" ? "TypeScript"
+      : normalized === "vue" ? "Vue"
+        : normalized === "python" ? "Python"
+          : normalized === "go" ? "Go"
+            : normalized === "rust" ? "Rust" : language ?? "";
+}
+
+// ruleAppliesToLanguage decides whether a language-scoped rule may
+// check a file. Unscoped rules apply everywhere; Vue files hold
+// TypeScript/JavaScript script, so those scopes apply there too.
+export function ruleAppliesToLanguage(
+  rule: { language?: string },
+  fileLanguage: string | null | undefined,
+): boolean {
+  const scoped = normalizeRuleLanguage(rule.language);
+  if (!scoped) return true;
+  const actual = normalizeRuleLanguage(fileLanguage);
+  if (!actual) return false;
+  if (scoped === actual) return true;
+  return actual === "vue" && (scoped === "javascript" || scoped === "typescript");
+}
+
+// Concrete type names each language actually has. Generic domain
+// words (integer, number, string, boolean, array, object) are checker
+// concepts and apply everywhere; only concrete foreign types flag.
+const languageTypeNames: Record<RuleLanguage, string[]> = {
+  javascript: ["number", "string", "boolean", "bigint", "symbol", "object", "undefined"],
+  typescript: ["number", "string", "boolean", "bigint", "symbol", "object", "undefined",
+    "unknown", "any", "never", "void"],
+  vue: ["number", "string", "boolean", "bigint", "symbol", "object", "undefined",
+    "unknown", "any", "never", "void"],
+  python: ["int", "float", "str", "bool", "list", "dict", "set", "tuple", "bytes"],
+  go: ["int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32",
+    "uint64", "uintptr", "float32", "float64", "string", "bool", "byte", "rune",
+    "slice", "map", "error"],
+  rust: ["i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
+    "f32", "f64", "bool", "char", "String", "str", "Vec", "usize", "isize",
+    "Option", "Result"],
+};
+const concreteTypeNames = [...new Set(Object.values(languageTypeNames).flat())]
+  .filter((name) => !["number", "string", "boolean", "object"].includes(name));
+const typeAlternative: Record<string, string> = {
+  uint: "an integer domain with min 0 (JavaScript/TypeScript numbers, Python int)",
+  int: "an integer domain (Go/Rust/Python int; JavaScript/TypeScript number)",
+  float: "a number domain (Go float64, Rust f64, Python float)",
+  double: "a number domain (Go float64, Rust f64)",
+  char: "a one-character string domain",
+  str: "a string domain",
+  String: "a string domain",
+  bool: "a boolean domain",
+  list: "an array domain",
+  Vec: "an array domain",
+  slice: "an array domain",
+  dict: "an object domain",
+  map: "an object domain",
+};
+
+// languageIssues flags type names, APIs, and absence words the scoped
+// language does not have, plus semantics that differ enough to mislead
+// (integer division, string length units, float equality).
+function languageIssues(
+  rule: RuleDefinition,
+  language: RuleLanguage,
+  domain: DomainSpec,
+): RuleValidationIssue[] {
+  const issues: RuleValidationIssue[] = [];
+  const label = ruleLanguageLabel(language);
+  const supported = new Set(languageTypeNames[language]);
+  const flagType = (field: string, typeName: string) => {
+    // Generic checker shapes (integer, array, object, sequence, enum)
+    // apply in every language; only concrete foreign types flag.
+    if (!concreteTypeNames.includes(typeName) || supported.has(typeName)) return;
+    validationIssue(issues, "error", field,
+      `${field} requires type ${typeName}, which ${label} does not have, so this rule cannot apply there.`,
+      `Use ${typeAlternative[typeName] ?? "a type this language has"}, or scope the rule to a language that has ${typeName}.`);
+  };
+  const domainTypes = (spec: unknown): string[] => {
+    const record = specRecord(spec);
+    if (!record) return [];
+    const own = typeof record.type === "string" ? [record.type] : [];
+    const nested = [record.items, record.operations,
+      ...Object.values(specRecord(record.fields) ?? {})];
+    return [...own, ...nested.flatMap(domainTypes)];
+  };
+  for (const spec of Object.values(domain)) {
+    for (const typeName of domainTypes(spec)) flagType("domain", typeName);
+  }
+  // Plain text only flags an explicit type demand ("must be uint",
+  // "return type uint"); mentioning a foreign type to forbid it is a
+  // legitimate static rule and stays allowed.
+  const demand = /\b(?:must be|is a|is an|return type|type is|typed as|enforce|strict)\s+`?([A-Za-z][\w]*)/gi;
+  for (const match of (rule.text ?? "").matchAll(demand)) {
+    if (concreteTypeNames.includes(match[1])) flagType("text", match[1]);
+  }
+  const clauseText = [rule.pre, rule.post, rule.invariant, rule.model]
+    .filter(Boolean).join(" ");
+  for (const typeName of concreteTypeNames) {
+    if (new RegExp(`\\b${typeName}\\s*\\(`).test(clauseText)
+      || new RegExp(`:\\s*${typeName}\\b`).test(clauseText)) {
+      flagType("post", typeName);
+    }
+  }
+  if (rule.kind === "static-contains" && rule.pattern) {
+    for (const typeName of concreteTypeNames) {
+      if (new RegExp(`\\b${typeName}\\b`).test(rule.pattern)) flagType("pattern", typeName);
+    }
+  }
+  const apiRules: { pattern: RegExp; languages: RuleLanguage[]; name: string }[] = [
+    { pattern: /\bconsole\.log\b/, languages: ["javascript", "typescript", "vue"], name: "console.log" },
+    { pattern: /\bfmt\.Print/, languages: ["go"], name: "fmt.Print" },
+    { pattern: /\bprintln!/, languages: ["rust"], name: "println!" },
+    { pattern: /(?:^|[^\w.])print\s*\(/, languages: ["python", "go"], name: "print()" },
+  ];
+  const apiText = rule.kind === "static-contains" ? rule.pattern ?? "" : clauseText;
+  for (const api of apiRules) {
+    if (api.pattern.test(apiText) && !api.languages.includes(language)) {
+      validationIssue(issues, "error", rule.kind === "static-contains" ? "pattern" : "post",
+        `This rule looks for ${api.name}, which ${label} code does not use, so it would pass or fail for the wrong reason.`,
+        `Use ${label}'s own output call, or scope the rule to ${api.languages.map(ruleLanguageLabel).join("/")}.`);
+    }
+  }
+  const absence: { word: string; languages: RuleLanguage[]; use: string }[] = [
+    { word: "undefined", languages: ["javascript", "typescript", "vue"], use: "None (Python), nil (Go), or Option/None (Rust)" },
+    { word: "None", languages: ["python", "rust"], use: "undefined/null (JavaScript/TypeScript/Vue) or nil (Go)" },
+    { word: "nil", languages: ["go"], use: "undefined/null (JavaScript/TypeScript/Vue), None (Python/Rust)" },
+    { word: "null", languages: ["javascript", "typescript", "vue"], use: "None (Python/Rust) or nil (Go)" },
+  ];
+  for (const entry of absence) {
+    const demandedInText = new RegExp(
+      `\\b(?:is never|is not|never returns|returns|must not be)\\s+${entry.word}\\b`,
+    ).test(rule.text ?? "");
+    if ((demandedInText || new RegExp(`\\b${entry.word}\\b`).test(clauseText))
+      && !entry.languages.includes(language)) {
+      validationIssue(issues, "error", "post",
+        `This rule uses ${entry.word}, which ${label} does not have.`,
+        `Use ${entry.use}, or drop the absence check.`);
+    }
+  }
+  if (["go", "rust"].includes(language) && /[/%]/.test(clauseText)
+    && Object.values(domain).some((spec) => canonicalDomainType(specRecord(spec)?.type) === "integer")) {
+    validationIssue(issues, "warning", "post",
+      `${label} integer division truncates and % keeps the dividend's sign; the checker evaluates / and % mathematically.`,
+      "State the truncated result explicitly, or check this rule with generated cases against the real block.");
+  }
+  if (["go", "rust"].includes(language) && /\blength\s*\(/.test(clauseText)) {
+    validationIssue(issues, "warning", "post",
+      `length() counts checker characters; ${label} string length is bytes (len) or chars, which differ outside ASCII.`,
+      "Bound the domain alphabet to ASCII, or state the byte/char promise the code really makes.");
+  }
+  const floatDomain = Object.values(domain).some((spec) => {
+    const record = specRecord(spec);
+    return record && canonicalDomainType(record.type) === "number"
+      && ["float", "float32", "float64", "f32", "f64", "double", "number"]
+        .includes(typeof record.type === "string" ? record.type : "");
+  });
+  if (floatDomain && /result\s*==|==\s*result/.test(clauseText)) {
+    validationIssue(issues, "warning", "post",
+      "Exact equality on floating-point results is fragile in every language here.",
+      "Promise a range instead, for example result >= expected - 0.001 && result <= expected + 0.001.");
+  }
+  if (["javascript", "typescript", "vue"].includes(language)) {
+    for (const [name, spec] of Object.entries(domain)) {
+      const bounds = domainNumericBounds(spec);
+      if (bounds && (bounds.low < -Number.MAX_SAFE_INTEGER || bounds.high > Number.MAX_SAFE_INTEGER)) {
+        validationIssue(issues, "warning", "domain",
+          `Domain ${name} goes past the safe integer range, where ${label} numbers lose whole-number precision.`,
+          "Narrow the domain, or use bigint in the code and generated cases instead of proof.");
+      }
+    }
+  }
+  return issues;
+}
+
 // validateRuleDefinition checks that a rule says one consistent
 // thing before any code runs: identifiers match the domain/block,
 // required fields are present, and the model agrees with the promise.
@@ -737,6 +1026,19 @@ export function validateRuleDefinition(
       "Remove the template id or pick one from the Rule template list.");
   }
 
+  const scopedLanguage = normalizeRuleLanguage(rule.language);
+  const fileLanguage = normalizeRuleLanguage(options.fileLanguage);
+  if (rule.language?.trim() && !scopedLanguage) {
+    validationIssue(issues, "error", "language",
+      `Unknown rule language "${rule.language}".`,
+      `Scope the rule to one of: ${ruleLanguages.join(", ")}, or leave language empty for every language.`);
+  }
+  if (scopedLanguage && fileLanguage && !ruleAppliesToLanguage(rule, fileLanguage)) {
+    validationIssue(issues, "error", "language",
+      `This rule is scoped to ${ruleLanguageLabel(scopedLanguage)} but the block is in a ${ruleLanguageLabel(fileLanguage)} file, so it does not apply here.`,
+      "Change the language scope, move the rule to a matching block, or clear the scope if the promise is language-neutral.");
+  }
+  const effectiveLanguage = scopedLanguage ?? fileLanguage;
   const contractFields = (["pre", "post", "invariant", "domain", "model"] as const)
     .filter((field) => {
       const value = rule[field];
@@ -754,6 +1056,7 @@ export function validateRuleDefinition(
         `${contractFields.join(", ")} ${contractFields.length === 1 ? "is" : "are"} ignored by a ${kind} rule.`,
         "Remove the contract fields, or change the kind to a contract rule that uses them.");
     }
+    if (effectiveLanguage) issues.push(...languageIssues(rule, effectiveLanguage, {}));
     return issues;
   }
 
@@ -789,6 +1092,9 @@ export function validateRuleDefinition(
         `Add the real input to the domain, for example {"${exampleName}":{"min":0,"max":200}}.`);
     }
   }
+  if (effectiveLanguage && domainParsed) {
+    issues.push(...languageIssues(rule, effectiveLanguage, domain));
+  }
   if (hasBlockInputs) {
     for (const name of domainKeys.filter((key) => !blockInputs.includes(key))) {
       validationIssue(issues, "error", "domain",
@@ -810,8 +1116,13 @@ export function validateRuleDefinition(
       "Add a result promise such as result >= 1, or an invariant that must stay true.");
   }
   if (kind === "contract-proof" && !rule.model?.trim()) {
-    validationIssue(issues, "error", "model", "A proof rule has no result model for Z3 to prove.",
-      "Add a model such as result == min(100, max(0, score)), using a domain input name.");
+    const codeProofLanguage = !effectiveLanguage
+      || ["javascript", "typescript", "vue"].includes(effectiveLanguage);
+    validationIssue(issues, codeProofLanguage ? "warning" : "error", "model",
+      codeProofLanguage
+        ? "A proof rule has no result model; checking will try to translate the block body itself (simple pure JavaScript/TypeScript/Vue subset)."
+        : `A proof rule has no result model, and code-body proof does not cover ${ruleLanguageLabel(effectiveLanguage)} yet.`,
+      "Add a model such as result == min(100, max(0, score)), using a domain input name, or keep the block inside the simple pure subset.");
   }
   if (rule.model?.trim() && !rule.post?.trim() && !rule.invariant?.trim()) {
     validationIssue(issues, "error", "model", "The model has no postcondition or invariant to prove.",
@@ -925,6 +1236,7 @@ export function validateRuleDefinition(
         const leftType = expressionType(part.left, domain);
         const rightType = expressionType(part.right, domain);
         if (["+", "-", "*", "/", "%"].includes(part.op)
+          && !(part.op === "+" && leftType === "string" && rightType === "string")
           && [leftType, rightType].some((type) => ["string", "boolean", "array", "object", "sequence"].includes(type))) {
           validationIssue(issues, "error", field,
             `${field} does arithmetic on a ${leftType === "number" ? rightType : leftType} value.`,
@@ -960,6 +1272,17 @@ export function validateRuleDefinition(
       }
       if (part.type === "call") part.args.forEach(walkTypes);
       if (part.type === "field") walkTypes(part.object);
+      if (part.type === "conditional") {
+        const conditionType = expressionType(part.condition, domain);
+        if (conditionType !== "unknown" && conditionType !== "boolean") {
+          validationIssue(issues, "warning", field,
+            `${field} uses a ${conditionType} as a ? : condition; only true counts as true.`,
+            "Write the comparison out, for example score > 0 ? result : 0.");
+        }
+        walkTypes(part.condition);
+        walkTypes(part.then);
+        walkTypes(part.otherwise);
+      }
     };
     walkTypes(node);
   }
@@ -1080,7 +1403,7 @@ export function domainCount(spec: unknown): number {
   const record = specRecord(spec);
   if (!record) return 1;
   if (Array.isArray(record.values)) return Math.max(1, record.values.length);
-  const type = typeof record.type === "string" ? record.type : "";
+  const type = canonicalDomainType(record.type);
   if (type === "boolean") return 2;
   if (type === "string") {
     const alphabet = typeof record.alphabet === "string" && record.alphabet ? record.alphabet : "abc";
@@ -1141,7 +1464,7 @@ export function domainValueAt(spec: unknown, index: number): unknown {
   const record = specRecord(spec);
   if (!record) return structuredClone(spec);
   if (Array.isArray(record.values)) return structuredClone(record.values[at]);
-  const type = typeof record.type === "string" ? record.type : "";
+  const type = canonicalDomainType(record.type);
   if (type === "boolean") return at === 1;
   if (type === "string") {
     const alphabet = [...new Set([...(typeof record.alphabet === "string" && record.alphabet ? record.alphabet : "abc")])];
@@ -1224,7 +1547,7 @@ function domainBoundaryValue(spec: unknown, which: "first" | "last" | "middle"):
   }
   const record = specRecord(spec);
   if (!record) return structuredClone(spec);
-  const type = typeof record.type === "string" ? record.type : "";
+  const type = canonicalDomainType(record.type);
   if (type === "string") {
     const alphabet = [...new Set([...(typeof record.alphabet === "string" && record.alphabet ? record.alphabet : "abc")])];
     const bounds = lengthBounds(record, "input");
@@ -1251,7 +1574,7 @@ function randomDomainValue(spec: unknown, random: () => number): unknown {
   if (count <= domainCountCap) return domainValueAt(spec, Math.floor(random() * count));
   const record = specRecord(spec);
   if (!record) return structuredClone(spec);
-  const type = typeof record.type === "string" ? record.type : "";
+  const type = canonicalDomainType(record.type);
   if (type === "string") {
     const alphabet = [...new Set([...(typeof record.alphabet === "string" && record.alphabet ? record.alphabet : "abc")])];
     const bounds = lengthBounds(record, "input");
@@ -1511,7 +1834,7 @@ function smtName(name: string): string {
 
 function smtSort(spec: unknown, name: string): string {
   const record = specRecord(spec);
-  const type = record && typeof record.type === "string" ? record.type : "";
+  const type = record ? canonicalDomainType(record.type) : "";
   if (type === "boolean") return "Bool";
   if (type === "string") return "String";
   if (type === "integer") return "Int";
@@ -1572,6 +1895,9 @@ function mentionsResult(node: Node): boolean {
   if (node.type === "call") return node.args.some(mentionsResult);
   if (node.type === "unary") return mentionsResult(node.value);
   if (node.type === "binary") return mentionsResult(node.left) || mentionsResult(node.right);
+  if (node.type === "conditional") {
+    return mentionsResult(node.condition) || mentionsResult(node.then) || mentionsResult(node.otherwise);
+  }
   return false;
 }
 
@@ -1586,8 +1912,10 @@ function smtSortOf(node: Node, context: SmtContext): string {
     if (["sorted", "unique", "contains", "startsWith", "endsWith"].includes(node.name)) return "Bool";
     return smtSortOf(node.args[0], context);
   }
+  if (node.type === "conditional") return smtSortOf(node.then, context);
   if (node.type === "unary") return node.op === "!" ? "Bool" : smtSortOf(node.value, context);
   if (node.type === "binary") {
+    if (node.op === "+" && smtSortOf(node.left, context) === "String") return "String";
     if (["&&", "||", "==", "!=", "<", "<=", ">", ">="].includes(node.op)) return "Bool";
     const left = smtSortOf(node.left, context);
     const right = smtSortOf(node.right, context);
@@ -1613,13 +1941,15 @@ function smtExpression(node: Node, context: SmtContext): string {
     const root = normalized.split(".")[0];
     const rootSpec = context.domain[root];
     const rootRecord = specRecord(rootSpec);
-    const rootType = rootRecord && typeof rootRecord.type === "string" ? rootRecord.type : "";
+    const rootType = rootRecord ? canonicalDomainType(rootRecord.type) : "";
     if (rootType === "array" || rootType === "sequence" || rootType === "object") {
       throw new Error(`SMT export does not cover ${normalized} yet; state the proof over length(${root}) or a named field, or use generated/bounded cases`);
     }
     return smtName(normalized);
   }
   switch (node.type) {
+    case "conditional":
+      return `(ite ${smtExpression(node.condition, context)} ${smtExpression(node.then, context)} ${smtExpression(node.otherwise, context)})`;
     case "literal": return smtValue(node.value);
     case "call": {
       if (node.name === "length") {
@@ -1660,7 +1990,8 @@ function smtExpression(node: Node, context: SmtContext): string {
         && (smtSortOf(node.left, context) === "String" || smtSortOf(node.right, context) === "String");
       const op = stringCompare
         ? { "<": "str.<", "<=": "str.<=", ">": "str.>", ">=": "str.>=" }[node.op]
-        : { "&&": "and", "||": "or", "==": "=", "!=": "distinct", "%": "mod" }[node.op] ?? node.op;
+        : node.op === "+" && smtSortOf(node.left, context) === "String" ? "str.++"
+          : { "&&": "and", "||": "or", "==": "=", "!=": "distinct", "%": "mod" }[node.op] ?? node.op;
       return `(${op} ${smtExpression(node.left, context)} ${smtExpression(node.right, context)})`;
     }
     default:
@@ -1675,7 +2006,7 @@ function declareDomainSpec(
   sorts: Map<string, string>,
 ): void {
   const record = specRecord(spec);
-  const type = record && typeof record.type === "string" ? record.type : "";
+  const type = record ? canonicalDomainType(record.type) : "";
   if (type === "object") {
     for (const [field, fieldSpec] of Object.entries(specRecord(record!.fields) ?? {})) {
       declareDomainSpec(`${path}.${field}`, fieldSpec, lines, sorts);
@@ -1730,27 +2061,36 @@ function declareDomainSpec(
 }
 
 // proofObligation exports the SMT-LIB question: assuming the domain,
-// precondition, invariant-before, and the stated result model, can
-// the postcondition or invariant-after fail? "unsat" means no
-// counterexample exists for that model. Without a model there is
-// nothing honest to prove: the code body is not translated yet.
+// precondition, invariant-before, and the result model, can the
+// postcondition or invariant-after fail? "unsat" means no
+// counterexample exists for that model. The model may be stated by
+// the user or translated from a simple pure code body by
+// src/codeProof.ts; resultFields carries an object-returning body's
+// fields. Without either there is nothing honest to prove.
 export function proofObligation(rule: ContractRule): string {
-  if (!rule.model?.trim()) {
-    throw new Error("no result model: add a model expression (for example result == min(100, max(0, score))) before a proof can be checked; the code body is not translated yet");
+  const fieldModels = Object.entries(rule.resultFields ?? {});
+  if (!rule.model?.trim() && fieldModels.length === 0) {
+    throw new Error("no result model: add a model expression (for example result == min(100, max(0, score))), or put the proof rule on a simple pure JavaScript/TypeScript/Vue block whose body translates to SMT");
   }
   if (!rule.post?.trim() && !rule.invariant?.trim()) {
     throw new Error("a proof obligation needs a postcondition or invariant to prove");
   }
   const domain = parseDomain(rule.domain);
-  const modelNode = parseContractExpression(rule.model);
-  const resultExpression = modelExpression(rule.model);
+  const modelNode = rule.model?.trim() ? parseContractExpression(rule.model) : null;
+  const resultExpression = rule.model?.trim() ? modelExpression(rule.model) : null;
+  const fieldExpressions = fieldModels.map(([field, source]) => ({
+    field, node: parseContractExpression(source),
+  }));
   const lines = ["; Codecelot proof obligation: sat = counterexample to the model, unsat = postcondition holds for the model"];
   const sorts = new Map<string, string>();
   for (const [name, spec] of Object.entries(domain)) {
     declareDomainSpec(name, spec, lines, sorts);
   }
   const context: SmtContext = { domain, sorts };
-  sorts.set("result", smtSortOf(resultExpression, context));
+  if (resultExpression) sorts.set("result", smtSortOf(resultExpression, context));
+  for (const { field, node } of fieldExpressions) {
+    sorts.set(`result.${field}`, smtSortOf(node, context));
+  }
 
   // Declare names the clauses mention but the domain does not, as
   // plain reals. Domain paths were declared above with real sorts.
@@ -1769,10 +2109,12 @@ export function proofObligation(rule: ContractRule): string {
       if (node.type === "call") node.args.forEach(walk);
       if (node.type === "unary") walk(node.value);
       if (node.type === "binary") { walk(node.left); walk(node.right); }
+      if (node.type === "conditional") { walk(node.condition); walk(node.then); walk(node.otherwise); }
     };
     walk(parseContractExpression(source));
   };
   collect(rule.pre); collect(rule.post); collect(rule.invariant); collect(rule.model);
+  for (const [, source] of fieldModels) collect(source);
   for (const [name, sort] of [...sorts.entries()].sort(([left], [right]) => left.localeCompare(right))) {
     const declaration = `(declare-const ${smtName(name)} ${sort})`;
     if (!lines.includes(declaration)) lines.push(declaration);
@@ -1795,7 +2137,10 @@ export function proofObligation(rule: ContractRule): string {
       lines.push(`(assert ${smtExpression(invariant, context)})`);
     }
   }
-  lines.push(`(assert ${smtExpression(modelNode, context)})`);
+  if (modelNode) lines.push(`(assert ${smtExpression(modelNode, context)})`);
+  for (const { field, node } of fieldExpressions) {
+    lines.push(`(assert (= ${smtName(`result.${field}`)} ${smtExpression(node, context)}))`);
+  }
   const goal = [rule.post, rule.invariant].filter((part) => part?.trim())
     .map((part) => smtExpression(parseContractExpression(part!), context));
   lines.push(`(assert (not ${goal.length === 1 ? goal[0] : `(and ${goal.join(" ")})`}))`);

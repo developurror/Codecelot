@@ -84,3 +84,45 @@ func TestCollectToolRulesIncludesValidationIssues(t *testing.T) {
 		t.Fatalf("validationIssues %+v", rules[0]["validationIssues"])
 	}
 }
+
+func TestValidateRuleProposalLanguageApplicability(t *testing.T) {
+	uintJS := &ruleProposal{
+		Text: "Score is a uint", Kind: "contract-generated", Language: "javascript",
+		Post: "result >= 0", Domain: `{"score":{"type":"uint","min":0,"max":10}}`,
+	}
+	joined := formatRuleValidationIssues(validateRuleProposal(uintJS, ""))
+	if !strings.Contains(joined, "uint, which javascript does not have") {
+		t.Fatalf("uint in JavaScript not flagged: %s", joined)
+	}
+	for language, typeName := range map[string]string{
+		"go": "uint", "rust": "u32", "python": "int",
+	} {
+		rule := &ruleProposal{
+			Text: "Score stays in range", Kind: "contract-generated", Language: language,
+			Post:   "result >= 0",
+			Domain: ruleDomain(`{"score":{"type":"` + typeName + `","min":0,"max":10}}`),
+		}
+		if errors := ruleValidationErrors(validateRuleProposal(rule, "")); len(errors) != 0 {
+			t.Fatalf("%s/%s issues %+v", language, typeName, errors)
+		}
+	}
+	// Missing model: warning where bodies translate, error for Go.
+	noModel := &ruleProposal{
+		Text: "Clamped", Kind: "contract-proof", Post: "result <= 100",
+		Domain: `{"score":{"min":0,"max":500}}`,
+	}
+	if errors := ruleValidationErrors(validateRuleProposal(noModel, "clamp")); len(errors) != 0 {
+		t.Fatalf("no-model JS proof should warn, not error: %+v", errors)
+	}
+	noModel.Language = "go"
+	if errors := ruleValidationErrors(validateRuleProposal(noModel, "clamp")); len(errors) == 0 {
+		t.Fatal("no-model Go proof should be a definition error")
+	}
+	// Language aliases normalize on proposals.
+	normalized := normalizeRuleProposal(&ruleProposal{
+		Text: "No log", Kind: "static-forbids", Pattern: "console.log", Language: "golang",
+	}, "")
+	if normalized == nil || normalized.Language != "go" {
+		t.Fatalf("language alias not normalized: %+v", normalized)
+	}
+}

@@ -128,14 +128,21 @@ inputs, and contract rules (`src/proof.ts`) stating preconditions,
 postconditions, and invariants over number, string, array, object,
 and operation-sequence domains — checked by generated cases with
 shrinking, bounded exhaustive enumeration of small domains, or a Z3
-proof obligation over a stated result model (`server/proof.go`,
-`POST /api/proof/check`). Counterexamples are saved on the rule and
-replayed first; a drift guard compares the model with the actual
-block on generated cases, so a stale model fails even when Z3 proves
-it, and proof with no drift comparison is not a pass. One-click rule
+proof obligation (`server/proof.go`, `POST /api/proof/check`): a
+simple pure JavaScript/TypeScript/Vue body is translated to SMT
+automatically (`src/codeProof.ts`, "proof checked (code subset)"),
+and bodies outside that subset fall back to a stated result model.
+Counterexamples are saved on the rule and replayed first; a drift
+guard compares the model with the actual block on generated cases,
+so a stale model fails even when Z3 proves it, and model proof with
+no drift comparison is not a pass. Rules may carry a language scope
+(javascript/typescript/vue/python/go/rust); applicability validation
+flags promises a language cannot express (uint in JavaScript,
+console.log in Python, nil in Rust) before checking, and scoped
+project rules only aggregate matching files. One-click rule
 templates live in the Rules tab and the agent `rule_templates` tool.
-Only a solver `unsat` earns "proof checked (model)"; generated cases
-are never a proof. Pure TypeScript/Vue functions run for contract
+Only a solver `unsat` earns a proof label; generated cases are never
+a proof. Pure TypeScript/Vue functions run for contract
 generated/bounded/drift cases through the agent container adapter
 (`agent/pure-blocks.mjs`, `POST /api/agent/pure-blocks`): same-file
 pure slice only, transpiled and batch-run on JSON inputs; imports

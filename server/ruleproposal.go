@@ -50,6 +50,7 @@ type ruleProposal struct {
 	Seed          *int       `json:"seed,omitempty"`
 	Cases         *int       `json:"cases,omitempty"`
 	Template      string     `json:"template,omitempty"`
+	Language      string     `json:"language,omitempty"`
 	Precondition  string     `json:"precondition,omitempty"`
 	Postcondition string     `json:"postcondition,omitempty"`
 	Title         string     `json:"title,omitempty"`
@@ -78,6 +79,19 @@ func validRuleKind(kind string) bool {
 		return true
 	}
 	return false
+}
+
+var ruleLanguageAliases = map[string]string{
+	"js": "javascript", "javascript": "javascript", "mjs": "javascript", "cjs": "javascript",
+	"ts": "typescript", "typescript": "typescript", "tsx": "typescript", "jsx": "javascript",
+	"vue": "vue", "py": "python", "python": "python", "go": "go", "golang": "go",
+	"rs": "rust", "rust": "rust",
+}
+
+// normalizeRuleLanguage maps aliases to the stored language name.
+// Empty means the scope names no known language.
+func normalizeRuleLanguage(value string) string {
+	return ruleLanguageAliases[strings.ToLower(strings.TrimSpace(value))]
 }
 
 func intPointer(value int) *int    { return &value }
@@ -110,7 +124,7 @@ func normalizeRuleProposal(rule *ruleProposal, fallbackText string) *ruleProposa
 	}
 	out.Precondition = ""
 	out.Postcondition = ""
-	for _, field := range []*string{&out.Pattern, &out.Pre, &out.Post, &out.Invariant, &out.Model, &out.Template} {
+	for _, field := range []*string{&out.Pattern, &out.Pre, &out.Post, &out.Invariant, &out.Model, &out.Template, &out.Language} {
 		*field = strings.TrimSpace(*field)
 	}
 	out.Domain = ruleDomain(strings.TrimSpace(string(out.Domain)))
@@ -130,6 +144,9 @@ func normalizeRuleProposal(rule *ruleProposal, fallbackText string) *ruleProposa
 		}
 	}
 	out.Kind = kind
+	if normalized := normalizeRuleLanguage(out.Language); normalized != "" {
+		out.Language = normalized
+	}
 	if out.Text == "" {
 		return nil
 	}
@@ -271,12 +288,12 @@ func ruleProposalSchema() map[string]any {
 	stringField := map[string]any{"type": "string"}
 	return map[string]any{
 		"type":        "object",
-		"description": "Structured rule for file .codecelot/rules: text plus how it is checked. Contract kinds carry pre/post/invariant expressions, a domain JSON object naming each input's range or values, and contract-proof carries the result model Z3 proves.",
+		"description": "Structured rule for file .codecelot/rules: text plus how it is checked. Contract kinds carry pre/post/invariant expressions and a domain JSON object naming each input's range or values. contract-proof first translates a simple pure JavaScript/TypeScript/Vue body for Z3 (proof checked, code subset); model is the optional stated result model for the fallback model proof plus drift guard. language optionally scopes the rule to javascript/typescript/vue/python/go/rust; type promises that language cannot express (uint in JavaScript) are definition errors.",
 		"properties": map[string]any{
 			"text": stringField, "kind": stringField, "pattern": stringField,
 			"pre": stringField, "post": stringField, "invariant": stringField,
 			"domain": map[string]any{"type": "object"},
-			"model":  stringField, "template": stringField,
+			"model":  stringField, "template": stringField, "language": stringField,
 			"seed":    map[string]any{"type": "integer"},
 			"cases":   map[string]any{"type": "integer"},
 			"enabled": map[string]any{"type": "boolean"},

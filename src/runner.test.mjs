@@ -665,3 +665,60 @@ test("warning-only rule still checks and carries the warning", async () => {
   assert.match(result.detail, /definition warning: model: Model can return 0\.\.100, but the promise requires result >= 1/);
   assert.ok(result.validationIssues.some((issue) => issue.severity === "warning"));
 });
+
+test("project proof rule code-proves exact-input blocks, sat is broken", async () => {
+  const files = [{ path: "score.js", text: "export function clampScore(score) { return Math.min(100, Math.max(0, score)); }\n" }];
+  const blocks = [{ file: "score.js", blocks: parseBlocks(files[0].text, "score.js") }];
+  const rule = {
+    text: "clamped", kind: "contract-proof", pattern: "",
+    post: "result >= 0 && result <= 100",
+    domain: '{"score":{"min":-10,"max":500}}',
+  };
+  const [held] = await checkRules(files, blocks, {}, [rule], {}, sink,
+    async () => ({ status: "unsat" }), { sourceFiles: files });
+  assert.equal(held.ok, true);
+  assert.equal(held.label, "proof checked (code subset)");
+  assert.match(held.detail, /clampScore/);
+  const [broken] = await checkRules(files, blocks, {}, [rule], {}, sink,
+    async () => ({ status: "sat", model: "score = 101" }), { sourceFiles: files });
+  assert.equal(broken.ok, false);
+  assert.match(broken.detail, /counterexample in the code body/);
+  assert.equal(broken.locations[0].file, "score.js");
+  // No solver: translated but not checked, never a pass.
+  const [unchecked] = await checkRules(files, blocks, {}, [rule], {}, sink,
+    undefined, { sourceFiles: files });
+  assert.equal(unchecked.ok, null);
+  assert.match(unchecked.detail, /no solver is connected/);
+});
+
+test("unsupported body without a model is not checked with the reason", async () => {
+  const files = [{ path: "score.js", text: "export function total(score) { let sum = 0; for (let i = 0; i < score; i++) sum += i; return sum; }\n" }];
+  const blocks = [{ file: "score.js", blocks: parseBlocks(files[0].text, "score.js") }];
+  const [result] = await checkRules(files, blocks, {
+    "score.js::total": [{
+      text: "total is never negative", kind: "contract-proof", pattern: "",
+      post: "result >= 0", domain: '{"score":{"min":0,"max":10}}',
+    }],
+  }, [], {}, sink, async () => ({ status: "unsat" }), { sourceFiles: files });
+  assert.equal(result.ok, null);
+  assert.equal(result.label, "not checked yet");
+  assert.match(result.detail, /code-body proof does not cover|finding a simple pure/);
+  assert.match(result.detail, /state a result model/);
+});
+
+test("language-scoped static rule only scans matching files", async () => {
+  const sourceFiles = [
+    { path: "main.go", text: "package main\nfunc main() { println(\"x\") }\n" },
+    { path: "app.js", text: "console.log(1);\n" },
+  ];
+  const [goRule, jsRule, pyRule] = await checkRules([], [], {}, [
+    { text: "No console.log in Go", kind: "static-forbids", pattern: "console.log", language: "go" },
+    { text: "No console.log in JS", kind: "static-forbids", pattern: "console.log", language: "javascript" },
+    { text: "No console.log in Python", kind: "static-forbids", pattern: "console.log", language: "python" },
+  ], {}, sink, undefined, { sourceFiles });
+  assert.equal(goRule.ok, true, "Go files have no console.log; JS file is out of scope");
+  assert.equal(jsRule.ok, false);
+  assert.equal(jsRule.locations[0].file, "app.js");
+  assert.equal(pyRule.ok, null, "no Python files: not checked, never held");
+  assert.match(pyRule.detail, /no Python source files/);
+});

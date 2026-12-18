@@ -8,10 +8,12 @@ import { displayValue } from "./displayValue.ts";
 import {
   boundedInputs, contractHolds, contractValuesEqual, domainSize,
   formatRuleValidationIssues, generatedInputs as contractInputs, modelResult, parseDomain,
-  proofObligation, ruleValidationErrors, shrinkCounterexample, validateModel,
+  normalizeRuleLanguage, proofObligation, ruleAppliesToLanguage, ruleLanguageForPath,
+  ruleLanguageLabel, ruleValidationErrors, shrinkCounterexample, validateModel,
   validateRuleDefinition,
   type DriftEvidence, type ProofEvidence, type RuleValidationIssue,
 } from "./proof.ts";
+import { translateCodeBody, type CodeProofSource } from "./codeProof.ts";
 import {
   buildMockEnvironment,
   collectMockNames,
@@ -101,11 +103,15 @@ export interface Rule {
   seed?: number;
   cases?: number;
   template?: string;
+  language?: string; // optional scope: javascript/typescript/vue/python/go/rust
   savedCounterexamples?: Record<string, unknown>[];
 }
 
 export type { ProofEvidence, RuleValidationIssue } from "./proof.ts";
-export { validateRuleDefinition } from "./proof.ts";
+export {
+  normalizeRuleLanguage, ruleAppliesToLanguage, ruleLanguageForPath,
+  ruleLanguageLabel, ruleLanguages, validateRuleDefinition,
+} from "./proof.ts";
 
 // ProofChecker sends one SMT-LIB obligation to a solver (the server's
 // Z3 endpoint). Absent or failing means unchecked, never proven.
@@ -2111,19 +2117,138 @@ async function checkContractRule(
   };
 }
 
-// checkProofRule asks Z3 about the model and, when a runnable block
-// is known, runs the generated drift guard against the actual code.
-// Only unsat earns the proof label; unsat plus a held drift guard
-// earns the combined label. Unsat with drift broken is a failure
-// (stale model), and unsat with drift unchecked is not a pass: the
-// model was proved, the code was not compared.
+// checkProofRule first tries the code-body adapter: a simple pure
+// JS/TS/Vue function is translated to an SMT obligation and Z3 checks
+// the code itself, inside the stated subset. Unsupported bodies fall
+// back to the stated model plus generated drift guard. Only unsat
+// earns a proof label, and the label says which thing was proved.
 async function checkProofRule(
   rule: Rule,
   proofChecker?: ProofChecker,
   block?: CodeBlock,
   caller?: BlockCaller,
   file = "",
+  sources: CodeProofSource[] = [],
 ): Promise<{ ok: boolean | null; detail: string; evidence: ProofEvidence }> {
+  const seed = rule.seed ?? 1;
+  const fileLanguage = ruleLanguageForPath(file);
+  let codeReason = "";
+  if (block && (!fileLanguage || ["javascript", "typescript", "vue"].includes(fileLanguage))) {
+    try {
+      const domain = parseDomain(rule.domain);
+      const translation = translateCodeBody(
+        { name: block.name, code: block.code, inputs: block.inputs }, sources, domain,
+      );
+      const obligation = proofObligation({
+        ...rule, model: translation.model, resultFields: translation.resultFields,
+      });
+      const codeProof = {
+        status: "translated" as const,
+        detail: `translated ${block.name} from its code body (${translation.subset})`
+          + (translation.helpers.length
+            ? `; inlined same-file ${translation.helpers.join(", ")}` : ""),
+        model: translation.model
+          ?? Object.entries(translation.resultFields ?? {})
+            .map(([field, value]) => `result.${field} == ${value}`).join("; "),
+        helpers: translation.helpers,
+        subset: translation.subset,
+      };
+      const savedState = savedCounterexampleState(rule, Object.keys(domain));
+      const cleared = {
+        savedCounterexamples: [] as Record<string, unknown>[],
+        clearedSavedCounterexamples: (rule.savedCounterexamples?.length ?? 0),
+      };
+      void savedState;
+      if (!proofChecker) {
+        return {
+          ok: null,
+          detail: `not checked: code-body proof obligation exported, but no solver is connected. ${codeProof.detail}`,
+          evidence: {
+            level: "not checked yet", casesRun: 0, discarded: 0, seed,
+            obligation, codeProof,
+          },
+        };
+      }
+      const answer = await proofChecker(obligation);
+      if (answer.status === "unsat") {
+        return {
+          ok: true,
+          detail: `Z3 found no counterexample in the translated code body of ${block.name} (unsat). ${codeProof.detail}. The proof covers that subset, not full JavaScript semantics.`,
+          evidence: {
+            level: "proof checked (code subset)", casesRun: 0, discarded: 0,
+            seed, obligation, checker: "Z3", ...cleared,
+            codeProof: { ...codeProof, status: "proved" },
+          },
+        };
+      }
+      if (answer.status === "sat") {
+        return {
+          ok: false,
+          detail: `Z3 found a counterexample in the code body of ${block.name}${answer.model ? `: ${answer.model}` : ""}. ${codeProof.detail}`,
+          evidence: {
+            level: "proof checked (code subset)", casesRun: 0, discarded: 0,
+            seed, obligation, checker: "Z3", counterexample: answer.model,
+            codeProof: { ...codeProof, status: "counterexample" },
+          },
+        };
+      }
+      return {
+        ok: null,
+        detail: `not checked: solver answered ${answer.status}${answer.detail ? ` (${answer.detail})` : ""} for the translated code body of ${block.name}. ${codeProof.detail}`,
+        evidence: {
+          level: "not checked yet", casesRun: 0, discarded: 0, seed,
+          obligation, checker: "Z3",
+          codeProof: { ...codeProof, status: "unknown" },
+        },
+      };
+    } catch (error) {
+      codeReason = error instanceof Error ? error.message : "code body could not be translated";
+    }
+  } else if (block && fileLanguage) {
+    codeReason = `code-body proof covers simple pure JavaScript/TypeScript/Vue functions; ${ruleLanguageLabel(fileLanguage)} code bodies are not translated yet`;
+  }
+  if (!rule.model?.trim()) {
+    let state: { valid: Record<string, unknown>[]; cleared: number } | undefined;
+    try {
+      state = savedCounterexampleState(rule, Object.keys(parseDomain(rule.domain)));
+    } catch {
+      state = undefined;
+    }
+    return {
+      ok: null,
+      detail: `not checked: ${codeReason || "this proof rule is not tied to one block, so no code body can be translated"}. Fix: add the rule to a simple pure JS/TS/Vue block, or state a result model for the model proof plus drift guard.`,
+      evidence: {
+        level: "not checked yet", casesRun: 0, discarded: 0, seed,
+        ...(state ? savedEvidence(state) : {}),
+        codeProof: codeReason
+          ? { status: "unsupported", detail: codeReason } : undefined,
+      },
+    };
+  }
+  const checked = await checkModelProofRule(rule, proofChecker, block, caller, file);
+  if (!codeReason) return checked;
+  return {
+    ...checked,
+    detail: `${checked.detail}; code-body proof not used: ${codeReason}`,
+    evidence: {
+      ...checked.evidence,
+      codeProof: { status: "unsupported", detail: codeReason },
+    },
+  };
+}
+
+// checkModelProofRule is the stated-model path: Z3 proves the model,
+// the generated drift guard compares the model with the actual code.
+// Unsat with drift broken is a failure (stale model), and unsat with
+// drift unchecked is not a pass for the code.
+async function checkModelProofRule(
+  rule: Rule,
+  proofChecker?: ProofChecker,
+  block?: CodeBlock,
+  caller?: BlockCaller,
+  file = "",
+): Promise<{ ok: boolean | null; detail: string; evidence: ProofEvidence }> {
+  void file;
   const seed = rule.seed ?? 1;
   let drift: DriftEvidence;
   if (!block || !caller || !rule.model?.trim()) {
@@ -2342,11 +2467,20 @@ function checkProjectStaticRule(
   }
   const byPath = new Map<string, ProjectFile>();
   for (const file of sourceFiles) {
-    if (isRuleSourcePath(file.path)) byPath.set(file.path, file);
+    if (isRuleSourcePath(file.path)
+      && ruleAppliesToLanguage(rule, ruleLanguageForPath(file.path))) {
+      byPath.set(file.path, file);
+    }
   }
   const scanned = [...byPath.values()].sort((left, right) => left.path.localeCompare(right.path));
   if (scanned.length === 0) {
-    return { ok: null, detail: "not checked: no project source files to scan" };
+    const scoped = normalizeRuleLanguage(rule.language);
+    return {
+      ok: null,
+      detail: scoped
+        ? `not checked: no ${ruleLanguageLabel(scoped)} source files to scan for this ${ruleLanguageLabel(scoped)}-scoped rule`
+        : "not checked: no project source files to scan",
+    };
   }
   const locations = patternLocations(scanned, rule.pattern);
   const fileCount = `${scanned.length} source file${scanned.length === 1 ? "" : "s"}`;
@@ -2420,6 +2554,7 @@ async function checkOneRuleUnchecked(
   proofChecker?: ProofChecker,
   file = "",
   pureExecutor?: PureBlockExecutor,
+  sources: CodeProofSource[] = [],
 ): Promise<{
   ok: boolean | null; detail: string; evidence?: ProofEvidence;
   locations?: RuleLocation[]; locationCount?: number;
@@ -2427,7 +2562,7 @@ async function checkOneRuleUnchecked(
   const blockLocation = file ? [blockRuleLocation(file, block)] : undefined;
   if (rule.kind === "contract-proof") {
     const caller = callerFor(block, registry, file, pureExecutor) ?? undefined;
-    const checked = await checkProofRule(rule, proofChecker, block, caller, file);
+    const checked = await checkProofRule(rule, proofChecker, block, caller, file, sources);
     return checked.ok === false && blockLocation
       ? { ...checked, locations: blockLocation, locationCount: 1 } : checked;
   }
@@ -2493,6 +2628,7 @@ async function checkOneRule(
   proofChecker?: ProofChecker,
   file = "",
   pureExecutor?: PureBlockExecutor,
+  sources: CodeProofSource[] = [],
 ): Promise<{
   ok: boolean | null; detail: string; evidence?: ProofEvidence;
   locations?: RuleLocation[]; locationCount?: number;
@@ -2500,12 +2636,13 @@ async function checkOneRule(
 }> {
   const issues = validateRuleDefinition(rule, {
     scope: "block", blockName: block.name, blockInputs: block.inputs,
+    fileLanguage: ruleLanguageForPath(file),
   });
   if (ruleValidationErrors(issues).length) {
     return invalidRuleOutcome(rule, issues, savedKeysForRule(rule, block.inputs));
   }
   const checked = await checkOneRuleUnchecked(
-    rule, block, registry, runInput, proofChecker, file, pureExecutor,
+    rule, block, registry, runInput, proofChecker, file, pureExecutor, sources,
   );
   return withValidationWarnings(checked, issues);
 }
@@ -2529,6 +2666,21 @@ export async function checkRules(
 ): Promise<RuleResult[]> {
   const registry = loadRegistry(files, sink);
   const results: RuleResult[] = [];
+  // Same-file sources for the code-body proof adapter: every block in
+  // the file (helpers/constants) plus the whole file text, so a block
+  // record with empty code still finds its function body.
+  const sourceTextByPath = new Map<string, string>();
+  for (const file of [...files, ...(options.sourceFiles ?? [])]) {
+    if (!sourceTextByPath.has(file.path)) sourceTextByPath.set(file.path, file.text);
+  }
+  const sourcesForFile = (file: string): CodeProofSource[] => {
+    const entry = blocksByFile.find((candidate) => candidate.file === file);
+    const sources: CodeProofSource[] = (entry?.blocks ?? [])
+      .map((block) => ({ name: block.name, code: block.code, inputs: block.inputs }));
+    const text = sourceTextByPath.get(file);
+    if (text) sources.push({ name: "", code: text });
+    return sources;
+  };
   for (const { file, blocks } of blocksByFile) {
     for (const block of blocks) {
       const rules = blockRules[`${file}::${block.name}`] ?? [];
@@ -2542,7 +2694,7 @@ export async function checkRules(
           });
           continue;
         }
-        const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file, options.pureExecutor);
+        const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file, options.pureExecutor, sourcesForFile(file));
         results.push({
           rule, scope: block.name, ...identity, ok: checked.ok,
           label: checked.evidence?.level ?? ruleLabels[rule.kind],
@@ -2599,18 +2751,74 @@ export async function checkRules(
       continue;
     }
     if (rule.kind === "contract-proof") {
-      const checked = withValidationWarnings(
-        await checkProofRule(rule, proofChecker), validationIssues,
-      );
+      let domainKeys: string[] = [];
+      try { domainKeys = Object.keys(parseDomain(rule.domain)); } catch { domainKeys = []; }
+      const proofCandidates = domainKeys.length
+        ? everyBlock.filter(({ file, block }) => {
+          const inputs = [...new Set(block.inputs)];
+          return inputs.length === domainKeys.length
+            && inputs.every((name) => domainKeys.includes(name))
+            && ruleAppliesToLanguage(rule, ruleLanguageForPath(file));
+        })
+        : [];
+      if (proofCandidates.length === 0) {
+        const checked = withValidationWarnings(
+          await checkProofRule(rule, proofChecker), validationIssues,
+        );
+        results.push({
+          rule, scope: "project", ...identity, ok: checked.ok,
+          label: checked.evidence?.level ?? ruleLabels[rule.kind],
+          detail: domainKeys.length && !rule.model?.trim()
+            ? `${checked.detail} No block takes exactly the domain inputs ${domainKeys.join(", ")}${rule.language ? ` in ${ruleLanguageLabel(normalizeRuleLanguage(rule.language) ?? "")}` : ""}.`
+            : checked.detail,
+          evidence: checked.evidence,
+          validationIssues: checked.validationIssues,
+        });
+        continue;
+      }
+      const outcomes = [];
+      for (const { file, block } of proofCandidates) {
+        const caller = callerFor(block, registry, file, options.pureExecutor) ?? undefined;
+        outcomes.push({
+          file, block,
+          checked: await checkProofRule(
+            rule, proofChecker, block, caller, file, sourcesForFile(file),
+          ),
+        });
+      }
+      const broken = outcomes.filter((outcome) => outcome.checked.ok === false);
+      const unchecked = outcomes.filter((outcome) => outcome.checked.ok === null);
+      const held = outcomes.filter((outcome) => outcome.checked.ok === true);
+      const allCode = held.length === outcomes.length
+        && held.every((outcome) => outcome.checked.evidence.level === "proof checked (code subset)");
+      const first = broken[0] ?? unchecked[0] ?? held[0];
+      const aggregate = withValidationWarnings({
+        detail: broken.length
+          ? `broken by ${broken.map((outcome) => outcome.block.name).join(", ")}: ${broken[0].checked.detail}`
+          : unchecked.length
+            ? `not checked on ${unchecked.map((outcome) => outcome.block.name).join(", ")}: ${unchecked[0].checked.detail}`
+              + (held.length ? `; held on ${held.map((outcome) => outcome.block.name).join(", ")}` : "")
+            : allCode
+              ? `proof checked (code subset) on ${held.map((outcome) => outcome.block.name).join(", ")}: ${held[0].checked.detail}`
+              : `held on ${held.map((outcome) => outcome.block.name).join(", ")}: ${held[0].checked.detail}`,
+        evidence: first.checked.evidence,
+      }, validationIssues);
       results.push({
-        rule, scope: "project", ...identity, ok: checked.ok,
-        label: checked.evidence?.level ?? ruleLabels[rule.kind],
-        detail: checked.detail, evidence: checked.evidence,
-        validationIssues: checked.validationIssues,
+        rule, scope: "project", ...identity,
+        ok: broken.length ? false : unchecked.length ? null : true,
+        label: allCode ? "proof checked (code subset)"
+          : first.checked.evidence.level ?? ruleLabels[rule.kind],
+        detail: aggregate.detail, evidence: aggregate.evidence,
+        validationIssues: aggregate.validationIssues,
+        locations: broken.length
+          ? broken.map((outcome) => blockRuleLocation(outcome.file, outcome.block))
+          : undefined,
+        locationCount: broken.length || undefined,
       });
       continue;
     }
-    let candidates = everyBlock;
+    let candidates = everyBlock.filter(({ file }) =>
+      ruleAppliesToLanguage(rule, ruleLanguageForPath(file)));
     if (rule.kind === "contract-generated" || rule.kind === "contract-bounded") {
       let domainKeys: string[];
       try {
@@ -2640,7 +2848,7 @@ export async function checkRules(
       // never a generic input/data/options/props parameter or an
       // unrelated user parameter. Those match only when the domain
       // itself names input/data/options/props/user.
-      candidates = everyBlock.filter(({ block }) => {
+      candidates = candidates.filter(({ block }) => {
         const inputs = [...new Set(block.inputs)];
         return inputs.length === domainKeys.length
           && inputs.every((name) => domainKeys.includes(name));
@@ -2673,7 +2881,7 @@ export async function checkRules(
     let unchecked = 0;
     let evidence: ProofEvidence | undefined;
     for (const { file, block } of candidates) {
-      const checked = await checkOneRuleUnchecked(rule, block, registry, runInput, proofChecker, file, options.pureExecutor);
+      const checked = await checkOneRuleUnchecked(rule, block, registry, runInput, proofChecker, file, options.pureExecutor, sourcesForFile(file));
       if (checked.ok === false) {
         breakers.push(block.name);
         breakerLocations.push(...(checked.locations?.length

@@ -4,7 +4,7 @@
 import { parseBlocks } from "./blocks.ts";
 import { appendCodeToFile } from "./editor.ts";
 import {
-  validateRuleDefinition, type RuleValidationIssue,
+  normalizeRuleLanguage, validateRuleDefinition, type RuleValidationIssue,
 } from "./proof.ts";
 import type { Rule, RuleKind } from "./runner.ts";
 
@@ -96,7 +96,7 @@ function inferRuleFromText(text: string): Rule {
 
   const keyed: Record<string, string> = {};
   for (const line of text.split(/\r?\n/)) {
-    const match = line.match(/^\s*(kind|pattern|pre|precondition|post|postcondition|invariant|domain|model|seed|cases|template)\s*[:=]\s*(.+)$/i);
+    const match = line.match(/^\s*(kind|pattern|pre|precondition|post|postcondition|invariant|domain|model|seed|cases|template|language)\s*[:=]\s*(.+)$/i);
     if (match) keyed[match[1].toLowerCase()] = match[2].trim();
   }
   if (Object.keys(keyed).length > 0) {
@@ -112,6 +112,7 @@ function inferRuleFromText(text: string): Rule {
       seed: keyed.seed,
       cases: keyed.cases,
       template: keyed.template,
+      language: keyed.language,
     }, clean) ?? base;
   }
 
@@ -232,12 +233,14 @@ export function normalizeRule(raw: unknown, fallbackText = ""): Rule | null {
   const invariant = ruleTextValue(entry.invariant);
   const model = ruleTextValue(entry.model);
   const template = ruleTextValue(entry.template);
+  const language = normalizeRuleLanguage(ruleTextValue(entry.language));
   if (pre) rule.pre = pre;
   if (post) rule.post = post;
   if (invariant) rule.invariant = invariant;
   if (domain) rule.domain = domain;
   if (model) rule.model = model;
   if (template) rule.template = template;
+  if (language) rule.language = language;
   if (kind === "contract-generated" || kind === "contract-proof") {
     rule.cases = ruleNumberValue(entry.cases, 100, 1, 1000);
     rule.seed = ruleNumberValue(entry.seed, 1, -2147483648, 2147483647);

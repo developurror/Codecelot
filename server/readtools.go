@@ -1077,7 +1077,7 @@ func collectToolRules(metadata map[string]any, onlyFile, onlyBlock string) []map
 				"pre":     rule["pre"], "post": rule["post"], "invariant": rule["invariant"],
 				"domain": rule["domain"], "model": rule["model"],
 				"seed": rule["seed"], "cases": rule["cases"],
-				"template":             rule["template"],
+				"template": rule["template"], "language": rule["language"],
 				"savedCounterexamples": rule["savedCounterexamples"],
 				"label":                label,
 			}

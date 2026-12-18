@@ -91,15 +91,17 @@ dependency, build, `.git`, and `.codecelot` folders.
   Spec-card tests and `test(...)` calls are both listed by `list_tests`.
 - Rules say what a block, or the whole project, must never break. Each
   result is labelled by strength: static check, runtime check,
-  generated cases, bounded exhaustive, proof checked (model), proof
-  checked (model) + generated drift guard, model drift, or not
-  checked yet. Contract rules state preconditions, postconditions,
+  generated cases, bounded exhaustive, proof checked (code subset)
+  for a translated simple pure JS/TS/Vue body, proof checked
+  (model), proof checked (model) + generated drift guard, model
+  drift, or not checked yet. Contract rules state preconditions, postconditions,
   and invariants over number, string, array, object, and
   operation-sequence domains; failures return a shrunk
   counterexample, which is saved on the rule and replayed first on
   the next check. Generated cases are never a proof. Only a Z3
-  `unsat` on the stated result model earns the proof label, and it
-  proves the model, not yet the code body; the drift guard compares
+  `unsat` earns a proof label. Simple pure bodies translate
+  automatically (code subset, mathematical numbers); otherwise the
+  stated model is proved and the drift guard compares
   the model with the actual block on generated cases, a mismatch is
   a stale-model failure, and proof with no drift comparison is not a
   pass. The bundled `RULE.md` skill explains how to write these
@@ -269,7 +271,7 @@ Draft turns ask for exactly one proposal for a known target:
 - Draft a rule: `file` is `.codecelot/rules`, `"mode":"append"`,
   `blockName` is the block the rule scopes to (omit it for a
   project-wide rule), `newCode` is the plain-language rule text, and
-  `rule` is the structured check: `{"text":"...","kind":"...","pattern":"...","pre":"...","post":"result >= 1","invariant":"...","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score))","cases":100,"seed":1}`.
+  `rule` is the structured check: `{"text":"...","kind":"...","pattern":"...","pre":"...","post":"result >= 1","invariant":"...","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score))","language":"optional scope","cases":100,"seed":1}`.
   Fill every field the request implies; never send only plain
   language when a checkable kind fits. Omit `blockName` only for
   project-wide promises; result/domain/model rules belong on their
