@@ -8301,7 +8301,7 @@ export function App() {
                   <span>{scopeName ? `Rules · ${scopeName}` : "Project rules"}</span>
                   <span className="lightbulb" title={tabHelp.Rules}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
-                <p className="panelText">Labelled by how each was checked. Generated cases are not a proof. A proof rule first tries to translate a simple pure JS/TS/Vue body for Z3 (proof checked, code subset); otherwise Z3 proves the stated model and the drift guard compares that model with the block. Scope a rule to one language when its promise only applies there (for example uint in Go/Rust, never JavaScript). Counterexamples are saved and replayed first.</p>
+                <p className="panelText">Create global rules that your project code must follow. Breaking these logic rules prevents code compilation and execution when applicable. Note that a poorly defined rule can still cause false positives or let some errors slip through.</p>
                 {ruleDraft.map((rule, index) => {
                   const expanded = expandedRules.has(index);
                   const enabled = rule.enabled !== false;
