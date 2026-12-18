@@ -119,3 +119,24 @@ func TestAgentTerminalProxyForwards(t *testing.T) {
 		t.Fatalf("upstream paths = %v, want %v", paths, want)
 	}
 }
+
+// The project-tools route forwards one explicit tool run to the sidecar.
+func TestAgentProjectToolsProxyForwards(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/project-tools" || request.Method != http.MethodPost {
+			t.Errorf("upstream got %s %s", request.Method, request.URL.Path)
+		}
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"available":true,"diagnostics":[]}`))
+	}))
+	defer upstream.Close()
+	t.Setenv("CODECELOT_AGENT_URL", upstream.URL)
+	config := serverConfig{workspaceRoot: t.TempDir(), webRoot: t.TempDir(), configDir: t.TempDir()}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest("POST", "/api/agent/project-tools",
+		strings.NewReader(`{"action":"run","project":"demo","path":"main.ts","tool":"prettier","operation":"format"}`))
+	config.handleAgentProjectTools(recorder, request)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"available":true`) {
+		t.Fatalf("project-tools proxy reply = %d %s", recorder.Code, recorder.Body.String())
+	}
+}

@@ -13,16 +13,56 @@ export interface LspDiagnostic {
   code: string;
 }
 
+export interface LspTextEdit {
+  startLine: number;
+  startCharacter: number;
+  endLine: number;
+  endCharacter: number;
+  newText: string;
+}
+
+export interface LspWorkspaceEdit {
+  files: { path: string; edits: LspTextEdit[] }[];
+  unsupported: string[];
+  editCount: number;
+}
+
+export interface LspCodeAction {
+  title: string;
+  kind: string;
+  isPreferred: boolean;
+  disabledReason: string;
+  edit: LspWorkspaceEdit | null;
+  command: { command: string; arguments: unknown[] } | null;
+  data?: unknown;
+}
+
+export interface LspProjectDiagnostics {
+  path: string;
+  diagnostics: LspDiagnostic[];
+}
+
 export interface LspStatus {
   available: boolean;
   kind: string;
   server?: string;
   source?: string;
   note?: string;
+  documentsNote?: string;
   diagnostics: LspDiagnostic[];
+  projectDiagnostics?: LspProjectDiagnostics[];
+  projectDiagnosticCounts?: { errors: number; warnings: number; files: number };
   items?: LspCompletionItem[];
   hover?: string;
   definitions?: LspDefinition[];
+  references?: LspDefinition[];
+  prepareRename?: {
+    range: { startLine: number; startCharacter: number; endLine: number; endCharacter: number };
+    placeholder: string;
+  } | null;
+  workspaceEdit?: LspWorkspaceEdit | null;
+  codeActions?: LspCodeAction[];
+  commandNote?: string;
 }
 
 export interface LspCompletionItem {
@@ -36,6 +76,8 @@ export interface LspCompletionItem {
     startLine: number; startCharacter: number;
     endLine: number; endCharacter: number;
   } | null;
+  // Side edits (auto-import and friends) applied with the item.
+  additionalEdits?: LspTextEdit[];
 }
 
 export interface LspDefinition {
@@ -43,6 +85,9 @@ export interface LspDefinition {
   name: string;
   line: number; // 0-based
   character: number;
+  endLine?: number;
+  endCharacter?: number;
+  snippet?: string;
 }
 
 // lspFileSupported says whether a language server here speaks this
@@ -130,21 +175,36 @@ export function completionPopupPosition(options: {
   width: number;
   height: number;
   spacerLines?: number;
+  // Measured editor metrics; defaults match the shipped editor CSS.
+  lineHeight?: number;
+  paddingTop?: number;
+  paddingLeft?: number;
+  charWidth?: number;
+  // Canvas-measured width of the caret line text, when available.
+  lineTextWidth?: number;
+  tabSize?: number;
+  popupWidth?: number;
 }): { left: number; top: number; below: boolean } {
-  const lineHeight = 13 * 1.55;
-  const paddingTop = 12;
-  const paddingLeft = 14;
-  const charWidth = 7.83; // 13px ui-monospace advance, close enough
+  const lineHeight = options.lineHeight && options.lineHeight > 0 ? options.lineHeight : 13 * 1.55;
+  const paddingTop = options.paddingTop ?? 12;
+  const paddingLeft = options.paddingLeft ?? 14;
+  const charWidth = options.charWidth && options.charWidth > 0 ? options.charWidth : 7.83;
+  const tabSize = Math.max(1, Math.round(options.tabSize ?? 4));
   const before = options.text.slice(0, Math.max(0, options.caret));
   const line = before.split("\n").length - 1 + (options.spacerLines ?? 0);
   const lineText = before.slice(before.lastIndexOf("\n") + 1);
   let column = 0;
   for (const character of lineText) {
-    column = character === "\t" ? column + (4 - (column % 4)) : column + 1;
+    column = character === "\t" ? column + (tabSize - (column % tabSize)) : column + 1;
   }
   const caretTop = paddingTop + line * lineHeight - options.scrollTop;
-  const caretLeft = paddingLeft + column * charWidth - options.scrollLeft;
-  const popupWidth = Math.min(480, Math.max(280, options.width - 16));
+  const textWidth = options.lineTextWidth !== undefined && options.lineTextWidth >= 0
+    ? options.lineTextWidth
+    : column * charWidth;
+  const caretLeft = paddingLeft + textWidth - options.scrollLeft;
+  const popupWidth = options.popupWidth && options.popupWidth > 0
+    ? options.popupWidth
+    : Math.min(480, Math.max(280, options.width - 16));
   const left = Math.max(8, Math.min(caretLeft, Math.max(8, options.width - popupWidth - 8)));
   const below = caretTop < 270;
   const top = below
@@ -180,10 +240,138 @@ export function applyCompletion(
     end = caretOffset;
   }
   const insert = item.insertText || item.label;
-  return {
-    text: text.slice(0, start) + insert + text.slice(end),
-    caret: start + insert.length,
+  const mainEdit: LspTextEdit = {
+    ...offsetToEditRange(text, start, end),
+    newText: insert,
   };
+  const applied = applyTextEdits(text, [mainEdit, ...(item.additionalEdits ?? [])]);
+  if (!applied) {
+    // Overlapping or stale side edits: keep the main insert only,
+    // rather than dropping the completion the user picked.
+    return {
+      text: text.slice(0, start) + insert + text.slice(end),
+      caret: start + insert.length,
+    };
+  }
+  // Caret follows the main insert, shifted by side edits before it.
+  let caret = start + insert.length;
+  for (const edit of item.additionalEdits ?? []) {
+    const editStart = positionToOffset(text, edit.startLine, edit.startCharacter);
+    const editEnd = positionToOffset(text, edit.endLine, edit.endCharacter);
+    if (editEnd <= start) caret += edit.newText.length - (editEnd - editStart);
+  }
+  return { text: applied, caret };
+}
+
+// offsetToEditRange names one offset span as an LSP edit range.
+function offsetToEditRange(
+  text: string,
+  start: number,
+  end: number,
+): Omit<LspTextEdit, "newText"> {
+  const startPosition = offsetToPosition(text, start);
+  const endPosition = offsetToPosition(text, end);
+  return {
+    startLine: startPosition.line,
+    startCharacter: startPosition.character,
+    endLine: endPosition.line,
+    endCharacter: endPosition.character,
+  };
+}
+
+// applyTextEdits applies edits to one file's text, or returns null
+// when any range is invalid or edits overlap. Applying nothing beats
+// applying half a rename.
+export function applyTextEdits(text: string, edits: LspTextEdit[]): string | null {
+  const lines = text.split("\n");
+  const spans = edits.map((edit) => {
+    const validLine = (line: number) => Number.isInteger(line) && line >= 0 && line < lines.length;
+    if (!validLine(edit.startLine) || !validLine(edit.endLine)) return null;
+    if (edit.startCharacter < 0 || edit.startCharacter > lines[edit.startLine].length) return null;
+    if (edit.endCharacter < 0 || edit.endCharacter > lines[edit.endLine].length) return null;
+    const start = positionToOffset(text, edit.startLine, edit.startCharacter);
+    const end = positionToOffset(text, edit.endLine, edit.endCharacter);
+    if (end < start) return null;
+    return { start, end, newText: String(edit.newText ?? "") };
+  });
+  if (spans.some((span) => span === null)) return null;
+  const sorted = (spans as { start: number; end: number; newText: string }[])
+    .sort((left, right) => right.start - left.start || right.end - left.end);
+  for (let index = 0; index + 1 < sorted.length; index += 1) {
+    // Descending order: each edit must end at or before the next
+    // edit's start (the one earlier in the file).
+    if (sorted[index].start < sorted[index + 1].end) return null;
+  }
+  let result = text;
+  for (const span of sorted) {
+    result = result.slice(0, span.start) + span.newText + result.slice(span.end);
+  }
+  return result;
+}
+
+// applyWorkspaceEdit applies a workspace edit to a path->text map.
+// Returns the changed files only, or null when the edit carries
+// unsupported operations, names a file with no known text, or any
+// file's edits do not apply cleanly. Nothing is half-applied.
+export function applyWorkspaceEdit(
+  texts: Map<string, string>,
+  edit: LspWorkspaceEdit,
+): Map<string, string> | null {
+  if (!edit || (edit.unsupported && edit.unsupported.length > 0)) return null;
+  const changed = new Map<string, string>();
+  for (const file of edit.files ?? []) {
+    const text = texts.get(file.path);
+    if (text === undefined) return null;
+    const next = applyTextEdits(text, file.edits);
+    if (next === null) return null;
+    if (next !== text) changed.set(file.path, next);
+  }
+  return changed;
+}
+
+// wordAtCaret reads the identifier around the caret, for the rename
+// dialog's starting value.
+export function wordAtCaret(
+  text: string,
+  offset: number,
+): { word: string; start: number; end: number } {
+  const clamped = Math.max(0, Math.min(offset, text.length));
+  let start = clamped;
+  let end = clamped;
+  while (start > 0 && /[\w$]/.test(text[start - 1])) start -= 1;
+  while (end < text.length && /[\w$]/.test(text[end])) end += 1;
+  return { word: text.slice(start, end), start, end };
+}
+
+// flattenProjectDiagnostics lists project diagnostics as jump rows,
+// errors first inside each file, files in path order.
+export function flattenProjectDiagnostics(
+  rows: LspProjectDiagnostics[] | undefined,
+): { path: string; diagnostic: LspDiagnostic }[] {
+  const flat: { path: string; diagnostic: LspDiagnostic }[] = [];
+  for (const row of [...(rows ?? [])].sort((a, b) => a.path.localeCompare(b.path))) {
+    const diagnostics = [...row.diagnostics]
+      .sort((a, b) => a.severity - b.severity || a.line - b.line);
+    for (const diagnostic of diagnostics) flat.push({ path: row.path, diagnostic });
+  }
+  return flat;
+}
+
+// projectDiagnosticCounts totals errors/warnings/files, preferring
+// the server's counts when it sent them.
+export function projectDiagnosticCounts(
+  status: Pick<LspStatus, "projectDiagnostics" | "projectDiagnosticCounts"> | null,
+): { errors: number; warnings: number; files: number } {
+  if (status?.projectDiagnosticCounts) return status.projectDiagnosticCounts;
+  const counts = { errors: 0, warnings: 0, files: 0 };
+  for (const row of status?.projectDiagnostics ?? []) {
+    if (row.diagnostics.length) counts.files += 1;
+    for (const diagnostic of row.diagnostics) {
+      if (diagnostic.severity === 1) counts.errors += 1;
+      else if (diagnostic.severity === 2) counts.warnings += 1;
+    }
+  }
+  return counts;
 }
 
 // diagnosticSeverityLabel names one LSP severity in plain words.

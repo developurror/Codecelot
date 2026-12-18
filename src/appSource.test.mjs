@@ -407,7 +407,20 @@ test("language support wiring: detection, effective lint, connections", () => {
   // Language server slice: sync + poll, completion popup keyboard,
   // hover, definition, diagnostics on graph blocks, honest note.
   assert.match(app, /\/api\/agent\/lsp/);
-  assert.match(app, /action: "document", project, path: currentFile, text: syncedText/);
+  assert.match(app, /action: "documents", project, path: currentFile, text: syncedText/);
+  assert.match(app, /completeDocuments: true/);
+  assert.match(app, /action: "prepareRename"/);
+  assert.match(app, /action: "rename"/);
+  assert.match(app, /action: "references"/);
+  assert.match(app, /action: "codeActions"/);
+  assert.match(app, /action: "resolveCodeAction"/);
+  assert.match(app, /action: "executeCodeAction"/);
+  assert.match(app, /applyWorkspaceEditToEditor/);
+  assert.match(app, /Project diagnostics/);
+  assert.match(app, /matchesBinding\(event, shortcuts\.rename\)/);
+  assert.match(app, /matchesBinding\(event, shortcuts\.references\)/);
+  assert.match(app, /matchesBinding\(event, shortcuts\.codeActions\)/);
+  assert.match(app, /measureText\(expanded\)/);
   assert.match(app, /action: "diagnostics", project, path: currentFile/);
   assert.match(app, /scheduleCompletion\(\{ displayText: nextReal, caret \}\)/);
   assert.match(app, /diagnosticsSyncDelay\(/);
@@ -420,7 +433,7 @@ test("language support wiring: detection, effective lint, connections", () => {
   assert.match(app, /matchesBinding\(event, shortcuts\.definition\)/);
   assert.match(app, /diagnosticsByBlock\(mergedDiagnostics, blocks\)/);
   assert.match(app, /Language server unavailable:/);
-  assert.match(app, /Language server in the agent container \(diagnostics, completion, hover, go to definition/);
+  assert.match(app, /Language server in the agent container \(diagnostics, completion, hover, definition, rename, references, code actions/);
   assert.match(styles, /\.completionPopup \{/);
   assert.match(styles, /\.block\.hasDiagnostics \{/);
 });
@@ -506,6 +519,13 @@ test("eslint and skills tab wiring, duplicates removed", () => {
   assert.match(app, /\/api\/agent\/eslint/);
   assert.match(app, /eslintFixOnSave: false/);
   assert.match(app, /Fix with ESLint/);
+  // Project Prettier/Biome/Stylelint: explicit menu runs only.
+  assert.match(app, /\/api\/agent\/project-tools/);
+  assert.match(app, /openProjectTools/);
+  assert.match(app, /runProjectTool/);
+  assert.match(app, /explicit runs in the agent container/);
+  assert.doesNotMatch(app, /detected, not run yet/);
+  assert.match(styles, /\.languageList \{/);
   assert.match(app, /mergeDiagnostics\(lspDiagnostics, eslintDiagnostics\)/);
   assert.match(app, /activeTab === "Skills"/);
   assert.match(app, /Skills: "fa-book-open"/);

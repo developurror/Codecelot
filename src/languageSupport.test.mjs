@@ -12,8 +12,11 @@ import {
   parseJsonc,
   resolveImportPath,
   treeWireMinWidth,
+  nearestTsConfig,
+  nearestViteConfig,
   treeWirePaths,
   tsConfigInfo,
+  viteConfigInfo,
 } from "./languageSupport.ts";
 
 const fallbackLint = {
@@ -38,6 +41,7 @@ test("classifyConfigPath recognises the existing conventions", () => {
   assert.equal(classifyConfigPath(".prettierrc").kind, "prettier");
   assert.equal(classifyConfigPath("prettier.config.js").kind, "prettier");
   assert.equal(classifyConfigPath("biome.jsonc").kind, "biome");
+  assert.equal(classifyConfigPath("client/vite.config.ts").kind, "vite");
   assert.equal(classifyConfigPath(".stylelintrc.yml").kind, "stylelint");
   assert.equal(classifyConfigPath("AGENTS.md").kind, "agent-markdown");
   assert.equal(classifyConfigPath("CLAUDE.md").kind, "agent-markdown");
@@ -330,4 +334,106 @@ test("many overlapping tree wires spread lanes left from the edge without crossi
   assert.equal(Math.max(...narrowLanes), 500 - 12);
   assert.ok(Math.min(...narrowLanes) >= 390 + 14, `leftmost lane ${Math.min(...narrowLanes)}`);
   assert.equal(new Set(narrowLanes).size, 12);
+});
+
+test("tsconfig extends merges inherited options with origin folders", () => {
+  const configs = [
+    config("tsconfig", "tsconfig.base.json", JSON.stringify({
+      compilerOptions: {
+        strict: true, target: "ES2022", newLine: "lf",
+        baseUrl: ".", paths: { "@/*": ["src/*"] },
+      },
+    })),
+    config("tsconfig", "client/tsconfig.json", JSON.stringify({
+      extends: "../tsconfig.base",
+      compilerOptions: { target: "ES2020" },
+    })),
+  ];
+  const info = nearestTsConfig(configs, "client/src/main.ts");
+  assert.equal(info.strict, true);
+  assert.equal(info.target, "ES2020"); // child wins
+  assert.equal(info.newLine, "lf");
+  // Inherited paths keep pointing at the base config's folder.
+  assert.deepEqual(info.paths, { "@/*": ["src/*"] });
+  const paths = new Set(["src/api.ts", "client/src/main.ts"]);
+  assert.equal(resolveImportPath("client/src/main.ts", "@/api", paths, info), "src/api.ts");
+});
+
+test("tsconfig extends array, package base, cycle, and unresolved", () => {
+  const configs = [
+    config("tsconfig", "node_modules/@tsconfig/node20/tsconfig.json", JSON.stringify({
+      compilerOptions: { strict: true, module: "NodeNext" },
+    })),
+    config("tsconfig", "a/tsconfig.json", JSON.stringify({
+      extends: ["@tsconfig/node20", "../b/tsconfig.json", "./missing.json"],
+      compilerOptions: { strict: false },
+    })),
+    config("tsconfig", "b/tsconfig.json", JSON.stringify({
+      extends: "../a/tsconfig.json",
+      compilerOptions: { target: "ES2021" },
+    })),
+  ];
+  const info = tsConfigInfo(configs[1], configs);
+  assert.equal(info.strict, false);
+  assert.equal(info.module, "NodeNext");
+  assert.equal(info.target, "ES2021");
+  assert.deepEqual(info.unresolvedExtends, ["./missing.json"]);
+  // The node_modules base is never a file's own nearest config.
+  assert.equal(nearestTsConfig(configs, "src/main.ts"), null);
+});
+
+test("vite aliases parse statically in object and array form", () => {
+  const objectForm = viteConfigInfo(config("vite", "client/vite.config.ts", `
+    import path from "node:path";
+    export default defineConfig({
+      resolve: {
+        alias: {
+          "@": path.resolve(__dirname, "src"),
+          "@lib": "/src/lib",
+          dynamic: makePath("x"),
+        },
+      },
+    });
+  `));
+  assert.deepEqual(objectForm.aliases.map((alias) => [alias.find, alias.replacement]), [
+    ["@", "client/src"],
+    ["@lib", "client/src/lib"],
+  ]);
+  const arrayForm = viteConfigInfo(config("vite", "vite.config.js", `
+    export default {
+      resolve: { alias: [
+        { find: /^@\\/(.*)$/, replacement: "src/$1" },
+        { find: "@", replacement: fileURLToPath(new URL("./src", import.meta.url)) },
+        { find: "~", replacement: resolve(import.meta.dirname, "assets") },
+      ] },
+    };
+  `));
+  assert.equal(arrayForm.aliases.length, 3);
+  const paths = new Set(["src/api.ts", "src/lib/util.ts", "assets/logo.ts"]);
+  assert.equal(resolveImportPath("src/main.ts", "@/api", paths, null, arrayForm), "src/api.ts");
+  assert.equal(resolveImportPath("src/main.ts", "~/logo", paths, null, arrayForm), "assets/logo.ts");
+  // First matching alias wins, as in Vite.
+  const ordered = viteConfigInfo(config("vite", "vite.config.js", `
+    export default { resolve: { alias: [
+      { find: "@", replacement: "./first" },
+      { find: "@", replacement: "./second" },
+    ] } };
+  `));
+  assert.equal(
+    resolveImportPath("main.ts", "@/api", new Set(["first/api.ts", "second/api.ts"]), null, ordered),
+    "first/api.ts",
+  );
+});
+
+test("connections resolve through vite aliases", () => {
+  const files = [
+    { path: "client/src/main.ts", text: "import { api } from '@/api';\n" },
+    { path: "client/src/api.ts", text: "export const api = 1;\n" },
+  ];
+  const configs = [config("vite", "client/vite.config.ts", `
+    export default { resolve: { alias: { "@": "/src" } } };
+  `)];
+  assert.equal(nearestViteConfig(configs, "client/src/main.ts").aliases.length, 1);
+  const { rows } = buildConnections(files, configs);
+  assert.equal(rows.some((row) => row.toFile === "client/src/api.ts"), true);
 });

@@ -24,7 +24,12 @@ func writeProjectFile(t *testing.T, root string, relativePath string, content st
 func TestDetectProjectConfigs(t *testing.T) {
 	root := t.TempDir()
 	writeProjectFile(t, root, ".editorconfig", "root = true\n[*]\nindent_style = space\n")
-	writeProjectFile(t, root, "client/tsconfig.json", `{"compilerOptions":{"strict":true}}`)
+	writeProjectFile(t, root, "client/tsconfig.json", `{"extends":["../tsconfig.base.json","@tsconfig/node20"],"compilerOptions":{"strict":true}}`)
+	writeProjectFile(t, root, "tsconfig.base.json", `{"compilerOptions":{"target":"ES2022"}}`)
+	writeProjectFile(t, root, "client/base.json", `{"compilerOptions":{"module":"ESNext"}}`)
+	writeProjectFile(t, root, "client/tsconfig.app.json", `{"extends":"./base","compilerOptions":{}}`)
+	writeProjectFile(t, root, "node_modules/@tsconfig/node20/tsconfig.json", `{"compilerOptions":{"module":"NodeNext"}}`)
+	writeProjectFile(t, root, "client/vite.config.ts", "export default { resolve: { alias: { '@': '/src' } } };\n")
 	writeProjectFile(t, root, "client/.vscode/settings.json", `{"editor.tabSize":2}`)
 	writeProjectFile(t, root, "eslint.config.mjs", "export default [];\n")
 	writeProjectFile(t, root, ".prettierrc", `{"tabWidth":2}`)
@@ -43,17 +48,18 @@ func TestDetectProjectConfigs(t *testing.T) {
 		byPath[config.Path] = config
 	}
 	for path, kind := range map[string]string{
-		".editorconfig":                   "editorconfig",
-		"client/tsconfig.json":            "tsconfig",
-		"client/.vscode/settings.json":    "vscode",
-		"eslint.config.mjs":               "eslint",
-		".prettierrc":                     "prettier",
-		"biome.json":                      "biome",
-		".stylelintrc.json":               "stylelint",
-		"AGENTS.md":                       "agent-markdown",
-		".cursor/rules/style.mdc":         "agent-markdown",
-		".github/muse-instructions.md":  "agent-markdown",
-		"package.json":                    "package",
+		".editorconfig":                "editorconfig",
+		"client/tsconfig.json":         "tsconfig",
+		"client/.vscode/settings.json": "vscode",
+		"eslint.config.mjs":            "eslint",
+		".prettierrc":                  "prettier",
+		"biome.json":                   "biome",
+		".stylelintrc.json":            "stylelint",
+		"AGENTS.md":                    "agent-markdown",
+		".cursor/rules/style.mdc":      "agent-markdown",
+		".github/muse-instructions.md": "agent-markdown",
+		"package.json":                 "package",
+		"client/vite.config.ts":        "vite",
 	} {
 		config, found := byPath[path]
 		if !found {
@@ -76,6 +82,19 @@ func TestDetectProjectConfigs(t *testing.T) {
 	}
 	if byPath["AGENTS.md"].Content != "" {
 		t.Error("agent markdown content must not ship in detection")
+	}
+	// Vite content ships for static alias parsing; extends targets
+	// outside the walk (base.json, package base) are read too.
+	if !strings.Contains(byPath["client/vite.config.ts"].Content, "alias") {
+		t.Error("vite config content not shipped")
+	}
+	if byPath["client/base.json"].Detail != "extends target" ||
+		!strings.Contains(byPath["client/base.json"].Content, "ESNext") {
+		t.Errorf("relative extends target = %+v", byPath["client/base.json"])
+	}
+	if byPath["node_modules/@tsconfig/node20/tsconfig.json"].Detail != "extends target" ||
+		!strings.Contains(byPath["node_modules/@tsconfig/node20/tsconfig.json"].Content, "NodeNext") {
+		t.Errorf("package extends target = %+v", byPath["node_modules/@tsconfig/node20/tsconfig.json"])
 	}
 	if !strings.Contains(byPath["package.json"].Detail, "prettier") ||
 		!strings.Contains(byPath["package.json"].Detail, "eslintConfig") {

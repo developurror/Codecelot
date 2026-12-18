@@ -23,6 +23,7 @@ COPY agent/sidecar.mjs ./sidecar.mjs
 COPY agent/mcp-server.mjs ./mcp-server.mjs
 COPY agent/lsp.mjs ./lsp.mjs
 COPY agent/eslint.mjs ./eslint.mjs
+COPY agent/project-tools.mjs ./project-tools.mjs
 COPY agent/pure-blocks.mjs ./pure-blocks.mjs
 COPY agent/pty.mjs ./pty.mjs
 COPY agent/pty-helper.py ./pty-helper.py

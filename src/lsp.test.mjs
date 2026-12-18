@@ -108,3 +108,79 @@ test("completion popup anchors above the caret line", () => {
   });
   assert.equal(top.below, true);
 });
+
+test("completion applies additional edits like auto-import", () => {
+  const text = "const user = makeUser();\nuser.na";
+  const item = {
+    label: "name", filterText: "name", insertText: "name", editRange: null,
+    additionalEdits: [{
+      startLine: 0, startCharacter: 0, endLine: 0, endCharacter: 0,
+      newText: "import { makeUser } from './users';\n",
+    }],
+  };
+  const applied = lsp.applyCompletion(text, text.length, item);
+  assert.equal(
+    applied.text,
+    "import { makeUser } from './users';\nconst user = makeUser();\nuser.name",
+  );
+  assert.equal(applied.caret, applied.text.length);
+});
+
+test("text and workspace edits refuse overlap and unsupported ops", () => {
+  const edit = (start, end, newText) => ({
+    startLine: 0, startCharacter: start, endLine: 0, endCharacter: end, newText,
+  });
+  assert.equal(lsp.applyTextEdits("const count = 1;", [edit(6, 11, "total")]), "const total = 1;");
+  assert.equal(lsp.applyTextEdits("const count = 1;", [edit(6, 11, "a"), edit(8, 10, "b")]), null);
+  assert.equal(lsp.applyTextEdits("short", [edit(0, 99, "x")]), null);
+  const texts = new Map([["a.ts", "count"], ["b.ts", "count + 1"]]);
+  const changed = lsp.applyWorkspaceEdit(texts, {
+    files: [
+      { path: "a.ts", edits: [edit(0, 5, "total")] },
+      { path: "b.ts", edits: [edit(0, 5, "total")] },
+    ],
+    unsupported: [], editCount: 2,
+  });
+  assert.deepEqual([...changed.entries()], [["a.ts", "total"], ["b.ts", "total + 1"]]);
+  assert.equal(lsp.applyWorkspaceEdit(texts, {
+    files: [], unsupported: ["create new.ts"], editCount: 0,
+  }), null);
+  assert.equal(lsp.applyWorkspaceEdit(texts, {
+    files: [{ path: "missing.ts", edits: [edit(0, 1, "x")] }],
+    unsupported: [], editCount: 1,
+  }), null);
+});
+
+test("word at caret and project diagnostics helpers", () => {
+  assert.deepEqual(lsp.wordAtCaret("const count = 1;", 8), { word: "count", start: 6, end: 11 });
+  assert.equal(lsp.wordAtCaret("a + b", 2).word, "");
+  const rows = [
+    { path: "b.ts", diagnostics: [{ severity: 2, line: 0 }] },
+    { path: "a.ts", diagnostics: [{ severity: 2, line: 3 }, { severity: 1, line: 1 }] },
+  ];
+  assert.deepEqual(
+    lsp.flattenProjectDiagnostics(rows).map((row) => `${row.path}:${row.diagnostic.severity}`),
+    ["a.ts:1", "a.ts:2", "b.ts:2"],
+  );
+  assert.deepEqual(
+    lsp.projectDiagnosticCounts({ projectDiagnostics: rows }),
+    { errors: 1, warnings: 2, files: 2 },
+  );
+});
+
+test("completion popup uses measured metrics and tab stops", () => {
+  const measured = lsp.completionPopupPosition({
+    text: "ab\tposts.", caret: 9, scrollTop: 0, scrollLeft: 0,
+    width: 800, height: 600, lineHeight: 24, paddingTop: 10,
+    paddingLeft: 20, lineTextWidth: 123, tabSize: 4, popupWidth: 300,
+  });
+  assert.equal(measured.left, 143);
+  assert.equal(measured.below, true);
+  assert.equal(measured.top, 10 + 24 + 6);
+  const tabbed = lsp.completionPopupPosition({
+    text: "\tposts.", caret: 7, scrollTop: 100, scrollLeft: 0,
+    width: 800, height: 600, charWidth: 10, tabSize: 4,
+  });
+  // Tab to column 4, then 6 chars: 14 + 10 * 10.
+  assert.equal(tabbed.left, 114);
+});

@@ -195,17 +195,15 @@ Rules for tests:
 
 ## Language support: what you can and cannot call
 
-- Codecelot reads project configs (EditorConfig, tsconfig/jsconfig,
-  VS Code settings, ESLint, Prettier, Biome, Stylelint) and honours
-  EditorConfig and tsconfig basics on save. It does not rewrite those
-  config files for you; edit them only when asked, like any file.
-- The editor has TypeScript, JavaScript, and Vue language-server
-  diagnostics, completion, hover, and go-to-definition, plus project
-  ESLint diagnostics and an explicit fix button. There is no agent
-  tool that calls the language server or the ESLint fix button
-  directly. To verify from chat, run the project's own type-check,
-  lint, or test command with `run_terminal_command`, or ask the user
-  what the editor strip shows.
+- Codecelot reads project configs (EditorConfig, tsconfig with
+  `extends`, VS Code, ESLint, Prettier, Biome, Stylelint, Vite
+  aliases read statically) and honours EditorConfig/tsconfig basics
+  on save. Edit config files only when asked, like any file.
+- The editor has TS/JS/Vue language-server diagnostics (file and
+  project), completion, hover, definition, rename, references, code
+  actions, plus project ESLint and explicit Prettier/Biome/Stylelint
+  runs. No agent tool calls these; verify with the project's own
+  type-check/lint/test command, or ask what the strip shows.
 - Diagnostics refresh after typing pauses or on save, by design. Do
   not treat a mid-typing unfinished line as a finished error.
 
