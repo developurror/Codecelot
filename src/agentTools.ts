@@ -208,6 +208,7 @@ export interface RuleJobEntry {
   detail: string;
   locations?: { file: string; line: number; column: number; snippet: string }[];
   locationCount?: number;
+  validationIssues?: { severity: string; field: string; message: string; suggestion: string }[];
   evidence?: unknown;
 }
 
@@ -220,6 +221,12 @@ export function ruleJobResult(
   const passed = results.filter((result) => result.ok === true).length;
   const disabled = results.filter((result) => result.label === "disabled").length;
   const unchecked = results.filter((result) => result.ok === null && result.label !== "disabled").length;
+  const invalid = results
+    .filter((result) => result.validationIssues?.some((issue) => issue.severity === "error"))
+    .map((result) => ({
+      scope: result.scope, rule: result.rule.text,
+      validationIssues: result.validationIssues,
+    }));
   const failures = results.filter((result) => result.ok === false).map((result) => ({
     file: scopeFile(result.scope) ?? "",
     block: result.scope,
@@ -233,15 +240,19 @@ export function ruleJobResult(
     summary: `${passed}/${results.length} rules held`
       + (failures.length ? `, ${failures.length} broken` : "")
       + (unchecked ? `, ${unchecked} unchecked` : "")
+      + (invalid.length ? `, ${invalid.length} invalid definition${invalid.length === 1 ? "" : "s"}` : "")
       + (disabled ? `, ${disabled} skipped (disabled)` : ""),
     data: {
       total: results.length, passed, failed: failures.length, unchecked, disabled, failures,
+      invalid,
       results: results.map((result) => ({
         scope: result.scope, rule: result.rule.text, kind: result.rule.kind,
         ok: result.ok, label: result.label, detail: result.detail,
         ...(result.locations?.length
           ? { locations: result.locations, locationCount: result.locationCount }
           : {}),
+        ...(result.validationIssues?.length
+          ? { validationIssues: result.validationIssues } : {}),
         evidence: result.evidence,
       })),
     },

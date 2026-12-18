@@ -7,9 +7,10 @@ import { chainInputValues } from "./chain.ts";
 import { displayValue } from "./displayValue.ts";
 import {
   boundedInputs, contractHolds, contractValuesEqual, domainSize,
-  generatedInputs as contractInputs, modelResult, parseDomain,
-  proofObligation, shrinkCounterexample, validateModel,
-  type DriftEvidence, type ProofEvidence,
+  formatRuleValidationIssues, generatedInputs as contractInputs, modelResult, parseDomain,
+  proofObligation, ruleValidationErrors, shrinkCounterexample, validateModel,
+  validateRuleDefinition,
+  type DriftEvidence, type ProofEvidence, type RuleValidationIssue,
 } from "./proof.ts";
 import {
   buildMockEnvironment,
@@ -103,7 +104,8 @@ export interface Rule {
   savedCounterexamples?: Record<string, unknown>[];
 }
 
-export type { ProofEvidence } from "./proof.ts";
+export type { ProofEvidence, RuleValidationIssue } from "./proof.ts";
+export { validateRuleDefinition } from "./proof.ts";
 
 // ProofChecker sends one SMT-LIB obligation to a solver (the server's
 // Z3 endpoint). Absent or failing means unchecked, never proven.
@@ -135,6 +137,7 @@ export interface RuleResult {
   detail: string;
   locations?: RuleLocation[]; // first places found, capped for display
   locationCount?: number; // total places found, when locations is capped
+  validationIssues?: RuleValidationIssue[]; // definition errors/warnings, plain fixes included
   evidence?: ProofEvidence;
 }
 
@@ -2357,11 +2360,59 @@ function checkProjectStaticRule(
     : { ok: true, detail: `no "${rule.pattern}" in ${fileCount}` };
 }
 
+// invalidRuleOutcome is the not-checked result for a rule definition
+// with errors. No code runs: a broken definition must not manufacture
+// a held/broken verdict. Stale saved counterexamples are pruned here
+// too, so the screenshot's {user: 0} cannot keep replaying.
+function invalidRuleOutcome(
+  rule: Rule,
+  issues: RuleValidationIssue[],
+  expectedSavedKeys: string[],
+): { ok: null; detail: string; evidence: ProofEvidence; validationIssues: RuleValidationIssue[] } {
+  const state = savedCounterexampleState(rule, expectedSavedKeys);
+  return {
+    ok: null,
+    detail: `not checked: rule definition needs fixing. ${formatRuleValidationIssues(ruleValidationErrors(issues))}`
+      + (state.cleared ? ` ${state.cleared} stale saved counterexample${state.cleared === 1 ? "" : "s"} cleared.` : ""),
+    evidence: {
+      level: "not checked yet", casesRun: 0, discarded: 0,
+      ...savedEvidence(state), validationIssues: issues,
+    },
+    validationIssues: issues,
+  };
+}
+
+function savedKeysForRule(rule: Rule, blockInputs: string[] = []): string[] {
+  try {
+    return [...Object.keys(parseDomain(rule.domain)), ...blockInputs];
+  } catch {
+    return blockInputs;
+  }
+}
+
+// withValidationWarnings keeps definition warnings on a checked
+// result without changing its verdict.
+function withValidationWarnings<T extends { detail: string; evidence?: ProofEvidence }>(
+  checked: T,
+  issues: RuleValidationIssue[],
+): T & { validationIssues?: RuleValidationIssue[] } {
+  if (!issues.length) return checked;
+  const warnings = issues.filter((issue) => issue.severity === "warning");
+  return {
+    ...checked,
+    detail: warnings.length
+      ? `${checked.detail}; definition warning: ${formatRuleValidationIssues(warnings)}`
+      : checked.detail,
+    evidence: checked.evidence ? { ...checked.evidence, validationIssues: issues } : checked.evidence,
+    validationIssues: issues,
+  };
+}
+
 // checkOneRule checks one rule against one block. JavaScript blocks
 // run in the editor registry; TS/Vue pure functions run through the
 // agent container adapter. Impure blocks, imports, and side effects
 // report not checked with the adapter's reason, never a false break.
-async function checkOneRule(
+async function checkOneRuleUnchecked(
   rule: Rule,
   block: CodeBlock,
   registry: Registry,
@@ -2432,6 +2483,33 @@ async function checkOneRule(
   return { ok: true, detail: `held on ${generatedInputs().length} generated inputs` };
 }
 
+// checkOneRule validates the definition against this block first.
+// Errors block checking; warnings ride along on the checked result.
+async function checkOneRule(
+  rule: Rule,
+  block: CodeBlock,
+  registry: Registry,
+  runInput: unknown,
+  proofChecker?: ProofChecker,
+  file = "",
+  pureExecutor?: PureBlockExecutor,
+): Promise<{
+  ok: boolean | null; detail: string; evidence?: ProofEvidence;
+  locations?: RuleLocation[]; locationCount?: number;
+  validationIssues?: RuleValidationIssue[];
+}> {
+  const issues = validateRuleDefinition(rule, {
+    scope: "block", blockName: block.name, blockInputs: block.inputs,
+  });
+  if (ruleValidationErrors(issues).length) {
+    return invalidRuleOutcome(rule, issues, savedKeysForRule(rule, block.inputs));
+  }
+  const checked = await checkOneRuleUnchecked(
+    rule, block, registry, runInput, proofChecker, file, pureExecutor,
+  );
+  return withValidationWarnings(checked, issues);
+}
+
 // checkRules checks block rules per block and project rules once each,
 // aggregated into one Held/Broken/Unchecked result. files is the
 // runnable JavaScript set for the registry; options.sourceFiles is
@@ -2469,6 +2547,7 @@ export async function checkRules(
           rule, scope: block.name, ...identity, ok: checked.ok,
           label: checked.evidence?.level ?? ruleLabels[rule.kind],
           detail: checked.detail, evidence: checked.evidence,
+          validationIssues: checked.validationIssues,
           locations: checked.locations ?? (checked.ok === false
             ? [blockRuleLocation(file, block)] : undefined),
           locationCount: checked.locationCount
@@ -2497,21 +2576,37 @@ export async function checkRules(
       });
       continue;
     }
+    const validationIssues = validateRuleDefinition(rule, { scope: "project" });
+    if (ruleValidationErrors(validationIssues).length) {
+      const invalid = invalidRuleOutcome(rule, validationIssues, savedKeysForRule(rule));
+      results.push({
+        rule, scope: "project", ...identity, ok: null, label: "not checked yet",
+        detail: invalid.detail, evidence: invalid.evidence,
+        validationIssues,
+      });
+      continue;
+    }
     if (rule.kind === "static-contains" || rule.kind === "static-forbids") {
-      const checked = checkProjectStaticRule(rule, options.sourceFiles ?? files);
+      const checked = withValidationWarnings(
+        checkProjectStaticRule(rule, options.sourceFiles ?? files), validationIssues,
+      );
       results.push({
         rule, scope: "project", ...identity, ok: checked.ok,
         label: ruleLabels[rule.kind], detail: checked.detail,
         locations: checked.locations, locationCount: checked.locationCount,
+        validationIssues: checked.validationIssues,
       });
       continue;
     }
     if (rule.kind === "contract-proof") {
-      const checked = await checkProofRule(rule, proofChecker);
+      const checked = withValidationWarnings(
+        await checkProofRule(rule, proofChecker), validationIssues,
+      );
       results.push({
         rule, scope: "project", ...identity, ok: checked.ok,
         label: checked.evidence?.level ?? ruleLabels[rule.kind],
         detail: checked.detail, evidence: checked.evidence,
+        validationIssues: checked.validationIssues,
       });
       continue;
     }
@@ -2535,8 +2630,9 @@ export async function checkRules(
           detail: "not checked: a project contract rule needs a domain naming the exact block inputs it promises about",
           evidence: {
             level: "not checked yet", casesRun: 0, discarded: 0,
-            ...savedEvidence(state),
+            ...savedEvidence(state), validationIssues,
           },
+          validationIssues,
         });
         continue;
       }
@@ -2556,8 +2652,9 @@ export async function checkRules(
           detail: `not checked: no runnable or pure TS/Vue block takes exactly the domain input${domainKeys.length === 1 ? "" : "s"} ${domainKeys.join(", ")}; add the rule to the block it promises about`,
           evidence: {
             level: "not checked yet", casesRun: 0, discarded: 0,
-            ...savedEvidence(state),
+            ...savedEvidence(state), validationIssues,
           },
+          validationIssues,
         });
         continue;
       }
@@ -2566,6 +2663,7 @@ export async function checkRules(
       results.push({
         rule, scope: "project", ...identity, ok: null, label: "not checked yet",
         detail: "not checked: no runnable blocks in the project",
+        validationIssues: validationIssues.length ? validationIssues : undefined,
       });
       continue;
     }
@@ -2575,7 +2673,7 @@ export async function checkRules(
     let unchecked = 0;
     let evidence: ProofEvidence | undefined;
     for (const { file, block } of candidates) {
-      const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file, options.pureExecutor);
+      const checked = await checkOneRuleUnchecked(rule, block, registry, runInput, proofChecker, file, options.pureExecutor);
       if (checked.ok === false) {
         breakers.push(block.name);
         breakerLocations.push(...(checked.locations?.length
@@ -2592,12 +2690,7 @@ export async function checkRules(
         evidence = checked.evidence;
       }
     }
-    results.push({
-      rule,
-      scope: "project",
-      ...identity,
-      ok: breakers.length ? false : unchecked === candidates.length ? null : true,
-      label: evidence?.level ?? ruleLabels[rule.kind],
+    const aggregate = withValidationWarnings({
       detail: breakers.length
         ? `broken by ${breakers.join(", ")}`
         : unchecked === candidates.length
@@ -2606,6 +2699,16 @@ export async function checkRules(
             ? `held where checked; ${unchecked} block(s) not checked (${uncheckedDetails.join("; ")})`
             : `held on ${candidates.length} block${candidates.length === 1 ? "" : "s"}`,
       evidence,
+    }, validationIssues);
+    results.push({
+      rule,
+      scope: "project",
+      ...identity,
+      ok: breakers.length ? false : unchecked === candidates.length ? null : true,
+      label: evidence?.level ?? ruleLabels[rule.kind],
+      detail: aggregate.detail,
+      evidence: aggregate.evidence,
+      validationIssues: aggregate.validationIssues,
       locations: breakerLocations.length
         ? breakerLocations.slice(0, 50) : undefined,
       locationCount: breakerLocations.length || undefined,

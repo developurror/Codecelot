@@ -18,6 +18,29 @@ export interface ContractRule {
 
 export type DomainSpec = Record<string, unknown>;
 
+// RuleDefinition is the stored rule shape validation reads. It stays
+// structural so runner, proposals, and the Rules tab share one check
+// without importing each other.
+export interface RuleDefinition extends Omit<ContractRule, "domain"> {
+  kind?: string;
+  pattern?: string;
+  enabled?: boolean;
+  domain?: string | DomainSpec;
+}
+
+export interface RuleValidationIssue {
+  severity: "error" | "warning";
+  field: string;
+  message: string;
+  suggestion: string;
+}
+
+export interface RuleValidationOptions {
+  scope?: "project" | "block";
+  blockName?: string;
+  blockInputs?: string[];
+}
+
 export interface DriftEvidence {
   status: "held" | "broken" | "not checked";
   casesRun: number;
@@ -52,6 +75,7 @@ export interface ProofEvidence {
   clearedSavedCounterexamples?: number;
   replayedSavedCounterexamples?: number;
   drift?: DriftEvidence;
+  validationIssues?: RuleValidationIssue[];
   warning?: string;
   obligation?: string;
   checker?: string;
@@ -458,6 +482,574 @@ export function validateDomainSpec(spec: unknown, name = "input"): void {
     default:
       throw new Error(`domain ${name}: unknown domain type "${type}" (use string, array, object, sequence, boolean, integer, number, or enum)`);
   }
+}
+
+// --- rule definition validation -------------------------------------
+// A rule can be saved while it is still being written, but checking a
+// poorly defined rule produces misleading held/broken results. Errors
+// therefore block checking (not checked, with fixes named); warnings
+// are shown and checking continues. The common failure is leftover
+// template text: clauses naming score/balance while the domain is {}
+// or names page, so the checker would invent or substitute inputs.
+
+const ruleKindNames = [
+  "static-contains", "static-forbids", "runtime-no-throw", "generated-no-throw",
+  "contract-generated", "contract-bounded", "contract-proof",
+];
+const contractKindNames = ["contract-generated", "contract-bounded", "contract-proof"];
+const reservedRuleNames = ["result", "output", "result2", "old", "true", "false", "null"];
+
+type RuleValueType = "number" | "string" | "boolean" | "array" | "object" | "sequence" | "unknown";
+
+function validationIssue(
+  issues: RuleValidationIssue[],
+  severity: RuleValidationIssue["severity"],
+  field: string,
+  message: string,
+  suggestion: string,
+): void {
+  if (!issues.some((issue) => issue.severity === severity && issue.field === field
+    && issue.message === message)) {
+    issues.push({ severity, field, message, suggestion });
+  }
+}
+
+// expressionPaths lists every dotted name path an expression reads,
+// like score, account.balance, old.page, and result.
+function expressionPaths(node: Node, paths: string[] = []): string[] {
+  const path = nodePath(node);
+  if (path) {
+    if (!paths.includes(path)) paths.push(path);
+    return paths;
+  }
+  if (node.type === "field") expressionPaths(node.object, paths);
+  if (node.type === "call") node.args.forEach((arg) => expressionPaths(arg, paths));
+  if (node.type === "unary") expressionPaths(node.value, paths);
+  if (node.type === "binary") {
+    expressionPaths(node.left, paths);
+    expressionPaths(node.right, paths);
+  }
+  return paths;
+}
+
+function expressionCalls(node: Node, calls: { name: string; args: Node[] }[] = []): { name: string; args: Node[] }[] {
+  if (node.type === "call") {
+    calls.push(node);
+    node.args.forEach((arg) => expressionCalls(arg, calls));
+  }
+  if (node.type === "field") expressionCalls(node.object, calls);
+  if (node.type === "unary") expressionCalls(node.value, calls);
+  if (node.type === "binary") {
+    expressionCalls(node.left, calls);
+    expressionCalls(node.right, calls);
+  }
+  return calls;
+}
+
+// domainValueType reads the plain value type one domain spec makes.
+function domainValueType(spec: unknown): RuleValueType {
+  if (Array.isArray(spec)) return homogeneousType(spec);
+  const record = specRecord(spec);
+  if (!record) return scalarType(spec);
+  if (Array.isArray(record.values)) return homogeneousType(record.values);
+  const type = typeof record.type === "string" ? record.type : "";
+  if (type === "integer" || type === "number" || "min" in record || "max" in record) return "number";
+  if (type === "string" || type === "boolean" || type === "array" || type === "object" || type === "sequence") {
+    return type;
+  }
+  return "unknown";
+}
+
+function scalarType(value: unknown): RuleValueType {
+  if (typeof value === "number") return "number";
+  if (typeof value === "string") return "string";
+  if (typeof value === "boolean") return "boolean";
+  if (Array.isArray(value)) return "array";
+  if (value && typeof value === "object") return "object";
+  return "unknown";
+}
+
+function homogeneousType(values: unknown[]): RuleValueType {
+  const types = [...new Set(values.map(scalarType))];
+  return types.length === 1 ? types[0] : "unknown";
+}
+
+// domainPathType follows object fields in a domain spec. Unknown means
+// validation cannot prove a type mistake, so it stays silent.
+function domainPathType(domain: DomainSpec, path: string): RuleValueType {
+  const parts = path.split(".");
+  let spec: unknown = domain[parts[0]];
+  if (spec === undefined) return "unknown";
+  for (const field of parts.slice(1)) {
+    if (field === "length") return "number";
+    const record = specRecord(spec);
+    const fields = record && record.type === "object" ? specRecord(record.fields) : null;
+    if (!fields || !(field in fields)) return "unknown";
+    spec = fields[field];
+  }
+  return domainValueType(spec);
+}
+
+function expressionType(node: Node, domain: DomainSpec): RuleValueType {
+  if (node.type === "literal") return scalarType(node.value);
+  const path = nodePath(node);
+  if (path) {
+    const normalized = normalizedPath(path);
+    if (normalized === "result" || normalized.startsWith("result.")) return "unknown";
+    return domainPathType(domain, normalized);
+  }
+  if (node.type === "name") return domainValueType(domain[node.name]);
+  if (node.type === "field") return "unknown";
+  if (node.type === "call") {
+    if (node.name === "length" || node.name === "sum") return "number";
+    if (["sorted", "unique", "contains", "startsWith", "endsWith"].includes(node.name)) return "boolean";
+    return expressionType(node.args[0], domain);
+  }
+  if (node.type === "unary") return node.op === "!" ? "boolean" : expressionType(node.value, domain);
+  if (["&&", "||", "==", "!=", "<", "<=", ">", ">="].includes(node.op)) return "boolean";
+  const left = expressionType(node.left, domain);
+  const right = expressionType(node.right, domain);
+  return left === "number" && right === "number" ? "number" : "unknown";
+}
+
+function flattenAnd(node: Node): Node[] {
+  return node.type === "binary" && node.op === "&&"
+    ? [...flattenAnd(node.left), ...flattenAnd(node.right)] : [node];
+}
+
+// simpleBounds reads direct name >= number / name <= number clauses.
+// It only powers plain warnings; the checker still decides the rule.
+function simpleBounds(node: Node | undefined, name: string): { low?: number; high?: number } {
+  const bounds: { low?: number; high?: number } = {};
+  if (!node) return bounds;
+  for (const part of flattenAnd(node)) {
+    if (part.type !== "binary") continue;
+    const leftPath = nodePath(part.left);
+    const rightPath = nodePath(part.right);
+    const leftNumber = part.left.type === "literal" && typeof part.left.value === "number"
+      ? part.left.value : undefined;
+    const rightNumber = part.right.type === "literal" && typeof part.right.value === "number"
+      ? part.right.value : undefined;
+    const apply = (op: string, value: number) => {
+      if (op === ">=") bounds.low = Math.max(bounds.low ?? -Infinity, value);
+      if (op === ">") bounds.low = Math.max(bounds.low ?? -Infinity, value + Number.EPSILON);
+      if (op === "<=") bounds.high = Math.min(bounds.high ?? Infinity, value);
+      if (op === "<") bounds.high = Math.min(bounds.high ?? Infinity, value - Number.EPSILON);
+      if (op === "==") { bounds.low = value; bounds.high = value; }
+    };
+    if (leftPath && normalizedPath(leftPath) === name && rightNumber !== undefined) apply(part.op, rightNumber);
+    if (rightPath && normalizedPath(rightPath) === name && leftNumber !== undefined) {
+      apply({ "<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==" }[part.op] ?? part.op, leftNumber);
+    }
+  }
+  return bounds;
+}
+
+function domainNumericBounds(spec: unknown): { low: number; high: number } | null {
+  const values = Array.isArray(spec) ? spec
+    : Array.isArray(specRecord(spec)?.values) ? specRecord(spec)!.values as unknown[] : null;
+  if (values?.length && values.every((value) => typeof value === "number")) {
+    return { low: Math.min(...values as number[]), high: Math.max(...values as number[]) };
+  }
+  const record = specRecord(spec);
+  if (record && typeof record.min === "number" && typeof record.max === "number") {
+    return { low: record.min, high: record.max };
+  }
+  return null;
+}
+
+// modelNumericBounds reads a literal or clamp model, the two shapes
+// whose possible result range is plain to state.
+function modelNumericBounds(node: Node, domain: DomainSpec): { low?: number; high?: number } {
+  if (node.type === "literal" && typeof node.value === "number") {
+    return { low: node.value, high: node.value };
+  }
+  const path = nodePath(node);
+  if (path && domain[path]) return domainNumericBounds(domain[path]) ?? {};
+  if (node.type !== "call" || (node.name !== "min" && node.name !== "max") || node.args.length !== 2) return {};
+  const [first, second] = node.args;
+  const literal = first.type === "literal" && typeof first.value === "number" ? first.value
+    : second.type === "literal" && typeof second.value === "number" ? second.value : undefined;
+  const other = literal === (first.type === "literal" ? first.value : undefined) ? second : first;
+  const inner = modelNumericBounds(other, domain);
+  if (literal === undefined) return {};
+  return node.name === "min"
+    ? { low: inner.low, high: Math.min(inner.high ?? Infinity, literal) }
+    : { low: Math.max(inner.low ?? -Infinity, literal), high: inner.high };
+}
+
+function likelyRuleInput(text: string): string {
+  const lower = ` ${text.toLowerCase()} `;
+  return ["page", "score", "balance", "operations", "items", "name", "state"]
+    .find((name) => lower.includes(` ${name} `) || lower.includes(` ${name}.`)) ?? "";
+}
+
+function unknownNameSuggestion(
+  name: string,
+  field: string,
+  domainKeys: string[],
+  blockInputs: string[],
+  likelyInput: string,
+): string {
+  const known = [...new Set([...domainKeys, ...blockInputs])];
+  if (likelyInput && likelyInput !== name && !known.includes(likelyInput)) {
+    return `Rename ${name} to ${likelyInput} and add "${likelyInput}" to the domain, or remove the ${field} clause if it is leftover template text.`;
+  }
+  if (known.length) {
+    return `Add "${name}" to the domain if it is a real input, rename it to ${known.join(" or ")}, or remove the ${field} clause if it is leftover template text.`;
+  }
+  return `Add "${name}" to the domain with its real range or values, or remove the ${field} clause if it is leftover template text.`;
+}
+
+// validateRuleDefinition checks that a rule says one consistent
+// thing before any code runs: identifiers match the domain/block,
+// required fields are present, and the model agrees with the promise.
+export function validateRuleDefinition(
+  rule: RuleDefinition,
+  options: RuleValidationOptions = {},
+): RuleValidationIssue[] {
+  const issues: RuleValidationIssue[] = [];
+  const kind = (rule.kind ?? "").trim();
+  const scope = options.scope ?? "project";
+  const blockInputs = [...new Set(options.blockInputs ?? [])];
+  const hasBlockInputs = options.blockInputs !== undefined;
+  const likelyInput = likelyRuleInput(rule.text ?? "");
+
+  if (!rule.text?.trim()) {
+    validationIssue(issues, "error", "text", "The rule has no plain-language text.",
+      "Write what must hold, for example \"The page result is never below 1.\"");
+  }
+  if (!ruleKindNames.includes(kind)) {
+    validationIssue(issues, "error", "kind", `Unknown rule kind "${kind || "(empty)"}".`,
+      `Choose one of: ${ruleKindNames.join(", ")}.`);
+    return issues;
+  }
+  if (rule.cases !== undefined && (!Number.isInteger(rule.cases) || rule.cases < 1 || rule.cases > 1000)) {
+    validationIssue(issues, "error", "cases", "Cases must be a whole number from 1 to 1000.",
+      "Set cases to 100 unless there is a reason for more.");
+  }
+  if (rule.seed !== undefined && !Number.isInteger(rule.seed)) {
+    validationIssue(issues, "error", "seed", "Seed must be a whole number.",
+      "Set seed to 1 so generated cases replay the same way.");
+  }
+  if (rule.template && !ruleTemplates.some((template) => template.id === rule.template)) {
+    validationIssue(issues, "warning", "template", `Unknown rule template "${rule.template}".`,
+      "Remove the template id or pick one from the Rule template list.");
+  }
+
+  const contractFields = (["pre", "post", "invariant", "domain", "model"] as const)
+    .filter((field) => {
+      const value = rule[field];
+      return typeof value === "string" ? value.trim() !== ""
+        : value !== undefined && value !== null
+          && !(typeof value === "object" && Object.keys(value).length === 0);
+    });
+  if (!contractKindNames.includes(kind)) {
+    if ((kind === "static-contains" || kind === "static-forbids") && !rule.pattern?.trim()) {
+      validationIssue(issues, "error", "pattern", "This static rule does not say what text to look for.",
+        "Set the exact text, for example console.log, or change the rule kind.");
+    }
+    if (contractFields.length) {
+      validationIssue(issues, "warning", contractFields[0],
+        `${contractFields.join(", ")} ${contractFields.length === 1 ? "is" : "are"} ignored by a ${kind} rule.`,
+        "Remove the contract fields, or change the kind to a contract rule that uses them.");
+    }
+    return issues;
+  }
+
+  let domain: DomainSpec = {};
+  let domainParsed = true;
+  try {
+    domain = parseDomain(typeof rule.domain === "string" || rule.domain === undefined
+      ? rule.domain : JSON.stringify(rule.domain));
+  } catch (error) {
+    domainParsed = false;
+    validationIssue(issues, "error", "domain",
+      `Domain is not usable: ${error instanceof Error ? error.message : "bad domain JSON"}.`,
+      'Use a JSON object naming each input, for example {"page":{"min":0,"max":200}}.');
+  }
+  const domainKeys = Object.keys(domain);
+  for (const name of domainKeys) {
+    if (!/^[A-Za-z_$][\w$]*$/.test(name) || reservedRuleNames.includes(name)) {
+      validationIssue(issues, "error", "domain",
+        `Domain input "${name}" is not a usable input name.`,
+        "Use the block parameter's exact name; result, output, old, and result2 are reserved.");
+    }
+  }
+  if (domainParsed && domainKeys.length === 0) {
+    const zeroInputBlock = scope === "block" && hasBlockInputs && blockInputs.length === 0;
+    if (!zeroInputBlock) {
+      const exampleName = likelyInput || blockInputs[0] || "page";
+      const severity = scope === "block" && kind === "contract-generated" && hasBlockInputs
+        ? "warning" : "error";
+      validationIssue(issues, severity, "domain",
+        scope === "project"
+          ? "Domain is empty, so a project rule cannot tell which block inputs it promises about."
+          : "Domain is empty, so generated cases use generic edge values instead of this block's real input range.",
+        `Add the real input to the domain, for example {"${exampleName}":{"min":0,"max":200}}.`);
+    }
+  }
+  if (hasBlockInputs) {
+    for (const name of domainKeys.filter((key) => !blockInputs.includes(key))) {
+      validationIssue(issues, "error", "domain",
+        `Domain names ${name}, but ${options.blockName ?? "the block"} takes ${blockInputs.join(", ") || "no inputs"}.`,
+        `Rename ${name} to the real parameter (${blockInputs.join(", ") || "none"}), or move the rule to the block that takes ${name}. Domain names are never substituted onto other inputs.`);
+    }
+    const missing = blockInputs.filter((name) => !domainKeys.includes(name));
+    if (missing.length && domainKeys.length) {
+      validationIssue(issues, kind === "contract-bounded" ? "error" : "warning", "domain",
+        `Domain does not name ${missing.join(", ")}.`,
+        kind === "contract-bounded"
+          ? "Add every block input to the domain; bounded checking must enumerate all of them."
+          : `Add ${missing.join(", ")} to the domain for precise cases; without it, generic edge values are used.`);
+    }
+  }
+
+  if (!rule.post?.trim() && !rule.invariant?.trim()) {
+    validationIssue(issues, "error", "post", "This contract rule has no postcondition or invariant to check.",
+      "Add a result promise such as result >= 1, or an invariant that must stay true.");
+  }
+  if (kind === "contract-proof" && !rule.model?.trim()) {
+    validationIssue(issues, "error", "model", "A proof rule has no result model for Z3 to prove.",
+      "Add a model such as result == min(100, max(0, score)), using a domain input name.");
+  }
+  if (rule.model?.trim() && !rule.post?.trim() && !rule.invariant?.trim()) {
+    validationIssue(issues, "error", "model", "The model has no postcondition or invariant to prove.",
+      "Add the promise the model must satisfy, such as result >= 0 && result <= 100.");
+  }
+
+  const parsed: Partial<Record<"pre" | "post" | "invariant" | "model", Node>> = {};
+  for (const field of ["pre", "post", "invariant"] as const) {
+    if (!rule[field]?.trim()) continue;
+    try {
+      parsed[field] = parseContractExpression(rule[field]!);
+    } catch (error) {
+      validationIssue(issues, "error", field,
+        `${field} cannot be read: ${error instanceof Error ? error.message : "bad expression"}.`,
+        "Use input names, result, comparisons, &&, ||, and the named helpers only.");
+    }
+  }
+  if (rule.model?.trim()) {
+    try {
+      parsed.model = modelExpression(rule.model);
+    } catch (error) {
+      validationIssue(issues, "error", "model",
+        `Model cannot be used: ${error instanceof Error ? error.message : "bad model"}.`,
+        "State the result directly, for example result == min(100, max(0, score)).");
+    }
+  }
+
+  const referenced = new Set<string>();
+  for (const field of ["pre", "post", "invariant", "model"] as const) {
+    const node = parsed[field];
+    if (!node) continue;
+    for (const path of expressionPaths(node)) {
+      const parts = path.split(".");
+      const root = parts[0];
+      if (root === "old") {
+        const input = parts[1];
+        if (!input) {
+          validationIssue(issues, "error", field, `${field} uses old without naming an input.`,
+            "Write old.<input>, for example old.page.");
+        } else if (!domainKeys.includes(input) && !blockInputs.includes(input)) {
+          validationIssue(issues, "error", field,
+            `${field} uses old.${input}, but ${input} is not in the domain${hasBlockInputs ? " or block inputs" : ""}.`,
+            unknownNameSuggestion(input, field, domainKeys, blockInputs, likelyInput));
+        } else {
+          referenced.add(input);
+          if (!domainKeys.includes(input)) {
+            validationIssue(issues, kind === "contract-generated" ? "warning" : "error", field,
+              `${field} uses old.${input}, but the domain does not name ${input}.`,
+              `Add "${input}" to the domain so its generated values are the real range.`);
+          }
+        }
+        continue;
+      }
+      if (root === "result" || root === "output") {
+        if (field === "pre") {
+          validationIssue(issues, "error", field,
+            "Precondition uses result, but the result does not exist before the call.",
+            "Move the result promise to the postcondition; the precondition is the caller's obligation.");
+        }
+        continue;
+      }
+      if (root === "result2") {
+        if (field !== "post" || rule.template !== "idempotence") {
+          validationIssue(issues, "error", field,
+            `${field} uses result2 outside the idempotence template.`,
+            "Use result for the block result, or use the idempotence template for a second application.");
+        }
+        continue;
+      }
+      referenced.add(root);
+      if (!domainKeys.includes(root) && !blockInputs.includes(root)) {
+        validationIssue(issues, "error", field,
+          `${field} uses ${root}, but ${root} is not in the domain${hasBlockInputs ? " or block inputs" : ""}.`,
+          unknownNameSuggestion(root, field, domainKeys, blockInputs, likelyInput));
+      } else if (!domainKeys.includes(root)) {
+        validationIssue(issues, kind === "contract-generated" ? "warning" : "error", field,
+          `${field} uses ${root}, but the domain does not name ${root}.`,
+          `Add "${root}" to the domain so its generated values are the real range.`);
+      }
+      const rootType = domainValueType(domain[root]);
+      if (parts.length > 1 && rootType !== "unknown" && rootType !== "object"
+        && !(parts.length === 2 && parts[1] === "length"
+          && (rootType === "string" || rootType === "array" || rootType === "sequence"))) {
+        validationIssue(issues, "error", field,
+          `${field} reads ${path}, but domain ${root} is a ${rootType}, not an object with that field.`,
+          `Use ${root} itself, length(${root}) for text/lists, or fix the domain type for ${root}.`);
+      }
+      if (rootType === "object" && parts.length > 1 && parts[1] !== "length"
+        && domainPathType(domain, path) === "unknown") {
+        validationIssue(issues, "error", field,
+          `${field} reads ${path}, but the domain object ${root} has no field ${parts[1]}.`,
+          `Add ${parts[1]} to the ${root} object domain, or rename it to a field the block really receives.`);
+      }
+    }
+    for (const call of expressionCalls(node)) {
+      const argType = call.args.length ? expressionType(call.args[0], domain) : "unknown";
+      const badHelper = (call.name === "length" && ["number", "boolean", "object"].includes(argType))
+        || (["sum", "sorted", "unique"].includes(call.name)
+          && argType !== "unknown" && argType !== "array" && argType !== "sequence")
+        || (call.name === "contains" && ["number", "boolean", "object"].includes(argType))
+        || (["startsWith", "endsWith"].includes(call.name)
+          && argType !== "unknown" && argType !== "string");
+      if (badHelper) {
+        validationIssue(issues, "error", field,
+          `${field} calls ${call.name}() on a ${argType} domain value.`,
+          `Fix the clause or the domain type so ${call.name}() receives ${call.name === "length" || call.name === "contains" ? "text or a list" : call.name === "startsWith" || call.name === "endsWith" ? "text" : "a list"}.`);
+      }
+    }
+    const walkTypes = (part: Node): void => {
+      if (part.type === "binary") {
+        const leftType = expressionType(part.left, domain);
+        const rightType = expressionType(part.right, domain);
+        if (["+", "-", "*", "/", "%"].includes(part.op)
+          && [leftType, rightType].some((type) => ["string", "boolean", "array", "object", "sequence"].includes(type))) {
+          validationIssue(issues, "error", field,
+            `${field} does arithmetic on a ${leftType === "number" ? rightType : leftType} value.`,
+            "Arithmetic needs numbers; fix the clause or the domain type.");
+        }
+        if (["<", "<=", ">", ">=", "==", "!="].includes(part.op)
+          && leftType !== "unknown" && rightType !== "unknown" && leftType !== rightType) {
+          validationIssue(issues, "error", field,
+            `${field} compares a ${leftType} with a ${rightType}.`,
+            "Compare values of one type; check for a leftover name or wrong domain type.");
+        }
+        if (["&&", "||"].includes(part.op)
+          && [leftType, rightType].some((type) => type !== "unknown" && type !== "boolean")) {
+          validationIssue(issues, "warning", field,
+            `${field} uses a non-boolean value with ${part.op}; only true counts as true.`,
+            "Write the comparison out, for example score > 0 && result >= 1.");
+        }
+        walkTypes(part.left);
+        walkTypes(part.right);
+      }
+      if (part.type === "unary") {
+        const type = expressionType(part.value, domain);
+        if (part.op === "-" && type !== "unknown" && type !== "number") {
+          validationIssue(issues, "error", field, `${field} negates a ${type} value.`,
+            "Negation needs a number; fix the clause or the domain type.");
+        }
+        if (part.op === "!" && type !== "unknown" && type !== "boolean") {
+          validationIssue(issues, "warning", field,
+            `${field} negates a non-boolean value; only true counts as true.`,
+            "Write the comparison out before negating it.");
+        }
+        walkTypes(part.value);
+      }
+      if (part.type === "call") part.args.forEach(walkTypes);
+      if (part.type === "field") walkTypes(part.object);
+    };
+    walkTypes(node);
+  }
+
+  if (scope === "project") {
+    for (const name of domainKeys.filter((key) => !referenced.has(key))) {
+      validationIssue(issues, "warning", "domain",
+        `Domain input ${name} is not used by any clause or model, but it still narrows project matching to blocks taking ${name}.`,
+        `Remove ${name} from the domain unless the rule really promises about blocks taking ${name}.`);
+    }
+  }
+
+  const resultBounds = {
+    ...simpleBounds(parsed.invariant, "result"),
+    ...simpleBounds(parsed.post, "result"),
+  };
+  // Merge invariant and post bounds instead of letting one replace the other.
+  const invariantBounds = simpleBounds(parsed.invariant, "result");
+  const postBounds = simpleBounds(parsed.post, "result");
+  const mergedLow = Math.max(invariantBounds.low ?? -Infinity, postBounds.low ?? -Infinity);
+  const mergedHigh = Math.min(invariantBounds.high ?? Infinity, postBounds.high ?? Infinity);
+  resultBounds.low = Number.isFinite(mergedLow) ? mergedLow : undefined;
+  resultBounds.high = Number.isFinite(mergedHigh) ? mergedHigh : undefined;
+  if (resultBounds.low !== undefined && resultBounds.high !== undefined
+    && Number.isFinite(resultBounds.low) && Number.isFinite(resultBounds.high)
+    && resultBounds.low > resultBounds.high) {
+    validationIssue(issues, "error", "post",
+      `Result bounds contradict each other: result must be at least ${resultBounds.low} and at most ${resultBounds.high}.`,
+      "Fix the postcondition or invariant so one result can satisfy both.");
+  }
+  for (const name of domainKeys) {
+    const domainBounds = domainNumericBounds(domain[name]);
+    if (!domainBounds) continue;
+    for (const field of ["pre", "invariant"] as const) {
+      const bounds = simpleBounds(parsed[field], name);
+      if ((bounds.low !== undefined && bounds.low > domainBounds.high)
+        || (bounds.high !== undefined && bounds.high < domainBounds.low)) {
+        validationIssue(issues, "error", field,
+          `${field} can never hold for domain ${name} ${domainBounds.low}..${domainBounds.high}; every case would be discarded.`,
+          `Widen the ${name} domain or fix the ${field} so some generated case can run.`);
+      } else if (field === "pre" && bounds.low !== undefined && bounds.low <= domainBounds.low
+        && (bounds.high === undefined || bounds.high >= domainBounds.high)) {
+        validationIssue(issues, "warning", field,
+          `Precondition on ${name} already holds for the whole domain, so it discards nothing.`,
+          "Remove it if it is leftover template text, or widen the domain to include caller mistakes.");
+      }
+    }
+  }
+  if (parsed.model) {
+    const modelBounds = modelNumericBounds(parsed.model, domain);
+    if ((resultBounds.low !== undefined && Number.isFinite(resultBounds.low)
+        && modelBounds.low !== undefined && modelBounds.low < resultBounds.low)
+      || (resultBounds.high !== undefined && Number.isFinite(resultBounds.high)
+        && modelBounds.high !== undefined && modelBounds.high > resultBounds.high)) {
+      const modelRange = modelBounds.low !== undefined && modelBounds.high !== undefined
+        ? `${modelBounds.low}..${modelBounds.high}` : "values outside the promise";
+      const promise = resultBounds.low !== undefined && resultBounds.high !== undefined
+        ? `result ${resultBounds.low}..${resultBounds.high}`
+        : resultBounds.low !== undefined ? `result >= ${resultBounds.low}`
+          : `result <= ${resultBounds.high}`;
+      validationIssue(issues, "warning", "model",
+        `Model can return ${modelRange}, but the promise requires ${promise}.`,
+        "Align the model clamp bounds with the postcondition, or fix the postcondition if the model is the real promise. Checking will show the counterexample.");
+    }
+  }
+  if (rule.savedCounterexamples?.length) {
+    const stale = rule.savedCounterexamples.filter((saved) => {
+      const keys = Object.keys(saved).sort();
+      const expected = [...new Set([...domainKeys, ...blockInputs])].sort();
+      return keys.some((key) => !expected.includes(key));
+    });
+    if (stale.length) {
+      validationIssue(issues, "warning", "savedCounterexamples",
+        `${stale.length} saved counterexample${stale.length === 1 ? "" : "s"} name inputs outside the domain and will be cleared, not replayed.`,
+        "Clear saved counterexamples in the rule card if the rule changed meaning.");
+    }
+  }
+  return issues;
+}
+
+// ruleValidationErrors is the blocking subset: checking must not run.
+export function ruleValidationErrors(issues: RuleValidationIssue[]): RuleValidationIssue[] {
+  return issues.filter((issue) => issue.severity === "error");
+}
+
+// formatRuleValidationIssues renders issues as plain fixes for result
+// details, proposal cards, and agent tool errors.
+export function formatRuleValidationIssues(issues: RuleValidationIssue[]): string {
+  return issues.map((issue) =>
+    `${issue.field}: ${issue.message} Fix: ${issue.suggestion}`).join(" ");
 }
 
 const domainCountCap = 100000000;

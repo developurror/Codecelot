@@ -391,7 +391,7 @@ test("project rules with nothing to check are unchecked, never held on 0", async
   ], {}, sink, undefined, { sourceFiles: [] });
   assert.deepEqual(results.map((result) => result.ok), [null, null, null]);
   assert.match(results[0].detail, /no project source files/);
-  assert.match(results[1].detail, /set the text/);
+  assert.match(results[1].detail, /Set the exact text/);
   assert.match(results[2].detail, /no runnable blocks/);
 });
 
@@ -613,9 +613,55 @@ test("block contract domain names are never substituted onto other inputs", asyn
     }],
   }, [], {}, sink, undefined, { pureExecutor });
   assert.equal(result.ok, null);
-  assert.match(result.detail, /domain names page, but publicUser takes user/);
+  assert.match(result.detail, /Domain names page, but publicUser takes user/);
   assert.match(result.detail, /never substituted/);
   assert.equal(calls, 0);
   assert.deepEqual(result.evidence.savedCounterexamples, []);
   assert.equal(result.evidence.clearedSavedCounterexamples, 1);
+});
+
+
+// Poorly defined rules do not run: no executor call, not checked,
+// stale saved counterexample cleared, plain fixes in the detail.
+test("project rule definition errors block checking without running it", async () => {
+  let calls = 0;
+  const pureExecutor = async () => { calls += 1; return { available: true, results: [] }; };
+  const [result] = await checkRules([], [{
+    file: "server/src/db.ts",
+    blocks: [pureBlock("publicUser", ["user"])],
+  }], {}, [{
+    text: "The page result is never below 1.", kind: "contract-generated",
+    pre: "score >= 0", post: "result >= 1", invariant: "balance >= 0",
+    domain: "{}", model: "result == min(100, max(0, score))",
+    cases: 100, seed: 1, savedCounterexamples: [{ user: 0 }],
+  }], {}, sink, undefined, { pureExecutor, sourceFiles: [] });
+  assert.equal(calls, 0);
+  assert.equal(result.ok, null);
+  assert.match(result.detail, /rule definition needs fixing/);
+  assert.match(result.detail, /Rename score to page/);
+  assert.match(result.detail, /stale saved counterexample cleared/);
+  assert.ok(result.validationIssues.some((issue) => issue.severity === "error"));
+  assert.deepEqual(result.evidence.savedCounterexamples, []);
+});
+
+// A model/post mismatch is a warning: checking still runs and shows
+// the counterexample instead of hiding behind the definition.
+test("warning-only rule still checks and carries the warning", async () => {
+  const pureExecutor = async (file, block, inputs) => ({
+    available: true,
+    results: inputs.map((input) => ({ ok: true, output: typeof input === "object" ? input.page : input })),
+  });
+  const [result] = await checkRules([], [{
+    file: "src/feed.ts",
+    blocks: [pureBlock("loadPage", ["page"])],
+  }], {
+    "src/feed.ts::loadPage": [{
+      text: "The page result is never below 1.", kind: "contract-generated",
+      post: "result >= 1", domain: '{"page":{"min":0,"max":200}}',
+      model: "result == min(100, max(0, page))", cases: 100, seed: 1,
+    }],
+  }, [], {}, sink, undefined, { pureExecutor });
+  assert.equal(result.ok, false);
+  assert.match(result.detail, /definition warning: model: Model can return 0\.\.100, but the promise requires result >= 1/);
+  assert.ok(result.validationIssues.some((issue) => issue.severity === "warning"));
 });

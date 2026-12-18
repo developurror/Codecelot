@@ -889,14 +889,15 @@ func (config serverConfig) handleProviderModels(response http.ResponseWriter, re
 // mode "file" replaces the whole file with newCode. Diff, when present,
 // is the unified diff the card shows.
 type proposal struct {
-	Title       string        `json:"title"`
-	File        string        `json:"file"`
-	BlockName   string        `json:"blockName,omitempty"`
-	Mode        string        `json:"mode,omitempty"`
-	NewCode     string        `json:"newCode"`
-	Description string        `json:"description,omitempty"`
-	Diff        string        `json:"diff,omitempty"`
-	Rule        *ruleProposal `json:"rule,omitempty"`
+	Title       string                `json:"title"`
+	File        string                `json:"file"`
+	BlockName   string                `json:"blockName,omitempty"`
+	Mode        string                `json:"mode,omitempty"`
+	NewCode     string                `json:"newCode"`
+	Description string                `json:"description,omitempty"`
+	Diff        string                `json:"diff,omitempty"`
+	Rule        *ruleProposal         `json:"rule,omitempty"`
+	RuleIssues  []ruleValidationIssue `json:"ruleIssues,omitempty"`
 }
 
 type chatMessage struct {
@@ -927,7 +928,7 @@ Reply in plain language first. Then, only if you propose changes, end with one f
 ` + "```" + `
 Test harness contract: a unit test is exactly test("name", () => { ... }) using only assertEqual(actual, expected), assertTrue(value), and assertThrows(fn). Never use expect().toBe or any jest/vitest API; they do not exist here. Use the real method and property names from the context code. A method that only console.log(...)s returns undefined; to assert its output, capture console.log inside the test and assertEqual the captured text.
 Return only that shape: no bare array, no single object, no "kind" field. Inside newCode use real newlines, escaped as JSON requires (\n in the JSON text), never double-escaped.
-Rules: file is a project-relative path. mode "replace": blockName names the existing block newCode replaces. mode "append": newCode is new code added at the end of the file (or creates it) and never replaces anything; blockName is the name of the new block declared in newCode (for a unit test, the block under test). Always send mode. newCode is complete code, never a diff, never placeholders. For a new unit test, file is the .test.js file, mode is "append", and newCode is one test(...) call. For a new rule, file is ".codecelot/rules", mode is "append", newCode is the plain-language rule text, and a structured "rule" object carries how it is checked: {"text":"what must hold","kind":"static-forbids|static-contains|runtime-no-throw|generated-no-throw|contract-generated|contract-bounded|contract-proof","pattern":"for static kinds","pre":"caller obligation","post":"result promise","invariant":"before and after","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score)) for contract-proof","cases":100,"seed":1}. Fill every field the request implies; never send only plain language when a checkable kind fits. Propose at most 5 changes. If no change is needed, send no json block.`
+Rules: file is a project-relative path. mode "replace": blockName names the existing block newCode replaces. mode "append": newCode is new code added at the end of the file (or creates it) and never replaces anything; blockName is the name of the new block declared in newCode (for a unit test, the block under test). Always send mode. newCode is complete code, never a diff, never placeholders. For a new unit test, file is the .test.js file, mode is "append", and newCode is one test(...) call. For a new rule, file is ".codecelot/rules", mode is "append", newCode is the plain-language rule text, and a structured "rule" object carries how it is checked: {"text":"what must hold","kind":"static-forbids|static-contains|runtime-no-throw|generated-no-throw|contract-generated|contract-bounded|contract-proof","pattern":"for static kinds","pre":"caller obligation","post":"result promise","invariant":"before and after","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score)) for contract-proof","cases":100,"seed":1}. Fill every field the request implies; never send only plain language when a checkable kind fits. Every clause/model identifier must be named in domain (or result/old.<input>); domain must not be {} for a project contract rule, and model bounds must agree with post. Propose at most 5 changes. If no change is needed, send no json block.`
 
 // normalizeExpectedProposal forces draft turns to append mode. A selected
 // block on a node/test draft is context/example only, so any blockName an
@@ -971,7 +972,7 @@ func draftProposalPrompt(expected *expectedProposal) string {
 		meaning = "blockName names the block under test; the test itself is appended and replaces nothing."
 	default: // rule
 		example = fmt.Sprintf(`{"proposals":[{"title":"...","file":%q,"blockName":%q,"mode":"append","description":"...","newCode":"The page result is never below 1.","rule":{"text":"The page result is never below 1.","kind":"contract-generated","pattern":"","post":"result >= 1","domain":{"page":{"min":0,"max":200}},"cases":100,"seed":1}}]}`, normalized.File, normalized.BlockName)
-		meaning = "blockName is the rule's scope (empty means project-wide); newCode is the plain-language rule text and rule is the structured check: kind is static-forbids/static-contains (with pattern), runtime-no-throw, generated-no-throw, contract-generated/contract-bounded (pre/post/invariant/domain), or contract-proof (post, domain, and model like result == min(100, max(0, score))). Fill every field the request implies: a page/result bound needs post and domain, a clamp proof needs post, domain, and model, no console.log needs pattern console.log. Accepting stores the rule object in .codecelot/project.json and checks it at once."
+		meaning = "blockName is the rule's scope (empty means project-wide); newCode is the plain-language rule text and rule is the structured check: kind is static-forbids/static-contains (with pattern), runtime-no-throw, generated-no-throw, contract-generated/contract-bounded (pre/post/invariant/domain), or contract-proof (post, domain, and model like result == min(100, max(0, score))). Fill every field the request implies: a page/result bound needs post and domain, a clamp proof needs post, domain, and model, no console.log needs pattern console.log. Every clause/model identifier must be named in domain (or result/old.<input>); domain must not be {} for a project contract rule, and model bounds must agree with post. Accepting stores the rule object in .codecelot/project.json and checks it at once; definition errors block Accept."
 	}
 	prompt := fmt.Sprintf(`This is a draft turn. Return exactly one proposal in the fenced json block, kind %q, file %q, mode "append".%s
 Expected return format, exactly this shape and nothing else:
@@ -2407,6 +2408,7 @@ func cleanProposal(item proposal) (proposal, bool) {
 		if item.Rule == nil {
 			return proposal{}, false
 		}
+		item.RuleIssues = validateRuleProposal(item.Rule, item.BlockName)
 		if strings.TrimSpace(item.NewCode) == "" {
 			item.NewCode = item.Rule.Text
 		}

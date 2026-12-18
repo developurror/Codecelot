@@ -3,7 +3,12 @@
 // block; file proposals replace (or create) the whole file.
 import { parseBlocks } from "./blocks.ts";
 import { appendCodeToFile } from "./editor.ts";
+import {
+  validateRuleDefinition, type RuleValidationIssue,
+} from "./proof.ts";
 import type { Rule, RuleKind } from "./runner.ts";
+
+export type { RuleValidationIssue } from "./proof.ts";
 
 export type ProposalMode = "append" | "replace" | "file";
 
@@ -20,6 +25,7 @@ export interface ProposalChange {
   // ".codecelot/rules" is only the proposal target; accepting stores
   // this object in .codecelot/project.json, never as a text file.
   rule?: Rule;
+  ruleIssues?: RuleValidationIssue[]; // definition errors block Accept; warnings are shown
 }
 
 export interface NormalizedProposal extends ProposalChange {
@@ -321,6 +327,10 @@ export function normalizeProposal(raw: unknown): NormalizedProposal | null {
   const rule = file === ".codecelot/rules"
     ? normalizeRule(entry.rule, rawCode ?? "") ?? normalizeRule(rawCode ?? "")
     : undefined;
+  const ruleIssues = rule ? validateRuleDefinition(rule, {
+    scope: typeof entry.blockName === "string" && entry.blockName ? "block" : "project",
+    blockName: typeof entry.blockName === "string" ? entry.blockName : undefined,
+  }) : undefined;
   const code = rawCode ?? rule?.text ?? null;
   if (!file || code === null) return null;
   const mode = proposalModes.includes(entry.mode as ProposalMode)
@@ -345,6 +355,7 @@ export function normalizeProposal(raw: unknown): NormalizedProposal | null {
     description: description && description !== title ? description : undefined,
     diff: typeof entry.diff === "string" && entry.diff ? entry.diff : undefined,
     ...(rule ? { rule } : {}),
+    ...(ruleIssues?.length ? { ruleIssues } : {}),
   };
 }
 

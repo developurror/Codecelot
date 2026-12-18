@@ -105,10 +105,9 @@ write those paths as files yourself.
   `input`/`data`/`options`/`props`/`user` unless the domain names
   that input; no match is not checked. A project proof has no block
   for the drift guard, so it never passes.
-- **Block** (`blockName` set): every rule over `result`, a domain, or
-  a model. Read the block first so domain keys are its real inputs.
-  Pure TS/Vue functions run in the agent container; imports or side
-  effects are not checked, with the reason — extract a pure core.
+- **Block** (`blockName` set): result/domain/model rules. Read the
+  block first so domain keys are its real inputs. Pure TS/Vue runs
+  in the agent container; imports/side effects are not checked.
 
 ### Required fields by kind
 
@@ -141,7 +140,9 @@ Proof, block scope — domain reaches past both bounds:
 ```
 
 Adapt names/bounds to the real block; never copy `page`/`score` onto
-a block without that input.
+a block without that input. Definitions validate first: empty project
+domain or clause/model names outside it (leftover `score`/`balance`)
+block checking and Accept; `propose_change` returns plain fixes.
 
 ### Verify the check result
 

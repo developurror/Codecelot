@@ -576,6 +576,13 @@ test("project static rules scan all sources; rule cards expand with a switch", (
   assert.match(app, /jumpToFileLine\(location\.line, location\.column, true\);/);
   assert.match(styles, /\.ruleLocations \{/);
   assert.match(styles, /\.ruleShowButton \{/);
+  // Definition validation shows live on the card and blocks draft Accept.
+  assert.match(app, /validateRuleDefinition\(rule, \{/);
+  assert.match(app, /definition error/);
+  assert.match(app, /ruleValidationIssues/);
+  assert.match(app, /proposalRuleErrors\.length > 0/);
+  assert.match(app, /Fix the rule definition errors above/);
+  assert.match(styles, /\.ruleValidationError \{/);
 });
 
 
