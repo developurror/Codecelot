@@ -76,7 +76,7 @@ func TestBundledRuleSkillListedAndInSync(t *testing.T) {
 		"Scope: project or block", "Required fields by kind",
 		`"kind":"static-forbids"`, `"pattern":"console.log"`,
 		`"kind":"contract-generated"`, `"post":"result >= 1"`,
-		`"kind":"contract-proof"`, `"model":"result == min(100, max(0, score))"`,
+		`"kind":"contract-proof"`, `Proof checked (code subset)`, "`language`",
 		"Verify the check result", "check_rules",
 	} {
 		if !strings.Contains(bundledRuleSkill, want) {

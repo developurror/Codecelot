@@ -72,7 +72,7 @@ test("proof obligation needs a model and exports SMT-LIB", () => {
   assert.match(obligation, /\(check-sat\)/);
 });
 
-test("proof rule earns the combined label only when Z3 and drift guard hold", async () => {
+test("proof rule translates the code body first; model plus drift is the fallback", async () => {
   const matchingFiles = [{ path: "score.js", text: "export function clampScore(score) { return Math.min(100, score); }\n" }];
   const rule = {
     text: "clamped", kind: "contract-proof", pattern: "",
@@ -83,14 +83,24 @@ test("proof rule earns the combined label only when Z3 and drift guard hold", as
     { "score.js::clampScore": [rule] }, [], {}, () => {});
   assert.equal(unchecked.ok, null);
   assert.equal(unchecked.label, "not checked yet");
-  assert.equal(unchecked.evidence.drift.status, "held");
+  assert.match(unchecked.detail, /code-body proof obligation exported/);
   const [checked] = await checkRules(matchingFiles, blocks,
     { "score.js::clampScore": [rule] }, [], {}, () => {},
     async () => ({ status: "unsat" }));
   assert.equal(checked.ok, true);
-  assert.equal(checked.label, "proof checked (model) + generated drift guard");
-  assert.equal(checked.evidence.drift.status, "held");
-  assert.ok(checked.evidence.casesRun > 0);
+  assert.equal(checked.label, "proof checked (code subset)");
+  assert.equal(checked.evidence.codeProof.status, "proved");
+  assert.match(checked.evidence.codeProof.model, /min\(100, score\)/);
+  // A body outside the subset (loop) falls back to model + drift.
+  const loopFiles = [{ path: "score.js", text: "export function clampScore(score) { let value = score; while (value > 100) value -= 1; return value; }\n" }];
+  const [fallback] = await checkRules(loopFiles, blocks,
+    { "score.js::clampScore": [rule] }, [], {}, () => {},
+    async () => ({ status: "unsat" }));
+  assert.equal(fallback.ok, true);
+  assert.equal(fallback.label, "proof checked (model) + generated drift guard");
+  assert.equal(fallback.evidence.drift.status, "held");
+  assert.equal(fallback.evidence.codeProof.status, "unsupported");
+  assert.ok(fallback.evidence.casesRun > 0);
 });
 
 test("model drift is a stale-model failure even when Z3 proves the model", async () => {
@@ -99,8 +109,10 @@ test("model drift is a stale-model failure even when Z3 proves the model", async
     post: "result <= 100", domain: '{"score":{"min":0,"max":500}}',
     model: "result == min(100, score)", cases: 20,
   };
-  // The fixture block returns 101 above 100: the model is stale.
-  const [result] = await checkRules(files, blocks,
+  // Loop body: outside the code subset, so the model path runs and
+  // the block returning 101 above 100 is stale-model drift.
+  const loopFiles = [{ path: "score.js", text: "export function clampScore(score) { let value = score; while (value > 101) value -= 1; return value; }\n" }];
+  const [result] = await checkRules(loopFiles, blocks,
     { "score.js::clampScore": [rule] }, [], {}, () => {},
     async () => ({ status: "unsat" }));
   assert.equal(result.ok, false);
@@ -111,11 +123,11 @@ test("model drift is a stale-model failure even when Z3 proves the model", async
   assert.match(result.evidence.warning, /stale model/);
 });
 
-test("proof without a runnable block is not a pass for the code", async () => {
+test("proof without a matching block is not a pass for the code", async () => {
   const [result] = await checkRules(files, blocks, {}, [{
     text: "clamped", kind: "contract-proof", pattern: "",
-    post: "result <= 100", domain: '{"score":{"min":0,"max":500}}',
-    model: "result == min(100, score)",
+    post: "result <= 100", domain: '{"value":{"min":0,"max":500}}',
+    model: "result == min(100, value)",
   }], {}, () => {}, async () => ({ status: "unsat" }));
   assert.equal(result.ok, null);
   assert.equal(result.label, "proof checked (model)");
@@ -272,9 +284,14 @@ test("validateRuleDefinition catches shape, type, and bound mistakes", () => {
     (issue) => `${issue.severity}:${issue.field}:${issue.message}`);
   assert.ok(fields({ text: "x", kind: "static-forbids", pattern: "" })
     .some((line) => line.startsWith("error:pattern:")));
+  // No model is a warning now: checking tries the code body first.
+  // It stays an error where code-body proof does not reach (Go here).
   assert.ok(fields({ text: "x", kind: "contract-proof", post: "result >= 0",
     domain: { score: { min: 0, max: 10 } } })
-    .some((line) => line.startsWith("error:model:") && /no result model/.test(line)));
+    .some((line) => line.startsWith("warning:model:") && /translate the block body/.test(line)));
+  assert.ok(fields({ text: "x", kind: "contract-proof", language: "go",
+    post: "result >= 0", domain: { score: { min: 0, max: 10 } } })
+    .some((line) => line.startsWith("error:model:") && /does not cover Go/.test(line)));
   assert.ok(fields({ text: "x", kind: "contract-generated", pre: "result >= 0",
     post: "result >= 0", domain: { score: { min: 0, max: 10 } } })
     .some((line) => /Precondition uses result/.test(line)));
@@ -290,4 +307,51 @@ test("validateRuleDefinition catches shape, type, and bound mistakes", () => {
   assert.ok(fields({ text: "x", kind: "contract-generated", post: "result >= 0",
     domain: { user: { min: 0, max: 10 } } })
     .some((line) => line.startsWith("warning:domain:") && /not used/.test(line)));
+});
+
+test("language applicability: uint and foreign APIs flag per language", () => {
+  const lines = (rule, options) => validateRuleDefinition(rule, options)
+    .map((issue) => `${issue.severity}:${issue.field}:${issue.message}`);
+  // uint in JavaScript is a definition error with a plain fix.
+  const jsUint = validateRuleDefinition({
+    text: "score is a uint", kind: "contract-generated", language: "javascript",
+    post: "result >= 0", domain: { score: { type: "uint", min: 0, max: 10 } },
+  });
+  assert.ok(jsUint.some((issue) => issue.severity === "error"
+    && /uint, which JavaScript does not have/.test(issue.message)
+    && /integer domain with min 0/.test(issue.suggestion)));
+  // The same domain is fine scoped to Go or Rust (u32 there).
+  for (const [language, type] of [["go", "uint"], ["rust", "u32"], ["python", "int"]]) {
+    const issues = validateRuleDefinition({
+      text: "score stays in range", kind: "contract-generated", language,
+      post: "result >= 0", domain: { score: { type, min: 0, max: 10 } },
+    });
+    assert.deepEqual(ruleValidationErrors(issues), [], `${language}/${type}`);
+  }
+  // File language applies even without an explicit scope.
+  assert.ok(lines({
+    text: "x", kind: "contract-generated", post: "result >= 0",
+    domain: { score: { type: "uint8", min: 0, max: 10 } },
+  }, { scope: "block", blockName: "f", blockInputs: ["score"], fileLanguage: "typescript" })
+    .some((line) => /uint8, which TypeScript does not have/.test(line)));
+  // console.log belongs to JS/TS/Vue; forbidding it in Python is fine,
+  // requiring it there is not. nil/None/undefined likewise.
+  assert.ok(lines({ text: "must log", kind: "static-contains",
+    pattern: "console.log", language: "python" })
+    .some((line) => line.startsWith("error:pattern:")));
+  assert.deepEqual(validateRuleDefinition({ text: "No console.log",
+    kind: "static-forbids", pattern: "console.log", language: "python" }), []);
+  assert.ok(lines({ text: "result is never nil", kind: "contract-generated",
+    language: "rust", post: "result >= 0", domain: { score: { min: 0, max: 10 } } })
+    .some((line) => /nil, which Rust does not have/.test(line)));
+  // Unknown scope and scope/file mismatch are errors, never verdicts.
+  assert.ok(lines({ text: "x", kind: "static-forbids", pattern: "x", language: "cobol" })
+    .some((line) => line.startsWith("error:language:")));
+  assert.ok(lines({ text: "x", kind: "static-forbids", pattern: "x", language: "go" },
+    { scope: "block", blockName: "f", blockInputs: [], fileLanguage: "javascript" })
+    .some((line) => /scoped to Go but the block is in a JavaScript file/.test(line)));
+  // Semantics warnings: Go integer division, float equality.
+  assert.ok(lines({ text: "x", kind: "contract-generated", language: "go",
+    post: "result == score / 2", domain: { score: { type: "int", min: 0, max: 10 } } })
+    .some((line) => line.startsWith("warning:post:") && /integer division/.test(line)));
 });

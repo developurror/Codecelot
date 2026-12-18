@@ -51,9 +51,14 @@ Early. This repo has:
 - rules per block and for the whole project, labelled by how they
   were checked: static, runtime, generated cases (with shrunk
   counterexamples, saved on the rule and replayed first), bounded
-  exhaustive over a small domain, or proof checked (model) when Z3
-  proves the stated result model — plus a drift guard comparing the
-  model with the actual block, so a stale model fails loudly.
+  exhaustive over a small domain, proof checked (code subset) when
+  Z3 proves a translated simple pure JS/TS/Vue body, or proof
+  checked (model) when Z3 proves the stated result model — plus a
+  drift guard comparing the model with the actual block, so a stale
+  model fails loudly. Rules can be scoped to one language
+  (JavaScript/TypeScript/Vue/Python/Go/Rust); promises a language
+  cannot express, like uint in JavaScript, are flagged instead of
+  checked.
   Contract rules state preconditions, postconditions, and
   invariants over number, text, list, object, and operation-sequence
   domains, with one-click templates (range, conservation,

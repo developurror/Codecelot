@@ -652,3 +652,11 @@ test("pure block executor wiring in rule checks", () => {
   assert.match(client, /\/api\/agent\/pure-blocks/);
   assert.equal((app.match(/pureExecutor: createPureBlockExecutor/g) ?? []).length, 2);
 });
+
+test("rules tab offers language scope and code-subset proof wording", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /any language/);
+  assert.match(app, /ruleLanguages\.map/);
+  assert.match(app, /proof \(Z3 code subset or model\)/);
+  assert.match(app, /code-body proof:/);
+});

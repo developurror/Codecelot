@@ -31,6 +31,10 @@ Never upgrade a label. From weakest to strongest:
    cases (saved counterexamples first): agreement earns "+ generated
    drift guard", disagreement is **model drift** (stale model), and
    proof with no drift comparison is not a pass.
+6. **Proof checked (code subset)** — a simple pure JS/TS/Vue body
+   translated to SMT automatically; Z3 proved it. Mathematical
+   numbers only (no loops/effects/imports/async/float edges);
+   outside the subset the refusal is named and rung 5 applies.
 
 "Not checked yet" is a real answer. Say it plainly instead of
 implying safety you did not measure.
@@ -60,10 +64,10 @@ A contract has three clauses and a domain:
   Counterexamples are saved on the rule and replayed first, so a
   found failure becomes a permanent regression case; clear them in
   the rule card only when the rule's meaning changed.
-- **Model** (proof only) — the result as an expression, for example
-  `result == min(100, max(0, score))`. The obligation assumes the
-  domain, precondition, and invariant, and asks Z3 whether the
-  postcondition can fail for that model.
+- **Model** (proof fallback) — the result as an expression, for
+  example `result == min(100, max(0, score))`. Omit it when the body
+  is simple pure JS/TS/Vue: the body translates itself. State it for
+  loop/effectful bodies and Python/Go/Rust.
 
 Expressions are small and safe on purpose: arithmetic, comparisons,
 `&&`, `||`, `!`, field access, and `length()`, `abs()`, `min()`,
@@ -103,8 +107,8 @@ write those paths as files yourself.
   static text rules. A project contract only checks blocks whose
   inputs match the domain exactly — a `page` domain never runs on
   `input`/`data`/`options`/`props`/`user` unless the domain names
-  that input; no match is not checked. A project proof has no block
-  for the drift guard, so it never passes.
+  that input; no match is not checked. A project proof code-proves
+  exact-input blocks; with none, a model alone never passes.
 - **Block** (`blockName` set): result/domain/model rules. Read the
   block first so domain keys are its real inputs. Pure TS/Vue runs
   in the agent container; imports/side effects are not checked.
@@ -116,27 +120,29 @@ need `pattern` (empty checks nothing); `generated-no-throw` needs
 `domain`, `cases`, `seed`; `contract-generated`/`contract-bounded`
 need `post` (or `invariant`) and `domain` for every input used, `pre`
 when inputs are the caller's problem, generated also `cases`/`seed`,
-optional `model` adds the drift guard; `contract-proof` needs `post`,
-`domain`, and `model`, with `cases`/`seed` for the drift guard.
+optional `model` adds the drift guard; `contract-proof` needs `post`
+and `domain` (model only outside the code subset). `language`
+(javascript/typescript/vue/python/go/rust) scopes checking to
+matching files; foreign promises (uint in JS, nil in Rust) error.
 
 ### Examples
 
 Simple, project scope:
 
 ```json
-{"title":"No console.log","file":".codecelot/rules","mode":"append","newCode":"Do not use console.log statements in production code.","rule":{"text":"Do not use console.log statements in production code.","kind":"static-forbids","pattern":"console.log","enabled":true}}
+{"title":"No console.log","file":".codecelot/rules","mode":"append","newCode":"No console.log in production code.","rule":{"text":"No console.log in production code.","kind":"static-forbids","pattern":"console.log","enabled":true}}
 ```
 
 Generated, block scope — domain includes the breaking edge `page: 0`:
 
 ```json
-{"title":"Page result stays at least 1","file":".codecelot/rules","mode":"append","blockName":"loadFeed","newCode":"The page result is never below 1.","rule":{"text":"The page result is never below 1.","kind":"contract-generated","post":"result >= 1","domain":{"page":{"min":0,"max":200}},"cases":100,"seed":1,"enabled":true}}
+{"title":"Page at least 1","file":".codecelot/rules","mode":"append","blockName":"loadFeed","newCode":"Page result never below 1.","rule":{"text":"Page result never below 1.","kind":"contract-generated","post":"result >= 1","domain":{"page":{"min":0,"max":200}},"cases":100,"seed":1,"enabled":true}}
 ```
 
 Proof, block scope — domain reaches past both bounds:
 
 ```json
-{"title":"Clamp stays between 0 and 100","file":".codecelot/rules","mode":"append","blockName":"clampScore","newCode":"The clamped score is always between 0 and 100.","rule":{"text":"The clamped score is always between 0 and 100.","kind":"contract-proof","post":"result >= 0 && result <= 100","domain":{"score":{"min":-200,"max":300}},"model":"result == min(100, max(0, score))","cases":100,"seed":1,"enabled":true}}
+{"title":"Clamp 0..100","file":".codecelot/rules","mode":"append","blockName":"clampScore","newCode":"Clamped score stays 0..100.","rule":{"text":"Clamped score stays 0..100.","kind":"contract-proof","post":"result >= 0 && result <= 100","domain":{"score":{"min":-200,"max":300}},"cases":100,"seed":1,"enabled":true}}
 ```
 
 Adapt names/bounds to the real block; never copy `page`/`score` onto

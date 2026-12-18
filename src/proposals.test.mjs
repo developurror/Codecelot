@@ -214,6 +214,12 @@ test("plain-language rule drafts infer checkable fields", () => {
   });
   assert.equal(json.rule.kind, "contract-proof");
   assert.equal(json.rule.model, "result == min(100, score)");
+
+  const scoped = normalizeProposal({
+    file: ".codecelot/rules", mode: "append",
+    newCode: '{"text":"Score is uint in Go","kind":"contract-generated","language":"golang","post":"result >= 0","domain":{"score":{"type":"uint","min":0,"max":10}}}',
+  });
+  assert.equal(scoped.rule.language, "go");
 });
 
 test("verbose rule proposals shrink to one short sentence, no leaked instructions", () => {

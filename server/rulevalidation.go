@@ -119,6 +119,15 @@ func validateRuleProposal(rule *ruleProposal, blockName string) []ruleValidation
 			"Choose static-contains, static-forbids, runtime-no-throw, generated-no-throw, contract-generated, contract-bounded, or contract-proof.")
 		return issues
 	}
+	language := normalizeRuleLanguage(rule.Language)
+	if strings.TrimSpace(rule.Language) != "" && language == "" {
+		addRuleIssue(&issues, "error", "language",
+			fmt.Sprintf("Unknown rule language %q.", rule.Language),
+			"Use javascript, typescript, vue, python, go, or rust, or leave the language scope empty.")
+	}
+	if language != "" {
+		validateRuleLanguageApplicability(rule, language, &issues)
+	}
 	contract := kind == "contract-generated" || kind == "contract-bounded" || kind == "contract-proof"
 	if !contract {
 		if (kind == "static-contains" || kind == "static-forbids") && strings.TrimSpace(rule.Pattern) == "" {
@@ -152,6 +161,9 @@ func validateRuleProposal(rule *ruleProposal, blockName string) []ruleValidation
 				"Use the block parameter's exact name; result, output, old, and result2 are reserved.")
 		}
 	}
+	if language != "" {
+		validateRuleDomainTypes(domain, language, &issues)
+	}
 	likely := likelyRuleInput(rule.Text)
 	if len(domainKeys) == 0 {
 		example := likely
@@ -174,8 +186,15 @@ func validateRuleProposal(rule *ruleProposal, blockName string) []ruleValidation
 			"Add a result promise such as result >= 1, or an invariant that must stay true.")
 	}
 	if kind == "contract-proof" && strings.TrimSpace(rule.Model) == "" {
-		addRuleIssue(&issues, "error", "model", "A proof rule has no result model for Z3 to prove.",
-			"Add a model such as result == min(100, max(0, score)), using a domain input name.")
+		if language == "python" || language == "go" || language == "rust" {
+			addRuleIssue(&issues, "error", "model",
+				fmt.Sprintf("A proof rule has no result model, and code-body proof does not cover %s yet.", language),
+				"Add a model such as result == min(100, max(0, score)), using a domain input name.")
+		} else {
+			addRuleIssue(&issues, "warning", "model",
+				"A proof rule has no result model; checking will try to translate the block body itself (simple pure JavaScript/TypeScript/Vue subset).",
+				"Add a model only if the body is outside that subset, for the model proof plus drift guard.")
+		}
 	}
 	if strings.TrimSpace(rule.Model) != "" && strings.TrimSpace(rule.Post) == "" && strings.TrimSpace(rule.Invariant) == "" {
 		addRuleIssue(&issues, "error", "model", "The model has no postcondition or invariant to prove.",
@@ -266,4 +285,92 @@ func validateRuleProposal(rule *ruleProposal, blockName string) []ruleValidation
 		}
 	}
 	return issues
+}
+
+// Language applicability mirror: concrete type names and APIs a
+// language does not have are definition errors, so a uint promise
+// never manufactures a verdict in JavaScript. The editor validator
+// (src/proof.ts) is richer; this catches the same drafts server-side.
+var ruleLanguageTypes = map[string]map[string]bool{
+	"javascript": {"number": true, "string": true, "boolean": true, "bigint": true, "symbol": true, "object": true, "undefined": true},
+	"typescript": {"number": true, "string": true, "boolean": true, "bigint": true, "symbol": true, "object": true, "undefined": true, "unknown": true, "any": true, "never": true, "void": true},
+	"vue":        {"number": true, "string": true, "boolean": true, "bigint": true, "symbol": true, "object": true, "undefined": true, "unknown": true, "any": true, "never": true, "void": true},
+	"python":     {"int": true, "float": true, "str": true, "bool": true, "list": true, "dict": true, "set": true, "tuple": true, "bytes": true},
+	"go":         {"int": true, "int8": true, "int16": true, "int32": true, "int64": true, "uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true, "uintptr": true, "float32": true, "float64": true, "string": true, "bool": true, "byte": true, "rune": true, "slice": true, "map": true, "error": true},
+	"rust":       {"i8": true, "i16": true, "i32": true, "i64": true, "i128": true, "u8": true, "u16": true, "u32": true, "u64": true, "u128": true, "f32": true, "f64": true, "bool": true, "char": true, "String": true, "str": true, "Vec": true, "usize": true, "isize": true, "Option": true, "Result": true},
+}
+
+var ruleConcreteTypes = map[string]bool{}
+
+func init() {
+	for _, types := range ruleLanguageTypes {
+		for name := range types {
+			if name != "number" && name != "string" && name != "boolean" && name != "object" {
+				ruleConcreteTypes[name] = true
+			}
+		}
+	}
+}
+
+func validateRuleDomainTypes(domain map[string]any, language string, issues *[]ruleValidationIssue) {
+	var walk func(spec any)
+	walk = func(spec any) {
+		record, ok := spec.(map[string]any)
+		if !ok {
+			return
+		}
+		if typeName, ok := record["type"].(string); ok && ruleConcreteTypes[typeName] &&
+			!ruleLanguageTypes[language][typeName] {
+			addRuleIssue(issues, "error", "domain",
+				fmt.Sprintf("domain requires type %s, which %s does not have, so this rule cannot apply there.", typeName, language),
+				"Use a domain this language can express (for example an integer domain with min 0 instead of uint in JavaScript), or scope the rule to a language that has "+typeName+".")
+		}
+		for _, key := range []string{"items", "operations"} {
+			walk(record[key])
+		}
+		if fields, ok := record["fields"].(map[string]any); ok {
+			for _, field := range fields {
+				walk(field)
+			}
+		}
+	}
+	for _, spec := range domain {
+		walk(spec)
+	}
+}
+
+func validateRuleLanguageApplicability(rule *ruleProposal, language string, issues *[]ruleValidationIssue) {
+	// APIs and absence words belonging to another language. Forbidding
+	// a foreign API is legitimate; requiring it is not.
+	apis := []struct {
+		text      string
+		languages map[string]bool
+	}{
+		{"console.log", map[string]bool{"javascript": true, "typescript": true, "vue": true}},
+		{"fmt.Print", map[string]bool{"go": true}},
+		{"println!", map[string]bool{"rust": true}},
+		{"undefined", map[string]bool{"javascript": true, "typescript": true, "vue": true}},
+		{"None", map[string]bool{"python": true}},
+		{"nil", map[string]bool{"go": true}},
+		{"null", map[string]bool{"javascript": true, "typescript": true, "vue": true}},
+	}
+	haystacks := []struct{ field, text string }{
+		{"text", rule.Text}, {"pre", rule.Pre}, {"post", rule.Post},
+		{"invariant", rule.Invariant}, {"model", rule.Model},
+	}
+	if rule.Kind == "static-contains" {
+		haystacks = append(haystacks, struct{ field, text string }{"pattern", rule.Pattern})
+	}
+	for _, api := range apis {
+		if api.languages[language] {
+			continue
+		}
+		for _, haystack := range haystacks {
+			if strings.Contains(haystack.text, api.text) {
+				addRuleIssue(issues, "error", haystack.field,
+					fmt.Sprintf("%s mentions %s, which %s does not have, so this rule cannot apply there.", haystack.field, api.text, language),
+					"State the promise with this language's own names, or scope the rule to the language it belongs to.")
+			}
+		}
+	}
 }

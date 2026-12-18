@@ -174,7 +174,7 @@ const builtInTools = [
     description: "Check the project's rules in the editor, optionally for one file or block. Saved counterexamples replay first; model drift is a stale-model failure. Broken results carry locations (file, line, column, snippet). Poorly defined rules do not run; they return validationIssues with plain fixes.",
     inputSchema: objectSchema({ file: fileProperty, block: blockNameProperty }) },
   { name: "proof_obligation", annotations: checkAnnotations,
-    description: "Export SMT-LIB proof obligations for contract-proof rules. Exporting is not proving; check_rules runs Z3 and the drift guard.",
+    description: "Export SMT-LIB proof obligations for contract-proof rules. Exporting is not proving; check_rules runs Z3 on a translated simple pure JS/TS/Vue body (proof checked, code subset) or on the stated model with the drift guard.",
     inputSchema: objectSchema({ file: fileProperty, block: blockNameProperty }) },
   { name: "run_chain", annotations: checkAnnotations,
     description: "Run a graph chain in the editor debugger: blocks in order, each output feeding the next input.",

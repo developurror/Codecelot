@@ -717,7 +717,7 @@ func TestStructuredRuleProposalSurvivesCleanAndDraftPrompt(t *testing.T) {
 	}
 
 	prompt := draftProposalPrompt(&expectedProposal{Kind: "rule", File: ".codecelot/rules"})
-	for _, want := range []string{`"rule"`, "contract-proof", "result == min(100, max(0, score))", ".codecelot/project.json"} {
+	for _, want := range []string{`"rule"`, "contract-proof", "simple pure JS/TS/Vue bodies translate for Z3", "language optionally scopes", ".codecelot/project.json"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("draft prompt missing %q: %s", want, prompt)
 		}
