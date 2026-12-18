@@ -350,17 +350,25 @@ Slice 1 (2026-12-17) reads the configs a project already has instead
 of inventing new ones. The Go server detects them read-only
 (`GET /api/language`, `server/language.go`): EditorConfig,
 tsconfig/jsconfig, VS Code settings, ESLint, Prettier, Biome,
-Stylelint, package.json tool keys, and agent markdown (`SKILLS.md`,
+Stylelint, Vite, package.json tool keys, and agent markdown (`SKILLS.md`,
 `AGENTS.md`, `CLAUDE.md`, `.cursor/rules`, Copilot instructions).
 Small declarative configs ship their text; code configs and markdown
-are named only, never executed. `src/languageSupport.ts` parses
+are named only, never executed (Vite configs ship for static alias
+parsing only). tsconfig `extends` targets the walk skips — a
+`base.json`, or a package base in `node_modules` — are read too and
+marked `extends target`. `src/languageSupport.ts` parses
 EditorConfig (globs, nearest-folder merge, `root = true`), tsconfig
-basics (`newLine`, `baseUrl`, `paths`), and VS Code settings, and
+basics (`newLine`, `baseUrl`, `paths`, following `extends` string/array
+chains with each inherited value keeping its origin folder; cycles
+stop, unresolved entries are named), Vite `resolve.alias` (object and
+array form, regex finds, `path.resolve`/`join`,
+`fileURLToPath(new URL(...))`, `import.meta.dirname`; dynamic forms
+are skipped, first match wins), and VS Code settings, and
 layers them over Codecelot's lint settings with a named source per
 rule, shown in Settings ▸ Linting. Indent, trim, end-of-line, and
 final-newline rules apply on save; config files are never rewritten.
-tsconfig aliases resolve the Project panel's import/export
-connections across TS/Vue sources.
+Vite aliases, then tsconfig aliases/baseUrl, resolve the Project
+panel's import/export connections across TS/Vue sources.
 
 Slice 2 (2026-12-17) runs language servers in the agent container
 (`agent/lsp.mjs`, proxied as `POST /api/agent/lsp`): TypeScript and
@@ -382,9 +390,10 @@ a strip above the editor, sandwiched under the first error line, and
 as badges on the graph blocks they fall in. Displayed diagnostics
 freeze while typing, so unfinished code gets no new highlights.
 Completion (Ctrl+Space, or typing a dot after a short configurable
-pause; popup above the caret line, arrow keys, Enter/Tab, Esc or
-clicking outside closes), hover, and go to
-definition use the same session; shortcuts are remappable. Without
+pause; popup anchored to the measured caret, arrow keys, Enter/Tab,
+Esc or clicking outside closes; auto-import side edits apply with the
+item), hover, and go to definition use the same session; shortcuts
+are remappable. Without
 the agent container, or for other languages, the strip says so
 plainly and the built-in save-time checks still run. Secret files
 are never sent to a server.
@@ -405,8 +414,31 @@ rule. Fixing is explicit: the Fix with ESLint button applies
 and caret kept), and fix-on-save is opt-in, off by default. No
 config, ESLint not installed, an ignored file, a config/plugin
 failure, or the agent container being down each say so plainly in
-the strip; none of them blocks saving. Prettier, Biome, and
-Stylelint are still detected only.
+the strip; none of them blocks saving.
+
+Slice 4 (2026-12-18) is language depth. The editor syncs the whole
+document set (loaded sources, whole-file drafts, open file on top;
+caps named when trimmed, stale documents closed) on the same
+idle/save timing, so project diagnostics cover other files: a Project
+chip in the strip opens the grouped list, rows jump explicitly, and
+the status bar tooltip carries project totals. Rename (prepare +
+dialog), references with snippets, and code actions (edit, resolve,
+command) run through the same sessions; workspace edits apply as
+unsaved text — open file in the editor, other files as whole-file
+drafts — and refuse whole when the server asks for file
+create/rename/delete, an outside/secret target, or a target with an
+unsaved block draft. Command `workspace/applyEdit` requests are
+captured and returned for explicit apply, never written by the
+server. Project Prettier, Biome, and Stylelint run in the agent
+container (`agent/project-tools.mjs`, proxied as
+`POST /api/agent/project-tools`) only on an explicit Format/Check/Fix
+click (tools button, Shift+Alt+F): nearest project install and
+config, stdin text (Biome check lints a temp copy in the container,
+since its stdin lint only fixes), fixed/formatted text back unsaved,
+diagnostics as a clickable list. Biome fix applies safe fixes only. No bundled substitute, no format-on-save; missing
+install/config, ignored files, and tool failures say so plainly.
+Stylelint without a config is named instead of run into its error;
+Prettier/Biome without a config use their defaults and say so.
 
 The Skills tab (same slice) is the one home for agent markdown:
 `server/agent_skills.go` discovers `CODECELOT.md`, `RULE.md`, `SKILLS.md`,

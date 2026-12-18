@@ -72,7 +72,7 @@ func (config serverConfig) handleAgentHealth(response http.ResponseWriter, reque
 }
 
 // handleAgentLsp forwards one language-server action (diagnostics,
-// completion, hover, definition) to the sidecar, where the servers
+// completion, hover, definition, references, rename, code actions) to the sidecar, where the servers
 // run inside the agent container boundary.
 func (config serverConfig) handleAgentLsp(response http.ResponseWriter, request *http.Request) {
 	config.proxyAgent(response, request, "/lsp")
@@ -83,6 +83,13 @@ func (config serverConfig) handleAgentLsp(response http.ResponseWriter, request 
 // runs inside the agent container boundary.
 func (config serverConfig) handleAgentEslint(response http.ResponseWriter, request *http.Request) {
 	config.proxyAgent(response, request, "/eslint")
+}
+
+// handleAgentProjectTools forwards one explicit Prettier/Biome/
+// Stylelint run to the sidecar, where the project's own tool runs
+// inside the agent container boundary.
+func (config serverConfig) handleAgentProjectTools(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/project-tools")
 }
 
 // handleAgentPureBlocks forwards one pure TS/Vue block batch to the

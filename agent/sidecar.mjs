@@ -11,6 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LspManager } from "./lsp.mjs";
 import { EslintRunner } from "./eslint.mjs";
+import { ProjectToolRunner } from "./project-tools.mjs";
 import { PureBlockRunner } from "./pure-blocks.mjs";
 import { TerminalManager } from "./pty.mjs";
 
@@ -1462,6 +1463,14 @@ const eslintRunner = new EslintRunner({
   childEnv,
 });
 
+// Project Prettier/Biome/Stylelint also run here, explicit clicks
+// only: they execute project config/plugins like ESLint does.
+const projectToolRunner = new ProjectToolRunner({
+  workspaceRoot,
+  projectDirFor: projectDir,
+  childEnv,
+});
+
 // Pure TS/Vue contract blocks run here too: the adapter purity-checks
 // and transpiles one function, never the project or its imports.
 const pureBlockRunner = new PureBlockRunner({
@@ -1505,16 +1514,22 @@ const server = createServer(async (request, response) => {
         defaultModel,
       });
     } else if (request.method === "POST" && url.pathname === "/lsp") {
-      // One language action: document, diagnostics, completion,
-      // hover, definition, status. File text rides along so unsaved
-      // edits are what the server sees; cap matches the editor's.
-      const body = await readBody(request, 3 * 1024 * 1024);
+      // One language action: document(s), diagnostics, completion,
+      // hover, definition, references, rename, code actions, status.
+      // File text rides along so unsaved edits are what the server
+      // sees; the document set is capped again inside the manager.
+      const body = await readBody(request, 12 * 1024 * 1024);
       sendJson(response, 200, await lspManager.handle(body));
     } else if (request.method === "POST" && url.pathname === "/eslint") {
       // One ESLint run on the text sent (unsaved edits included);
       // fix:true is the opt-in fix-dry-run, nothing is written here.
       const body = await readBody(request, 3 * 1024 * 1024);
       sendJson(response, 200, await eslintRunner.handle(body));
+    } else if (request.method === "POST" && url.pathname === "/project-tools") {
+      // One explicit project-tool run (Prettier/Biome/Stylelint) on
+      // the text sent, or a status listing. Nothing is written here.
+      const body = await readBody(request, 3 * 1024 * 1024);
+      sendJson(response, 200, await projectToolRunner.handle(body));
     } else if (request.method === "POST" && url.pathname === "/pure-blocks") {
       // One pure TS/Vue block on a batch of JSON inputs. File text
       // rides along so unsaved edits are checked; the adapter caps

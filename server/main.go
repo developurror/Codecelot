@@ -129,6 +129,7 @@ func newHandler(config serverConfig) http.Handler {
 	mux.HandleFunc("GET /api/agent/health", config.handleAgentHealth)
 	mux.HandleFunc("POST /api/agent/lsp", config.handleAgentLsp)
 	mux.HandleFunc("POST /api/agent/eslint", config.handleAgentEslint)
+	mux.HandleFunc("POST /api/agent/project-tools", config.handleAgentProjectTools)
 	mux.HandleFunc("POST /api/agent/pure-blocks", config.handleAgentPureBlocks)
 	mux.HandleFunc("POST /api/agent/prompt", config.handleAgentPrompt)
 	mux.HandleFunc("POST /api/agent/run", config.handleAgentRun)

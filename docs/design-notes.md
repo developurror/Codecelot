@@ -13,8 +13,10 @@ TypeScript/JavaScript/Vue, completion first) are built. Slice 3
 (2026-12-17) runs project ESLint in the agent container (diagnostics,
 explicit fix, opt-in fix-on-save) and adds the Skills tab: every
 agent markdown file listed, editable, enable/disable per file, agent
-improvements by proposal only. Still to come: Prettier/Biome/Stylelint
-running, more language servers.
+improvements by proposal only. Slice 4 (2026-12-18) adds rename,
+references, code actions, multi-file diagnostics, tsconfig `extends`,
+Vite aliases, and explicit project Prettier/Biome/Stylelint runs in
+the agent container. Still to come: more language servers.
 
 ### What is it?
 

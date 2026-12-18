@@ -814,7 +814,8 @@ export function findTypeMismatches(source: string): TypeMismatch[] {
 export type ShortcutAction =
   | "find" | "replace" | "save" | "comment" | "duplicateLine" | "moveLineUp"
   | "moveLineDown" | "deleteLine" | "indent" | "outdent" | "goToLine" | "closeDialog"
-  | "completion" | "hover" | "definition";
+  | "completion" | "hover" | "definition" | "rename" | "references"
+  | "codeActions" | "projectTools";
 
 export const shortcutLabels: Record<ShortcutAction, string> = {
   find: "Find",
@@ -832,6 +833,10 @@ export const shortcutLabels: Record<ShortcutAction, string> = {
   completion: "Code completion",
   hover: "Hover information",
   definition: "Go to definition",
+  rename: "Rename symbol",
+  references: "Find references",
+  codeActions: "Code actions",
+  projectTools: "Format / check tools",
 };
 
 export const defaultShortcuts: Record<ShortcutAction, string> = {
@@ -850,6 +855,10 @@ export const defaultShortcuts: Record<ShortcutAction, string> = {
   completion: "ctrl+space",
   hover: "alt+h",
   definition: "f12",
+  rename: "f2",
+  references: "shift+f12",
+  codeActions: "ctrl+.",
+  projectTools: "shift+alt+f",
 };
 
 // bindingFromEvent names a key press like "ctrl+shift+d" for storage.
@@ -857,8 +866,7 @@ export function bindingFromEvent(event: { key: string; ctrlKey: boolean; metaKey
   const parts: string[] = [];
   if (event.ctrlKey || event.metaKey) parts.push("ctrl");
   if (event.altKey) parts.push("alt");
-  if (event.shiftKey && event.key.length > 1) parts.push("shift");
-  else if (event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) parts.push("shift");
+  if (event.shiftKey) parts.push("shift");
   parts.push(event.key === " " ? "space" : event.key.toLowerCase());
   return parts.join("+");
 }

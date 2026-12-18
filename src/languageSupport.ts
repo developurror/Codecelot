@@ -3,14 +3,16 @@
 // Biome, Stylelint, agent markdown) instead of inventing new ones.
 // Detection is read-only; nothing here rewrites a config file. The
 // editor honours EditorConfig + tsconfig basics (indent, end of line,
-// trim, final newline) and tsconfig path aliases for import wires.
+// trim, final newline), tsconfig extends chains, and tsconfig/Vite
+// path aliases for import wires. Vite configs are parsed statically,
+// never executed.
 
 import { parseBlocks, type CodeBlock } from "./blocks.ts";
 import type { LintSettings } from "./editor.ts";
 
 export type ConfigKind =
   | "editorconfig" | "tsconfig" | "vscode" | "eslint" | "prettier"
-  | "biome" | "stylelint" | "agent-markdown" | "package";
+  | "biome" | "stylelint" | "vite" | "agent-markdown" | "package";
 
 export interface DetectedConfig {
   kind: ConfigKind;
@@ -29,6 +31,7 @@ export const configKindLabels: Record<ConfigKind, string> = {
   prettier: "Prettier",
   biome: "Biome",
   stylelint: "Stylelint",
+  vite: "Vite",
   "agent-markdown": "Agent instructions",
   package: "package.json",
 };
@@ -37,6 +40,7 @@ const eslintNames = /^eslint\.config\.(js|mjs|cjs|ts|mts|cts)$|^\.eslintrc(\.(js
 const prettierNames = /^\.prettierrc(\.(json|json5|ya?ml|toml|js|cjs|mjs))?$|^prettier\.config\.(js|cjs|mjs|ts)$/;
 const stylelintNames = /^\.stylelintrc(\.(json|ya?ml|js|cjs|mjs))?$|^stylelint\.config\.(js|cjs|mjs|ts)$/;
 const tsconfigNames = /^(ts|js)config(\.[\w-]+)?\.json$/;
+const viteNames = /^vite\.config\.(js|mjs|cjs|ts|mts|cts)$/;
 
 // classifyConfigPath names one project-relative path, or "" when it is
 // not a config Codecelot recognises. Pure path check, no file reading.
@@ -53,6 +57,7 @@ export function classifyConfigPath(path: string): { kind: ConfigKind; label: str
   }
   if (prettierNames.test(name)) return { kind: "prettier", label: "Prettier config" };
   if (name === "biome.json" || name === "biome.jsonc") return { kind: "biome", label: "Biome config" };
+  if (viteNames.test(name)) return { kind: "vite", label: "Vite config" };
   if (stylelintNames.test(name)) return { kind: "stylelint", label: "Stylelint config" };
   if (name === "package.json") return { kind: "package", label: "package.json" };
   if (name === "CODECELOT.md" || name === "RULE.md" || name === "SKILLS.md" || name === "AGENTS.md" || name === "CLAUDE.md") {
@@ -298,47 +303,429 @@ export interface TsConfigInfo {
   path: string;
   dir: string;
   newLine: "lf" | "crlf" | "";
+  // Project-relative folder baseUrl resolved to ("" = project root or
+  // unset; hasBaseUrl tells the two apart).
   baseUrl: string;
+  hasBaseUrl: boolean;
+  // Alias targets already resolved to project-relative paths.
   paths: Record<string, string[]>;
+  hasPaths: boolean;
   strict: boolean | null;
   target: string;
   module: string;
+  extends: string[];
+  unresolvedExtends: string[];
 }
 
-// tsConfigInfo reads the basics Codecelot honours from one
-// tsconfig/jsconfig: newLine, baseUrl + paths aliases, and a few
-// display facts. extends chains are not followed yet.
-export function tsConfigInfo(config: DetectedConfig): TsConfigInfo {
-  const parsed = asRecord(parseJsonc(config.content));
-  const options = asRecord(parsed.compilerOptions);
-  const paths: Record<string, string[]> = {};
-  for (const [alias, targets] of Object.entries(asRecord(options.paths))) {
-    if (Array.isArray(targets)) {
-      paths[alias] = targets.filter((target): target is string => typeof target === "string");
-    }
-  }
-  const newLine = typeof options.newLine === "string" ? options.newLine.toLowerCase() : "";
+function emptyTsConfigInfo(config: DetectedConfig): TsConfigInfo {
   return {
     path: config.path,
     dir: dirOf(config.path),
-    newLine: newLine === "crlf" ? "crlf" : newLine === "lf" ? "lf" : "",
-    baseUrl: typeof options.baseUrl === "string" ? options.baseUrl : "",
-    paths,
-    strict: typeof options.strict === "boolean" ? options.strict : null,
-    target: typeof options.target === "string" ? options.target : "",
-    module: typeof options.module === "string" ? options.module : "",
+    newLine: "",
+    baseUrl: "",
+    hasBaseUrl: false,
+    paths: {},
+    hasPaths: false,
+    strict: null,
+    target: "",
+    module: "",
+    extends: [],
+    unresolvedExtends: [],
   };
 }
 
+// extendsList reads the extends field: one string or an array, applied
+// left to right with later entries winning over earlier ones.
+function extendsList(parsed: Record<string, unknown>): string[] {
+  if (typeof parsed.extends === "string") return [parsed.extends];
+  if (Array.isArray(parsed.extends)) {
+    return parsed.extends.filter((entry): entry is string => typeof entry === "string");
+  }
+  return [];
+}
+
+// extendsTarget finds the detected config an extends entry names:
+// relative paths (with or without .json), or a package config the
+// server read out of node_modules for exactly this purpose.
+function extendsTarget(
+  fromConfig: DetectedConfig,
+  specifier: string,
+  configs: DetectedConfig[],
+): DetectedConfig | null {
+  const byPath = new Map(configs.map((config) => [config.path, config]));
+  const candidates: string[] = [];
+  if (specifier.startsWith("./") || specifier.startsWith("../") || specifier.startsWith("/")) {
+    const joined = specifier.startsWith("/")
+      ? normalizePath(specifier)
+      : normalizePath(`${dirOf(fromConfig.path)}/${specifier}`);
+    candidates.push(joined);
+    if (!joined.endsWith(".json")) candidates.push(`${joined}.json`);
+  } else {
+    // Package form: "@tsconfig/node20", "foo/base.json", and nested
+    // node_modules near the extending config all get a chance.
+    let dir = dirOf(fromConfig.path);
+    while (true) {
+      const prefix = dir ? `${dir}/node_modules/${specifier}` : `node_modules/${specifier}`;
+      candidates.push(prefix, `${prefix}.json`, `${prefix}/tsconfig.json`);
+      if (!dir) break;
+      dir = dirOf(dir);
+    }
+  }
+  for (const candidate of candidates) {
+    const found = byPath.get(candidate);
+    if (found && found.kind === "tsconfig") return found;
+  }
+  return null;
+}
+
+function resolveTsConfig(
+  config: DetectedConfig,
+  configs: DetectedConfig[],
+  seen: Set<string>,
+): TsConfigInfo {
+  const info = emptyTsConfigInfo(config);
+  if (seen.has(config.path)) return info; // extends cycle: stop, keep own fields below
+  seen.add(config.path);
+  const parsed = asRecord(parseJsonc(config.content));
+  const options = asRecord(parsed.compilerOptions);
+  info.extends = extendsList(parsed);
+  for (const specifier of info.extends) {
+    const parentConfig = extendsTarget(config, specifier, configs);
+    if (!parentConfig) {
+      info.unresolvedExtends.push(specifier);
+      continue;
+    }
+    const parent = resolveTsConfig(parentConfig, configs, seen);
+    // Inherited values are already project-relative, so an inherited
+    // baseUrl/paths keeps pointing at the parent config's folder.
+    if (parent.newLine) info.newLine = parent.newLine;
+    if (parent.hasBaseUrl) {
+      info.baseUrl = parent.baseUrl;
+      info.hasBaseUrl = true;
+    }
+    if (parent.hasPaths) {
+      info.paths = parent.paths;
+      info.hasPaths = true;
+    }
+    if (parent.strict !== null) info.strict = parent.strict;
+    if (parent.target) info.target = parent.target;
+    if (parent.module) info.module = parent.module;
+    info.unresolvedExtends.push(...parent.unresolvedExtends);
+  }
+  const newLine = typeof options.newLine === "string" ? options.newLine.toLowerCase() : "";
+  if (newLine === "crlf" || newLine === "lf") info.newLine = newLine;
+  if (typeof options.baseUrl === "string") {
+    info.baseUrl = normalizePath(`${info.dir}/${options.baseUrl}`);
+    info.hasBaseUrl = true;
+  }
+  if (options.paths && typeof options.paths === "object") {
+    const paths: Record<string, string[]> = {};
+    // Targets are relative to the effective baseUrl when one is set
+    // (own or inherited), otherwise to this config's folder.
+    const base = info.hasBaseUrl ? info.baseUrl : info.dir;
+    for (const [alias, targets] of Object.entries(asRecord(options.paths))) {
+      if (!Array.isArray(targets)) continue;
+      paths[alias] = targets
+        .filter((target): target is string => typeof target === "string")
+        .map((target) => target.startsWith("/")
+          ? target
+          : normalizePath(base ? `${base}/${target}` : target));
+    }
+    info.paths = paths;
+    info.hasPaths = true;
+  }
+  if (typeof options.strict === "boolean") info.strict = options.strict;
+  if (typeof options.target === "string") info.target = options.target;
+  if (typeof options.module === "string") info.module = options.module;
+  info.unresolvedExtends = [...new Set(info.unresolvedExtends)];
+  return info;
+}
+
+// tsConfigInfo reads the basics Codecelot honours from one
+// tsconfig/jsconfig, following its extends chain through the other
+// detected configs: newLine, baseUrl + paths aliases, display facts.
+export function tsConfigInfo(
+  config: DetectedConfig,
+  configs: DetectedConfig[] = [config],
+): TsConfigInfo {
+  return resolveTsConfig(config, configs, new Set());
+}
+
 // nearestTsConfig picks the tsconfig whose folder contains the file,
-// closest folder first; a root config is the fallback.
+// closest folder first; a root config is the fallback. Configs read
+// from node_modules for extends never count as a file's own config.
 export function nearestTsConfig(configs: DetectedConfig[], filePath: string): TsConfigInfo | null {
   const infos = configs
-    .filter((config) => config.kind === "tsconfig" && config.content)
-    .map(tsConfigInfo)
+    .filter((config) =>
+      config.kind === "tsconfig" && config.content
+      && !config.path.split("/").includes("node_modules")
+      && config.detail !== "extends target")
+    .map((config) => tsConfigInfo(config, configs))
     .filter((info) => info.dir === "" || filePath.startsWith(`${info.dir}/`))
     .sort((left, right) => right.dir.length - left.dir.length);
   return infos[0] ?? null;
+}
+
+// --- Vite aliases -------------------------------------------------------
+// Vite's resolve.alias maps import prefixes to folders, e.g.
+// { "@": "/src" } or [{ find: /^@\/(.*)$/, replacement: "$1" }]. The
+// config is code, so Codecelot reads it statically and never runs it:
+// plain strings, path.resolve/join, fileURLToPath(new URL(...)), and
+// import.meta.dirname forms resolve; anything dynamic is skipped.
+
+export interface ViteAlias {
+  find: string;
+  regex: RegExp | null;
+  // Project-relative replacement folder ("" = project root).
+  replacement: string;
+}
+
+export interface ViteConfigInfo {
+  path: string;
+  dir: string;
+  aliases: ViteAlias[];
+}
+
+// readQuoted reads one quoted string starting at index. Returns the
+// value and the index just past the closing quote, or null.
+function readQuoted(text: string, index: number): { value: string; end: number } | null {
+  const quote = text[index];
+  if (quote !== '"' && quote !== "'" && quote !== "`") return null;
+  let value = "";
+  for (let cursor = index + 1; cursor < text.length; cursor += 1) {
+    const char = text[cursor];
+    if (char === "\\") {
+      value += text[cursor + 1] ?? "";
+      cursor += 1;
+      continue;
+    }
+    if (char === quote) return { value, end: cursor + 1 };
+    if (quote === "`" && char === "$" && text[cursor + 1] === "{") return null;
+    value += char;
+  }
+  return null;
+}
+
+// skipSpaceAndComments moves past whitespace and comments.
+function skipSpaceAndComments(text: string, index: number): number {
+  let cursor = index;
+  while (cursor < text.length) {
+    if (/\s/.test(text[cursor])) { cursor += 1; continue; }
+    if (text.startsWith("//", cursor)) {
+      const end = text.indexOf("\n", cursor);
+      cursor = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    if (text.startsWith("/*", cursor)) {
+      const end = text.indexOf("*/", cursor + 2);
+      cursor = end < 0 ? text.length : end + 2;
+      continue;
+    }
+    break;
+  }
+  return cursor;
+}
+
+// bracketEnd finds the index just past the bracket matching the one
+// at start, honouring strings, regexes (roughly), and comments.
+function bracketEnd(text: string, start: number): number {
+  const open = text[start];
+  const close = open === "{" ? "}" : open === "[" ? "]" : ")";
+  let depth = 0;
+  for (let cursor = start; cursor < text.length; cursor += 1) {
+    const char = text[cursor];
+    if (char === '"' || char === "'" || char === "`") {
+      const quoted = readQuoted(text, cursor);
+      if (quoted) { cursor = quoted.end - 1; continue; }
+    }
+    if (text.startsWith("//", cursor)) {
+      const end = text.indexOf("\n", cursor);
+      cursor = end < 0 ? text.length : end;
+      continue;
+    }
+    if (text.startsWith("/*", cursor)) {
+      const end = text.indexOf("*/", cursor + 2);
+      cursor = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    if (char === open) depth += 1;
+    else if (char === close) {
+      depth -= 1;
+      if (depth === 0) return cursor + 1;
+    }
+  }
+  return text.length;
+}
+
+// splitTopLevel splits an object/array body on commas that sit at
+// depth zero, so nested values stay in one entry.
+function splitTopLevel(body: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let cursor = 0; cursor < body.length; cursor += 1) {
+    const char = body[cursor];
+    if (char === '"' || char === "'" || char === "`") {
+      const quoted = readQuoted(body, cursor);
+      if (quoted) { cursor = quoted.end - 1; continue; }
+    }
+    if (char === "{" || char === "[" || char === "(") depth += 1;
+    else if (char === "}" || char === "]" || char === ")") depth -= 1;
+    else if (char === "," && depth === 0) {
+      parts.push(body.slice(start, cursor));
+      start = cursor + 1;
+    }
+  }
+  parts.push(body.slice(start));
+  return parts.map((part) => part.trim()).filter(Boolean);
+}
+
+// aliasReplacement resolves one replacement expression to a
+// project-relative folder, or null when it is not a static form.
+function aliasReplacement(expression: string, configDir: string): string | null {
+  const text = expression.trim();
+  const quoted = readQuoted(text, 0);
+  if (quoted && text.slice(quoted.end).trim() === "") {
+    const value = quoted.value;
+    // "/src" is relative to the Vite root (the config folder here);
+    // "./src" and plain "src/$1" are relative to it too.
+    if (value.startsWith("/") || value.startsWith("./") || value.startsWith("../")) {
+      return normalizePath(`${configDir}/${value}`);
+    }
+    return normalizePath(configDir ? `${configDir}/${value}` : value);
+  }
+  // path.resolve(__dirname, "src") / resolve(import.meta.dirname, "src")
+  // / path.join(__dirname, "src") with one or more string parts.
+  const call = text.match(
+    /^(?:path\s*\.\s*)?(?:resolve|join)\s*\(\s*(?:__dirname|import\.meta\.dirname|process\.cwd\(\)|import\.meta\.url)\s*(?:,([\s\S]*))?\)$/,
+  );
+  if (call) {
+    const parts = call[1] ? splitTopLevel(call[1]) : [];
+    const segments: string[] = [];
+    for (const part of parts) {
+      const partQuoted = readQuoted(part.trim(), 0);
+      if (!partQuoted || part.trim().slice(partQuoted.end).trim() !== "") return null;
+      segments.push(partQuoted.value);
+    }
+    return normalizePath([configDir, ...segments].join("/"));
+  }
+  // fileURLToPath(new URL("./src", import.meta.url))
+  const urlCall = text.match(
+    /^fileURLToPath\s*\(\s*new\s+URL\s*\(\s*(["'`])([^"'`]*)\1\s*,\s*import\.meta\.url\s*\)\s*\)$/,
+  );
+  if (urlCall) return normalizePath(`${configDir}/${urlCall[2]}`);
+  return null;
+}
+
+// parseRegexLiteral reads a /pattern/flags literal, or null.
+function parseRegexLiteral(expression: string): RegExp | null {
+  const match = expression.trim().match(/^\/(.+)\/([a-z]*)$/s);
+  if (!match) return null;
+  try {
+    return new RegExp(match[1], match[2].replace(/[gy]/g, ""));
+  } catch {
+    return null;
+  }
+}
+
+// viteConfigInfo extracts resolve.alias entries in written order.
+// First match wins, matching Vite's own alias order.
+export function viteConfigInfo(config: DetectedConfig): ViteConfigInfo {
+  const info: ViteConfigInfo = { path: config.path, dir: dirOf(config.path), aliases: [] };
+  const text = config.content;
+  if (!text) return info;
+  const aliasMatch = /\balias\s*:/g;
+  let match: RegExpExecArray | null;
+  let body = "";
+  while ((match = aliasMatch.exec(text)) !== null) {
+    const valueStart = skipSpaceAndComments(text, match.index + match[0].length);
+    if (text[valueStart] === "{" || text[valueStart] === "[") {
+      body = text.slice(valueStart, bracketEnd(text, valueStart));
+      break;
+    }
+  }
+  if (!body) return info;
+  const inner = body.slice(1, -1);
+  if (body.startsWith("{")) {
+    for (const entry of splitTopLevel(inner)) {
+      const colon = entry.indexOf(":");
+      if (colon < 0) continue;
+      const keyText = entry.slice(0, colon).trim();
+      const keyQuoted = readQuoted(keyText, 0);
+      const find = keyQuoted && keyText.slice(keyQuoted.end).trim() === ""
+        ? keyQuoted.value
+        : /^[A-Za-z_$][\w$]*$/.test(keyText) ? keyText : "";
+      if (!find) continue;
+      const replacement = aliasReplacement(entry.slice(colon + 1), info.dir);
+      if (replacement !== null) info.aliases.push({ find, regex: null, replacement });
+    }
+    return info;
+  }
+  for (const entry of splitTopLevel(inner)) {
+    if (!entry.startsWith("{")) continue;
+    let find = "";
+    let regex: RegExp | null = null;
+    let replacement: string | null = null;
+    for (const field of splitTopLevel(entry.slice(1, -1))) {
+      const colon = field.indexOf(":");
+      if (colon < 0) continue;
+      const name = field.slice(0, colon).trim().replace(/^["']|["']$/g, "");
+      const value = field.slice(colon + 1).trim();
+      if (name === "find") {
+        const quoted = readQuoted(value, 0);
+        if (quoted && value.slice(quoted.end).trim() === "") find = quoted.value;
+        else {
+          regex = parseRegexLiteral(value);
+          if (regex) find = `/${regex.source}/`;
+        }
+      } else if (name === "replacement") {
+        replacement = aliasReplacement(value, info.dir);
+        // Regex replacements may carry $1 capture text inside an
+        // otherwise static path; aliasReplacement kept those as-is
+        // only for plain strings, so re-check the quoted form here.
+        if (replacement === null) {
+          const quoted = readQuoted(value, 0);
+          if (quoted) replacement = quoted.value;
+        }
+      }
+    }
+    if (find && replacement !== null) info.aliases.push({ find, regex, replacement });
+  }
+  return info;
+}
+
+// nearestViteConfig picks the Vite config whose folder contains the
+// file, closest folder first.
+export function nearestViteConfig(configs: DetectedConfig[], filePath: string): ViteConfigInfo | null {
+  const infos = configs
+    .filter((config) => config.kind === "vite" && config.content)
+    .map(viteConfigInfo)
+    .filter((info) => info.dir === "" || filePath.startsWith(`${info.dir}/`))
+    .sort((left, right) => right.dir.length - left.dir.length);
+  return infos[0] ?? null;
+}
+
+// viteAliasCandidates applies aliases in order; first match wins.
+function viteAliasCandidates(vite: ViteConfigInfo, source: string): string[] {
+  for (const alias of vite.aliases) {
+    if (alias.regex) {
+      if (!alias.regex.test(source)) continue;
+      const replaced = source.replace(alias.regex, alias.replacement);
+      // A replacement that stayed absolute or escaped the project
+      // cannot name a project file.
+      if (replaced.startsWith("/") || replaced.startsWith("../")) {
+        const rootRelative = normalizePath(replaced);
+        if (replaced.startsWith("/")) return [rootRelative];
+        continue;
+      }
+      return [normalizePath(replaced)];
+    }
+    if (source === alias.find || source.startsWith(`${alias.find}/`)) {
+      const rest = source.slice(alias.find.length);
+      return [normalizePath(`${alias.replacement}${rest}`)];
+    }
+  }
+  return [];
 }
 
 // --- Effective editor settings -----------------------------------------
@@ -565,27 +952,35 @@ function normalizePath(path: string): string {
   const parts: string[] = [];
   for (const part of path.split("/")) {
     if (!part || part === ".") continue;
-    if (part === "..") parts.pop();
-    else parts.push(part);
+    if (part === "..") {
+      // Keep leading .. so a path escaping the project never matches
+      // a project file by accident.
+      if (parts.length && parts[parts.length - 1] !== "..") parts.pop();
+      else parts.push("..");
+    } else parts.push(part);
   }
   return parts.join("/");
 }
 
 // resolveImportPath turns an import source into a project file path, or
-// "" for packages and anything not found. Relative paths, tsconfig
-// paths aliases, and baseUrl are honoured; extensionless and index
-// imports resolve, and a .js source may land on its .ts file.
+// "" for packages and anything not found. Relative paths, Vite
+// aliases (first, as the bundler applies them), tsconfig paths
+// aliases, and baseUrl are honoured; extensionless and index imports
+// resolve, and a .js source may land on its .ts file.
 export function resolveImportPath(
   fromFile: string,
   source: string,
   filePaths: Set<string>,
   tsConfig: TsConfigInfo | null,
+  viteConfig: ViteConfigInfo | null = null,
 ): string {
   const cleanSource = source.split(/[?#]/)[0];
   const candidates: string[] = [];
   if (cleanSource.startsWith("./") || cleanSource.startsWith("../")) {
     candidates.push(normalizePath(`${dirOf(fromFile)}/${cleanSource}`));
-  } else if (tsConfig) {
+  } else {
+    if (viteConfig) candidates.push(...viteAliasCandidates(viteConfig, cleanSource));
+    if (tsConfig) {
     for (const [alias, targets] of Object.entries(tsConfig.paths)) {
       const star = alias.indexOf("*");
       if (star < 0) {
@@ -605,8 +1000,11 @@ export function resolveImportPath(
         }
       }
     }
-    if (tsConfig.baseUrl) {
-      candidates.push(normalizePath(joinConfigPath(tsConfig, cleanSource)));
+      if (tsConfig.hasBaseUrl) {
+        candidates.push(normalizePath(
+          tsConfig.baseUrl ? `${tsConfig.baseUrl}/${cleanSource}` : cleanSource,
+        ));
+      }
     }
   }
   for (const candidate of candidates) {
@@ -623,11 +1021,11 @@ export function resolveImportPath(
   return "";
 }
 
-function joinConfigPath(tsConfig: TsConfigInfo, target: string): string {
-  const base = tsConfig.baseUrl
-    ? normalizePath(`${tsConfig.dir}/${tsConfig.baseUrl}`)
-    : tsConfig.dir;
-  return base ? `${base}/${target}` : target;
+// joinConfigPath: alias targets were resolved to project-relative
+// paths when the tsconfig (and its extends chain) was read, so they
+// are used as written. Absolute targets cannot name a project file.
+function joinConfigPath(_tsConfig: TsConfigInfo, target: string): string {
+  return target.startsWith("/") ? `../${target}` : target;
 }
 
 export interface ProjectSourceFile {
@@ -687,7 +1085,10 @@ export function buildConnections(
     }
 
     for (const statement of statements) {
-      const resolved = resolveImportPath(file.path, statement.source, filePaths, tsConfig);
+      const resolved = resolveImportPath(
+        file.path, statement.source, filePaths, tsConfig,
+        nearestViteConfig(configs, file.path),
+      );
       if (!resolved || resolved === file.path) continue;
       const names = statement.specifiers.map((specifier) =>
         specifier.imported === "default"

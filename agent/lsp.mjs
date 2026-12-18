@@ -20,6 +20,12 @@ import path from "node:path";
 
 const maxDiagnostics = 200;
 const maxCompletionItems = 100;
+const maxLocations = 500;
+const maxDocuments = 250;
+const maxDocumentBytes = 512 * 1024;
+const maxDocumentsBytes = 8 * 1024 * 1024;
+const maxWorkspaceEditFiles = 100;
+const maxWorkspaceEdits = 2000;
 const requestTimeoutMs = 20000;
 const maxSessions = 4;
 
@@ -230,6 +236,9 @@ export function normalizeCompletion(result) {
         startLine: edit.range.start.line, startCharacter: edit.range.start.character,
         endLine: edit.range.end.line, endCharacter: edit.range.end.character,
       } : null,
+      // Auto-import and similar side edits ride along; the editor
+      // applies them with the completion, never silently later.
+      additionalEdits: normalizeTextEdits(item.additionalTextEdits),
     };
   }).filter((item) => item.label);
 }
@@ -276,6 +285,171 @@ export function normalizeDefinitions(result, projectDir) {
   }).filter((entry) => entry.name);
 }
 
+// relativeProjectPath maps an absolute path inside the project to its
+// project-relative form, "" outside (including the root itself).
+export function relativeProjectPath(projectDir, absolutePath) {
+  if (!absolutePath || !absolutePath.startsWith(projectDir + path.sep)) return "";
+  return path.relative(projectDir, absolutePath).split(path.sep).join("/");
+}
+
+// normalizeRange flattens one LSP range to the editor's 0-based shape.
+export function normalizeRange(range) {
+  return {
+    startLine: Math.max(0, range?.start?.line ?? 0),
+    startCharacter: Math.max(0, range?.start?.character ?? 0),
+    endLine: Math.max(0, range?.end?.line ?? range?.start?.line ?? 0),
+    endCharacter: Math.max(0, range?.end?.character ?? range?.start?.character ?? 0),
+  };
+}
+
+// normalizeTextEdits caps and flattens LSP TextEdit lists.
+export function normalizeTextEdits(edits) {
+  return (Array.isArray(edits) ? edits : []).slice(0, maxWorkspaceEdits).map((edit) => ({
+    ...normalizeRange(edit?.range),
+    newText: String(edit?.newText ?? ""),
+  }));
+}
+
+// snippetForLine reads one trimmed line from known document text, or
+// from disk when the server knows a file the editor has not synced.
+function snippetForLine(projectDir, relativePath, line, knownText) {
+  let text = knownText;
+  if (typeof text !== "string" && relativePath && !isSecretPath(relativePath)) {
+    try {
+      text = readFileSync(path.join(projectDir, relativePath), "utf8").slice(0, 512 * 1024);
+    } catch { text = ""; }
+  }
+  return String(text ?? "").split("\n")[line]?.trim().slice(0, 240) ?? "";
+}
+
+// normalizeLocations flattens definition/reference results with end
+// positions and a one-line snippet for the references list.
+export function normalizeLocations(result, projectDir, knownTexts = new Map()) {
+  const entries = !result ? [] : Array.isArray(result) ? result : [result];
+  const locations = entries.slice(0, maxLocations).map((entry) => {
+    const uri = entry.uri ?? entry.targetUri ?? "";
+    const range = normalizeRange(entry.range ?? entry.targetSelectionRange ?? entry.targetRange);
+    const absolute = uriToPath(uri);
+    const relativePath = relativeProjectPath(projectDir, absolute);
+    return {
+      path: relativePath,
+      name: absolute ? path.basename(absolute) : "",
+      line: range.startLine,
+      character: range.startCharacter,
+      endLine: range.endLine,
+      endCharacter: range.endCharacter,
+      snippet: relativePath
+        ? snippetForLine(projectDir, relativePath, range.startLine, knownTexts.get(relativePath))
+        : "",
+    };
+  }).filter((entry) => entry.name);
+  locations.sort((left, right) =>
+    left.path.localeCompare(right.path) || left.line - right.line || left.character - right.character);
+  return locations;
+}
+
+// normalizeWorkspaceEdit flattens a rename/code-action WorkspaceEdit.
+// Only text edits inside the project are applicable here; file
+// create/rename/delete operations and outside targets are named in
+// unsupported so the editor refuses the whole edit instead of
+// applying half of it.
+export function normalizeWorkspaceEdit(edit, projectDir) {
+  const byPath = new Map();
+  const unsupported = [];
+  let editCount = 0;
+  const addEdits = (uri, edits) => {
+    const absolute = uriToPath(uri);
+    const relativePath = relativeProjectPath(projectDir, absolute);
+    if (!relativePath) {
+      unsupported.push(`${absolute ? path.basename(absolute) : "a file"} is outside this project`);
+      return;
+    }
+    if (isSecretPath(relativePath)) {
+      unsupported.push(`${relativePath} is a secret file`);
+      return;
+    }
+    const normalized = normalizeTextEdits(edits);
+    editCount += normalized.length;
+    const existing = byPath.get(relativePath) ?? [];
+    existing.push(...normalized);
+    byPath.set(relativePath, existing);
+  };
+  for (const [uri, edits] of Object.entries(edit?.changes ?? {})) addEdits(uri, edits);
+  for (const change of Array.isArray(edit?.documentChanges) ? edit.documentChanges : []) {
+    if (change?.kind) {
+      const oldName = path.basename(uriToPath(change.oldUri ?? change.uri ?? "") || "file");
+      const newName = change.newUri ? path.basename(uriToPath(change.newUri)) : "";
+      unsupported.push(
+        `${change.kind} ${oldName}${newName ? ` to ${newName}` : ""} is not applied by Codecelot yet`,
+      );
+    } else if (change?.textDocument?.uri) {
+      addEdits(change.textDocument.uri, change.edits);
+    }
+  }
+  if (byPath.size > maxWorkspaceEditFiles || editCount > maxWorkspaceEdits) {
+    unsupported.push(`edit is too large (${byPath.size} files, ${editCount} edits)`);
+  }
+  return {
+    files: [...byPath.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([filePath, edits]) => ({ path: filePath, edits })),
+    unsupported: [...new Set(unsupported)].slice(0, 20),
+    editCount,
+  };
+}
+
+function normalizeCommand(command) {
+  if (!command || typeof command.command !== "string" || !command.command) return null;
+  const args = Array.isArray(command.arguments) ? command.arguments : [];
+  let serialized = "";
+  try { serialized = JSON.stringify(args); } catch { return null; }
+  if (serialized.length > 64 * 1024) return null;
+  return {
+    title: String(command.title ?? command.command).slice(0, 200),
+    command: command.command.slice(0, 200),
+    arguments: args,
+  };
+}
+
+// normalizeCodeActions flattens Command and CodeAction results. Edit
+// actions carry their workspace edit for explicit apply; command-only
+// actions carry the command to execute on click; data is kept (capped)
+// so an unresolved action can be resolved first.
+export function normalizeCodeActions(result, projectDir) {
+  const entries = Array.isArray(result) ? result : [];
+  return entries.slice(0, 100).map((entry, index) => {
+    const isCommand = typeof entry?.command === "string";
+    const command = isCommand ? normalizeCommand(entry) : normalizeCommand(entry?.command);
+    let data;
+    if (!isCommand && entry?.data !== undefined) {
+      try {
+        if (JSON.stringify(entry.data).length <= 64 * 1024) data = entry.data;
+      } catch { /* unserializable data cannot round-trip */ }
+    }
+    return {
+      index,
+      title: String(entry?.title ?? "Code action").slice(0, 200),
+      kind: isCommand ? "command" : String(entry?.kind ?? "").slice(0, 80),
+      isPreferred: entry?.isPreferred === true,
+      disabledReason: entry?.disabled?.reason ? String(entry.disabled.reason).slice(0, 300) : "",
+      edit: !isCommand && entry?.edit ? normalizeWorkspaceEdit(entry.edit, projectDir) : null,
+      command,
+      ...(data !== undefined ? { data } : {}),
+    };
+  }).filter((action) => action.title);
+}
+
+// normalizePrepareRename flattens prepareRename results (range,
+// { range, placeholder }, or null when rename is not possible here).
+export function normalizePrepareRename(result) {
+  if (!result) return null;
+  if (result.range) {
+    return { range: normalizeRange(result.range), placeholder: String(result.placeholder ?? "") };
+  }
+  if (result.start && result.end) return { range: normalizeRange(result), placeholder: "" };
+  return null;
+}
+
 const clientCapabilities = {
   textDocument: {
     synchronization: { didSave: true },
@@ -289,8 +463,25 @@ const clientCapabilities = {
     },
     hover: { contentFormat: ["markdown", "plaintext"] },
     definition: { linkSupport: true },
+    references: {},
+    rename: { prepareSupport: true },
+    codeAction: {
+      codeActionLiteralSupport: {
+        codeActionKind: {
+          valueSet: ["", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+            "refactor.rewrite", "source", "source.organizeImports", "source.fixAll"],
+        },
+      },
+      resolveSupport: { properties: ["edit", "command"] },
+      dataSupport: true,
+    },
   },
-  workspace: { configuration: true, executeCommand: {} },
+  workspace: {
+    configuration: true,
+    executeCommand: {},
+    applyEdit: true,
+    workspaceEdit: { documentChanges: true },
+  },
 };
 
 // LspSession is one running language server for one project and kind.
@@ -309,6 +500,9 @@ class LspSession {
     this.ready = null;
     this.dead = "";
     this.lastUsed = Date.now();
+    // Edits a command asked the client to apply, captured for the
+    // editor to apply explicitly instead of the server writing files.
+    this.capturedApplyEdits = [];
     this.child = spawn(resolved.argv[0], resolved.argv.slice(1), {
       cwd: projectDir,
       env: manager.childEnv(),
@@ -361,7 +555,13 @@ class LspSession {
         result = (message.params?.items ?? []).map((item) =>
           item?.section === "vue.server.excludeStyleLanguages" ? [] : {});
       } else if (message.method === "workspace/applyEdit") {
-        result = { applied: false, failureReason: "Codecelot does not apply server edits yet" };
+        // Capture, do not apply: the editor applies the returned edit
+        // as unsaved text after the user's explicit code-action click.
+        this.capturedApplyEdits.push(message.params?.edit ?? {});
+        result = {
+          applied: false,
+          failureReason: "Codecelot captured this edit for explicit apply in the editor",
+        };
       }
       this.send({ jsonrpc: "2.0", id: message.id, result });
       return;
@@ -445,6 +645,42 @@ class LspSession {
     return this.diagnostics.get(uri) ?? [];
   }
 
+  // knownTexts maps project-relative paths to synced text, for
+  // reference snippets that must reflect unsaved edits.
+  knownTexts() {
+    const texts = new Map();
+    for (const [uri, document] of this.documents) {
+      const relativePath = relativeProjectPath(this.projectDir, uriToPath(uri));
+      if (relativePath) texts.set(relativePath, document.text);
+    }
+    return texts;
+  }
+
+  // closeMissing closes synced documents the editor no longer lists,
+  // so deleted/renamed files stop contributing project diagnostics.
+  closeMissing(keepPaths) {
+    for (const uri of [...this.documents.keys()]) {
+      const relativePath = relativeProjectPath(this.projectDir, uriToPath(uri));
+      if (relativePath && keepPaths.has(relativePath)) continue;
+      this.notify("textDocument/didClose", { textDocument: { uri } });
+      this.documents.delete(uri);
+      this.diagnostics.delete(uri);
+    }
+  }
+
+  // projectDiagnostics lists every synced file in this session that
+  // currently has diagnostics, project-relative and sorted.
+  projectDiagnostics() {
+    const rows = [];
+    for (const [uri, diagnostics] of this.diagnostics) {
+      if (!diagnostics.length) continue;
+      const relativePath = relativeProjectPath(this.projectDir, uriToPath(uri));
+      if (!relativePath || isSecretPath(relativePath)) continue;
+      rows.push({ path: relativePath, diagnostics });
+    }
+    return rows.sort((left, right) => left.path.localeCompare(right.path));
+  }
+
   stop() {
     try { this.child.kill("SIGKILL"); } catch { /* already gone */ }
   }
@@ -487,10 +723,44 @@ export class LspManager {
     return { session, kind, projectDir, resolved: session.resolved };
   }
 
+  // projectDiagnostics merges every live session for one project
+  // (TypeScript and Vue), so the editor can show other files' errors
+  // without opening them. Counts ride along for the strip/status bar.
+  projectDiagnostics(project) {
+    const byPath = new Map();
+    for (const [key, session] of this.sessions) {
+      if (!key.startsWith(`${project}::`) || session.dead) continue;
+      for (const row of session.projectDiagnostics()) {
+        const existing = byPath.get(row.path) ?? [];
+        existing.push(...row.diagnostics);
+        byPath.set(row.path, existing);
+      }
+    }
+    const rows = [...byPath.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([filePath, diagnostics]) => ({ path: filePath, diagnostics }));
+    const counts = { errors: 0, warnings: 0, files: rows.length };
+    for (const row of rows) {
+      for (const diagnostic of row.diagnostics) {
+        if (diagnostic.severity === 1) counts.errors += 1;
+        else if (diagnostic.severity === 2) counts.warnings += 1;
+      }
+    }
+    return { rows, counts };
+  }
+
   statusOf(project, filePath, extra = {}) {
     const found = this.sessionFor(project, filePath);
+    const projectWide = this.projectDiagnostics(project);
+    const shared = {
+      projectDiagnostics: projectWide.rows,
+      projectDiagnosticCounts: projectWide.counts,
+    };
     if (found.unavailable) {
-      return { available: false, kind: found.kind, note: found.unavailable, diagnostics: [], ...extra };
+      return {
+        available: false, kind: found.kind, note: found.unavailable,
+        diagnostics: [], ...shared, ...extra,
+      };
     }
     return {
       available: true,
@@ -499,12 +769,65 @@ export class LspManager {
       source: found.resolved.source,
       note: found.resolved.note,
       diagnostics: found.session.diagnosticsFor(filePath),
+      ...shared,
       ...extra,
     };
   }
 
-  // handle runs one UI action: document (open/change + diagnostics),
-  // diagnostics (poll), completion, hover, definition, status.
+  // syncDocuments syncs a whole document set (the project's source
+  // files, unsaved drafts included) across the TypeScript and Vue
+  // sessions. Caps keep a huge repo from flooding the servers; the
+  // note says when the set was trimmed. complete=true also closes
+  // documents the editor no longer lists.
+  async syncDocuments(project, documents, complete) {
+    const byKind = new Map();
+    let totalBytes = 0;
+    let trimmed = false;
+    const seen = new Set();
+    for (const document of Array.isArray(documents) ? documents : []) {
+      const filePath = String(document?.path ?? "");
+      const text = typeof document?.text === "string" ? document.text : null;
+      if (!filePath || text === null || filePath.startsWith("/")
+        || filePath.split("/").includes("..") || seen.has(filePath)) continue;
+      const kind = serverKindForPath(filePath);
+      if (!kind || isSecretPath(filePath)) continue;
+      const bytes = Buffer.byteLength(text);
+      if (seen.size >= maxDocuments || bytes > maxDocumentBytes
+        || totalBytes + bytes > maxDocumentsBytes) {
+        trimmed = true;
+        continue;
+      }
+      seen.add(filePath);
+      totalBytes += bytes;
+      const list = byKind.get(kind) ?? [];
+      list.push({ path: filePath, text });
+      byKind.set(kind, list);
+    }
+    for (const [kind, list] of byKind) {
+      const found = this.sessionFor(project, list[0].path);
+      if (found.unavailable || found.kind !== kind) continue;
+      for (const document of list) {
+        await found.session.syncDocument(document.path, document.text);
+      }
+      if (complete && !trimmed) {
+        found.session.closeMissing(new Set(list.map((document) => document.path)));
+      }
+    }
+    // A complete set with no Vue files left closes stale Vue docs too.
+    if (complete && !trimmed) {
+      for (const [key, session] of this.sessions) {
+        if (!key.startsWith(`${project}::`) || session.dead) continue;
+        const kind = key.slice(project.length + 2);
+        if (!byKind.has(kind)) session.closeMissing(new Set());
+      }
+    }
+    return { synced: seen.size, trimmed };
+  }
+
+  // handle runs one UI action: document/documents (sync + project
+  // diagnostics), diagnostics (poll), completion, hover, definition,
+  // references, prepareRename, rename, codeActions, resolveCodeAction,
+  // executeCodeAction, status.
   async handle(body) {
     const project = String(body.project ?? "");
     const filePath = String(body.path ?? "");
@@ -515,21 +838,47 @@ export class LspManager {
     if (action === "status") return this.statusOf(project, filePath);
     const found = this.sessionFor(project, filePath);
     if (found.unavailable) {
-      return { available: false, kind: found.kind, note: found.unavailable, diagnostics: [], items: [], hover: "", definitions: [] };
+      return {
+        available: false, kind: found.kind, note: found.unavailable,
+        diagnostics: [], items: [], hover: "", definitions: [],
+        references: [], codeActions: [], prepareRename: null, workspaceEdit: null,
+        ...(() => {
+          const projectWide = this.projectDiagnostics(project);
+          return {
+            projectDiagnostics: projectWide.rows,
+            projectDiagnosticCounts: projectWide.counts,
+          };
+        })(),
+      };
     }
     const { session } = found;
     const text = typeof body.text === "string" ? body.text : null;
-    if (action === "document") {
-      if (text === null) throw new Error("document action needs the file text");
-      await session.syncDocument(filePath, text);
+    let documentsNote = "";
+    if (Array.isArray(body.documents)) {
+      const synced = await this.syncDocuments(
+        project, body.documents, body.completeDocuments === true,
+      );
+      if (synced.trimmed) {
+        documentsNote = `project diagnostics cover ${synced.synced} synced files (caps reached)`;
+      }
+    }
+    const withNote = (extra = {}) => this.statusOf(project, filePath, {
+      ...(documentsNote ? { documentsNote } : {}),
+      ...extra,
+    });
+    if (action === "document" || action === "documents") {
+      if (text !== null) await session.syncDocument(filePath, text);
+      else if (action === "document" && !Array.isArray(body.documents)) {
+        throw new Error("document action needs the file text");
+      }
       // Diagnostics publish asynchronously; a short wait lets the
       // common case answer in one round trip. The UI also polls.
       await new Promise((resolve) => setTimeout(resolve, 350));
-      return this.statusOf(project, filePath);
+      return withNote();
     }
     if (action === "diagnostics") {
       if (text !== null) await session.syncDocument(filePath, text);
-      return this.statusOf(project, filePath);
+      return withNote();
     }
     const position = {
       line: Math.max(0, Number(body.line ?? 0)),
@@ -546,16 +895,135 @@ export class LspManager {
           ? { triggerKind: 2, triggerCharacter: String(body.triggerCharacter) }
           : { triggerKind: 1 },
       });
-      return this.statusOf(project, filePath, { items: normalizeCompletion(result) });
+      return withNote({ items: normalizeCompletion(result) });
     }
     if (action === "hover") {
       const result = await session.request("textDocument/hover", { textDocument: { uri }, position });
-      return this.statusOf(project, filePath, { hover: normalizeHover(result) });
+      return withNote({ hover: normalizeHover(result) });
     }
     if (action === "definition") {
       const result = await session.request("textDocument/definition", { textDocument: { uri }, position });
-      return this.statusOf(project, filePath, { definitions: normalizeDefinitions(result, found.projectDir) });
+      return withNote({
+        definitions: normalizeLocations(result, found.projectDir, session.knownTexts()),
+      });
+    }
+    if (action === "references") {
+      const result = await session.request("textDocument/references", {
+        textDocument: { uri },
+        position,
+        context: { includeDeclaration: body.includeDeclaration !== false },
+      });
+      return withNote({
+        references: normalizeLocations(result, found.projectDir, session.knownTexts()),
+      });
+    }
+    if (action === "prepareRename") {
+      let result = null;
+      try {
+        result = await session.request("textDocument/prepareRename", {
+          textDocument: { uri }, position,
+        });
+      } catch {
+        result = null; // server says this spot cannot be renamed
+      }
+      return withNote({ prepareRename: normalizePrepareRename(result) });
+    }
+    if (action === "rename") {
+      const newName = String(body.newName ?? "").trim();
+      if (!newName || newName.length > 200 || /[\s]/.test(newName)) {
+        throw new Error("rename needs one new name without spaces");
+      }
+      const result = await session.request("textDocument/rename", {
+        textDocument: { uri }, position, newName,
+      });
+      return withNote({
+        workspaceEdit: result ? normalizeWorkspaceEdit(result, found.projectDir) : null,
+      });
+    }
+    if (action === "codeActions") {
+      const selection = body.selection ?? {};
+      const range = {
+        start: {
+          line: Math.max(0, Number(selection.startLine ?? position.line)),
+          character: Math.max(0, Number(selection.startCharacter ?? position.character)),
+        },
+        end: {
+          line: Math.max(0, Number(selection.endLine ?? position.line)),
+          character: Math.max(0, Number(selection.endCharacter ?? position.character)),
+        },
+      };
+      const diagnostics = session.diagnosticsFor(filePath)
+        .filter((diagnostic) =>
+          diagnostic.line >= range.start.line && diagnostic.line <= range.end.line)
+        .map((diagnostic) => ({
+          range: {
+            start: { line: diagnostic.line, character: diagnostic.character },
+            end: { line: diagnostic.endLine, character: diagnostic.endCharacter },
+          },
+          severity: diagnostic.severity,
+          message: diagnostic.message,
+          source: diagnostic.source || undefined,
+          code: diagnostic.code || undefined,
+        }));
+      const result = await session.request("textDocument/codeAction", {
+        textDocument: { uri },
+        range,
+        context: {
+          diagnostics,
+          ...(Array.isArray(body.only) && body.only.length
+            ? { only: body.only.map(String).slice(0, 20) } : {}),
+        },
+      });
+      return withNote({ codeActions: normalizeCodeActions(result, found.projectDir) });
+    }
+    if (action === "resolveCodeAction") {
+      const wanted = body.codeAction ?? {};
+      const raw = {
+        title: String(wanted.title ?? "Code action"),
+        kind: String(wanted.kind ?? ""),
+        ...(wanted.data !== undefined ? { data: wanted.data } : {}),
+      };
+      const result = await session.request("codeAction/resolve", raw);
+      const actions = normalizeCodeActions([result], found.projectDir);
+      return withNote({ codeActions: actions });
+    }
+    if (action === "executeCodeAction") {
+      const command = normalizeCommand(body.command);
+      if (!command) throw new Error("executeCodeAction needs a command from a code action");
+      session.capturedApplyEdits = [];
+      let commandError = "";
+      try {
+        await session.request("workspace/executeCommand", {
+          command: command.command,
+          arguments: command.arguments,
+        });
+      } catch (error) {
+        commandError = error instanceof Error ? error.message : String(error);
+        if (!session.capturedApplyEdits.length) throw error;
+      }
+      // Merge every captured applyEdit into one workspace edit.
+      const merged = { files: [], unsupported: [], editCount: 0 };
+      const byPath = new Map();
+      for (const captured of session.capturedApplyEdits) {
+        const normalized = normalizeWorkspaceEdit(captured, found.projectDir);
+        merged.unsupported.push(...normalized.unsupported);
+        merged.editCount += normalized.editCount;
+        for (const file of normalized.files) {
+          const existing = byPath.get(file.path) ?? [];
+          existing.push(...file.edits);
+          byPath.set(file.path, existing);
+        }
+      }
+      merged.files = [...byPath.entries()]
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([filePath, edits]) => ({ path: filePath, edits }));
+      session.capturedApplyEdits = [];
+      return withNote({
+        workspaceEdit: merged.files.length || merged.unsupported.length ? merged : null,
+        ...(commandError ? { commandNote: commandError } : {}),
+      });
     }
     throw new Error(`unknown language action: ${action}`);
   }
+
 }

@@ -143,18 +143,27 @@ import {
   configKindLabels,
   effectiveEditorSettings,
   treeWirePaths,
+  tsConfigInfo,
+  viteConfigInfo,
   type ConfigKind,
   type ConnectionRow,
   type DetectedConfig,
   type FileConnections,
 } from "./languageSupport.ts";
 import {
-  applyCompletion, clampLspDelay, completionKindLabel, completionPopupPosition,
-  diagnosticSeverityLabel, diagnosticsByBlock, diagnosticsSyncDelay,
-  filterCompletionItems, hoverPlainText, lspFileSupported, offsetToPosition,
-  wordBeforeCaret, worstSeverity,
-  type LspCompletionItem, type LspDiagnostic, type LspStatus,
+  applyCompletion, applyWorkspaceEdit, clampLspDelay, completionKindLabel,
+  completionPopupPosition, diagnosticSeverityLabel, diagnosticsByBlock,
+  diagnosticsSyncDelay, filterCompletionItems, flattenProjectDiagnostics,
+  hoverPlainText, lspFileSupported, offsetToPosition, positionToOffset,
+  projectDiagnosticCounts, wordAtCaret, wordBeforeCaret, worstSeverity,
+  type LspCodeAction, type LspCompletionItem, type LspDefinition,
+  type LspDiagnostic, type LspStatus, type LspWorkspaceEdit,
 } from "./lsp.ts";
+import {
+  operationIcon, operationLabel, resultSummary, resultText,
+  type ProjectToolId, type ProjectToolInfo, type ProjectToolOperation,
+  type ProjectToolResult, type ProjectToolStatus,
+} from "./projectTools.ts";
 import {
   diagnosticCounts, eslintFileSupported, eslintStatusLabel, mergeDiagnostics,
   normalizeEslintResult, type EslintResult,
@@ -840,6 +849,20 @@ export function App() {
     requestText: string; requestCaret: number;
   } | null>(null);
   const [hoverText, setHoverText] = useState("");
+  // Rename dialog, references/code-action/project-tool lists, and the
+  // project-wide diagnostics list. All explicit-click surfaces.
+  const [renameDialog, setRenameDialog] = useState<{
+    name: string; line: number; character: number; busy: boolean;
+  } | null>(null);
+  const [referencesList, setReferencesList] = useState<LspDefinition[] | null>(null);
+  const [codeActionsList, setCodeActionsList] = useState<LspCodeAction[] | null>(null);
+  const [codeActionBusy, setCodeActionBusy] = useState(false);
+  const [projectDiagnosticsOpen, setProjectDiagnosticsOpen] = useState(false);
+  const [projectToolsMenu, setProjectToolsMenu] = useState<ProjectToolInfo[] | null>(null);
+  const [projectToolBusy, setProjectToolBusy] = useState(false);
+  const [projectToolDiagnostics, setProjectToolDiagnostics] = useState<{
+    label: string; diagnostics: LspDiagnostic[];
+  } | null>(null);
   const lspRequestRef = useRef(0);
   const completionTimerRef = useRef(0);
   const completionSeqRef = useRef(0);
@@ -967,6 +990,7 @@ export function App() {
   // and status counts; each entry keeps its source label.
   const mergedDiagnostics = mergeDiagnostics(lspDiagnostics, eslintDiagnostics);
   const mergedCounts = diagnosticCounts(mergedDiagnostics);
+  const projectCounts = projectDiagnosticCounts(lspStatus);
   const lspByBlock = diagnosticsByBlock(mergedDiagnostics, blocks);
   const firstLspError = mergedDiagnostics.find((entry) => entry.severity === 1);
   const lspAnnotation = firstLspError && currentFile
@@ -1433,6 +1457,27 @@ export function App() {
   // then polls because servers publish diagnostics asynchronously.
   const lspWholeTextRef = useRef("");
   lspWholeTextRef.current = lspWholeText;
+  // buildLspDocuments is the whole project document set for multi-file
+  // diagnostics: loaded source files, whole-file unsaved drafts, and
+  // the open file's current text on top.
+  const buildLspDocuments = useCallback((): { path: string; text: string }[] => {
+    const byPath = new Map<string, string>();
+    for (const file of [...liveSourceFiles, ...sourceFiles]) {
+      if (lspFileSupported(file.path)) byPath.set(file.path, file.text);
+    }
+    const prefix = `${project}::`;
+    for (const [key, text] of draftsRef.current) {
+      if (!key.startsWith(prefix) || !key.endsWith("::whole")) continue;
+      const path = key.slice(prefix.length, -"::whole".length);
+      if (lspFileSupported(path)) byPath.set(path, text);
+    }
+    if (currentFile && lspFileSupported(currentFile)) {
+      byPath.set(currentFile, lspWholeTextRef.current);
+    }
+    return [...byPath.entries()].map(([path, text]) => ({ path, text }));
+  }, [liveSourceFiles, sourceFiles, project, currentFile]);
+  const buildLspDocumentsRef = useRef(buildLspDocuments);
+  buildLspDocumentsRef.current = buildLspDocuments;
   useEffect(() => {
     if (!lspEnabled) {
       setLspStatus(null);
@@ -1461,7 +1506,10 @@ export function App() {
         && previous.available === status.available
         && previous.server === status.server
         && previous.note === status.note
+        && previous.documentsNote === status.documentsNote
         && JSON.stringify(previous.diagnostics) === JSON.stringify(status.diagnostics)
+        && JSON.stringify(previous.projectDiagnostics ?? [])
+          === JSON.stringify(status.projectDiagnostics ?? [])
         ? previous : status);
       setLspDisplayed((previous) => previous?.key === key
         && JSON.stringify(previous.diagnostics) === JSON.stringify(status.diagnostics ?? [])
@@ -1469,8 +1517,10 @@ export function App() {
       setLspDiagnosticsPaused(false);
     };
     const timer = window.setTimeout(() => {
-      void lspCall({ action: "document", project, path: currentFile, text: syncedText })
-        .then(accept);
+      void lspCall({
+        action: "documents", project, path: currentFile, text: syncedText,
+        documents: buildLspDocumentsRef.current(), completeDocuments: true,
+      }).then(accept);
       poll = window.setInterval(() => {
         if (lspWholeTextRef.current !== syncedText) return;
         void lspCall({ action: "diagnostics", project, path: currentFile }).then(accept);
@@ -1616,6 +1666,51 @@ export function App() {
   function completionAnchorAt(display: string, caret: number) {
     const area = editorRef.current;
     const caretLineNumber = display.slice(0, caret).split("\n").length;
+    // Measure the real editor font: line height, padding, and the
+    // caret line's rendered width (tabs expanded to tab stops), so
+    // the popup sits at the caret in any font/zoom, not a guess.
+    let metrics: {
+      lineHeight?: number; paddingTop?: number; paddingLeft?: number;
+      charWidth?: number; lineTextWidth?: number; tabSize?: number;
+    } = {};
+    if (area) {
+      const style = window.getComputedStyle(area);
+      const fontSize = Number.parseFloat(style.fontSize) || 13;
+      const lineHeight = style.lineHeight.endsWith("px")
+        ? Number.parseFloat(style.lineHeight)
+        : fontSize * (Number.parseFloat(style.lineHeight) || 1.55);
+      const tabSize = Number.parseInt(style.tabSize, 10) || 4;
+      const canvas = document.createElement("canvas").getContext("2d");
+      let lineTextWidth: number | undefined;
+      let charWidth: number | undefined;
+      if (canvas) {
+        canvas.font = style.font || `${fontSize}px monospace`;
+        charWidth = canvas.measureText("M").width;
+        const before = display.slice(0, Math.max(0, caret));
+        const lineText = before.slice(before.lastIndexOf("\n") + 1);
+        let expanded = "";
+        let column = 0;
+        for (const character of lineText) {
+          if (character === "\t") {
+            const spaces = tabSize - (column % tabSize);
+            expanded += " ".repeat(spaces);
+            column += spaces;
+          } else {
+            expanded += character;
+            column += 1;
+          }
+        }
+        lineTextWidth = canvas.measureText(expanded).width;
+      }
+      metrics = {
+        lineHeight,
+        paddingTop: Number.parseFloat(style.paddingTop) || 12,
+        paddingLeft: Number.parseFloat(style.paddingLeft) || 14,
+        charWidth,
+        lineTextWidth,
+        tabSize,
+      };
+    }
     return completionPopupPosition({
       text: display,
       caret,
@@ -1625,8 +1720,28 @@ export function App() {
       height: area?.clientHeight ?? 480,
       spacerLines: annotationDisplayLine > 0 && caretLineNumber > annotationDisplayLine
         ? ANNOTATION_SPACER_LINES : 0,
+      ...metrics,
     });
   }
+
+  // Keep the completion popup glued to the caret on window resize;
+  // scroll, caret moves, and typing update it in their handlers.
+  useEffect(() => {
+    if (!completion) return;
+    const onResize = () => {
+      const area = editorRef.current;
+      if (!area) return;
+      const caret = annotationSpacer
+        ? paddedOffsetToReal(area.selectionStart, annotationSpacer)
+        : area.selectionStart;
+      setCompletion((previous) => previous
+        ? { ...previous, anchor: completionAnchorAt(editorText, caret) }
+        : previous);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [Boolean(completion), editorText, annotationSpacer]);
 
   async function requestCompletion(triggerCharacter = "", typed?: { displayText: string; caret: number }) {
     if (!lspEnabled) {
@@ -1766,6 +1881,352 @@ export function App() {
       area.scrollTop = Math.max(0, (wanted - 3) * 20);
       setCaretLine(wanted);
     });
+  }
+
+  // persistDrafts writes the draft map to browser storage.
+  function persistDrafts() {
+    localStorage.setItem("codecelot.drafts", JSON.stringify(Object.fromEntries(draftsRef.current)));
+  }
+
+  // updateSourceFileTexts keeps the in-memory source sets in step
+  // with unsaved whole-file edits, so connections and diagnostics
+  // read the edited text.
+  function updateSourceFileTexts(changed: Map<string, string>) {
+    const apply = (files: ProjectFile[]) => files.map((file) =>
+      changed.has(file.path) ? { ...file, text: changed.get(file.path) as string } : file);
+    setLiveSourceFiles(apply);
+    setSourceFiles(apply);
+    setProjectFiles(apply);
+  }
+
+  // applyWholeFileText puts a tool's whole-file result in the editor
+  // unsaved, splicing the shown block/member slice back out and
+  // keeping scroll and caret. Shared by project format/fix tools.
+  function applyWholeFileText(nextWholeText: string) {
+    const savedScrollTop = editorRef.current?.scrollTop ?? 0;
+    const caret = editorRef.current?.selectionStart ?? 0;
+    setFileText(nextWholeText);
+    if (editorMode === "whole") {
+      setEditorText(nextWholeText);
+    } else if (editorMode === "block" && selectedBlock) {
+      const candidate = parseBlocks(nextWholeText, currentFile)
+        .filter((entry) => entry.name === selectedBlock.name && entry.kind === selectedBlock.kind)
+        .sort((left, right) =>
+          Math.abs(left.startOffset - selectedBlock.startOffset)
+          - Math.abs(right.startOffset - selectedBlock.startOffset))[0];
+      if (candidate) setEditorText(candidate.code);
+      else { setEditorMode("whole"); setEditorText(nextWholeText); }
+    } else if (editorMode === "member" && selectedBlock && selectedMember) {
+      const owner = parseBlocks(nextWholeText, currentFile)
+        .find((entry) => entry.name === selectedBlock.name && entry.kind === selectedBlock.kind);
+      const member = owner?.memberBlocks.find((entry) => entry.name === selectedMember.memberName);
+      if (member) setEditorText(member.code);
+      else { setEditorMode("whole"); setEditorText(nextWholeText); }
+    }
+    requestAnimationFrame(() => {
+      const area = editorRef.current;
+      if (!area) return;
+      const clamped = Math.max(0, Math.min(caret, area.value.length));
+      area.selectionStart = clamped;
+      area.selectionEnd = clamped;
+      area.scrollTop = savedScrollTop;
+    });
+  }
+
+  // applyWorkspaceEditToEditor applies a rename/code-action edit as
+  // unsaved text: the open file in the editor, other files as
+  // whole-file drafts. Nothing is written to disk here. Refuses the
+  // whole edit when part of it cannot apply cleanly.
+  function applyWorkspaceEditToEditor(edit: LspWorkspaceEdit | null, label: string): boolean {
+    if (!edit || edit.files.length === 0) {
+      if (edit?.unsupported.length) {
+        log(`${label} needs ${edit.unsupported.join(", ")}, which Codecelot does not apply yet. Nothing was changed.`);
+      } else {
+        log(`${label} made no changes.`);
+      }
+      return false;
+    }
+    if (edit.unsupported.length) {
+      log(`${label} needs ${edit.unsupported.join(", ")}, which Codecelot does not apply yet. Nothing was changed.`);
+      return false;
+    }
+    const texts = new Map<string, string>();
+    for (const document of buildLspDocuments()) texts.set(document.path, document.text);
+    texts.set(currentFile, lspWholeText);
+    // A block/member draft in a target file holds unsaved text the
+    // server never saw; overwriting it would lose work.
+    for (const file of edit.files) {
+      const prefix = `${project}::${file.path}::`;
+      const sliceKey = file.path === currentFile && editorMode === "member" && selectedMember
+        ? `${prefix}${selectedMember.className}.${selectedMember.memberName}`
+        : file.path === currentFile && editorMode === "block" && selectedBlock
+          ? `${prefix}${selectedBlock.id}` : "";
+      for (const key of draftsRef.current.keys()) {
+        if (key.startsWith(prefix) && !key.endsWith("::whole") && key !== sliceKey) {
+          log(`${label} touches ${file.path}, which has an unsaved block draft. Save or discard that draft first; nothing was changed.`);
+          return false;
+        }
+      }
+    }
+    const changed = applyWorkspaceEdit(texts, edit);
+    if (!changed) {
+      log(`${label} did not apply cleanly to the current text. Nothing was changed.`);
+      return false;
+    }
+    if (changed.size === 0) {
+      log(`${label} made no changes.`);
+      return false;
+    }
+    for (const [path, text] of changed) {
+      if (path !== currentFile) draftsRef.current.set(`${project}::${path}::whole`, text);
+    }
+    persistDrafts();
+    updateSourceFileTexts(changed);
+    const currentChanged = changed.get(currentFile);
+    if (currentChanged !== undefined) {
+      const diskWholeText = editorMode === "whole" ? savedEditorText : fileText;
+      const savedScrollTop = editorRef.current?.scrollTop ?? 0;
+      const { wholeOffset } = lspPositionAtCaret();
+      draftsRef.current.delete(`${project}::${currentFile}::whole`);
+      persistDrafts();
+      setFileText(currentChanged);
+      setEditorMode("whole");
+      setSelectedBlockId("");
+      setSelectedMember(null);
+      setSavedEditorText(diskWholeText);
+      setEditorText(currentChanged);
+      requestAnimationFrame(() => {
+        const area = editorRef.current;
+        if (!area) return;
+        const clamped = Math.max(0, Math.min(wholeOffset, area.value.length));
+        area.focus();
+        area.selectionStart = clamped;
+        area.selectionEnd = clamped;
+        area.scrollTop = savedScrollTop;
+      });
+    }
+    const fileCount = changed.size;
+    log(`${label}: ${edit.editCount} edit${edit.editCount === 1 ? "" : "s"} in ${fileCount} file${fileCount === 1 ? "" : "s"} (unsaved). Save each file to keep them.`);
+    return true;
+  }
+
+  async function requestRename() {
+    if (!lspEnabled) {
+      log(lspStatus?.note || "Language server is off or unavailable for this file.");
+      return;
+    }
+    const { line, character, wholeOffset } = lspPositionAtCaret();
+    const status = await lspCall({
+      action: "prepareRename", project, path: currentFile, text: lspWholeText,
+      line, character, documents: buildLspDocuments(), completeDocuments: true,
+    });
+    if (!status) return;
+    setLspStatus({ ...status, diagnostics: lspDiagnostics });
+    if (!status.available) {
+      log(status.note || "Language server unavailable.");
+      return;
+    }
+    if (!status.prepareRename) {
+      log("This spot cannot be renamed. Put the caret on a name the language server owns.");
+      return;
+    }
+    const current = status.prepareRename.placeholder
+      || wordAtCaret(lspWholeText, wholeOffset).word;
+    setRenameDialog({ name: current, line, character, busy: false });
+  }
+
+  async function confirmRename() {
+    if (!renameDialog || renameDialog.busy) return;
+    const newName = renameDialog.name.trim();
+    if (!newName || /\s/.test(newName)) {
+      log("Rename needs one new name without spaces.");
+      return;
+    }
+    setRenameDialog({ ...renameDialog, busy: true });
+    const status = await lspCall({
+      action: "rename", project, path: currentFile, text: lspWholeText,
+      line: renameDialog.line, character: renameDialog.character, newName,
+      documents: buildLspDocuments(), completeDocuments: true,
+    });
+    setRenameDialog(null);
+    if (!status) return;
+    setLspStatus({ ...status, diagnostics: lspDiagnostics });
+    if (!status.available) {
+      log(status.note || "Language server unavailable.");
+      return;
+    }
+    applyWorkspaceEditToEditor(status.workspaceEdit ?? null, `Rename to ${newName}`);
+  }
+
+  async function requestReferences() {
+    if (!lspEnabled) {
+      log(lspStatus?.note || "Language server is off or unavailable for this file.");
+      return;
+    }
+    const { line, character } = lspPositionAtCaret();
+    const status = await lspCall({
+      action: "references", project, path: currentFile, text: lspWholeText,
+      line, character, includeDeclaration: true,
+      documents: buildLspDocuments(), completeDocuments: true,
+    });
+    if (!status) return;
+    setLspStatus({ ...status, diagnostics: lspDiagnostics });
+    const references = status.references ?? [];
+    setReferencesList(references.length ? references : null);
+    if (!references.length) {
+      log(status.available ? "No references found here." : status.note || "Language server unavailable.");
+    }
+  }
+
+  async function requestCodeActions() {
+    if (!lspEnabled) {
+      log(lspStatus?.note || "Language server is off or unavailable for this file.");
+      return;
+    }
+    const area = editorRef.current;
+    const sliceStart = lspSlice?.startOffset ?? 0;
+    const startOffset = sliceStart + (annotationSpacer && area
+      ? paddedOffsetToReal(area.selectionStart, annotationSpacer)
+      : area?.selectionStart ?? 0);
+    const endOffset = sliceStart + (annotationSpacer && area
+      ? paddedOffsetToReal(area.selectionEnd, annotationSpacer)
+      : area?.selectionEnd ?? startOffset);
+    const start = offsetToPosition(lspWholeText, startOffset);
+    const end = offsetToPosition(lspWholeText, Math.max(startOffset, endOffset));
+    const status = await lspCall({
+      action: "codeActions", project, path: currentFile, text: lspWholeText,
+      line: start.line, character: start.character,
+      selection: {
+        startLine: start.line, startCharacter: start.character,
+        endLine: end.line, endCharacter: end.character,
+      },
+      documents: buildLspDocuments(), completeDocuments: true,
+    });
+    if (!status) return;
+    setLspStatus({ ...status, diagnostics: lspDiagnostics });
+    const actions = status.codeActions ?? [];
+    setCodeActionsList(actions.length ? actions : null);
+    if (!actions.length) {
+      log(status.available ? "No code actions here." : status.note || "Language server unavailable.");
+    }
+  }
+
+  // applyCodeAction runs one explicitly clicked action: resolve it
+  // first when the server left it unresolved, apply its edit, then
+  // execute its command and apply any edit the command asked for.
+  async function applyCodeAction(action: LspCodeAction) {
+    if (codeActionBusy) return;
+    if (action.disabledReason) {
+      log(`${action.title}: ${action.disabledReason}`);
+      return;
+    }
+    setCodeActionBusy(true);
+    try {
+      let current = action;
+      if (!current.edit && !current.command && current.data !== undefined) {
+        const { line, character } = lspPositionAtCaret();
+        const status = await lspCall({
+          action: "resolveCodeAction", project, path: currentFile,
+          text: lspWholeText, line, character,
+          codeAction: { title: current.title, kind: current.kind, data: current.data },
+          documents: buildLspDocuments(), completeDocuments: true,
+        });
+        const resolved = status?.codeActions?.[0];
+        if (!resolved) {
+          log(status?.note || `Could not resolve “${action.title}”.`);
+          return;
+        }
+        current = resolved;
+      }
+      if (current.edit) {
+        if (!applyWorkspaceEditToEditor(current.edit, current.title)) return;
+      }
+      if (current.command) {
+        const { line, character } = lspPositionAtCaret();
+        const status = await lspCall({
+          action: "executeCodeAction", project, path: currentFile,
+          text: lspWholeText, line, character, command: current.command,
+          documents: buildLspDocuments(), completeDocuments: true,
+        });
+        if (!status) return;
+        if (status.workspaceEdit) {
+          applyWorkspaceEditToEditor(status.workspaceEdit, current.title);
+        } else if (!current.edit) {
+          log(status.commandNote
+            ? `${current.title}: ${status.commandNote}`
+            : `${current.title} ran; it asked for no editor changes.`);
+        }
+      }
+      setCodeActionsList(null);
+    } finally {
+      setCodeActionBusy(false);
+    }
+  }
+
+  // jumpToLocation opens a reference/diagnostic target explicitly.
+  async function jumpToLocation(path: string, line: number, character: number) {
+    if (!path) return;
+    if (path !== currentFile) {
+      await openFile(project, path, "pin").catch((error) => log(String(error)));
+      jumpToFileLine(line + 1, character, true);
+    } else {
+      jumpToFileLine(line + 1, character);
+    }
+  }
+
+  // --- Project format/lint tools (explicit clicks only) ---
+  const projectToolCall = useCallback(async (
+    body: Record<string, unknown>,
+  ): Promise<ProjectToolStatus | ProjectToolResult> => {
+    try {
+      return await apiJson<ProjectToolStatus | ProjectToolResult>("/api/agent/project-tools", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    } catch (error) {
+      return {
+        available: false, tools: [], diagnostics: [],
+        reason: error instanceof Error ? error.message : "agent container not running",
+      } as ProjectToolStatus;
+    }
+  }, []);
+
+  async function openProjectTools() {
+    if (!project || !currentFile || showingTests) return;
+    const status = await projectToolCall({
+      action: "status", project, path: currentFile, text: lspWholeText,
+    }) as ProjectToolStatus;
+    if (!status.available && !(status.tools?.length)) {
+      log(status.reason || "Project tools unavailable. The agent container must be running.");
+      return;
+    }
+    setProjectToolsMenu(status.tools ?? []);
+  }
+
+  async function runProjectTool(tool: ProjectToolInfo, operation: ProjectToolOperation) {
+    if (projectToolBusy) return;
+    setProjectToolBusy(true);
+    try {
+      const result = await projectToolCall({
+        action: "run", project, path: currentFile, text: lspWholeText,
+        tool: tool.id, operation,
+      }) as ProjectToolResult;
+      log(resultSummary(tool.label, operation, result));
+      if (result.diagnostics?.length) {
+        setProjectToolDiagnostics({ label: tool.label, diagnostics: result.diagnostics });
+      } else if (operation === "check") {
+        setProjectToolDiagnostics(null);
+      }
+      const nextText = resultText(result);
+      if (result.available && nextText !== null && nextText !== lspWholeText) {
+        applyWholeFileText(nextText);
+        updateSourceFileTexts(new Map([[currentFile, nextText]]));
+      }
+      setProjectToolsMenu(null);
+    } finally {
+      setProjectToolBusy(false);
+    }
   }
 
   // jumpToFileLine moves the caret to a whole-file line (1-based),
@@ -2493,6 +2954,9 @@ export function App() {
     const realCaret = annotationSpacer ? paddedOffsetToReal(area.selectionStart, annotationSpacer) : area.selectionStart;
     const line = text.slice(0, realCaret).split("\n").length;
     setCaretLine(line);
+    if (completion) {
+      setCompletion({ ...completion, anchor: completionAnchorAt(text, realCaret) });
+    }
     if (editorMode !== "whole") return;
     const block = blocks.find((entry) => line >= entry.startLine && line <= entry.endLine);
     setHighlightBlockId(block?.id ?? "");
@@ -10883,6 +11347,10 @@ export function App() {
               <button type="button" className="iconButton" title={`Code completion (${formatBinding(settings.shortcuts.completion)}). Language server in the agent container.`} onClick={() => void requestCompletion()}><i className="fa-solid fa-list-check" aria-hidden="true" /></button>
               <button type="button" className="iconButton" title={`Hover information (${formatBinding(settings.shortcuts.hover)})`} onClick={() => void requestHover()}><i className="fa-solid fa-circle-info" aria-hidden="true" /></button>
               <button type="button" className="iconButton" title={`Go to definition (${formatBinding(settings.shortcuts.definition)})`} onClick={() => void requestDefinition()}><i className="fa-solid fa-arrow-right-to-bracket" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Rename symbol (${formatBinding(settings.shortcuts.rename)})`} onClick={() => void requestRename()}><i className="fa-solid fa-pen" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Find references (${formatBinding(settings.shortcuts.references)})`} onClick={() => void requestReferences()}><i className="fa-solid fa-magnifying-glass" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Code actions (${formatBinding(settings.shortcuts.codeActions)})`} onClick={() => void requestCodeActions()}><i className="fa-solid fa-wand-magic-sparkles" aria-hidden="true" /></button>
+              <button type="button" className="iconButton" title={`Format / check tools (${formatBinding(settings.shortcuts.projectTools)}). Project Prettier, Biome, Stylelint; explicit runs only.`} onClick={() => void openProjectTools()}><i className="fa-solid fa-screwdriver-wrench" aria-hidden="true" /></button>
               <button type="button" className="iconButton" title="Editor shortcuts" onClick={() => setHelpOpen(!helpOpen)}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></button>
             </div>
             {helpOpen ? (
@@ -10945,6 +11413,16 @@ export function App() {
                     ) : null}
                   </>
                 ) : null}
+                {settings.languageServer && lspFileSupported(currentFile) ? (
+                  <button
+                    type="button"
+                    className="lspProjectChip"
+                    title={`Project diagnostics: ${projectCounts.errors} errors, ${projectCounts.warnings} warnings in ${projectCounts.files} files${lspStatus?.documentsNote ? `. ${lspStatus.documentsNote}` : ""}. Click to list.`}
+                    onClick={() => setProjectDiagnosticsOpen(!projectDiagnosticsOpen)}
+                  >
+                    <i className="fa-solid fa-folder-open" aria-hidden="true" /> Project {projectCounts.errors}✕ {projectCounts.warnings}⚠
+                  </button>
+                ) : null}
                 {mergedDiagnostics.slice(0, 6).map((diagnostic, index) => (
                   <button
                     key={index}
@@ -10957,6 +11435,144 @@ export function App() {
                   </button>
                 ))}
                 {mergedDiagnostics.length > 6 ? <span className="lspStripMore">+{mergedDiagnostics.length - 6} more</span> : null}
+              </div>
+            ) : null}
+            {projectDiagnosticsOpen ? (
+              <div className="languageList" role="list" aria-label="Project diagnostics">
+                <div className="languageListHead">
+                  <span>Project diagnostics</span>
+                  <button type="button" className="iconButton" title="Close" onClick={() => setProjectDiagnosticsOpen(false)}><i className="fa-solid fa-xmark" aria-hidden="true" /></button>
+                </div>
+                {flattenProjectDiagnostics(lspStatus?.projectDiagnostics).length === 0
+                  ? <p className="panelText">No project diagnostics.</p>
+                  : flattenProjectDiagnostics(lspStatus?.projectDiagnostics).slice(0, 200).map(({ path, diagnostic }, index) => (
+                    <button
+                      key={`${path}:${diagnostic.line}:${index}`}
+                      type="button"
+                      className={`languageListRow severity${diagnostic.severity}`}
+                      title="Open file at this line"
+                      onClick={() => void jumpToLocation(path, diagnostic.line, diagnostic.character)}
+                    >
+                      <span className="languageListPath">{path}:{diagnostic.line + 1}</span>
+                      <span>{diagnostic.severity === 1 ? "✕" : diagnostic.severity === 2 ? "⚠" : "ℹ"} {diagnostic.message}</span>
+                    </button>
+                  ))}
+              </div>
+            ) : null}
+            {referencesList ? (
+              <div className="languageList" role="list" aria-label="References">
+                <div className="languageListHead">
+                  <span>References ({referencesList.length})</span>
+                  <button type="button" className="iconButton" title="Close" onClick={() => setReferencesList(null)}><i className="fa-solid fa-xmark" aria-hidden="true" /></button>
+                </div>
+                {referencesList.map((reference, index) => (
+                  <button
+                    key={`${reference.path}:${reference.line}:${reference.character}:${index}`}
+                    type="button"
+                    className="languageListRow"
+                    title={reference.path ? "Open file at this line" : "Outside this project"}
+                    disabled={!reference.path}
+                    onClick={() => void jumpToLocation(reference.path, reference.line, reference.character)}
+                  >
+                    <span className="languageListPath">{reference.path || reference.name}:{reference.line + 1}</span>
+                    <span className="languageListSnippet">{reference.snippet}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {codeActionsList ? (
+              <div className="languageList" role="list" aria-label="Code actions">
+                <div className="languageListHead">
+                  <span>Code actions</span>
+                  <button type="button" className="iconButton" title="Close" onClick={() => setCodeActionsList(null)}><i className="fa-solid fa-xmark" aria-hidden="true" /></button>
+                </div>
+                {codeActionsList.map((action, index) => (
+                  <button
+                    key={`${action.title}:${index}`}
+                    type="button"
+                    className="languageListRow"
+                    title={action.disabledReason || action.kind || "Apply"}
+                    disabled={codeActionBusy || Boolean(action.disabledReason)}
+                    onClick={() => void applyCodeAction(action)}
+                  >
+                    {codeActionBusy ? <span className="spinner" /> : <i className="fa-solid fa-wand-magic-sparkles" aria-hidden="true" />}
+                    <span>{action.title}{action.isPreferred ? " ★" : ""}</span>
+                    {action.kind ? <span className="languageListKind">{action.kind}</span> : null}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {projectToolsMenu ? (
+              <div className="languageList" role="list" aria-label="Project tools">
+                <div className="languageListHead">
+                  <span>Project tools</span>
+                  <button type="button" className="iconButton" title="Close" onClick={() => setProjectToolsMenu(null)}><i className="fa-solid fa-xmark" aria-hidden="true" /></button>
+                </div>
+                {projectToolsMenu.map((tool) => (
+                  <div key={tool.id} className="projectToolRow">
+                    <span className="projectToolName" title={tool.available ? `${tool.server ?? tool.label}${tool.note ? ` · ${tool.note}` : ""}` : tool.reason}>
+                      {tool.label}
+                    </span>
+                    {tool.available ? tool.operations.map((operation) => (
+                      <button
+                        key={operation}
+                        type="button"
+                        disabled={projectToolBusy}
+                        title={`${operationLabel(tool.label, operation)} (${tool.server ?? tool.label}${tool.note ? `, ${tool.note}` : ""}). Runs in the agent container; result stays unsaved.`}
+                        onClick={() => void runProjectTool(tool, operation)}
+                      >
+                        {projectToolBusy ? <span className="spinner" /> : <i className={operationIcon(operation)} aria-hidden="true" />}{" "}
+                        {operation === "format" ? "Format" : operation === "fix" ? "Fix" : "Check"}
+                      </button>
+                    )) : <span className="projectToolReason">{tool.reason}</span>}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {projectToolDiagnostics ? (
+              <div className="languageList" role="list" aria-label={`${projectToolDiagnostics.label} diagnostics`}>
+                <div className="languageListHead">
+                  <span>{projectToolDiagnostics.label} ({projectToolDiagnostics.diagnostics.length})</span>
+                  <button type="button" className="iconButton" title="Close" onClick={() => setProjectToolDiagnostics(null)}><i className="fa-solid fa-xmark" aria-hidden="true" /></button>
+                </div>
+                {projectToolDiagnostics.diagnostics.map((diagnostic, index) => (
+                  <button
+                    key={index}
+                    type="button"
+                    className={`languageListRow severity${diagnostic.severity}`}
+                    title="Jump to this line"
+                    onClick={() => jumpToFileLine(diagnostic.line + 1, diagnostic.character)}
+                  >
+                    <span className="languageListPath">{currentFile}:{diagnostic.line + 1}</span>
+                    <span>{diagnostic.severity === 1 ? "✕" : diagnostic.severity === 2 ? "⚠" : "ℹ"} {diagnostic.message}{diagnostic.code ? ` (${diagnostic.code})` : ""}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {renameDialog ? (
+              <div className="modalOverlay" onClick={() => setRenameDialog(null)}>
+                <div className="modal renameModal" role="dialog" aria-modal="true" aria-label="Rename symbol" onClick={(event) => event.stopPropagation()}>
+                  <h2>Rename symbol</h2>
+                  <label className="skillAddField">
+                    New name
+                    <input
+                      autoFocus
+                      value={renameDialog.name}
+                      disabled={renameDialog.busy}
+                      onChange={(event) => setRenameDialog({ ...renameDialog, name: event.target.value })}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void confirmRename();
+                        if (event.key === "Escape") setRenameDialog(null);
+                      }}
+                    />
+                  </label>
+                  <div className="skillModalActions">
+                    <button type="button" disabled={renameDialog.busy} onClick={() => void confirmRename()}>
+                      {renameDialog.busy ? <span className="spinner" /> : null} Rename
+                    </button>
+                    <button type="button" onClick={() => setRenameDialog(null)}>Cancel</button>
+                  </div>
+                </div>
               </div>
             ) : null}
             <div className="editorBody">
@@ -11141,6 +11757,10 @@ export function App() {
                     if (matchesBinding(event, shortcuts.completion)) { event.preventDefault(); void requestCompletion(); return; }
                     if (matchesBinding(event, shortcuts.hover)) { event.preventDefault(); void requestHover(); return; }
                     if (matchesBinding(event, shortcuts.definition)) { event.preventDefault(); void requestDefinition(); return; }
+                    if (matchesBinding(event, shortcuts.rename)) { event.preventDefault(); void requestRename(); return; }
+                    if (matchesBinding(event, shortcuts.references)) { event.preventDefault(); void requestReferences(); return; }
+                    if (matchesBinding(event, shortcuts.codeActions)) { event.preventDefault(); void requestCodeActions(); return; }
+                    if (matchesBinding(event, shortcuts.projectTools)) { event.preventDefault(); void openProjectTools(); return; }
                     if (matchesBinding(event, shortcuts.find)) { event.preventDefault(); setFindOpen(true); setReplaceOpen(false); return; }
                     if (matchesBinding(event, shortcuts.replace)) { event.preventDefault(); setFindOpen(true); setReplaceOpen(true); return; }
                     if (matchesBinding(event, shortcuts.comment)) return run(toggleComment(displayText, start, end));
@@ -11289,7 +11909,7 @@ export function App() {
         )}
         <span
           className="statusDiagnostics"
-          title={`Diagnostics in ${currentFile || "the open file"}: ${mergedCounts.errors} errors, ${mergedCounts.warnings} warnings (ESLint: ${mergedCounts.eslintErrors} errors, ${mergedCounts.eslintWarnings} warnings)`}
+          title={`Diagnostics in ${currentFile || "the open file"}: ${mergedCounts.errors} errors, ${mergedCounts.warnings} warnings (ESLint: ${mergedCounts.eslintErrors} errors, ${mergedCounts.eslintWarnings} warnings). Project: ${projectCounts.errors} errors, ${projectCounts.warnings} warnings in ${projectCounts.files} files.`}
         >
           <i className="fa-solid fa-circle-xmark statusErrorIcon" aria-hidden="true" /> {mergedCounts.errors}
           <i className="fa-solid fa-triangle-exclamation statusWarningIcon" aria-hidden="true" /> {mergedCounts.warnings}
@@ -12012,14 +12632,14 @@ export function App() {
             ) : null}
             {settingsTab === "Linting" ? (
               <div className="settingsSection">
-            <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Language servers (TypeScript, Vue) and the project's own ESLint run in the agent container for diagnostics. Prettier, Biome, and Stylelint are detected but not run yet. Agent skill files live in the Skills tab."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Language servers (TypeScript, Vue) and the project's own ESLint run in the agent container for diagnostics. Project Prettier, Biome, and Stylelint run there too, only when you click Format/Check/Fix in the editor tools. tsconfig extends chains and Vite aliases (read statically, never executed) feed import wires. Agent skill files live in the Skills tab."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <label className="checkRow">
               <input type="checkbox" checked={settings.honourProjectConfigs} onChange={(event) => setSettings((previous) => ({ ...previous, honourProjectConfigs: event.target.checked }))} />
               Honour project configs (EditorConfig, tsconfig, VS Code settings)
             </label>
             <label className="checkRow">
               <input type="checkbox" checked={settings.languageServer} onChange={(event) => setSettings((previous) => ({ ...previous, languageServer: event.target.checked }))} />
-              Language server in the agent container (diagnostics, completion, hover, go to definition for TypeScript, JavaScript, and Vue)
+              Language server in the agent container (diagnostics, completion, hover, definition, rename, references, code actions for TypeScript, JavaScript, and Vue)
             </label>
             <label className="checkRow">
               <input type="checkbox" checked={settings.eslintEnabled} onChange={(event) => setSettings((previous) => ({ ...previous, eslintEnabled: event.target.checked }))} />
@@ -12081,11 +12701,23 @@ export function App() {
                           <div key={config.path} className="languageConfigRow" title={config.detail || config.label}>
                             <span>{config.path}</span>
                             <span className="languageConfigDetail">
-                              {config.detail || (kind === "eslint"
-                                ? (settings.eslintEnabled ? "run in the agent container" : "detected; ESLint is off above")
-                                : kind === "prettier" || kind === "biome" || kind === "stylelint"
-                                  ? "detected, not run yet"
-                                  : config.label)}
+                              {kind === "vite"
+                                ? `${viteConfigInfo(config).aliases.length} alias${viteConfigInfo(config).aliases.length === 1 ? "" : "es"} (static)`
+                                : kind === "tsconfig" && config.detail !== "extends target"
+                                  ? (() => {
+                                      const info = tsConfigInfo(config, languageConfigs);
+                                      const parts = [
+                                        info.extends.length ? `extends ${info.extends.join(", ")}` : "",
+                                        info.unresolvedExtends.length ? `unresolved: ${info.unresolvedExtends.join(", ")}` : "",
+                                        Object.keys(info.paths).length ? `${Object.keys(info.paths).length} path aliases` : "",
+                                      ].filter(Boolean);
+                                      return parts.join(" · ") || config.label;
+                                    })()
+                                  : config.detail || (kind === "eslint"
+                                    ? (settings.eslintEnabled ? "run in the agent container" : "detected; ESLint is off above")
+                                    : kind === "prettier" || kind === "biome" || kind === "stylelint"
+                                      ? "explicit runs in the agent container"
+                                      : config.label)}
                             </span>
                           </div>
                         ))}

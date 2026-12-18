@@ -20,14 +20,21 @@ Early. This repo has:
   (Settings). Linting applies on save: tabs by default, imports first.
   Nothing is rewritten while you type unless you opt in. Project
   configs are read, never rewritten: Settings ▸ Linting lists the
-  EditorConfig, tsconfig, VS Code, ESLint, Prettier, and Biome/Stylelint
-  configs a project has (agent instruction files live in the Skills
+  EditorConfig, tsconfig, VS Code, ESLint, Prettier, Biome/Stylelint,
+  and Vite configs a project has (agent instruction files live in the Skills
   tab), shows where each editor
   rule came from, and applies EditorConfig/tsconfig basics (indent,
   line endings, trim, final newline) on save. With the agent
   container running, language servers (TypeScript, JavaScript, Vue)
-  add diagnostics in the editor and on graph blocks, code completion
-  (Ctrl+Space, or type a dot), hover, and go to definition (F12).
+  add diagnostics in the editor, on graph blocks, and across the
+  project (Project chip in the editor strip), code completion
+  (Ctrl+Space, or type a dot), hover, go to definition (F12), rename
+  (F2), references (Shift+F12), and code actions (Ctrl+.). Rename and
+  code-action edits land unsaved, other files as drafts. The tools
+  button (Shift+Alt+F) runs the project's own Prettier, Biome, or
+  Stylelint in the agent container, only when clicked; results stay
+  unsaved. tsconfig `extends` chains and Vite aliases (read, never
+  run) feed import wires.
   Diagnostics refresh only after typing pauses (or on save, in
   Settings ▸ Linting), and completion waits a short pause too;
   project servers and TypeScript win over the bundled ones, and

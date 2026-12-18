@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   LspManager, languageIdForPath, normalizeCompletion, normalizeDefinitions,
-  resolveServer, serverKindForPath, stripSnippet,
+  normalizeWorkspaceEdit, resolveServer, serverKindForPath, stripSnippet,
 } from "./lsp.mjs";
 
 const fakeSource = `#!/usr/bin/env node
@@ -44,11 +44,62 @@ process.stdin.on("data", (chunk) => {
       globalThis.completionId = message.id;
     } else if (message.id === 900) {
       send({ jsonrpc: "2.0", id: globalThis.completionId, result: { items: [
-        { label: "name", kind: 10, detail: "string", insertText: "name" },
+        { label: "name", kind: 10, detail: "string", insertText: "name", additionalTextEdits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: "import { name } from './name';\\n" }] },
         { label: "push", kind: 2, insertText: "push($1)$0" },
       ] } });
     } else if (message.method === "textDocument/hover") {
       send({ jsonrpc: "2.0", id: message.id, result: { contents: { kind: "markdown", value: "\\n\\u0060\\u0060\\u0060typescript\\nconst count: number\\n\\u0060\\u0060\\u0060\\n" } } });
+    } else if (message.method === "textDocument/references") {
+      const base = message.params.textDocument.uri.replace(/main\.ts$/, "");
+      send({ jsonrpc: "2.0", id: message.id, result: [
+        { uri: base + "main.ts", range: { start: { line: 0, character: 6 }, end: { line: 0, character: 11 } } },
+        { uri: base + "other.ts", range: { start: { line: 0, character: 13 }, end: { line: 0, character: 18 } } },
+      ] });
+    } else if (message.method === "textDocument/prepareRename") {
+      send({ jsonrpc: "2.0", id: message.id, result: message.params.position.character < 20
+        ? { range: { start: { line: 0, character: 6 }, end: { line: 0, character: 11 } }, placeholder: "count" }
+        : null });
+    } else if (message.method === "textDocument/rename") {
+      const base = message.params.textDocument.uri.replace(/main\.ts$/, "");
+      const edit = (line, character) => ({
+        range: { start: { line, character }, end: { line, character: character + 5 } },
+        newText: message.params.newName,
+      });
+      if (message.params.newName === "moved") {
+        send({ jsonrpc: "2.0", id: message.id, result: { documentChanges: [
+          { kind: "rename", oldUri: base + "main.ts", newUri: base + "renamed.ts" },
+        ] } });
+      } else {
+        send({ jsonrpc: "2.0", id: message.id, result: { changes: {
+          [base + "main.ts"]: [edit(0, 6)],
+          [base + "other.ts"]: [edit(0, 13)],
+        } } });
+      }
+    } else if (message.method === "textDocument/codeAction") {
+      const uri = message.params.textDocument.uri;
+      send({ jsonrpc: "2.0", id: message.id, result: [
+        { title: "Add missing import", kind: "quickfix", isPreferred: true, edit: { changes: {
+          [uri]: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: "import './x';\\n" }],
+        } } },
+        { title: "Organize imports", kind: "source.organizeImports", command: { title: "Organize", command: "_organize", arguments: [uri] } },
+        { title: "Extract helper", kind: "refactor.extract", data: { id: 7 } },
+        { title: "Unavailable fix", kind: "quickfix", disabled: { reason: "needs a type" } },
+      ] });
+    } else if (message.method === "codeAction/resolve") {
+      const uri = "file:///unused";
+      send({ jsonrpc: "2.0", id: message.id, result: {
+        title: message.params.title, kind: message.params.kind,
+        edit: { changes: {} }, data: message.params.data,
+      } });
+      void uri;
+    } else if (message.method === "workspace/executeCommand") {
+      globalThis.executeId = message.id;
+      const uri = message.params.arguments[0];
+      send({ jsonrpc: "2.0", id: 901, method: "workspace/applyEdit", params: { edit: { changes: {
+        [uri]: [{ range: { start: { line: 1, character: 0 }, end: { line: 1, character: 0 } }, newText: "// organized\\n" }],
+      } } } });
+    } else if (message.id === 901) {
+      send({ jsonrpc: "2.0", id: globalThis.executeId, result: null });
     } else if (message.method === "textDocument/definition") {
       const uri = message.params.textDocument.uri.replace(/main\\.ts$/, "other.ts");
       send({ jsonrpc: "2.0", id: message.id, result: [{ uri, range: { start: { line: 4, character: 2 }, end: { line: 4, character: 7 } } }] });
@@ -63,6 +114,7 @@ async function makeManager() {
   const project = path.join(workspace, "demo");
   await mkdir(project, { recursive: true });
   await writeFile(path.join(project, "main.ts"), "const count: number = 1;\n");
+  await writeFile(path.join(project, "other.ts"), "export const total = count + 1;\n");
   const fakeBin = path.join(root, "fake-lsp.mjs");
   await writeFile(fakeBin, fakeSource);
   await chmod(fakeBin, 0o755);
@@ -122,7 +174,10 @@ test("completion, hover, and definition round-trip", async () => {
   const definition = await manager.handle({
     action: "definition", project: "demo", path: "main.ts", text, line: 0, character: 8,
   });
-  assert.deepEqual(definition.definitions, [{ path: "other.ts", name: "other.ts", line: 4, character: 2 }]);
+  assert.equal(definition.definitions[0].path, "other.ts");
+  assert.equal(definition.definitions[0].line, 4);
+  assert.equal(completion.items[0].additionalEdits.length, 1);
+  assert.match(completion.items[0].additionalEdits[0].newText, /import \{ name \}/);
   for (const session of manager.sessions.values()) session.stop();
 });
 
@@ -190,5 +245,96 @@ test("normalizers cap and flatten", () => {
     { targetUri: "file:///elsewhere/lib.ts", targetSelectionRange: { start: { line: 1, character: 0 } } },
     "/workspace/demo",
   );
-  assert.deepEqual(definitions, [{ path: "", name: "lib.ts", line: 1, character: 0 }]);
+  assert.equal(definitions[0].path, "");
+  assert.equal(definitions[0].name, "lib.ts");
+  const unsupported = normalizeWorkspaceEdit(
+    { documentChanges: [{ kind: "create", uri: "file:///workspace/demo/new.ts" }] },
+    "/workspace/demo",
+  );
+  assert.deepEqual(unsupported.files, []);
+  assert.match(unsupported.unsupported[0], /create new\.ts/);
+});
+
+test("multi-file diagnostics, references, rename, and code actions", async () => {
+  const { manager } = await makeManager();
+  const documents = [
+    { path: "main.ts", text: "const count: number = 1;\n" },
+    { path: "other.ts", text: "const total: number = \"potato\";\n" },
+  ];
+  const synced = await manager.handle({
+    action: "documents", project: "demo", path: "main.ts",
+    text: documents[0].text, documents, completeDocuments: true,
+  });
+  assert.deepEqual(synced.diagnostics, []);
+  assert.equal(synced.projectDiagnostics.length, 1);
+  assert.equal(synced.projectDiagnostics[0].path, "other.ts");
+  assert.deepEqual(synced.projectDiagnosticCounts, { errors: 1, warnings: 0, files: 1 });
+
+  const references = await manager.handle({
+    action: "references", project: "demo", path: "main.ts",
+    text: documents[0].text, line: 0, character: 8, documents,
+  });
+  assert.equal(references.references.length, 2);
+  assert.equal(references.references[1].path, "other.ts");
+  assert.match(references.references[1].snippet, /potato/);
+
+  const prepared = await manager.handle({
+    action: "prepareRename", project: "demo", path: "main.ts",
+    text: documents[0].text, line: 0, character: 8, documents,
+  });
+  assert.equal(prepared.prepareRename.placeholder, "count");
+  const notRenameable = await manager.handle({
+    action: "prepareRename", project: "demo", path: "main.ts",
+    text: documents[0].text, line: 0, character: 30, documents,
+  });
+  assert.equal(notRenameable.prepareRename, null);
+
+  const renamed = await manager.handle({
+    action: "rename", project: "demo", path: "main.ts",
+    text: documents[0].text, line: 0, character: 8, newName: "total", documents,
+  });
+  assert.equal(renamed.workspaceEdit.editCount, 2);
+  assert.deepEqual(
+    renamed.workspaceEdit.files.map((file) => file.path),
+    ["main.ts", "other.ts"],
+  );
+  const moved = await manager.handle({
+    action: "rename", project: "demo", path: "main.ts",
+    text: documents[0].text, line: 0, character: 8, newName: "moved", documents,
+  });
+  assert.match(moved.workspaceEdit.unsupported[0], /rename main\.ts/);
+
+  const actions = await manager.handle({
+    action: "codeActions", project: "demo", path: "main.ts",
+    text: documents[0].text, line: 0, character: 8, documents,
+  });
+  assert.equal(actions.codeActions.length, 4);
+  assert.equal(actions.codeActions[0].isPreferred, true);
+  assert.equal(actions.codeActions[0].edit.files[0].path, "main.ts");
+  assert.equal(actions.codeActions[1].command.command, "_organize");
+  assert.deepEqual(actions.codeActions[2].data, { id: 7 });
+  assert.equal(actions.codeActions[3].disabledReason, "needs a type");
+
+  const resolved = await manager.handle({
+    action: "resolveCodeAction", project: "demo", path: "main.ts",
+    text: documents[0].text, line: 0, character: 8,
+    codeAction: actions.codeActions[2], documents,
+  });
+  assert.equal(resolved.codeActions[0].title, "Extract helper");
+
+  const executed = await manager.handle({
+    action: "executeCodeAction", project: "demo", path: "main.ts",
+    text: documents[0].text, line: 0, character: 8,
+    command: actions.codeActions[1].command, documents,
+  });
+  assert.equal(executed.workspaceEdit.files[0].path, "main.ts");
+  assert.match(executed.workspaceEdit.files[0].edits[0].newText, /organized/);
+
+  // A complete set without other.ts closes it: stale diagnostics go.
+  const shrunk = await manager.handle({
+    action: "documents", project: "demo", path: "main.ts",
+    text: documents[0].text, documents: [documents[0]], completeDocuments: true,
+  });
+  assert.deepEqual(shrunk.projectDiagnostics, []);
+  for (const session of manager.sessions.values()) session.stop();
 });

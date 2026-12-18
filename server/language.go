@@ -2,8 +2,9 @@ package main
 
 // Language support slice 1: detect the configs a project already has
 // (EditorConfig, tsconfig/jsconfig, VS Code settings, ESLint, Prettier,
-// Biome, Stylelint, agent markdown) and hand the small parseable ones
-// to the screen. Read-only: nothing here writes or runs project tools.
+// Biome, Stylelint, Vite, agent markdown) and hand the small parseable
+// ones to the screen. Read-only: nothing here writes or runs project
+// tools; Vite configs are parsed statically by the screen, never run.
 
 import (
 	"encoding/json"
@@ -37,6 +38,7 @@ var (
 	prettierNamePattern  = regexp.MustCompile(`^\.prettierrc(\.(json|json5|ya?ml|toml|js|cjs|mjs))?$|^prettier\.config\.(js|cjs|mjs|ts)$`)
 	stylelintNamePattern = regexp.MustCompile(`^\.stylelintrc(\.(json|ya?ml|js|cjs|mjs))?$|^stylelint\.config\.(js|cjs|mjs|ts)$`)
 	tsconfigNamePattern  = regexp.MustCompile(`^(ts|js)config(\.[\w-]+)?\.json$`)
+	viteNamePattern      = regexp.MustCompile(`^vite\.config\.(js|mjs|cjs|ts|mts|cts)$`)
 )
 
 // classifyConfigPath mirrors src/languageSupport.ts: one project-relative
@@ -66,6 +68,8 @@ func classifyConfigPath(path string) (kind string, label string, ok bool) {
 		return "biome", "Biome config", true
 	case stylelintNamePattern.MatchString(name):
 		return "stylelint", "Stylelint config", true
+	case viteNamePattern.MatchString(name):
+		return "vite", "Vite config", true
 	case name == "package.json":
 		return "package", "package.json", true
 	case name == "CODECELOT.md" || name == "SKILLS.md" || name == "AGENTS.md" || name == "CLAUDE.md":
@@ -98,6 +102,9 @@ func configContentWanted(kind string, path string) bool {
 			strings.HasSuffix(path, ".prettierrc.yaml")
 	case "biome", "stylelint":
 		return strings.HasSuffix(path, ".json") || strings.HasSuffix(path, ".jsonc")
+	case "vite":
+		// Shipped for static alias parsing only; never executed.
+		return true
 	}
 	return false
 }
@@ -153,6 +160,7 @@ func detectProjectConfigs(projectRoot string) []detectedConfig {
 		}
 		return nil
 	})
+	configs = appendTsConfigExtends(projectRoot, configs)
 	sort.Slice(configs, func(left, right int) bool {
 		if configs[left].Kind != configs[right].Kind {
 			return configs[left].Kind < configs[right].Kind
@@ -211,4 +219,125 @@ func (config serverConfig) handleLanguageConfigs(response http.ResponseWriter, r
 	writeJSON(response, http.StatusOK, map[string]any{
 		"configs": detectProjectConfigs(projectRoot),
 	})
+}
+
+var (
+	extendsFieldPattern = regexp.MustCompile(`"extends"\s*:\s*(\[[^\]]*\]|"[^"]*")`)
+	quotedStringPattern = regexp.MustCompile(`"([^"]+)"`)
+)
+
+// tsConfigExtends reads the extends specifiers out of one tsconfig's
+// text (JSONC, so a small scan beats a strict JSON parse).
+func tsConfigExtends(content string) []string {
+	match := extendsFieldPattern.FindStringSubmatch(content)
+	if match == nil {
+		return nil
+	}
+	specifiers := []string{}
+	for _, quoted := range quotedStringPattern.FindAllStringSubmatch(match[1], -1) {
+		specifiers = append(specifiers, quoted[1])
+	}
+	return specifiers
+}
+
+// extendsCandidates lists project-relative paths one extends entry
+// may name: relative files (with or without .json), or a package
+// config inside node_modules near the extending config.
+func extendsCandidates(fromPath string, specifier string) []string {
+	dir := ""
+	if slash := strings.LastIndex(fromPath, "/"); slash >= 0 {
+		dir = fromPath[:slash]
+	}
+	clean := func(candidate string) string {
+		parts := []string{}
+		for _, part := range strings.Split(candidate, "/") {
+			switch part {
+			case "", ".":
+			case "..":
+				if len(parts) > 0 && parts[len(parts)-1] != ".." {
+					parts = parts[:len(parts)-1]
+				} else {
+					parts = append(parts, "..")
+				}
+			default:
+				parts = append(parts, part)
+			}
+		}
+		return strings.Join(parts, "/")
+	}
+	candidates := []string{}
+	if strings.HasPrefix(specifier, "./") || strings.HasPrefix(specifier, "../") {
+		joined := clean(dir + "/" + specifier)
+		candidates = append(candidates, joined)
+		if !strings.HasSuffix(joined, ".json") {
+			candidates = append(candidates, joined+".json")
+		}
+		return candidates
+	}
+	for {
+		prefix := "node_modules/" + specifier
+		if dir != "" {
+			prefix = dir + "/" + prefix
+		}
+		candidates = append(candidates, prefix, prefix+".json", prefix+"/tsconfig.json")
+		if dir == "" {
+			break
+		}
+		if slash := strings.LastIndex(dir, "/"); slash >= 0 {
+			dir = dir[:slash]
+		} else {
+			dir = ""
+		}
+	}
+	return candidates
+}
+
+// appendTsConfigExtends follows tsconfig extends entries the walk did
+// not list (a base.json, or a package config in node_modules) and
+// adds those files so the screen can merge the chain. Read-only and
+// confined to the project folder, like every config read here.
+func appendTsConfigExtends(projectRoot string, configs []detectedConfig) []detectedConfig {
+	known := map[string]bool{}
+	queue := []detectedConfig{}
+	for _, config := range configs {
+		known[config.Path] = true
+		if config.Kind == "tsconfig" && config.Content != "" {
+			queue = append(queue, config)
+		}
+	}
+	for len(queue) > 0 && len(configs) < maxDetectedConfigs+50 {
+		current := queue[0]
+		queue = queue[1:]
+		for _, specifier := range tsConfigExtends(current.Content) {
+			for _, candidate := range extendsCandidates(current.Path, specifier) {
+				if known[candidate] || strings.HasPrefix(candidate, "../") {
+					continue
+				}
+				absolutePath, err := resolveProjectPath(projectRoot, candidate)
+				if err != nil {
+					continue
+				}
+				info, statErr := os.Stat(absolutePath)
+				if statErr != nil || info.IsDir() {
+					continue
+				}
+				content, readErr := readCappedFile(absolutePath, maxConfigBytes)
+				if readErr != nil {
+					continue
+				}
+				added := detectedConfig{
+					Kind:    "tsconfig",
+					Label:   "TypeScript config (extends)",
+					Path:    candidate,
+					Detail:  "extends target",
+					Content: content,
+				}
+				known[candidate] = true
+				configs = append(configs, added)
+				queue = append(queue, added)
+				break
+			}
+		}
+	}
+	return configs
 }
