@@ -3,7 +3,13 @@
 
 import { parseBlocks } from "./blocks.ts";
 
-export interface Token { text: string; className: string; match?: boolean; currentMatch?: boolean }
+export interface Token {
+  text: string;
+  className: string;
+  match?: boolean;
+  currentMatch?: boolean;
+  peekHover?: boolean;
+}
 
 const keywords = new Set([
   "async", "await", "break", "case", "catch", "class", "const", "continue",
@@ -57,10 +63,12 @@ export function tokensByLine(source: string): Token[][] {
 // split at match boundaries so syntax colours survive searching, with
 // the matched pieces flagged for the find background. Matches are
 // {start, end} offsets into source; currentIndex picks the active one.
+// peekHoverRange flags the Ctrl-hovered called function for underline.
 export function tokensByLineWithMatches(
   source: string,
   matches: { start: number; end: number }[],
   currentIndex: number,
+  peekHoverRange: { start: number; end: number } | null = null,
 ): Token[][] {
   const lines: Token[][] = [[]];
   let offset = 0;
@@ -73,6 +81,14 @@ export function tokensByLineWithMatches(
       if (match.start > tokenStart && match.start < offset) cuts.add(match.start - tokenStart);
       if (match.end > tokenStart && match.end < offset) cuts.add(match.end - tokenStart);
     });
+    if (peekHoverRange) {
+      if (peekHoverRange.start > tokenStart && peekHoverRange.start < offset) {
+        cuts.add(peekHoverRange.start - tokenStart);
+      }
+      if (peekHoverRange.end > tokenStart && peekHoverRange.end < offset) {
+        cuts.add(peekHoverRange.end - tokenStart);
+      }
+    }
     token.text.split("").forEach((character, index) => {
       if (character === "\n") { cuts.add(index); cuts.add(index + 1); }
     });
@@ -90,10 +106,116 @@ export function tokensByLineWithMatches(
         className: token.className,
         match: matchIndex >= 0,
         currentMatch: matchIndex === currentIndex,
+        peekHover: Boolean(
+          peekHoverRange && partStart >= peekHoverRange.start && partStart < peekHoverRange.end,
+        ),
       });
     }
   }
   return lines;
+}
+
+export interface CalledFunction {
+  name: string;
+  start: number;
+  end: number;
+  line: number; // 1-based display line
+}
+
+const nonCallKeywords = new Set([
+  "catch", "for", "function", "if", "return", "switch", "while", "with",
+]);
+
+// calledFunctionAt reads the called function under one text offset.
+// Args: source text and a mouse-mapped offset inside the name.
+// Returns the name range, or null for declarations, control keywords,
+// strings/comments, and names that are not being called.
+export function calledFunctionAt(text: string, offset: number): CalledFunction | null {
+  if (offset < 0 || offset >= text.length) return null;
+  let start = offset;
+  let end = offset;
+  while (start > 0 && /[\w$]/.test(text[start - 1])) start -= 1;
+  while (end < text.length && /[\w$]/.test(text[end])) end += 1;
+  if (start === end || offset >= end) return null;
+  const name = text.slice(start, end);
+  if (!/^[A-Za-z_$]/.test(name) || nonCallKeywords.has(name)) return null;
+
+  const lineStart = text.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+  const linePrefix = text.slice(lineStart, start);
+  const after = text.slice(end);
+  // Vue event handlers are calls even when the handler is a bare name:
+  // @click="loadFeed" and @click="loadFeed()".
+  const vueEventHandler = /(?:@[\w.-]+|v-on:[\w.-]+)\s*=\s*(["'])[^"']*$/.test(linePrefix);
+  const called = /^\s*(?:\?\.\s*)?\(/.test(after)
+    || /^\s*`/.test(after)
+    || /^<[^;\n<>]*>\s*\(/.test(after)
+    || (vueEventHandler && /^\s*(?:["';]|$)/.test(after));
+  if (!called) return null;
+
+  const before = text.slice(0, start).trimEnd();
+  if (/(?:^|[^\w$])function\s*\*?$/.test(before)) return null;
+  if (/(?:^|[^\w$])class\s*$/.test(before)) return null;
+  // A method declaration at the start of a line is a definition, not a
+  // call: `async loadFeed() {`, `static make() {`, `get total() {`.
+  const declarationPrefix = /^\s*(?:(?:public|private|protected|static|async|get|set|override|abstract|readonly)\s+)*$/.test(linePrefix);
+  if (declarationPrefix && /^\s*(?:\?\.\s*)?\([^)]*\)\s*(?::[^{;]+)?\{/.test(after)) return null;
+
+  if (!vueEventHandler) {
+    // Names inside strings and comments only look like calls.
+    let tokenStart = 0;
+    for (const token of highlightCode(text)) {
+      const tokenEnd = tokenStart + token.text.length;
+      if (start >= tokenStart && start < tokenEnd) {
+        if (token.className === "tok-string" || token.className === "tok-comment") return null;
+        break;
+      }
+      tokenStart = tokenEnd;
+    }
+  }
+
+  return {
+    name,
+    start,
+    end,
+    line: text.slice(0, start).split("\n").length,
+  };
+}
+
+// editorOffsetAtPoint maps a mouse point inside the editor textarea to
+// a text offset. Args: text, x/y relative to the textarea box, and the
+// measured editor metrics. Returns null outside the text itself.
+export function editorOffsetAtPoint(
+  text: string,
+  x: number,
+  y: number,
+  metrics: {
+    scrollLeft: number;
+    scrollTop: number;
+    lineHeight: number;
+    paddingTop: number;
+    paddingLeft: number;
+    charWidth: number;
+    tabSize?: number;
+  },
+): number | null {
+  const lineHeight = metrics.lineHeight > 0 ? metrics.lineHeight : 13 * 1.55;
+  const charWidth = metrics.charWidth > 0 ? metrics.charWidth : 7.83;
+  const tabSize = Math.max(1, Math.round(metrics.tabSize ?? 4));
+  const lineIndex = Math.floor((y - metrics.paddingTop + metrics.scrollTop) / lineHeight);
+  const lines = text.split("\n");
+  if (lineIndex < 0 || lineIndex >= lines.length) return null;
+  const column = Math.floor((x - metrics.paddingLeft + metrics.scrollLeft) / charWidth);
+  if (column < 0) return null;
+
+  const line = lines[lineIndex];
+  const lineStart = lines.slice(0, lineIndex).reduce((sum, entry) => sum + entry.length + 1, 0);
+  let visualColumn = 0;
+  for (let index = 0; index < line.length; index += 1) {
+    const width = line[index] === "\t" ? tabSize - (visualColumn % tabSize) : 1;
+    if (column < visualColumn + width) return lineStart + index;
+    visualColumn += width;
+  }
+  return column === visualColumn ? lineStart + line.length : null;
 }
 
 // annotationDisplayLine maps a whole-file line to the line shown in the
@@ -857,9 +979,33 @@ export const defaultShortcuts: Record<ShortcutAction, string> = {
   definition: "f12",
   rename: "f2",
   references: "shift+f12",
-  codeActions: "ctrl+.",
+  codeActions: "alt+enter",
   projectTools: "shift+alt+f",
 };
+
+// Version 2 changed the code-actions default from Ctrl+. to Alt+Enter.
+export const shortcutDefaultsVersion = 2;
+
+// sanitizeShortcuts fills missing actions from the defaults and keeps only
+// string bindings. When migrating old settings, the old code-actions
+// default, Ctrl+., moves to Alt+Enter because it conflicts with browser
+// zoom. Later deliberate bindings, including Ctrl+., stay as set.
+export function sanitizeShortcuts(
+  saved: unknown,
+  migrateOldDefaults = true,
+): Record<ShortcutAction, string> {
+  const shortcuts = { ...defaultShortcuts };
+  if (saved && typeof saved === "object") {
+    const source = saved as Partial<Record<ShortcutAction, unknown>>;
+    for (const action of Object.keys(defaultShortcuts) as ShortcutAction[]) {
+      if (typeof source[action] === "string") shortcuts[action] = source[action];
+    }
+  }
+  if (migrateOldDefaults && shortcuts.codeActions === "ctrl+.") {
+    shortcuts.codeActions = defaultShortcuts.codeActions;
+  }
+  return shortcuts;
+}
 
 // bindingFromEvent names a key press like "ctrl+shift+d" for storage.
 export function bindingFromEvent(event: { key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean }): string {
@@ -897,10 +1043,12 @@ export function formatBinding(binding: string): string {
 
 export interface TextEdit { text: string; selectionStart: number; selectionEnd: number }
 
-// A line spacer is blank lines inserted into the textarea value only, so an
-// error panel can sit between editor lines while the native caret, clicks,
-// and selection stay aligned with the highlight layer. The real text never
-// contains the spacer; these helpers translate between the two.
+// A line spacer is blank lines inserted into the textarea value only, so a
+// sandwiched panel (error annotation, peek definition) can sit between
+// editor lines while the native caret, clicks, and selection stay aligned
+// with the highlight layer. The real text never contains a spacer; these
+// helpers translate between the two. Several spacers can stack, including
+// under the same line.
 export interface LineSpacer { start: number; length: number }
 
 // spacerForLine locates where blank lines go: the end of the given line.
@@ -911,29 +1059,66 @@ export function spacerForLine(text: string, line: number, count: number): LineSp
   return { start, length: count };
 }
 
-// insertLineSpacer returns the padded textarea value for a spacer.
+// sortedSpacers puts spacers in text order, dropping empty ones. The
+// sort is stable, so same-line spacers keep the caller's panel order.
+function sortedSpacers(spacers: LineSpacer | LineSpacer[]): LineSpacer[] {
+  return (Array.isArray(spacers) ? [...spacers] : [spacers])
+    .filter((spacer) => spacer.length > 0)
+    .sort((left, right) => left.start - right.start);
+}
+
+// insertLineSpacers returns the padded textarea value for every spacer.
+export function insertLineSpacers(text: string, spacers: LineSpacer[]): string {
+  let padded = text;
+  for (const spacer of sortedSpacers(spacers).reverse()) {
+    padded = padded.slice(0, spacer.start) + "\n".repeat(spacer.length) + padded.slice(spacer.start);
+  }
+  return padded;
+}
+
+// insertLineSpacer returns the padded textarea value for one spacer.
 export function insertLineSpacer(text: string, spacer: LineSpacer): string {
-  return text.slice(0, spacer.start) + "\n".repeat(spacer.length) + text.slice(spacer.start);
+  return insertLineSpacers(text, [spacer]);
 }
 
 // paddedOffsetToReal maps a textarea offset back to the real text. Offsets
-// inside the spacer collapse to the end of the line above it.
-export function paddedOffsetToReal(offset: number, spacer: LineSpacer): number {
-  if (offset <= spacer.start) return offset;
-  if (offset >= spacer.start + spacer.length) return offset - spacer.length;
-  return spacer.start;
+// inside a spacer collapse to the end of the line above it.
+export function paddedOffsetToReal(offset: number, spacers: LineSpacer | LineSpacer[]): number {
+  let shift = 0;
+  for (const spacer of sortedSpacers(spacers)) {
+    const paddedStart = spacer.start + shift;
+    if (offset <= paddedStart) return offset - shift;
+    if (offset <= paddedStart + spacer.length) return spacer.start;
+    shift += spacer.length;
+  }
+  return offset - shift;
 }
 
 // realOffsetToPadded maps a real-text offset into the padded value.
-export function realOffsetToPadded(offset: number, spacer: LineSpacer): number {
-  return offset <= spacer.start ? offset : offset + spacer.length;
+export function realOffsetToPadded(offset: number, spacers: LineSpacer | LineSpacer[]): number {
+  return offset + sortedSpacers(spacers)
+    .filter((spacer) => offset > spacer.start)
+    .reduce((sum, spacer) => sum + spacer.length, 0);
 }
 
-// stripLineSpacer recovers the real text after an edit to the padded value,
-// by diffing old and new padded text and replaying the edit on the real
-// text. Typing inside the spacer inserts at the end of the line above it.
-export function stripLineSpacer(oldPadded: string, newPadded: string, spacer: LineSpacer): string {
-  const realOld = oldPadded.slice(0, spacer.start) + oldPadded.slice(spacer.start + spacer.length);
+// stripLineSpacers recovers the real text after an edit to the padded
+// value, by diffing old and new padded text and replaying the edit on
+// the real text. Typing inside a spacer inserts at the end of the line
+// above it.
+export function stripLineSpacers(
+  oldPadded: string,
+  newPadded: string,
+  spacers: LineSpacer | LineSpacer[],
+): string {
+  const sorted = sortedSpacers(spacers);
+  let realOld = oldPadded;
+  let shift = 0;
+  for (const spacer of sorted) {
+    const paddedStart = spacer.start + shift;
+    realOld = realOld.slice(0, paddedStart - shift)
+      + realOld.slice(paddedStart - shift + spacer.length);
+    shift += spacer.length;
+  }
   if (oldPadded === newPadded) return realOld;
   let prefix = 0;
   const shortest = Math.min(oldPadded.length, newPadded.length);
@@ -945,9 +1130,14 @@ export function stripLineSpacer(oldPadded: string, newPadded: string, spacer: Li
   ) suffix += 1;
   const editEnd = oldPadded.length - suffix;
   const replacement = newPadded.slice(prefix, newPadded.length - suffix);
-  const realStart = paddedOffsetToReal(prefix, spacer);
-  const realEnd = paddedOffsetToReal(editEnd, spacer);
+  const realStart = paddedOffsetToReal(prefix, sorted);
+  const realEnd = paddedOffsetToReal(editEnd, sorted);
   return realOld.slice(0, realStart) + replacement + realOld.slice(realEnd);
+}
+
+// stripLineSpacer is stripLineSpacers for one spacer.
+export function stripLineSpacer(oldPadded: string, newPadded: string, spacer: LineSpacer): string {
+  return stripLineSpacers(oldPadded, newPadded, [spacer]);
 }
 
 // lineRange finds the start/end offsets of the lines a selection touches.

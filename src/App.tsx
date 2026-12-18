@@ -152,8 +152,9 @@ import {
 } from "./languageSupport.ts";
 import {
   applyCompletion, applyWorkspaceEdit, clampLspDelay, completionKindLabel,
-  completionPopupPosition, diagnosticSeverityLabel, diagnosticsByBlock,
-  diagnosticsSyncDelay, filterCompletionItems, flattenProjectDiagnostics,
+  completionPopupPosition, definitionPreviewLines, diagnosticSeverityLabel,
+  diagnosticsByBlock, diagnosticsSyncDelay, filterCompletionItems,
+  flattenProjectDiagnostics,
   hoverPlainText, lspFileSupported, offsetToPosition, positionToOffset,
   projectDiagnosticCounts, wordAtCaret, wordBeforeCaret, worstSeverity,
   type LspCodeAction, type LspCompletionItem, type LspDefinition,
@@ -202,28 +203,34 @@ import {
 } from "./specTests.ts";
 import {
   appendCodeToFile,
+  calledFunctionAt,
   defaultLint,
   defaultShortcuts,
   deleteLine,
   duplicateLine,
+  editorOffsetAtPoint,
   findMatches,
   annotationDisplayLine as annotationDisplayLineFor,
   findTypeMismatches,
   formatBinding,
   indentLines,
   insertImportStatement,
-  insertLineSpacer,
+  insertLineSpacers,
   lintCode,
   matchesBinding,
   moveLine,
   paddedOffsetToReal,
   realOffsetToPadded,
   repairStrayImports,
+  sanitizeShortcuts,
+  shortcutDefaultsVersion,
   shortcutLabels,
   spacerForLine,
-  stripLineSpacer,
+  stripLineSpacers,
+  tokensByLine,
   tokensByLineWithMatches,
   toggleComment,
+  type CalledFunction,
   type LintSettings,
   type ShortcutAction,
   type TextEdit,
@@ -233,9 +240,10 @@ import {
 // right by default, editor bottom), a real block graph parsed from the open
 // file, whole-file/block editing, and per-block metadata in a sidecar file.
 
-// Blank textarea lines reserved under the error line for the annotation
-// panel, so it sandwiches between editor lines like the Space version.
+// Blank textarea lines reserved under a line for sandwiched panels, so
+// they sit between editor lines like the Space version / VS Code peek.
 const ANNOTATION_SPACER_LINES = 4;
+const PEEK_SPACER_LINES = 16;
 
 interface ProjectInfo { name: string; fileCount: number }
 interface FileEntry { path: string; kind: "file" | "folder" }
@@ -361,6 +369,7 @@ interface Settings {
   eslintEnabled: boolean;
   eslintFixOnSave: boolean;
   shortcuts: Record<ShortcutAction, string>;
+  shortcutsVersion: number;
   lint: LintSettings;
 }
 
@@ -507,6 +516,7 @@ const defaultSettings: Settings = {
   eslintEnabled: true,
   eslintFixOnSave: false,
   shortcuts: defaultShortcuts,
+  shortcutsVersion: shortcutDefaultsVersion,
   lint: defaultLint,
 };
 
@@ -562,6 +572,17 @@ const metaKey = (filePath: string, blockName: string) => `${filePath}::${blockNa
 export function App() {
   const [settings, setSettings] = useState<Settings>(() => {
     const loaded = loadJson("codecelot.settings", defaultSettings);
+    // loadJson fills absent fields from defaults, so read the saved
+    // shortcuts version separately to migrate old defaults only once.
+    let savedShortcutsVersion: unknown;
+    try {
+      const rawSettings = JSON.parse(localStorage.getItem("codecelot.settings") ?? "null") as
+        | { shortcutsVersion?: unknown }
+        | null;
+      savedShortcutsVersion = rawSettings?.shortcutsVersion;
+    } catch {
+      savedShortcutsVersion = undefined;
+    }
     return {
       ...defaultSettings,
       ...loaded,
@@ -581,7 +602,11 @@ export function App() {
       eslintEnabled: loaded.eslintEnabled !== false,
       eslintFixOnSave: loaded.eslintFixOnSave === true,
       languageCompletionDelayMs: clampLspDelay(loaded.languageCompletionDelayMs, 350, 0, 2000),
-      shortcuts: { ...defaultShortcuts, ...(loaded.shortcuts ?? {}) },
+      shortcuts: sanitizeShortcuts(
+        loaded.shortcuts,
+        savedShortcutsVersion !== shortcutDefaultsVersion,
+      ),
+      shortcutsVersion: shortcutDefaultsVersion,
       lint: { ...defaultLint, ...(loaded.lint ?? {}) },
     };
   });
@@ -849,6 +874,33 @@ export function App() {
     requestText: string; requestCaret: number;
   } | null>(null);
   const [hoverText, setHoverText] = useState("");
+  // Peek definition: Ctrl-hover underlines a called function, Ctrl-click
+  // sandwiches a read-only preview under the call line. It never jumps
+  // on its own; the panel's Jump button is the explicit navigation.
+  const [peekHover, setPeekHover] = useState<CalledFunction | null>(null);
+  const [peekDefinition, setPeekDefinition] = useState<{
+    sourceFile: string;
+    sourceLine: number; // whole-file, 1-based
+    sourceName: string;
+    sourceOffset: number; // whole-file offset inside the called name
+    sourceView: string;
+    sourceText: string;
+    definitions: LspDefinition[];
+    index: number;
+    targetText: string;
+    hover: string;
+    status: "loading" | "ready" | "error";
+    error: string;
+  } | null>(null);
+  const peekRequestRef = useRef(0);
+  const peekPanelRef = useRef<HTMLDivElement>(null);
+  const peekCodeRef = useRef<HTMLDivElement>(null);
+  const peekRevealedRef = useRef("");
+  const lastEditorMouseRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const editorMetricsRef = useRef<{
+    font: string; lineHeight: number; paddingTop: number;
+    paddingLeft: number; charWidth: number; tabSize: number;
+  } | null>(null);
   // Rename dialog, references/code-action/project-tool lists, and the
   // project-wide diagnostics list. All explicit-click surfaces.
   const [renameDialog, setRenameDialog] = useState<{
@@ -1029,24 +1081,90 @@ export function App() {
       : editorMode === "block" && selectedBlock ? selectedBlock : null;
     return annotationDisplayLineFor(annotationFileLine, slice, displayText.split("\n").length);
   })();
-  const annotationSpacer = annotationDisplayLine > 0
-    ? spacerForLine(displayText, annotationDisplayLine, ANNOTATION_SPACER_LINES)
-    : null;
-  const paddedDisplayText = annotationSpacer ? insertLineSpacer(displayText, annotationSpacer) : displayText;
-  // Annotation spacer appearing/clearing above the viewport shifts the
-  // text below it; compensate scroll so the view itself never moves.
+  const peekDisplayLine = (() => {
+    if (!peekDefinition || peekDefinition.sourceFile !== currentFile || showingTests) return -1;
+    const slice = editorMode === "member" && selectedMemberBlock
+      ? selectedMemberBlock
+      : editorMode === "block" && selectedBlock ? selectedBlock : null;
+    return annotationDisplayLineFor(
+      peekDefinition.sourceLine,
+      slice,
+      displayText.split("\n").length,
+    );
+  })();
+  // Sandwiched panels in display order. On the same line the error
+  // annotation sits first and the peek preview below it.
+  const editorSpacerEntries = [
+    ...(annotationDisplayLine > 0
+      ? [{ kind: "annotation" as const, line: annotationDisplayLine, length: ANNOTATION_SPACER_LINES }]
+      : []),
+    ...(peekDisplayLine > 0
+      ? [{ kind: "peek" as const, line: peekDisplayLine, length: PEEK_SPACER_LINES }]
+      : []),
+  ].sort((left, right) => left.line - right.line
+    || (left.kind === "annotation" ? -1 : 1));
+  const spacersForDisplayText = (text: string, includePeek = true) => editorSpacerEntries
+    .filter((entry) => includePeek || entry.kind !== "peek")
+    .map((entry) => spacerForLine(text, entry.line, entry.length));
+  const editorSpacers = spacersForDisplayText(displayText);
+  const paddedDisplayText = insertLineSpacers(displayText, editorSpacers);
+  const spacerLinesBeforeLine = (line: number) => editorSpacerEntries
+    .filter((entry) => entry.line < line)
+    .reduce((sum, entry) => sum + entry.length, 0);
+  const spacerLinesBeforePanel = (kind: "annotation" | "peek") => {
+    let total = 0;
+    for (const entry of editorSpacerEntries) {
+      if (entry.kind === kind) return total;
+      total += entry.length;
+    }
+    return total;
+  };
+  const sandwichedPanelTop = (kind: "annotation" | "peek", line: number, scrollTop: number) =>
+    `calc(12px + ${line + spacerLinesBeforePanel(kind)} * 1.55em - ${scrollTop}px)`;
+  // A spacer appearing/clearing above the viewport shifts the text
+  // below it; compensate scroll so the view itself never moves.
   // Explicit debugger jumps set scroll themselves after this.
-  const prevAnnotationLineRef = useRef(-1);
+  const editorSpacerSignature = editorSpacerEntries
+    .map((entry) => `${entry.kind}:${entry.line}:${entry.length}`)
+    .join("|");
+  const prevEditorSpacerEntriesRef = useRef<typeof editorSpacerEntries>([]);
   useEffect(() => {
-    const previous = prevAnnotationLineRef.current;
-    prevAnnotationLineRef.current = annotationDisplayLine;
+    const previous = prevEditorSpacerEntriesRef.current;
+    prevEditorSpacerEntriesRef.current = editorSpacerEntries;
     const area = editorRef.current;
-    if (!area || previous === annotationDisplayLine) return;
+    if (!area) return;
     const lineHeight = 20;
-    const topLine = Math.floor(area.scrollTop / lineHeight) + 1;
-    if (previous > 0 && previous < topLine) area.scrollTop = Math.max(0, area.scrollTop - ANNOTATION_SPACER_LINES * lineHeight);
-    if (annotationDisplayLine > 0 && annotationDisplayLine < topLine) area.scrollTop += ANNOTATION_SPACER_LINES * lineHeight;
-  }, [annotationDisplayLine]);
+    const topPaddedLine = Math.floor(area.scrollTop / lineHeight) + 1;
+    let realTopLine = topPaddedLine;
+    for (const entry of previous) {
+      if (entry.line < realTopLine) realTopLine -= entry.length;
+    }
+    const before = (entries: typeof editorSpacerEntries) => entries
+      .filter((entry) => entry.line < realTopLine)
+      .reduce((sum, entry) => sum + entry.length, 0);
+    const delta = before(editorSpacerEntries) - before(previous);
+    if (delta) area.scrollTop = Math.max(0, area.scrollTop + delta * lineHeight);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editorSpacerSignature]);
+  // Editing, switching file/view, or turning the language server off
+  // makes a peek preview stale; close it instead of showing old code.
+  const peekViewKey = `${editorMode}:${selectedBlock?.id ?? ""}:${selectedMember ? `${selectedMember.className}.${selectedMember.memberName}` : ""}`;
+  useEffect(() => {
+    if (!peekDefinition) return;
+    if (
+      peekDefinition.sourceFile !== currentFile
+      || peekDefinition.sourceText !== displayText
+      || peekDefinition.sourceView !== peekViewKey
+      || showingTests
+      || !settings.languageServer
+    ) {
+      peekRequestRef.current += 1;
+      setPeekDefinition(null);
+    }
+  }, [peekDefinition, currentFile, displayText, peekViewKey, showingTests, settings.languageServer]);
+  useEffect(() => {
+    setPeekHover(null);
+  }, [currentFile, displayText, showingTests]);
   const visibleEntries = entries.filter((entry) => !entry.path.startsWith(".codecelot"));
   const allFiles = visibleEntries.filter((entry) => entry.kind === "file");
   const tree = useMemo(() => {
@@ -1653,9 +1771,9 @@ export function App() {
   // whole-file LSP position.
   function lspPositionAtCaret() {
     const area = editorRef.current;
-    const caret = annotationSpacer && area
-      ? paddedOffsetToReal(area.selectionStart, annotationSpacer)
-      : area?.selectionStart ?? 0;
+    const caret = area
+      ? paddedOffsetToReal(area.selectionStart, editorSpacers)
+      : 0;
     const wholeOffset = (lspSlice?.startOffset ?? 0) + caret;
     return { caret, wholeOffset, ...offsetToPosition(lspWholeText, wholeOffset) };
   }
@@ -1718,8 +1836,7 @@ export function App() {
       scrollLeft: area?.scrollLeft ?? 0,
       width: area?.clientWidth ?? 640,
       height: area?.clientHeight ?? 480,
-      spacerLines: annotationDisplayLine > 0 && caretLineNumber > annotationDisplayLine
-        ? ANNOTATION_SPACER_LINES : 0,
+      spacerLines: spacerLinesBeforeLine(caretLineNumber),
       ...metrics,
     });
   }
@@ -1731,9 +1848,7 @@ export function App() {
     const onResize = () => {
       const area = editorRef.current;
       if (!area) return;
-      const caret = annotationSpacer
-        ? paddedOffsetToReal(area.selectionStart, annotationSpacer)
-        : area.selectionStart;
+      const caret = paddedOffsetToReal(area.selectionStart, editorSpacers);
       setCompletion((previous) => previous
         ? { ...previous, anchor: completionAnchorAt(editorText, caret) }
         : previous);
@@ -1741,7 +1856,7 @@ export function App() {
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [Boolean(completion), editorText, annotationSpacer]);
+  }, [Boolean(completion), editorText, editorSpacerSignature]);
 
   async function requestCompletion(triggerCharacter = "", typed?: { displayText: string; caret: number }) {
     if (!lspEnabled) {
@@ -1812,16 +1927,16 @@ export function App() {
       ? applied.text.slice(sliceStart, sliceStart + editorText.length + (applied.text.length - lspWholeText.length))
       : applied.text;
     setCompletion(null);
+    peekRequestRef.current += 1;
+    setPeekDefinition(null);
     setEditorText(nextDisplay);
     requestAnimationFrame(() => {
       const area = editorRef.current;
       if (!area) return;
       area.focus();
       const nextCaret = applied.caret - sliceStart;
-      const spacer = annotationDisplayLine > 0
-        ? spacerForLine(nextDisplay, annotationDisplayLine, ANNOTATION_SPACER_LINES)
-        : null;
-      area.selectionStart = spacer ? realOffsetToPadded(nextCaret, spacer) : nextCaret;
+      const spacers = spacersForDisplayText(nextDisplay, false);
+      area.selectionStart = realOffsetToPadded(nextCaret, spacers);
       area.selectionEnd = area.selectionStart;
       prevCaretRef.current = area.selectionStart;
     });
@@ -1882,6 +1997,363 @@ export function App() {
       setCaretLine(wanted);
     });
   }
+
+  function closePeekDefinition(focusEditor = false) {
+    peekRequestRef.current += 1;
+    setPeekDefinition(null);
+    if (focusEditor) requestAnimationFrame(() => editorRef.current?.focus());
+  }
+
+  function peekTargetIsSecret(path: string) {
+    const name = path.split("/").pop()?.toLowerCase() ?? "";
+    return name === ".env"
+      || name.startsWith(".env.")
+      || /\.(pem|key|p12|pfx)$/.test(name)
+      || /^(id_rsa|id_ed25519|credentials|secrets?)(\.|$)/.test(name);
+  }
+
+  // peekTargetText loads a definition file for preview: unsaved text
+  // first, then loaded project sources, then the project file API.
+  async function peekTargetText(target: LspDefinition): Promise<string> {
+    if (!target.path) return "";
+    if (peekTargetIsSecret(target.path)) {
+      throw new Error("Peek stays off secret files.");
+    }
+    if (target.path === currentFile) return lspWholeText;
+    const draft = draftsRef.current.get(`${project}::${target.path}::whole`);
+    if (draft !== undefined) return draft;
+    const loaded = [...sourceFiles, ...liveSourceFiles, ...projectFiles]
+      .find((file) => file.path === target.path);
+    if (loaded) return loaded.text;
+    const response = await fetch(
+      `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(target.path)}`,
+    );
+    if (!response.ok) throw new Error(await response.text() || "Could not load the definition file.");
+    return response.text();
+  }
+
+  async function loadPeekTarget(
+    request: number,
+    sourceText: string,
+    sourceOffset: number,
+    definitions: LspDefinition[],
+    index: number,
+  ) {
+    const target = definitions[index];
+    if (!target) return;
+    if (!target.path) {
+      // Outside the project: show the language server's signature
+      // text when it has one, never an arbitrary outside file.
+      const position = offsetToPosition(lspWholeText, sourceOffset);
+      const hoverStatus = await lspCall({
+        action: "hover", project, path: currentFile,
+        text: lspWholeText, line: position.line, character: position.character,
+      }).catch(() => null);
+      if (peekRequestRef.current !== request) return;
+      setPeekDefinition((previous) => previous && previous.sourceText === sourceText
+        ? {
+            ...previous,
+            definitions,
+            index,
+            targetText: "",
+            hover: hoverPlainText(hoverStatus?.hover ?? ""),
+            status: "ready",
+            error: "",
+          }
+        : previous);
+      return;
+    }
+    try {
+      const targetText = await peekTargetText(target);
+      if (peekRequestRef.current !== request) return;
+      setPeekDefinition((previous) => previous && previous.sourceText === sourceText
+        ? {
+            ...previous,
+            definitions,
+            index,
+            targetText,
+            hover: "",
+            status: "ready",
+            error: "",
+          }
+        : previous);
+    } catch (error) {
+      if (peekRequestRef.current !== request) return;
+      setPeekDefinition((previous) => previous && previous.sourceText === sourceText
+        ? {
+            ...previous,
+            definitions,
+            index,
+            targetText: "",
+            hover: "",
+            status: "error",
+            error: error instanceof Error ? error.message : "Could not load the definition.",
+          }
+        : previous);
+    }
+  }
+
+  function selectPeekDefinition(index: number) {
+    if (!peekDefinition || peekDefinition.definitions.length < 2) return;
+    const wrapped = ((index % peekDefinition.definitions.length)
+      + peekDefinition.definitions.length) % peekDefinition.definitions.length;
+    const request = ++peekRequestRef.current;
+    const sourceText = peekDefinition.sourceText;
+    const sourceOffset = peekDefinition.sourceOffset;
+    const definitions = peekDefinition.definitions;
+    setPeekDefinition({ ...peekDefinition, index: wrapped, status: "loading", error: "" });
+    void loadPeekTarget(request, sourceText, sourceOffset, definitions, wrapped);
+  }
+
+  function jumpFromPeek() {
+    const target = peekDefinition?.definitions[peekDefinition.index];
+    if (!target?.path) return;
+    closePeekDefinition();
+    void jumpToLocation(target.path, target.line, target.character);
+  }
+
+  // requestPeekDefinition asks the language server where a called
+  // function is defined and sandwiches the preview under the call.
+  // It deliberately does not move the editor; Jump does that.
+  async function requestPeekDefinition(call: CalledFunction) {
+    if (
+      peekDefinition
+      && peekDefinition.sourceFile === currentFile
+      && peekDefinition.sourceText === displayText
+      && peekDefinition.sourceName === call.name
+      && peekDisplayLine === call.line
+    ) {
+      closePeekDefinition(true);
+      return;
+    }
+    const request = ++peekRequestRef.current;
+    const wholeLine = (lspSlice?.startLine ?? 1) + call.line - 1;
+    const wholeOffset = (lspSlice?.startOffset ?? 0)
+      + Math.min(call.end - 1, call.start + 1);
+    setPeekDefinition({
+      sourceFile: currentFile,
+      sourceLine: wholeLine,
+      sourceName: call.name,
+      sourceOffset: wholeOffset,
+      sourceView: peekViewKey,
+      sourceText: displayText,
+      definitions: [],
+      index: 0,
+      targetText: "",
+      hover: "",
+      status: "loading",
+      error: "",
+    });
+    if (!lspEnabled) {
+      setPeekDefinition((previous) => previous && previous.sourceText === displayText
+        ? {
+            ...previous,
+            status: "error",
+            error: lspStatus?.note
+              || "Language server is off or unavailable for this file. Settings ▸ Linting has the toggle; the agent container must be running.",
+          }
+        : previous);
+      return;
+    }
+    const position = offsetToPosition(lspWholeText, wholeOffset);
+    const status = await lspCall({
+      action: "definition", project, path: currentFile,
+      text: lspWholeText, line: position.line, character: position.character,
+    });
+    if (peekRequestRef.current !== request) return;
+    if (!status) {
+      setPeekDefinition((previous) => previous && previous.sourceText === displayText
+        ? { ...previous, status: "error", error: "Language server request failed." }
+        : previous);
+      return;
+    }
+    setLspStatus({ ...status, diagnostics: lspDiagnostics });
+    const definitions = status.definitions ?? [];
+    if (!definitions.length) {
+      setPeekDefinition((previous) => previous && previous.sourceText === displayText
+        ? {
+            ...previous,
+            status: "error",
+            error: status.available
+              ? `No definition found for ${call.name}.`
+              : status.note || "Language server unavailable.",
+          }
+        : previous);
+      return;
+    }
+    setPeekDefinition((previous) => previous && previous.sourceText === displayText
+      ? { ...previous, definitions, index: 0, status: "loading", error: "" }
+      : previous);
+    await loadPeekTarget(request, displayText, wholeOffset, definitions, 0);
+  }
+
+  function editorMetrics(area: HTMLTextAreaElement) {
+    const style = window.getComputedStyle(area);
+    const font = style.font || `${style.fontSize} ${style.fontFamily}`;
+    const cached = editorMetricsRef.current;
+    if (cached?.font === font) return cached;
+    const fontSize = Number.parseFloat(style.fontSize) || 13;
+    const lineHeight = style.lineHeight.endsWith("px")
+      ? Number.parseFloat(style.lineHeight)
+      : fontSize * (Number.parseFloat(style.lineHeight) || 1.55);
+    const canvas = document.createElement("canvas").getContext("2d");
+    if (canvas) canvas.font = font;
+    const metrics = {
+      font,
+      lineHeight,
+      paddingTop: Number.parseFloat(style.paddingTop) || 12,
+      paddingLeft: Number.parseFloat(style.paddingLeft) || 14,
+      charWidth: canvas?.measureText("M").width || fontSize * 0.6,
+      tabSize: Number.parseInt(style.tabSize, 10) || 4,
+    };
+    editorMetricsRef.current = metrics;
+    return metrics;
+  }
+
+  function calledFunctionFromMouse(clientX: number, clientY: number) {
+    const area = editorRef.current;
+    if (!area || showingTests || !settings.languageServer) return null;
+    const rect = area.getBoundingClientRect();
+    const paddedOffset = editorOffsetAtPoint(
+      paddedDisplayText,
+      clientX - rect.left,
+      clientY - rect.top,
+      {
+        ...editorMetrics(area),
+        scrollLeft: area.scrollLeft,
+        scrollTop: area.scrollTop,
+      },
+    );
+    if (paddedOffset === null) return null;
+    let shift = 0;
+    for (const spacer of editorSpacers) {
+      const paddedStart = spacer.start + shift;
+      if (paddedOffset > paddedStart && paddedOffset <= paddedStart + spacer.length) {
+        return null;
+      }
+      shift += spacer.length;
+    }
+    const realOffset = paddedOffsetToReal(paddedOffset, editorSpacers);
+    return calledFunctionAt(displayText, realOffset);
+  }
+
+  function updatePeekHover(clientX: number, clientY: number, modifier: boolean) {
+    const call = modifier ? calledFunctionFromMouse(clientX, clientY) : null;
+    setPeekHover((previous) => (
+      previous?.name === call?.name
+      && previous?.start === call?.start
+      && previous?.end === call?.end
+        ? previous
+        : call
+    ));
+  }
+
+  function onEditorMouseMove(event: React.MouseEvent<HTMLTextAreaElement>) {
+    lastEditorMouseRef.current = { clientX: event.clientX, clientY: event.clientY };
+    updatePeekHover(event.clientX, event.clientY, event.ctrlKey || event.metaKey);
+  }
+
+  function onEditorMouseDown(event: React.MouseEvent<HTMLTextAreaElement>) {
+    lastEditorMouseRef.current = { clientX: event.clientX, clientY: event.clientY };
+    if (event.button !== 0 || !(event.ctrlKey || event.metaKey)) return;
+    const call = calledFunctionFromMouse(event.clientX, event.clientY);
+    if (!call) return;
+    event.preventDefault();
+    const area = editorRef.current;
+    if (area) {
+      area.focus();
+      area.selectionStart = realOffsetToPadded(call.start, editorSpacers);
+      area.selectionEnd = realOffsetToPadded(call.end, editorSpacers);
+      prevCaretRef.current = area.selectionStart;
+      setCaretLine(call.line);
+    }
+    setPeekHover(call);
+    void requestPeekDefinition(call);
+  }
+
+  function onEditorContextMenu(event: React.MouseEvent<HTMLTextAreaElement>) {
+    if (!(event.ctrlKey || event.metaKey)) return;
+    if (calledFunctionFromMouse(event.clientX, event.clientY)) event.preventDefault();
+  }
+
+  // Pressing Ctrl/Cmd while already hovering shows the underline
+  // without needing another mouse move; releasing it clears it.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Control" && event.key !== "Meta") return;
+      const mouse = lastEditorMouseRef.current;
+      if (mouse) updatePeekHover(mouse.clientX, mouse.clientY, true);
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === "Control" || event.key === "Meta") setPeekHover(null);
+    };
+    const onBlur = () => setPeekHover(null);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [displayText, currentFile, showingTests, settings.languageServer, editorSpacerSignature]);
+
+  // Reveal a newly opened peek once if its panel would sit below
+  // the editor viewport; later scrolling is left alone.
+  useEffect(() => {
+    if (!peekDefinition || peekDisplayLine <= 0) return;
+    const key = `${peekDefinition.sourceFile}:${peekDefinition.sourceOffset}:${peekDefinition.sourceView}`;
+    if (peekRevealedRef.current === key) return;
+    peekRevealedRef.current = key;
+    const frame = requestAnimationFrame(() => {
+      const area = editorRef.current;
+      if (!area) return;
+      const lineHeight = editorMetrics(area).lineHeight;
+      const panelTop = 12
+        + (peekDisplayLine + spacerLinesBeforePanel("peek")) * lineHeight;
+      const panelBottom = panelTop + PEEK_SPACER_LINES * lineHeight;
+      if (panelBottom > area.scrollTop + area.clientHeight) {
+        area.scrollTop = Math.max(0, panelBottom - area.clientHeight + 8);
+      } else if (panelTop < area.scrollTop) {
+        area.scrollTop = Math.max(0, panelTop - 8);
+      }
+      if (peekPanelRef.current) {
+        peekPanelRef.current.style.top = sandwichedPanelTop(
+          "peek",
+          peekDisplayLine,
+          area.scrollTop,
+        );
+      }
+      if (annotationPanelRef.current && annotationDisplayLine > 0) {
+        annotationPanelRef.current.style.top = sandwichedPanelTop(
+          "annotation",
+          annotationDisplayLine,
+          area.scrollTop,
+        );
+      }
+      if (gutterRef.current) gutterRef.current.scrollTop = area.scrollTop;
+      if (highlightRef.current) highlightRef.current.scrollTop = area.scrollTop;
+    });
+    return () => cancelAnimationFrame(frame);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [peekDefinition, peekDisplayLine]);
+
+  // Keep the definition line in view inside the preview without
+  // scrolling the main editor.
+  useEffect(() => {
+    if (!peekDefinition || peekDefinition.status !== "ready") return;
+    const target = peekDefinition.definitions[peekDefinition.index];
+    if (!target?.path || !peekDefinition.targetText) return;
+    const frame = requestAnimationFrame(() => {
+      const code = peekCodeRef.current;
+      const row = code?.querySelector<HTMLElement>(".peekDefinitionTargetLine");
+      if (!code || !row) return;
+      code.scrollTop = Math.max(0, row.offsetTop - code.clientHeight / 3);
+      code.scrollLeft = 0;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [peekDefinition]);
 
   // persistDrafts writes the draft map to browser storage.
   function persistDrafts() {
@@ -2085,12 +2557,12 @@ export function App() {
     }
     const area = editorRef.current;
     const sliceStart = lspSlice?.startOffset ?? 0;
-    const startOffset = sliceStart + (annotationSpacer && area
-      ? paddedOffsetToReal(area.selectionStart, annotationSpacer)
-      : area?.selectionStart ?? 0);
-    const endOffset = sliceStart + (annotationSpacer && area
-      ? paddedOffsetToReal(area.selectionEnd, annotationSpacer)
-      : area?.selectionEnd ?? startOffset);
+    const startOffset = sliceStart + (area
+      ? paddedOffsetToReal(area.selectionStart, editorSpacers)
+      : 0);
+    const endOffset = sliceStart + (area
+      ? paddedOffsetToReal(area.selectionEnd, editorSpacers)
+      : startOffset);
     const start = offsetToPosition(lspWholeText, startOffset);
     const end = offsetToPosition(lspWholeText, Math.max(startOffset, endOffset));
     const status = await lspCall({
@@ -2567,13 +3039,15 @@ export function App() {
     setBusy("Saving");
     try {
       // Linting applies on save only, unless the user opted into typing mode.
-      // The textarea offset may include the annotation spacer; translate it.
+      // The textarea offset may include sandwiched-panel spacers; translate it.
       const savedScrollTop = editorRef.current?.scrollTop ?? 0;
       const savedSelectionEnd = editorRef.current?.selectionEnd ?? 0;
       const rawCaret = editorRef.current?.selectionStart ?? 0;
-      const caret = annotationDisplayLine > 0
-        ? paddedOffsetToReal(rawCaret, spacerForLine(editorText, annotationDisplayLine, ANNOTATION_SPACER_LINES))
-        : rawCaret;
+      const caret = paddedOffsetToReal(rawCaret, spacersForDisplayText(editorText));
+      const savedSelectionEndReal = paddedOffsetToReal(
+        savedSelectionEnd,
+        spacersForDisplayText(editorText),
+      );
       const effective = effectiveForFile(currentFile);
       let lintedEditor = lintCode(editorText, effective.lint);
       let nextFileText = lintedEditor;
@@ -2647,16 +3121,14 @@ export function App() {
       requestAnimationFrame(() => {
         const area = editorRef.current;
         if (!area) return;
-        const spacer = annotationDisplayLine > 0
-          ? spacerForLine(lintedEditor, annotationDisplayLine, ANNOTATION_SPACER_LINES)
-          : null;
+        // A lint-changed save closes the peek as stale, so its spacer
+        // is gone from the restored caret mapping.
+        const spacers = spacersForDisplayText(lintedEditor, lintedEditor === editorText);
         const clamp = (offset: number) => Math.max(0, Math.min(offset, lintedEditor.length));
         const start = clamp(caret);
-        const end = clamp(annotationDisplayLine > 0
-          ? paddedOffsetToReal(savedSelectionEnd, spacerForLine(editorText, annotationDisplayLine, ANNOTATION_SPACER_LINES))
-          : savedSelectionEnd);
-        area.selectionStart = spacer ? realOffsetToPadded(start, spacer) : start;
-        area.selectionEnd = spacer ? realOffsetToPadded(Math.max(start, end), spacer) : Math.max(start, end);
+        const end = clamp(savedSelectionEndReal);
+        area.selectionStart = realOffsetToPadded(start, spacers);
+        area.selectionEnd = realOffsetToPadded(Math.max(start, end), spacers);
         area.scrollTop = savedScrollTop;
         prevCaretRef.current = area.selectionStart;
       });
@@ -2665,7 +3137,7 @@ export function App() {
     } finally {
       setBusy("");
     }
-  }, [project, currentFile, isDirty, editorMode, selectedBlock, selectedMember, editorText, fileText, loadProjectFiles, log, effectiveForFile, annotationDisplayLine, settings.eslintEnabled, settings.eslintFixOnSave, eslintCall]);
+  }, [project, currentFile, isDirty, editorMode, selectedBlock, selectedMember, editorText, fileText, loadProjectFiles, log, effectiveForFile, annotationDisplayLine, peekDisplayLine, settings.eslintEnabled, settings.eslintFixOnSave, eslintCall]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -2938,20 +3410,26 @@ export function App() {
     const area = editorRef.current;
     if (!area) return;
     const text = showingTests ? testEditor.text : editorText;
-    // Arrow keys can land the caret in the annotation spacer, where the
-    // panel covers it. Snap through to the next real line, or back up.
-    if (annotationSpacer && area.selectionStart === area.selectionEnd) {
+    // Arrow keys can land the caret in a sandwiched-panel spacer, where
+    // the panel covers it. Snap through to the next real line, or back up.
+    if (area.selectionStart === area.selectionEnd) {
       const caret = area.selectionStart;
-      if (caret > annotationSpacer.start && caret <= annotationSpacer.start + annotationSpacer.length) {
-        const target = prevCaretRef.current <= annotationSpacer.start
-          ? Math.min(area.value.length, annotationSpacer.start + annotationSpacer.length + 1)
-          : annotationSpacer.start;
-        area.selectionStart = target;
-        area.selectionEnd = target;
+      let shift = 0;
+      for (const spacer of editorSpacers) {
+        const paddedStart = spacer.start + shift;
+        if (caret > paddedStart && caret <= paddedStart + spacer.length) {
+          const target = prevCaretRef.current <= paddedStart
+            ? Math.min(area.value.length, paddedStart + spacer.length + 1)
+            : paddedStart;
+          area.selectionStart = target;
+          area.selectionEnd = target;
+          break;
+        }
+        shift += spacer.length;
       }
     }
     prevCaretRef.current = area.selectionStart;
-    const realCaret = annotationSpacer ? paddedOffsetToReal(area.selectionStart, annotationSpacer) : area.selectionStart;
+    const realCaret = paddedOffsetToReal(area.selectionStart, editorSpacers);
     const line = text.slice(0, realCaret).split("\n").length;
     setCaretLine(line);
     if (completion) {
@@ -8242,18 +8720,21 @@ export function App() {
     } else setEditorText(text);
   };
   const applyTextEdit = (edit: TextEdit) => {
+    const textChanged = edit.text !== displayText;
+    if (textChanged) {
+      peekRequestRef.current += 1;
+      setPeekDefinition(null);
+    }
     setDisplayText(edit.text);
     requestAnimationFrame(() => {
       const area = editorRef.current;
       if (!area) return;
       area.focus();
       // Selection offsets are real-text; the textarea value may be padded
-      // with the annotation spacer.
-      const spacer = annotationDisplayLine > 0
-        ? spacerForLine(edit.text, annotationDisplayLine, ANNOTATION_SPACER_LINES)
-        : null;
-      area.selectionStart = spacer ? realOffsetToPadded(edit.selectionStart, spacer) : edit.selectionStart;
-      area.selectionEnd = spacer ? realOffsetToPadded(edit.selectionEnd, spacer) : edit.selectionEnd;
+      // with sandwiched-panel spacers. A text change closes the peek.
+      const spacers = spacersForDisplayText(edit.text, !textChanged);
+      area.selectionStart = realOffsetToPadded(edit.selectionStart, spacers);
+      area.selectionEnd = realOffsetToPadded(edit.selectionEnd, spacers);
       prevCaretRef.current = area.selectionStart;
       setCaretLine(edit.text.slice(0, edit.selectionStart).split("\n").length);
     });
@@ -8262,8 +8743,10 @@ export function App() {
     const area = editorRef.current;
     const start = area?.selectionStart ?? 0;
     const end = area?.selectionEnd ?? 0;
-    if (!annotationSpacer) return { start, end };
-    return { start: paddedOffsetToReal(start, annotationSpacer), end: paddedOffsetToReal(end, annotationSpacer) };
+    return {
+      start: paddedOffsetToReal(start, editorSpacers),
+      end: paddedOffsetToReal(end, editorSpacers),
+    };
   };
   // Persistent undo/redo: one stack per editor view (whole file, block,
   // member, test file), stored in this browser. Saving does not clear
@@ -8530,11 +9013,11 @@ export function App() {
       const area = editorRef.current;
       if (!area) return;
       area.focus();
-      area.selectionStart = annotationSpacer ? realOffsetToPadded(match.start, annotationSpacer) : match.start;
-      area.selectionEnd = annotationSpacer ? realOffsetToPadded(match.end, annotationSpacer) : match.end;
+      area.selectionStart = realOffsetToPadded(match.start, editorSpacers);
+      area.selectionEnd = realOffsetToPadded(match.end, editorSpacers);
       prevCaretRef.current = area.selectionStart;
       const line = displayText.slice(0, match.start).split("\n").length;
-      const paddedLine = line + (annotationDisplayLine > 0 && line > annotationDisplayLine ? ANNOTATION_SPACER_LINES : 0);
+      const paddedLine = line + spacerLinesBeforeLine(line);
       area.scrollTop = Math.max(0, (paddedLine - 3) * 20);
       setCaretLine(line);
     });
@@ -8561,7 +9044,7 @@ export function App() {
     const offset = lines.slice(0, line - 1).reduce((sum, entry) => sum + entry.length + 1, 0);
     applyTextEdit({ text: displayText, selectionStart: offset, selectionEnd: offset });
     requestAnimationFrame(() => {
-      const paddedLine = line + (annotationDisplayLine > 0 && line > annotationDisplayLine ? ANNOTATION_SPACER_LINES : 0);
+      const paddedLine = line + spacerLinesBeforeLine(line);
       if (editorRef.current) editorRef.current.scrollTop = Math.max(0, (paddedLine - 3) * 20);
     });
   };
@@ -11605,9 +12088,16 @@ export function App() {
                         ) : null}
                         {index + 1}
                       </button>
-                      {index + 1 === annotationDisplayLine ? (
-                        <span className="annotationGutterSpacer" />
-                      ) : null}
+                      {editorSpacerEntries
+                        .filter((entry) => entry.line === index + 1)
+                        .map((entry) => (
+                          <span
+                            key={entry.kind}
+                            className={entry.kind === "annotation"
+                              ? "annotationGutterSpacer"
+                              : "peekDefinitionGutterSpacer"}
+                          />
+                        ))}
                     </Fragment>
                   );
                 })}
@@ -11617,20 +12107,24 @@ export function App() {
                   {tokensByLineWithMatches(
                     paddedDisplayText,
                     findOpen && findText ? matches.map((match) => ({
-                      start: annotationSpacer ? realOffsetToPadded(match.start, annotationSpacer) : match.start,
-                      end: annotationSpacer ? realOffsetToPadded(match.end, annotationSpacer) : match.end,
+                      start: realOffsetToPadded(match.start, editorSpacers),
+                      end: realOffsetToPadded(match.end, editorSpacers),
                     })) : [],
                     findIndex,
+                    peekHover ? {
+                      start: realOffsetToPadded(peekHover.start, editorSpacers),
+                      end: realOffsetToPadded(peekHover.end, editorSpacers),
+                    } : null,
                   ).map((lineTokens, lineIndex) => {
-                    const paddedCaretLine = caretLine + (annotationDisplayLine > 0 && caretLine > annotationDisplayLine ? ANNOTATION_SPACER_LINES : 0);
+                    const paddedCaretLine = caretLine + spacerLinesBeforeLine(caretLine);
                     return (
-                      <span key={lineIndex} className={`codeLine${lineIndex + 1 === paddedCaretLine ? " currentLine" : ""}${lineIndex + 1 === annotationDisplayLine ? " errorLine" : ""}`}>
+                      <span key={lineIndex} className={`codeLine${lineIndex + 1 === paddedCaretLine ? " currentLine" : ""}${lineIndex + 1 === annotationDisplayLine ? " errorLine" : ""}${lineIndex + 1 === peekDisplayLine ? " peekCallLine" : ""}`}>
                         {lineTokens.length ? lineTokens.map((token, tokenIndex) => token.match ? (
                           <mark key={tokenIndex} className={token.currentMatch ? "findMatch current" : "findMatch"}>
-                            <span className={token.className}>{token.text}</span>
+                            <span className={`${token.className}${token.peekHover ? " peekHoverName" : ""}`}>{token.text}</span>
                           </mark>
                         ) : (
-                          <span key={tokenIndex} className={token.className}>{token.text}</span>
+                          <span key={tokenIndex} className={`${token.className}${token.peekHover ? " peekHoverName" : ""}`}>{token.text}</span>
                         )) : " "}
                       </span>
                     );
@@ -11638,19 +12132,24 @@ export function App() {
                 </pre>
                 <textarea
                   ref={editorRef}
-                  className="editor"
+                  className={`editor${peekHover ? " peekHovering" : ""}`}
                   value={paddedDisplayText}
                   disabled={!currentFile && !showingTests}
                   spellCheck={false}
                   placeholder={currentFile ? "" : "Open a file from the Project tree."}
                   onChange={(event) => {
                     const area = event.currentTarget;
-                    const nextReal = annotationSpacer
-                      ? stripLineSpacer(paddedDisplayText, area.value, annotationSpacer)
-                      : area.value;
-                    const caret = annotationSpacer
-                      ? paddedOffsetToReal(area.selectionStart, annotationSpacer)
-                      : area.selectionStart;
+                    const nextReal = stripLineSpacers(
+                      paddedDisplayText,
+                      area.value,
+                      editorSpacers,
+                    );
+                    const caret = paddedOffsetToReal(area.selectionStart, editorSpacers);
+                    if (nextReal !== displayText) {
+                      peekRequestRef.current += 1;
+                      setPeekDefinition(null);
+                      setPeekHover(null);
+                    }
                     const typedChar = nextReal[caret - 1] ?? "";
                     setDisplayText(nextReal);
                     if (!showingTests && lspEnabled) {
@@ -11676,30 +12175,49 @@ export function App() {
                         cancelScheduledCompletion();
                       }
                     }
-                    if (annotationSpacer) {
-                      // If the edit reshaped the padded value (Enter above the
+                    if (editorSpacers.length) {
+                      // If the edit reshaped the padded value (Enter above a
                       // panel, joining lines), React resetting the value would
                       // lose the caret; restore it in the new padded coords.
-                      const nextSpacer = spacerForLine(nextReal, annotationDisplayLine, ANNOTATION_SPACER_LINES);
-                      if (insertLineSpacer(nextReal, nextSpacer) !== area.value) {
-                        const realStart = paddedOffsetToReal(area.selectionStart, annotationSpacer);
-                        const realEnd = paddedOffsetToReal(area.selectionEnd, annotationSpacer);
+                      // Editing closes the peek, so only the annotation remains.
+                      const nextSpacers = spacersForDisplayText(nextReal, false);
+                      if (insertLineSpacers(nextReal, nextSpacers) !== area.value) {
+                        const realStart = paddedOffsetToReal(area.selectionStart, editorSpacers);
+                        const realEnd = paddedOffsetToReal(area.selectionEnd, editorSpacers);
                         requestAnimationFrame(() => {
                           if (document.activeElement !== area) return;
-                          area.selectionStart = realOffsetToPadded(realStart, nextSpacer);
-                          area.selectionEnd = realOffsetToPadded(realEnd, nextSpacer);
+                          area.selectionStart = realOffsetToPadded(realStart, nextSpacers);
+                          area.selectionEnd = realOffsetToPadded(realEnd, nextSpacers);
                           prevCaretRef.current = area.selectionStart;
                         });
                       }
                     }
                   }}
+                  onMouseMove={onEditorMouseMove}
+                  onMouseLeave={() => {
+                    lastEditorMouseRef.current = null;
+                    setPeekHover(null);
+                  }}
+                  onMouseDown={onEditorMouseDown}
+                  onContextMenu={onEditorContextMenu}
                   onClick={onEditorCaret}
                   onKeyUp={onEditorCaret}
                   onScroll={(event) => {
                     const area = event.currentTarget;
+                    setPeekHover(null);
                     if (annotationPanelRef.current) {
-                      annotationPanelRef.current.style.top =
-                        `calc(12px + ${annotationDisplayLine} * 1.55em - ${area.scrollTop}px)`;
+                      annotationPanelRef.current.style.top = sandwichedPanelTop(
+                        "annotation",
+                        annotationDisplayLine,
+                        area.scrollTop,
+                      );
+                    }
+                    if (peekPanelRef.current) {
+                      peekPanelRef.current.style.top = sandwichedPanelTop(
+                        "peek",
+                        peekDisplayLine,
+                        area.scrollTop,
+                      );
                     }
                     if (gutterRef.current) gutterRef.current.scrollTop = area.scrollTop;
                     if (highlightRef.current) {
@@ -11707,20 +12225,14 @@ export function App() {
                       highlightRef.current.scrollLeft = area.scrollLeft;
                     }
                     if (completion) {
-                      const caret = annotationSpacer
-                        ? paddedOffsetToReal(area.selectionStart, annotationSpacer)
-                        : area.selectionStart;
+                      const caret = paddedOffsetToReal(area.selectionStart, editorSpacers);
                       setCompletion({ ...completion, anchor: completionAnchorAt(displayText, caret) });
                     }
                   }}
                   onKeyDown={(event) => {
                     const area = event.currentTarget;
-                    const { start, end } = annotationSpacer
-                      ? {
-                          start: paddedOffsetToReal(area.selectionStart, annotationSpacer),
-                          end: paddedOffsetToReal(area.selectionEnd, annotationSpacer),
-                        }
-                      : { start: area.selectionStart, end: area.selectionEnd };
+                    const start = paddedOffsetToReal(area.selectionStart, editorSpacers);
+                    const end = paddedOffsetToReal(area.selectionEnd, editorSpacers);
                     const shortcuts = settings.shortcuts;
                     const run = (edit: TextEdit) => { event.preventDefault(); applyTextEdit(edit); };
                     if (completion) {
@@ -11731,7 +12243,8 @@ export function App() {
                         setCompletion({ ...completion, navigated: true, index: (completion.index + step + visible.length) % Math.max(1, visible.length) });
                         return;
                       }
-                      if ((event.key === "Enter" || event.key === "Tab") && visible.length) {
+                      // Alt+Enter is code actions, not completion accept.
+                      if ((event.key === "Enter" || event.key === "Tab") && !event.altKey && !event.ctrlKey && !event.metaKey && visible.length) {
                         // A popup that just appeared must not steal the
                         // Enter the user was already pressing.
                         if (!completion.navigated && Date.now() - completion.openedAt < 300) {
@@ -11743,6 +12256,11 @@ export function App() {
                         }
                       }
                       if (event.key === "Escape") { event.preventDefault(); setCompletion(null); return; }
+                    }
+                    if (event.key === "Escape" && peekDefinition) {
+                      event.preventDefault();
+                      closePeekDefinition();
+                      return;
                     }
                     if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "z") {
                       event.preventDefault();
@@ -11792,7 +12310,7 @@ export function App() {
                       const lineStart = displayText.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
                       const firstText = lineStart + (displayText.slice(lineStart).match(/^[ \t]*/)?.[0].length ?? 0);
                       const target = start === firstText ? lineStart : firstText;
-                      const paddedTarget = annotationSpacer ? realOffsetToPadded(target, annotationSpacer) : target;
+                      const paddedTarget = realOffsetToPadded(target, editorSpacers);
                       area.selectionStart = paddedTarget;
                       area.selectionEnd = paddedTarget;
                       prevCaretRef.current = paddedTarget;
@@ -11810,7 +12328,7 @@ export function App() {
                     ref={annotationPanelRef}
                     className="errorAnnotationPanel"
                     role="alert"
-                    style={{ top: `calc(12px + ${annotationDisplayLine} * 1.55em - ${editorRef.current?.scrollTop ?? 0}px)` }}
+                    style={{ top: sandwichedPanelTop("annotation", annotationDisplayLine, editorRef.current?.scrollTop ?? 0) }}
                   >
                     <div className="errorAnnotationText">
                       ✕ <strong>Line {annotationFileLine > 0 ? annotationFileLine : annotationDisplayLine} {shownAnnotation.blockName}:</strong>{" "}
@@ -11821,6 +12339,119 @@ export function App() {
                     </button>
                   </div>
                 ) : null}
+                {peekDefinition && peekDisplayLine > 0 ? (() => {
+                  const target = peekDefinition.definitions[peekDefinition.index];
+                  const preview = target?.path && peekDefinition.targetText
+                    ? definitionPreviewLines(peekDefinition.targetText, target.line)
+                    : null;
+                  const previewTokens = preview
+                    ? tokensByLine(preview.lines.join("\n"))
+                    : [];
+                  return (
+                    <div
+                      ref={peekPanelRef}
+                      className="peekDefinitionPanel"
+                      role="region"
+                      aria-label={`Peek definition of ${peekDefinition.sourceName}`}
+                      title="Definition preview. Jump opens it; Close or Escape hides it."
+                      style={{ top: sandwichedPanelTop("peek", peekDisplayLine, editorRef.current?.scrollTop ?? 0) }}
+                    >
+                      <div className="peekDefinitionHeader">
+                        <span className="peekDefinitionTitle">
+                          <i className="fa-solid fa-eye" aria-hidden="true" />
+                          Peek {peekDefinition.sourceName}
+                        </span>
+                        <span className="peekDefinitionPath">
+                          {target
+                            ? `${target.path || target.name}:${target.line + 1}`
+                            : peekDefinition.sourceFile}
+                        </span>
+                        {peekDefinition.definitions.length > 1 ? (
+                          <span className="peekDefinitionPager">
+                            <button
+                              type="button"
+                              className="iconButton"
+                              title="Previous definition"
+                              aria-label="Previous definition"
+                              onClick={() => selectPeekDefinition(peekDefinition.index - 1)}
+                            >
+                              <i className="fa-solid fa-chevron-up" aria-hidden="true" />
+                            </button>
+                            {peekDefinition.index + 1} / {peekDefinition.definitions.length}
+                            <button
+                              type="button"
+                              className="iconButton"
+                              title="Next definition"
+                              aria-label="Next definition"
+                              onClick={() => selectPeekDefinition(peekDefinition.index + 1)}
+                            >
+                              <i className="fa-solid fa-chevron-down" aria-hidden="true" />
+                            </button>
+                          </span>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="peekDefinitionJump"
+                          disabled={!target?.path || peekDefinition.status === "loading"}
+                          title={target?.path
+                            ? `Jump to ${target.path}:${target.line + 1}`
+                            : "This definition is outside the project"}
+                          onClick={jumpFromPeek}
+                        >
+                          <i className="fa-solid fa-arrow-up-right-from-square" aria-hidden="true" />
+                          Jump
+                        </button>
+                        <button
+                          type="button"
+                          className="iconButton peekDefinitionClose"
+                          title="Close peek (Escape)"
+                          aria-label="Close peek definition"
+                          onClick={() => closePeekDefinition(true)}
+                        >
+                          <i className="fa-solid fa-xmark" aria-hidden="true" />
+                        </button>
+                      </div>
+                      {peekDefinition.status === "loading" ? (
+                        <div className="peekDefinitionState">
+                          <span className="spinner" /> Loading definition…
+                        </div>
+                      ) : peekDefinition.status === "error" ? (
+                        <div className="peekDefinitionState peekDefinitionError">
+                          {peekDefinition.error}
+                        </div>
+                      ) : target && !target.path ? (
+                        <div className="peekDefinitionOutside">
+                          <p>Definition is outside this project.</p>
+                          {peekDefinition.hover ? <pre>{peekDefinition.hover}</pre> : null}
+                        </div>
+                      ) : preview ? (
+                        <div className="peekDefinitionCode" ref={peekCodeRef} tabIndex={0}>
+                          {preview.lines.map((line, index) => (
+                            <div
+                              key={preview.startLine + index}
+                              className={`peekDefinitionLine${preview.startLine + index === preview.targetLine ? " peekDefinitionTargetLine" : ""}`}
+                            >
+                              <span className="peekDefinitionLineNumber">
+                                {preview.startLine + index + 1}
+                              </span>
+                              <code>
+                                {previewTokens[index]?.length
+                                  ? previewTokens[index].map((token, tokenIndex) => (
+                                      <span key={tokenIndex} className={token.className}>
+                                        {token.text}
+                                      </span>
+                                    ))
+                                  : line || " "}
+                              </code>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="peekDefinitionState">No preview available.</div>
+                      )}
+                    </div>
+                  );
+                })() : null}
                 {completion ? (() => {
                   const visible = filterCompletionItems(completion.items, completion.fragment);
                   if (!visible.length) return null;

@@ -420,6 +420,29 @@ test("language support wiring: detection, effective lint, connections", () => {
   assert.match(app, /matchesBinding\(event, shortcuts\.rename\)/);
   assert.match(app, /matchesBinding\(event, shortcuts\.references\)/);
   assert.match(app, /matchesBinding\(event, shortcuts\.codeActions\)/);
+  assert.match(app, /savedShortcutsVersion !== shortcutDefaultsVersion/);
+  assert.match(app, /shortcutsVersion: shortcutDefaultsVersion/);
+  assert.match(app, /Alt\+Enter is code actions, not completion accept/);
+  // Peek definition: Ctrl/Cmd-hover underlines a called function,
+  // Ctrl/Cmd-click sandwiches a preview under the call line, and
+  // only the explicit Jump button navigates.
+  assert.match(app, /calledFunctionAt\(displayText, realOffset\)/);
+  assert.match(app, /editorOffsetAtPoint\(/);
+  assert.match(app, /onMouseMove=\{onEditorMouseMove\}/);
+  assert.match(app, /onMouseDown=\{onEditorMouseDown\}/);
+  assert.match(app, /event\.ctrlKey \|\| event\.metaKey/);
+  assert.match(app, /requestPeekDefinition\(call\)/);
+  assert.match(app, /peekDefinitionPanel/);
+  assert.match(app, /peekDefinitionCode/);
+  assert.match(app, /definitionPreviewLines\(peekDefinition\.targetText, target\.line\)/);
+  assert.match(app, /onClick=\{jumpFromPeek\}/);
+  assert.match(app, /jumpToLocation\(target\.path, target\.line, target\.character\)/);
+  assert.match(app, /Close peek \(Escape\)/);
+  assert.match(app, /insertLineSpacers\(displayText, editorSpacers\)/);
+  assert.match(app, /stripLineSpacers\(/);
+  assert.match(styles, /\.peekDefinitionPanel \{/);
+  assert.match(styles, /\.peekHoverName \{/);
+  assert.match(styles, /\.peekDefinitionGutterSpacer \{ height: calc\(16 \* 1\.55em\)/);
   assert.match(app, /measureText\(expanded\)/);
   assert.match(app, /action: "diagnostics", project, path: currentFile/);
   assert.match(app, /scheduleCompletion\(\{ displayText: nextReal, caret \}\)/);

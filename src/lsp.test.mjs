@@ -154,6 +154,9 @@ test("text and workspace edits refuse overlap and unsupported ops", () => {
 test("word at caret and project diagnostics helpers", () => {
   assert.deepEqual(lsp.wordAtCaret("const count = 1;", 8), { word: "count", start: 6, end: 11 });
   assert.equal(lsp.wordAtCaret("a + b", 2).word, "");
+  const preview = lsp.definitionPreviewLines("a\nb\nc\nd\ne", 2, 1, 1);
+  assert.deepEqual(preview, { startLine: 1, targetLine: 2, lines: ["b", "c", "d"] });
+  assert.equal(lsp.definitionPreviewLines("a\nb", 99).targetLine, 1);
   const rows = [
     { path: "b.ts", diagnostics: [{ severity: 2, line: 0 }] },
     { path: "a.ts", diagnostics: [{ severity: 2, line: 3 }, { severity: 1, line: 1 }] },

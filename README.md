@@ -28,8 +28,11 @@ Early. This repo has:
   container running, language servers (TypeScript, JavaScript, Vue)
   add diagnostics in the editor, on graph blocks, and across the
   project (Project chip in the editor strip), code completion
-  (Ctrl+Space, or type a dot), hover, go to definition (F12), rename
-  (F2), references (Shift+F12), and code actions (Ctrl+.). Rename and
+  (Ctrl+Space, or type a dot), hover, go to definition (F12), peek
+  definition (Ctrl-hover a called function, Ctrl-click to preview it
+  sandwiched under the call line; Jump in the preview opens it),
+  rename (F2), references (Shift+F12), and code actions (Alt+Enter).
+  Rename and
   code-action edits land unsaved, other files as drafts. The tools
   button (Shift+Alt+F) runs the project's own Prettier, Biome, or
   Stylelint in the agent container, only when clicked; results stay

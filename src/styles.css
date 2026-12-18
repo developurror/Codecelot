@@ -643,6 +643,92 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   line-height: 1.4;
 }
 .errorAnnotationPanel button { flex: none; }
+.errorAnnotationPanel button { flex: none; }
+/* Peek definition: Ctrl-hover underlines the called name; Ctrl-click
+   sandwiches this preview editor under the call line (16 spacer
+   lines). It never navigates by itself; Jump is explicit. */
+.editorHighlight .peekCallLine { background: rgba(64,196,255,0.08); }
+.editorHighlight .errorLine.peekCallLine {
+  background: linear-gradient(90deg, rgba(224,108,108,0.18), rgba(64,196,255,0.10));
+}
+.peekHoverName {
+  color: #9fd3ff;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.editorStack .editor.peekHovering { cursor: pointer; }
+.peekDefinitionGutterSpacer { height: calc(16 * 1.55em); flex: none; }
+.peekDefinitionPanel {
+  position: absolute; left: 6px; right: 6px; z-index: 2;
+  height: calc(16 * 1.55em); font-size: 13px;
+  display: flex; flex-direction: column; overflow: hidden;
+  border: 1px solid rgba(64,196,255,0.45);
+  border-left: 3px solid #40c4ff; border-radius: 8px;
+  background: #101722; color: var(--text);
+  box-shadow: 0 10px 28px rgba(0,0,0,0.35);
+}
+.peekDefinitionHeader {
+  flex: none; min-height: 34px;
+  display: flex; align-items: center; gap: 8px;
+  padding: 4px 8px 4px 12px;
+  border-bottom: 1px solid var(--border);
+  background: #151d2b;
+}
+.peekDefinitionTitle {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-weight: 700; white-space: nowrap;
+}
+.peekDefinitionTitle .fa-solid { color: #40c4ff; }
+.peekDefinitionPath {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: var(--muted);
+  font-family: ui-monospace, monospace; font-size: 12px;
+}
+.peekDefinitionPager {
+  display: inline-flex; align-items: center; gap: 4px;
+  color: var(--muted); font-size: 12px; white-space: nowrap;
+}
+.peekDefinitionJump {
+  display: inline-flex; align-items: center; gap: 6px;
+  color: #9fd3ff; border-color: rgba(64,196,255,0.55);
+}
+.peekDefinitionJump:disabled { color: var(--muted); border-color: var(--border); }
+.peekDefinitionClose { flex: none; }
+.peekDefinitionCode {
+  flex: 1; min-height: 0; overflow: auto;
+  padding: 6px 0 10px;
+  font-family: ui-monospace, monospace; font-size: 13px; line-height: 1.55;
+  tab-size: 4; outline: none;
+}
+.peekDefinitionLine {
+  display: grid; grid-template-columns: 52px max-content;
+  min-width: 100%; width: max-content; min-height: 1.55em;
+}
+.peekDefinitionLineNumber {
+  padding-right: 14px; text-align: right; color: var(--muted);
+  user-select: none;
+}
+.peekDefinitionLine code { white-space: pre; font: inherit; }
+.peekDefinitionTargetLine { background: rgba(64,196,255,0.13); }
+.peekDefinitionTargetLine .peekDefinitionLineNumber {
+  color: #9fd3ff; font-weight: 700;
+  box-shadow: inset 3px 0 #40c4ff;
+}
+.peekDefinitionState {
+  flex: 1; display: flex; align-items: center; justify-content: center;
+  gap: 8px; padding: 16px; color: var(--muted); text-align: center;
+}
+.peekDefinitionError { color: #f0a3a3; }
+.peekDefinitionOutside {
+  flex: 1; min-height: 0; overflow: auto; padding: 14px 16px;
+  color: var(--muted);
+}
+.peekDefinitionOutside p { margin: 0 0 10px; }
+.peekDefinitionOutside pre {
+  margin: 0; white-space: pre-wrap; color: var(--text);
+  font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.55;
+}
 .tok-keyword { color: #b7a6f5; }
 .tok-string { color: #a8c98a; }
 .tok-number { color: #e0b36c; }

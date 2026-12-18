@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  bindingFromEvent,
+  calledFunctionAt,
+  defaultShortcuts,
+  editorOffsetAtPoint,
   findTypeMismatches,
+  formatBinding,
   insertLineSpacer,
+  insertLineSpacers,
+  matchesBinding,
   paddedOffsetToReal,
   realOffsetToPadded,
+  sanitizeShortcuts,
   spacerForLine,
   stripLineSpacer,
+  stripLineSpacers,
+  tokensByLineWithMatches,
 } from "./editor.ts";
 
 const source = "one\ntwo\nthree\nfour";
@@ -55,6 +65,112 @@ test("selection delete spanning the spacer keeps the real parts straight", () =>
 
 test("unchanged padded text returns the real text", () => {
   assert.equal(stripLineSpacer(padded, padded, spacer), source);
+});
+
+test("stacked spacers map offsets and strip edits", () => {
+  const text = "one\ntwo\nthree\nfour";
+  const spacers = [spacerForLine(text, 2, 4), spacerForLine(text, 2, 16), spacerForLine(text, 4, 2)];
+  const paddedText = insertLineSpacers(text, spacers);
+  assert.equal(paddedText, `one\ntwo${"\n".repeat(20)}\nthree\nfour\n\n`);
+  for (const offset of [0, 3, 7, 8, 13, text.length]) {
+    assert.equal(paddedOffsetToReal(realOffsetToPadded(offset, spacers), spacers), offset);
+  }
+  assert.equal(paddedOffsetToReal(20, spacers), 7);
+  assert.equal(stripLineSpacers(paddedText, paddedText, spacers), text);
+  assert.equal(stripLineSpacers(paddedText, `${paddedText}!`, spacers), `${text}!`);
+  assert.equal(stripLineSpacers(paddedText, `x${paddedText}`, spacers), `x${text}`);
+});
+
+test("calledFunctionAt finds calls, not declarations or strings", () => {
+  const text = [
+    "const total = clampScore(score);",
+    "await api.feed(page.value);",
+    "const item = makeItem<Todo>(input);",
+    "function clampScore(value) { return value; }",
+    "if (ready) loadFeed();",
+    "const label = \"loadFeed()\";",
+    "// loadFeed()",
+    "const plain = total;",
+  ].join("\n");
+  assert.deepEqual(calledFunctionAt(text, text.indexOf("clampScore") + 2), {
+    name: "clampScore",
+    start: text.indexOf("clampScore"),
+    end: text.indexOf("clampScore") + "clampScore".length,
+    line: 1,
+  });
+  assert.equal(calledFunctionAt(text, text.indexOf("feed") + 1)?.name, "feed");
+  assert.equal(calledFunctionAt(text, text.indexOf("makeItem") + 1)?.name, "makeItem");
+  assert.equal(calledFunctionAt(text, text.lastIndexOf("clampScore") + 1), null);
+  assert.equal(calledFunctionAt(text, text.indexOf("if") + 1), null);
+  assert.equal(calledFunctionAt(text, text.indexOf("loadFeed();") + 1)?.name, "loadFeed");
+  assert.equal(calledFunctionAt(text, text.indexOf('"loadFeed') + 2), null);
+  assert.equal(calledFunctionAt(text, text.indexOf("// loadFeed") + 4), null);
+  assert.equal(calledFunctionAt(text, text.lastIndexOf("total") + 1), null);
+
+  const vue = '<button @click="loadFeed">Load</button>\n<button @click="select(post)">Pick</button>';
+  assert.equal(calledFunctionAt(vue, vue.indexOf("loadFeed") + 1)?.name, "loadFeed");
+  assert.equal(calledFunctionAt(vue, vue.indexOf("select") + 1)?.name, "select");
+  assert.equal(calledFunctionAt(vue, vue.indexOf("post") + 1), null);
+
+  const method = "class Feed {\n\tasync loadFeed() { return 1; }\n}";
+  assert.equal(calledFunctionAt(method, method.indexOf("loadFeed") + 1), null);
+});
+
+test("editorOffsetAtPoint maps mouse cells through tabs and scroll", () => {
+  const text = "one\n\ttwo()\nthree";
+  const metrics = {
+    scrollLeft: 0, scrollTop: 0, lineHeight: 20,
+    paddingTop: 12, paddingLeft: 14, charWidth: 10, tabSize: 4,
+  };
+  // Second line, tab to column 4, then t/w/o at columns 4/5/6.
+  assert.equal(editorOffsetAtPoint(text, 14 + 55, 12 + 25, metrics), text.indexOf("two") + 1);
+  assert.equal(editorOffsetAtPoint(text, 14 + 75, 12 + 25, metrics), text.indexOf("two") + 3);
+  assert.equal(editorOffsetAtPoint(text, 14 + 500, 12 + 25, metrics), null);
+  assert.equal(editorOffsetAtPoint(text, 4, 12 + 25, metrics), null);
+  assert.equal(
+    editorOffsetAtPoint(text, 14 + 55, 12 + 5, { ...metrics, scrollTop: 20 }),
+    text.indexOf("two") + 1,
+  );
+});
+
+test("peek hover range flags only the called name", () => {
+  const text = "loadFeed(); loadMore();";
+  const lines = tokensByLineWithMatches(text, [], -1, { start: 0, end: 8 });
+  assert.equal(lines[0].find((token) => token.peekHover)?.text, "loadFeed");
+  assert.equal(lines[0].filter((token) => token.peekHover).length, 1);
+});
+
+test("code actions default to Alt+Enter and migrate the old Ctrl+. default", () => {
+  assert.equal(defaultShortcuts.codeActions, "alt+enter");
+  assert.equal(formatBinding(defaultShortcuts.codeActions), "Alt+Enter");
+  assert.equal(
+    bindingFromEvent({ key: "Enter", ctrlKey: false, metaKey: false, altKey: true, shiftKey: false }),
+    "alt+enter",
+  );
+  assert.equal(
+    matchesBinding(
+      { key: "Enter", ctrlKey: false, metaKey: false, altKey: true, shiftKey: false },
+      defaultShortcuts.codeActions,
+    ),
+    true,
+  );
+  assert.equal(
+    matchesBinding(
+      { key: "Enter", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false },
+      defaultShortcuts.codeActions,
+    ),
+    false,
+  );
+
+  const migrated = sanitizeShortcuts({ codeActions: "ctrl+.", find: "ctrl+shift+f" });
+  assert.equal(migrated.codeActions, "alt+enter");
+  assert.equal(migrated.find, "ctrl+shift+f");
+
+  const custom = sanitizeShortcuts({ codeActions: "ctrl+shift+enter", save: 42 });
+  assert.equal(custom.codeActions, "ctrl+shift+enter");
+  assert.equal(sanitizeShortcuts({ codeActions: "ctrl+." }, false).codeActions, "ctrl+.");
+  assert.equal(custom.save, defaultShortcuts.save);
+  assert.deepEqual(sanitizeShortcuts(null), defaultShortcuts);
 });
 
 
