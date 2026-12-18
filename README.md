@@ -7,6 +7,11 @@ AI help is optional. You can write everything by hand.
 
 Runs on your computer. Your projects live in one workspace folder.
 
+<img width="1920" height="956" alt="image" src="https://github.com/user-attachments/assets/f8b82ae6-4a60-444f-8c61-94c84e070a6f" />
+<img width="1920" height="956" alt="image" src="https://github.com/user-attachments/assets/36f4ab03-cbe7-4439-bc58-7eb2a99668a4" />
+<img width="1920" height="956" alt="image" src="https://github.com/user-attachments/assets/47258d8c-45f8-4742-b636-d12272796a64" />
+
+
 ## Status
 
 Early. This repo has:
