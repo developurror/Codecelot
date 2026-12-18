@@ -162,7 +162,7 @@ export function resolveProjectTool(tool, projectDir, filePath, env = process.env
   if (!packageDir) {
     return {
       unavailable: configDir
-        ? `${label} config found, but ${label} is not installed in the project; install dependencies (Run project tab) and it will run here`
+        ? `${label} config found, but ${label} is not installed in the project; install dependencies (Build tab) and it will run here`
         : `${label} is not installed in the project; install it as a project dependency and it will run here`,
     };
   }

@@ -655,8 +655,8 @@ Tool list, grouped by what the user sees:
 | Tests | `list_tests`, `run_tests` (selected/file/all), `draft_test` | read/run |
 | Rules | `list_rules` (contract clauses, template, saved counterexamples), `rule_templates` (one-click contract shapes; editable starting points), `check_rules` (saved counterexamples replay first, new ones saved; evidence: cases, seed, shrunk counterexample, drift guard, codeProof translation, obligation; language-scoped rules only check matching files), `proof_obligation` (export SMT-LIB for a translated simple pure JS/TS/Vue body or the stated model; exporting is not proving, drift means the model is stale) | read/run |
 | Debugger | `run_chain` (with `breakpoints`/`watches`/`evaluate`/`pauseOnError`: recorded hits, logpoints, snapshots, watch values, evaluations, lit call path; agent runs continue past hits, only the editor UI holds a between-block pause), `network_errors`, `runtime_errors`, `live_events` | run/read |
-| Performance | `performance_report`, `network_performance` | read |
-| Run project | `project_status`, `install_project`, `run_command`, `stop_command`, `monitor_health` | run |
+| Performance | `performance_report`, `network_performance`, `monitor_health` | read |
+| Build / Run | `project_status`, `install_project`, `run_command`, `stop_command` | run |
 | Console | `run_terminal_command` (argv, no shell, checkpoint first) | run |
 | History | `git_status`, `git_diff`, `git_log`, `file_history` (timeline snapshots, read-only for the agent) | read |
 | History | `git_stage`, `git_unstage`, `git_commit`, `git_branch`, `git_init` (agent Git is local only; push/pull are user actions in the History tab, no credentials stored, hooks not run) | write |
@@ -725,7 +725,7 @@ Actions are classed once, in one table the UI can show:
 | Run checks | unit tests, rules, graph chain, step | allow |
 | Write via proposal | any code change on the direct route | user accepts each |
 | Write directly | harness edits, MCP `apply_change` | allow inside project, checkpoint first |
-| Run project | install, dev commands, terminal argv commands | allow inside container, checkpoint first |
+| Build / Run | install, dev commands, terminal argv commands | allow inside container, checkpoint first |
 | Destructive | delete files/folders, restore checkpoint, stop processes | ask |
 | Outside the project | anything beyond the workspace folder | never; the container does not have it |
 

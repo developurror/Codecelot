@@ -90,10 +90,11 @@ Early. This repo has:
   expressions, every block records a plain-data snapshot you can scrub
   without re-running, the call path lights numbered boxes and wires,
   and Pause on error holds the error snapshot
-- Run project: install dependencies, start a package script in the
-  agent container and open its preview embedded or in a separate
-  window, copy the host command for compose/Dockerfile projects, and
-  monitor a host app at its localhost address, with the full network
+- Build: install dependencies in the agent container
+- Run: start a package or manual command in the agent container, or
+  copy the host command for compose/Dockerfile projects
+- Performance Monitor: agent preview embedded or in a separate
+  window, host-app localhost health/latency, and the full network
   request list (click a request to inspect it, click again to close)
 - a Console panel with output from runs, tests, rules, and Debugger,
   plus a real terminal: interactive bash sessions (prompt, colours,

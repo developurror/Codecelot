@@ -107,7 +107,7 @@ export function resolveEslint(projectDir, filePath, env = process.env) {
     return { unavailable: "No ESLint config found for this file (eslint.config.* or .eslintrc*); add one to the project to enable ESLint here" };
   }
   if (!eslintDir) {
-    return { unavailable: "ESLint config found, but ESLint is not installed in the project; install dependencies (Run project tab) and it will run here" };
+    return { unavailable: "ESLint config found, but ESLint is not installed in the project; install dependencies (Build tab) and it will run here" };
   }
   const version = packageVersion(eslintDir);
   return {

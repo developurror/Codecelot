@@ -109,7 +109,7 @@ behind the same event shapes: message, proposal, turn-done.
 The standalone screen now matches the Space layout: graph in the centre,
 inspector panel on the right (Settings can move it left), editor at the
 bottom. File tabs sit in the graph bar; the inspector holds Project,
-Unit tests, Rules, Performance, Debugger, Run project, Chat with your agent, Console,
+Unit tests, Rules, Performance, Debugger, Build, Run, Chat with your agent, Console,
 and About. All do real work now, Chat included.
 
 `src/runner.ts` runs project JavaScript in the browser, like the Space:
@@ -224,9 +224,10 @@ local model; it has no Docker socket, home folder, or SSH keys.
 
 ## Project install, run, and monitor
 
-Project install, Project run, manual commands, Monitor, and agent
-preview live in their own **Run project** Tool tab. Network information
-is split by tab focus instead of duplicated: **Monitor** (Run project)
+Dependency install lives in **Build**; run configs and manual
+commands live in **Run**; Monitor and agent preview live in
+**Performance**. Network information is split by tab focus instead of
+duplicated: **Monitor** (Performance)
 keeps the full **Network** inspector — filterable request list
 (all/errors/API/modules) and capture summary; **Debugger**, the visual
 debugger (one graph chain panel; a selected block is a chain of one,
@@ -292,7 +293,7 @@ summary instead of a dump, such bodies never feed real inputs or api
 mocks, and an api mock that captured one is flagged and throws the
 summary when called.
 
-Above Project run, **Project install** lists one card per `package.json`
+In **Build**, **Build / install** lists one card per `package.json`
 folder (nested client/server included). The lockfile picks the manager
 (`package-lock.json` npm, `pnpm-lock.yaml` pnpm, `yarn.lock` yarn,
 `bun.lockb`/`bun.lock` bun; a `packageManager` field wins, no lockfile
@@ -303,11 +304,11 @@ sidecar process registry as run commands — checkpoint first, capped
 logs, Stop, gear colours (yellow installing, green installed, red failed
 with the last log lines under the card) — and `node_modules` lands in the
 workspace folder on disk. pnpm/yarn run through corepack, bun is fetched
-as an npm package; a custom install command can go in Manual dev
+as an npm package; a custom install command can go in Run ▸ Manual dev
 commands. A finished install reloads the file list so the card flips to
 Installed from what is actually on disk.
 
-The **Run project** tab lists how the project says it can run, detected in
+The **Run** tab lists how the project says it can run, detected in
 `src/projectRun.ts` from `package.json` scripts (dev variants plus
 start/preview/serve, including nested client/server folders), compose
 files (services and published ports), and Dockerfiles (EXPOSE/CMD).
@@ -336,9 +337,9 @@ running (monitor answering, a ready line in the logs, or the process
 alive past the boot window), red crashed with the exit code and last
 log lines under the card, neutral stopped/finished. Start failures
 also show under the card, not only in the Console. Running a command
-points the monitor at its address; the Monitor button on a card sets the
-address, embeds the app, and scrolls the Monitor section into sight. The
-monitor polls a localhost address through `GET /api/project-health`,
+points the monitor at its address; the Monitor and Agent preview
+buttons on a card jump to Performance ▸ Monitor and embed the app
+there. The monitor polls a localhost address through `GET /api/project-health`,
 which refuses every non-localhost host, and shows up/down, status, and
 latency, with open-in-new-window and an embedded frame (host apps
 sending X-Frame-Options will stay blank there; agent previews have that

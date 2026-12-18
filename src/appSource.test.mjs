@@ -467,7 +467,7 @@ test("language support wiring: detection, effective lint, connections", () => {
 test("history tab, persistent undo, and local git wiring", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
-  assert.match(app, /"Run project", "History", "Skills", "Chat with your agent"/);
+  assert.match(app, /"Build", "Run", "History", "Skills", "Chat with your agent"/);
   assert.match(app, /History: "fa-clock-rotate-left"/);
   assert.match(app, /activeTab === "History"/);
   assert.match(app, /\/api\/history\?project=/);
@@ -778,6 +778,40 @@ test("performance depth surface is wired concisely", () => {
   assert.doesNotMatch(app, /runs kept \(last 50\)/);
   assert.match(styles, /\.block\.heatBlock/);
   assert.match(styles, /\.perfBudgetRow input/);
+});
+
+// Build/Run split: install and run are separate tabs, Monitor moved
+// to Performance, and every on/off control is a switch.
+test("build run split, performance monitor, and switches", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(app, /"Preview", "Build", "Run", "History"/);
+  assert.match(app, /Build: "fa-screwdriver-wrench"/);
+  assert.match(app, /Run: "fa-rocket"/);
+  assert.match(app, /if \(value === "Run project"\) return "Run"/);
+  assert.match(app, /normalizeInspectorTab\(savedSession\.tab\)/);
+  assert.match(app, /activeTab === "Build" \|\| activeTab === "Run"/);
+  assert.match(app, /renderProjectRun\(activeTab === "Build" \? "build" : "run"\)/);
+  assert.match(app, /mode === "build" \? \(\s*<>[\s\S]*?Build \/ install/);
+  assert.match(app, /mode === "build" \? isInstallProcess\(entry\) : !isInstallProcess\(entry\)/);
+  assert.match(app, /function renderMonitor\(\)/);
+  assert.match(app, /\{renderMonitor\(\)\}\s*\{renderNetworkPerformance\(\)\}/);
+  assert.match(app, /function openMonitor[\s\S]*?setActiveTab\("Performance"\)/);
+  assert.match(app, /function showAgentPreview[\s\S]*?setActiveTab\("Performance"\)/);
+  assert.match(app, /Performance ▸ Monitor/);
+  assert.doesNotMatch(app, /activeTab === "Run project"/);
+  // One shared Switch; any remaining native checkbox is switch-backed.
+  assert.match(app, /function Switch\(\{/);
+  assert.match(app, /className="settingsSwitch"/);
+  assert.match(app, /className="findSwitch"/);
+  assert.match(app, /label="Dev only"/);
+  assert.doesNotMatch(app, /checkRow/);
+  const checkboxes = [...app.matchAll(/type="checkbox"/g)];
+  const switches = [...app.matchAll(/type="checkbox"\s+role="switch"|type="checkbox" role="switch"/g)];
+  assert.equal(checkboxes.length, switches.length);
+  assert.match(styles, /\.settingsSwitch \{/);
+  assert.match(styles, /\.findSwitch \.switchControl/);
+  assert.match(styles, /\.monitorPanel \{/);
 });
 
 // PTY terminal: xterm panel in Console, sessions, concise tooltip,
