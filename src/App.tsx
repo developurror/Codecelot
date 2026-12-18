@@ -5140,15 +5140,20 @@ export function App() {
             </div>
           </div>
         ) : null}
-        <label className="debugSwitch">
-          <input
-            type="checkbox"
-            checked={debuggerState.pauseOnError}
-            onChange={(event) => setDebuggerState((previous) => ({
-              ...previous, pauseOnError: event.target.checked,
-            }))}
-          />
-          Pause on error
+        <label className="switchRow debugSwitch">
+          <span className="switchControl">
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label="Pause on error"
+              checked={debuggerState.pauseOnError}
+              onChange={(event) => setDebuggerState((previous) => ({
+                ...previous, pauseOnError: event.target.checked,
+              }))}
+            />
+            <span className="switchTrack" aria-hidden="true" />
+          </span>
+          <span>Pause on error</span>
         </label>
         {debuggerState.breakpoints.length === 0 ? null : (
           <ul className="breakpointList">
