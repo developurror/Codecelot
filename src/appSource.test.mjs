@@ -147,7 +147,7 @@ test("network inspector lists, filters, inspects, and jumps to faulty line", () 
   assert.match(app, /"No errors\."/);
   assert.doesNotMatch(app, /No network or runtime errors for/);
   assert.doesNotMatch(app, /No preview events seen yet/);
-  assert.match(app, /Call stack performance/);
+  assert.match(app, /Self time per block; nested measured calls/);
   assert.match(app, /Network performance/);
   assert.match(app, /networkPerformance\(allEvents\)/);
   assert.match(app, /slowestNetworkEvents\(allEvents, 10\)/);
@@ -709,4 +709,30 @@ test("debugger depth surface is wired with honest pause limits", () => {
   assert.match(styles, /\.debugPause/);
   assert.match(styles, /\.snapshotList \{[^}]*flex-direction: column/);
   assert.match(styles, /\.snapshotWatchValues \{[^}]*flex-direction: column/);
+});
+
+// Performance depth: heat view, budgets, baseline, honest heap wording,
+// concise panel (tooltips, no verbose subtext).
+test("performance depth surface is wired concisely", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(app, /new PerformanceCollector\(\)/);
+  assert.match(app, /recordPerformance\("graph", collector/);
+  assert.match(app, /recordPerformance\("chain", collector/);
+  assert.match(app, /recordPerformance\("unit tests", collector/);
+  assert.match(app, /normalizePerformance\(parsed\.performance\)/);
+  assert.match(app, /summarizePerformance\(metadata\.performance\)/);
+  assert.match(app, /codecelot\.heatView/);
+  assert.match(app, /heatBlock/);
+  assert.match(app, /className="heatLine"/);
+  assert.match(app, /Save baseline/);
+  assert.match(app, /Clear baseline/);
+  assert.match(app, /updateBudget\(row\.key, "maxAverageMs"/);
+  assert.match(app, /updateBudget\(row\.key, "maxCalls"/);
+  assert.match(app, /heap \{lastPerfRun\?\.memory \? formatBytes/);
+  assert.match(app, /not measured/);
+  assert.doesNotMatch(app, /No runs yet\. Run the graph/);
+  assert.doesNotMatch(app, /runs kept \(last 50\)/);
+  assert.match(styles, /\.block\.heatBlock/);
+  assert.match(styles, /\.perfBudgetRow input/);
 });

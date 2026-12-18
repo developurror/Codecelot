@@ -722,3 +722,53 @@ test("language-scoped static rule only scans matching files", async () => {
   assert.equal(pyRule.ok, null, "no Python files: not checked, never held");
   assert.match(pyRule.detail, /no Python source files/);
 });
+
+// Performance depth: measured runs count nested block calls, not only
+// the top-level call Codecelot makes.
+test("measured registry counts nested and recursive calls", async () => {
+  const { PerformanceCollector } = await import("./performance.ts");
+  const files = [{
+    path: "main.js",
+    text: [
+      "export function helper(value) { return value + 1; }",
+      "export const twice = (value) => helper(value) + helper(value);",
+      "export function countdown(value) { return value <= 0 ? 0 : countdown(value - 1) + 1; }",
+      "export class Cat { constructor(name) { this.name = name; } }",
+      "export function makeCat(name) { return new Cat(name); }",
+    ].join("\n") + "\n",
+  }];
+  const collector = new PerformanceCollector();
+  const registry = loadRegistry(files, sink, collector);
+  const result = await callBlock(registry, "twice", 1, "main.js");
+  assert.equal(result.ok, true);
+  assert.equal(result.output, 4);
+  assert.equal((await callBlock(registry, "countdown", 3, "main.js")).output, 3);
+  const cat = await callBlock(registry, "makeCat", { name: "lady" }, "main.js");
+  assert.equal(cat.ok, true);
+  assert.equal(cat.output.name, "lady");
+  const { blocks } = collector.snapshot();
+  assert.equal(blocks["main.js::helper"].calls, 2);
+  assert.equal(blocks["main.js::twice"].calls, 1);
+  assert.equal(blocks["main.js::countdown"].calls, 4);
+  assert.equal(blocks["main.js::Cat"].calls, 1);
+  assert.equal(blocks["main.js::makeCat"].calls, 1);
+});
+
+test("measured graph run counts sibling calls in Vue preview registry", async () => {
+  const { PerformanceCollector } = await import("./performance.ts");
+  const text = [
+    "<template><div /></template>",
+    "<script setup>",
+    "function helper(value) { return value + 1; }",
+    "function total(value) { return helper(value) + helper(value); }",
+    "</script>",
+  ].join("\n");
+  const files = [{ path: "Feed.vue", text }];
+  const blocks = parseBlocks(text, "Feed.vue");
+  const collector = new PerformanceCollector();
+  const results = await runGraph(files, "Feed.vue", blocks, { value: 1 }, sink, {}, collector);
+  assert.ok(results.some((result) => result.blockName === "total" && result.ok));
+  const { blocks: measured } = collector.snapshot();
+  assert.ok(measured["Feed.vue::helper"].calls >= 2, JSON.stringify(measured));
+  assert.ok(measured["Feed.vue::total"].calls >= 1);
+});

@@ -18,7 +18,7 @@
     "build": "tsc --noEmit && vite build",
     "dev": "vite",
     "preview": "vite preview",
-    "test": "node --test src/displayValue.test.mjs src/blocks.test.mjs src/editor.test.mjs src/fileTabs.test.mjs src/history.test.mjs src/treeExpansion.test.mjs src/proposals.test.mjs src/graph.test.mjs src/runner.test.mjs src/specTests.test.mjs src/chatTools.test.mjs src/projectRun.test.mjs src/liveEvents.test.mjs src/layoutSlots.test.mjs src/chain.test.mjs src/debugger.test.mjs src/mocks.test.mjs src/modelCatalog.test.mjs src/agentTools.test.mjs src/languageSupport.test.mjs src/lsp.test.mjs src/eslint.test.mjs src/skills.test.mjs src/proof.test.mjs src/codeProof.test.mjs src/pureBlocks.test.mjs src/appSource.test.mjs agent/mcp-server.test.mjs agent/lsp.test.mjs agent/eslint.test.mjs agent/pure-blocks.test.mjs agent/sidecar.test.mjs && cd server && go test ./..."
+    "test": "node --test src/displayValue.test.mjs src/blocks.test.mjs src/editor.test.mjs src/fileTabs.test.mjs src/history.test.mjs src/treeExpansion.test.mjs src/proposals.test.mjs src/graph.test.mjs src/runner.test.mjs src/specTests.test.mjs src/chatTools.test.mjs src/projectRun.test.mjs src/liveEvents.test.mjs src/layoutSlots.test.mjs src/chain.test.mjs src/debugger.test.mjs src/mocks.test.mjs src/modelCatalog.test.mjs src/agentTools.test.mjs src/languageSupport.test.mjs src/lsp.test.mjs src/eslint.test.mjs src/skills.test.mjs src/proof.test.mjs src/performance.test.mjs src/codeProof.test.mjs src/pureBlocks.test.mjs src/appSource.test.mjs agent/mcp-server.test.mjs agent/lsp.test.mjs agent/eslint.test.mjs agent/pure-blocks.test.mjs agent/sidecar.test.mjs && cd server && go test ./..."
   },
   "type": "module",
   "version": "0.0.1",

@@ -66,7 +66,7 @@ Early. This repo has:
   generated cases are never called a proof. Pure TypeScript/Vue
   functions run for contract rules in the agent container; blocks
   using imports or side effects report not checked, with the reason
-- performance numbers from runs, slowest block marked, with a baseline;
+- performance from runs: call counts, self time, graph heat view, budgets, baseline regressions, heap delta where measurable;
   network response times per route (average, p95, max, error rate)
 - Debugger: run a graph chain (one selected block, or Shift-click
   connected blocks to add steps), watch inputs and outputs per step,

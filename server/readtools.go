@@ -108,7 +108,7 @@ func readToolDefinitions() []readToolDef {
 			InputSchema: toolSchema(map[string]any{"limit": intArg("Max errors, default 20")})},
 		{Name: "live_events", Description: "Recent live events from the running app: requests and runtime errors, newest last.",
 			InputSchema: toolSchema(map[string]any{"limit": intArg("Max events, default 30")})},
-		{Name: "performance_report", Description: "Performance evidence: per-block run timings (average, last, slowest, baseline) from saved graph/test runs.",
+		{Name: "performance_report", Description: "Performance evidence from saved graph/chain/test runs: per-block calls, self-time average/total/last/p95/max, share and heat, baseline regression, budget breaches, errors, and heap delta when the browser measured it (null when not measurable).",
 			InputSchema: toolSchema(map[string]any{})},
 		{Name: "network_performance", Description: "Network response times per route from live capture: average, p95, max, calls, errors.",
 			InputSchema: toolSchema(map[string]any{})},
@@ -855,49 +855,14 @@ func (config serverConfig) executeReadTool(ctx context.Context, project, name st
 
 	case "performance_report":
 		metadata := projectMetadata(projectRoot)
-		performance, _ := metadata["performance"].(map[string]any)
-		runs, _ := performance["runs"].([]any)
-		baseline, _ := performance["baseline"].(map[string]any)
-		type totals struct {
-			sum, last, max float64
-			count          int
+		rows, summary, data := performanceReportData(metadata)
+		result.Summary = summary
+		result.Data = data
+		for _, row := range rows {
+			result.Blocks = append(result.Blocks, blockRef{
+				File: row["file"].(string), Name: row["block"].(string),
+			})
 		}
-		byBlock := map[string]*totals{}
-		for _, rawRun := range runs {
-			run, _ := rawRun.(map[string]any)
-			timings, _ := run["timings"].(map[string]any)
-			for key, rawValue := range timings {
-				value, _ := rawValue.(float64)
-				entry := byBlock[key]
-				if entry == nil {
-					entry = &totals{}
-					byBlock[key] = entry
-				}
-				entry.sum += value
-				entry.last = value
-				entry.max = math.Max(entry.max, value)
-				entry.count++
-			}
-		}
-		rows := []map[string]any{}
-		for key, entry := range byBlock {
-			file, blockName, _ := strings.Cut(key, "::")
-			row := map[string]any{
-				"file": file, "block": blockName, "runs": entry.count,
-				"averageMs": round2(entry.sum / float64(entry.count)),
-				"lastMs":    round2(entry.last), "slowestMs": round2(entry.max),
-			}
-			if base, ok := baseline[key].(float64); ok {
-				row["baselineMs"] = round2(base)
-			}
-			rows = append(rows, row)
-			result.Blocks = append(result.Blocks, blockRef{File: file, Name: blockName})
-		}
-		sort.Slice(rows, func(left, right int) bool {
-			return rows[left]["lastMs"].(float64) > rows[right]["lastMs"].(float64)
-		})
-		result.Summary = fmt.Sprintf("%d saved runs, %d timed blocks", len(runs), len(rows))
-		result.Data = map[string]any{"runs": len(runs), "blocks": rows}
 
 	case "network_performance":
 		events, note := config.fetchLiveEvents(ctx)
@@ -968,6 +933,298 @@ func containsString(values []string, wanted string) bool {
 		}
 	}
 	return false
+}
+
+// perfNumber reads a finite JSON number, else the fallback.
+func perfNumber(value any, fallback float64) float64 {
+	number, ok := value.(float64)
+	if !ok || math.IsNaN(number) || math.IsInf(number, 0) {
+		return fallback
+	}
+	return number
+}
+
+// performanceReportData mirrors src/performance.ts summarizePerformance:
+// legacy timings read as one call, new block samples carry calls and
+// self time, baselines may be the legacy number map or the new object,
+// and budgets/regressions check the last run.
+func performanceReportData(metadata map[string]any) ([]map[string]any, string, map[string]any) {
+	performance, _ := metadata["performance"].(map[string]any)
+	rawRuns, _ := performance["runs"].([]any)
+	type sample struct {
+		calls, errors               int
+		totalMs, inclusiveMs, maxMs float64
+		memoryDelta                 float64
+		hasMemory                   bool
+	}
+	type runData struct {
+		at, source string
+		blocks     map[string]sample
+		memory     map[string]any
+	}
+	runs := []runData{}
+	for _, rawRun := range rawRuns {
+		run, _ := rawRun.(map[string]any)
+		blocks := map[string]sample{}
+		rawBlocks, _ := run["blocks"].(map[string]any)
+		for key, rawSample := range rawBlocks {
+			entry, _ := rawSample.(map[string]any)
+			if entry == nil {
+				continue
+			}
+			total := math.Max(0, perfNumber(entry["totalMs"], 0))
+			calls := int(math.Max(1, math.Round(perfNumber(entry["calls"], 1))))
+			item := sample{
+				calls: calls, totalMs: total,
+				inclusiveMs: math.Max(0, perfNumber(entry["inclusiveMs"], total)),
+				maxMs:       math.Max(0, perfNumber(entry["maxMs"], total/float64(calls))),
+				errors:      int(math.Max(0, math.Round(perfNumber(entry["errors"], 0)))),
+			}
+			if memory, ok := entry["memoryDeltaBytes"].(float64); ok {
+				item.memoryDelta, item.hasMemory = memory, true
+			}
+			blocks[key] = item
+		}
+		timings, _ := run["timings"].(map[string]any)
+		for key, rawValue := range timings {
+			if _, exists := blocks[key]; exists {
+				continue
+			}
+			ms := math.Max(0, perfNumber(rawValue, 0))
+			blocks[key] = sample{calls: 1, totalMs: ms, inclusiveMs: ms, maxMs: ms}
+		}
+		if len(blocks) == 0 {
+			continue
+		}
+		at, _ := run["at"].(string)
+		source, _ := run["source"].(string)
+		memory, _ := run["memory"].(map[string]any)
+		runs = append(runs, runData{at: at, source: source, blocks: blocks, memory: memory})
+	}
+	if len(runs) > 50 {
+		runs = runs[len(runs)-50:]
+	}
+
+	// Baseline: legacy {key: ms} or new {savedAt, blocks:{key:{...}}}.
+	baseline := map[string]map[string]float64{}
+	baselineSavedAt := ""
+	rawBaseline, _ := performance["baseline"].(map[string]any)
+	baselineSource := rawBaseline
+	if nested, ok := rawBaseline["blocks"].(map[string]any); ok {
+		baselineSource = nested
+		baselineSavedAt, _ = rawBaseline["savedAt"].(string)
+	}
+	for key, rawValue := range baselineSource {
+		if key == "savedAt" {
+			continue
+		}
+		if legacy, ok := rawValue.(float64); ok {
+			baseline[key] = map[string]float64{
+				"averageMs": math.Max(0, legacy), "calls": 1, "totalMs": math.Max(0, legacy),
+			}
+			continue
+		}
+		entry, _ := rawValue.(map[string]any)
+		if entry == nil {
+			continue
+		}
+		average := math.Max(0, perfNumber(entry["averageMs"], 0))
+		calls := math.Max(1, math.Round(perfNumber(entry["calls"], 1)))
+		baseline[key] = map[string]float64{
+			"averageMs": average, "calls": calls,
+			"totalMs": math.Max(0, perfNumber(entry["totalMs"], average*calls)),
+		}
+	}
+	budgets := map[string]map[string]float64{}
+	rawBudgets, _ := performance["budgets"].(map[string]any)
+	for key, rawValue := range rawBudgets {
+		entry, _ := rawValue.(map[string]any)
+		if entry == nil {
+			continue
+		}
+		budget := map[string]float64{}
+		for _, field := range []string{"maxAverageMs", "maxCalls", "maxTotalMs"} {
+			if limit := perfNumber(entry[field], 0); limit > 0 {
+				budget[field] = limit
+			}
+		}
+		if len(budget) > 0 {
+			budgets[key] = budget
+		}
+	}
+
+	byBlock := map[string][]sample{}
+	for _, run := range runs {
+		for key, item := range run.blocks {
+			byBlock[key] = append(byBlock[key], item)
+		}
+	}
+	var lastRun *runData
+	lastTotal := 0.0
+	if len(runs) > 0 {
+		lastRun = &runs[len(runs)-1]
+		for _, item := range lastRun.blocks {
+			lastTotal += item.totalMs
+		}
+	}
+	rows := []map[string]any{}
+	regressions, overBudget := 0, 0
+	for key, samples := range byBlock {
+		file, blockName, _ := strings.Cut(key, "::")
+		calls, totalMs, maxMs, errors := 0, 0.0, 0.0, 0
+		averages := []float64{}
+		memoryDelta, hasMemory := 0.0, false
+		for _, item := range samples {
+			calls += item.calls
+			totalMs += item.totalMs
+			maxMs = math.Max(maxMs, item.maxMs)
+			errors += item.errors
+			averages = append(averages, item.totalMs/float64(item.calls))
+			if item.hasMemory {
+				memoryDelta += item.memoryDelta
+				hasMemory = true
+			}
+		}
+		sort.Float64s(averages)
+		p95 := averages[int(math.Min(float64(len(averages)-1), math.Ceil(0.95*float64(len(averages)))-1))]
+		last := samples[len(samples)-1]
+		inLast := false
+		if lastRun != nil {
+			if item, ok := lastRun.blocks[key]; ok {
+				last, inLast = item, true
+			}
+		}
+		lastAverage := last.totalMs / float64(last.calls)
+		share := 0.0
+		if inLast && lastTotal > 0 {
+			share = last.totalMs / lastTotal
+		}
+		heat := 0.0
+		if share > 0 {
+			heat = math.Min(1, math.Log10(1+share*99)/2)
+		}
+		row := map[string]any{
+			"file": file, "block": blockName, "runs": len(samples),
+			"calls": calls, "lastCalls": last.calls,
+			"averageMs":     round2(totalMs / float64(calls)),
+			"lastAverageMs": round2(lastAverage),
+			"totalMs":       round2(totalMs), "lastMs": round2(last.totalMs),
+			"slowestMs": round2(maxMs), "maxMs": round2(maxMs),
+			"p95AverageMs": round2(p95),
+			"share":        round2(share), "heat": round2(heat),
+			"errors": errors,
+		}
+		if hasMemory {
+			row["memoryDeltaBytes"] = math.Round(memoryDelta)
+		} else {
+			row["memoryDeltaBytes"] = nil
+		}
+		reasons := []string{}
+		if base, ok := baseline[key]; ok {
+			row["baselineMs"] = round2(base["averageMs"])
+			row["baseline"] = map[string]any{
+				"averageMs": round2(base["averageMs"]),
+				"calls":     int(base["calls"]), "totalMs": round2(base["totalMs"]),
+			}
+			delta := lastAverage - base["averageMs"]
+			if base["averageMs"] > 0 {
+				row["deltaPercent"] = round2(delta / base["averageMs"] * 100)
+			}
+			worse, better := false, false
+			if base["averageMs"] > 0 && delta > math.Max(0.1, base["averageMs"]*0.2) {
+				worse = true
+				reasons = append(reasons, fmt.Sprintf("avg +%d%% vs baseline",
+					int(math.Round(delta/base["averageMs"]*100))))
+			} else if base["averageMs"] > 0 && -delta > math.Max(0.1, base["averageMs"]*0.2) {
+				better = true
+				reasons = append(reasons, fmt.Sprintf("avg %d%% vs baseline",
+					int(math.Round(delta/base["averageMs"]*100))))
+			}
+			if float64(last.calls) > base["calls"]*1.2 && float64(last.calls)-base["calls"] >= 2 {
+				worse = true
+				reasons = append(reasons, fmt.Sprintf("calls %d -> %d", int(base["calls"]), last.calls))
+			}
+			switch {
+			case worse:
+				row["regression"] = "regression"
+				regressions++
+			case better:
+				row["regression"] = "improved"
+			default:
+				row["regression"] = "steady"
+			}
+			row["regressionReasons"] = reasons
+		}
+		if budget, ok := budgets[key]; ok {
+			budgetRow := map[string]any{}
+			for field, limit := range budget {
+				budgetRow[field] = limit
+			}
+			row["budget"] = budgetRow
+			breaches := []string{}
+			if limit, ok := budget["maxAverageMs"]; ok && lastAverage > limit {
+				breaches = append(breaches, fmt.Sprintf("avg %.2f ms > %g ms budget", lastAverage, limit))
+			}
+			if limit, ok := budget["maxCalls"]; ok && float64(last.calls) > limit {
+				breaches = append(breaches, fmt.Sprintf("%d calls > %g budget", last.calls, limit))
+			}
+			if limit, ok := budget["maxTotalMs"]; ok && last.totalMs > limit {
+				breaches = append(breaches, fmt.Sprintf("total %.2f ms > %g ms budget", last.totalMs, limit))
+			}
+			row["budgetBreaches"] = breaches
+			if len(breaches) > 0 {
+				overBudget++
+			}
+		}
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(left, right int) bool {
+		if rows[left]["lastMs"].(float64) != rows[right]["lastMs"].(float64) {
+			return rows[left]["lastMs"].(float64) > rows[right]["lastMs"].(float64)
+		}
+		return rows[left]["totalMs"].(float64) > rows[right]["totalMs"].(float64)
+	})
+	if len(rows) > 0 && rows[0]["lastMs"].(float64) > 0 {
+		rows[0]["slowest"] = true
+	}
+	summary := fmt.Sprintf("%d saved runs, %d timed blocks", len(runs), len(rows))
+	if regressions > 0 {
+		summary += fmt.Sprintf(", %d regressions", regressions)
+	}
+	if overBudget > 0 {
+		summary += fmt.Sprintf(", %d over budget", overBudget)
+	}
+	data := map[string]any{
+		"runs": len(runs), "blocks": rows,
+		"regressions": regressions, "overBudget": overBudget,
+		"note": "Self time per block; nested measured calls count on the called block. Heap delta is null when the browser does not expose it.",
+	}
+	if baselineSavedAt != "" {
+		data["baselineSavedAt"] = baselineSavedAt
+	}
+	if lastRun != nil {
+		lastCalls := 0
+		for _, item := range lastRun.blocks {
+			lastCalls += item.calls
+		}
+		last := map[string]any{
+			"at": lastRun.at, "source": lastRun.source,
+			"calls": lastCalls, "totalMs": round2(lastTotal),
+		}
+		if lastRun.memory != nil {
+			before := perfNumber(lastRun.memory["beforeBytes"], 0)
+			after := perfNumber(lastRun.memory["afterBytes"], 0)
+			source, _ := lastRun.memory["source"].(string)
+			last["memory"] = map[string]any{
+				"beforeBytes": before, "afterBytes": after,
+				"deltaBytes": after - before, "source": source,
+			}
+		} else {
+			last["memory"] = nil
+		}
+		data["lastRun"] = last
+	}
+	return rows, summary, data
 }
 
 func round2(value float64) float64 {

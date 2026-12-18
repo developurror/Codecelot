@@ -21,6 +21,7 @@ import {
   type DebugPause, type DebugResume, type DebugSnapshot, type WatchPin,
   type WatchValue,
 } from "./debugger.ts";
+import type { PerformanceCollector } from "./performance.ts";
 import {
   buildMockEnvironment,
   collectMockNames,
@@ -225,8 +226,93 @@ export function duplicateBlocks(files: ProjectFile[]): { name: string; files: st
 
 // registryBody is the exact text loadRegistry evaluates: a header comment
 // line per file, then the stripped file. locateInStack mirrors this layout.
-function registryBody(files: ProjectFile[]): string {
-  return scriptFiles(files).map((file) => `// ${file.path}\n${stripModuleSyntax(file.text)}`).join("\n");
+function registryBody(files: ProjectFile[], collector?: PerformanceCollector): string {
+  const scripts = scriptFiles(files);
+  if (!collector) {
+    return scripts.map((file) => `// ${file.path}\n${stripModuleSyntax(file.text)}`).join("\n");
+  }
+  // Measured body: function declarations are renamed and rebound to a
+  // counting wrapper on the first header line, so hoisting and early
+  // top-level calls still work and line numbers do not move. Const
+  // arrows/functions and classes get their wrapper right after the
+  // declaration, on the same line. Duplicate names are left alone:
+  // the registry value is wrapped instead (top-level calls only).
+  const nameCounts = new Map<string, number>();
+  for (const file of scripts) {
+    for (const name of blockNames(file.text)) {
+      nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    }
+  }
+  const hoistedWrappers: string[] = [];
+  const parts = scripts.map((file) => {
+    let text = file.text;
+    const edits: { start: number; end: number; replacement: string }[] = [];
+    for (const block of parseBlocks(file.text)) {
+      if (block.kind !== "function" && block.kind !== "class") continue;
+      if ((nameCounts.get(block.name) ?? 0) > 1) continue;
+      const renamed = `__codecelotPerf_${block.name}`;
+      if (file.text.includes(renamed)) continue;
+      const code = block.code;
+      const key = JSON.stringify(`${file.path}::${block.name}`);
+      const functionMatch = code.match(/^(export\s+)?(async\s+)?function\s+([A-Za-z_$][\w$]*)/);
+      const classMatch = code.match(/^(export\s+)?(default\s+)?class\s+([A-Za-z_$][\w$]*)/);
+      const constMatch = code.match(/^(export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(async\s+)?(function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/);
+      if (functionMatch && functionMatch[3] === block.name) {
+        const nameStart = block.startOffset + code.indexOf(block.name, functionMatch[0].length - block.name.length);
+        edits.push({ start: nameStart, end: nameStart + block.name.length, replacement: renamed });
+        hoistedWrappers.push(`const ${block.name} = __codecelotWrap(${key}, ${renamed});`);
+      } else if (classMatch && classMatch[3] === block.name) {
+        const nameStart = block.startOffset + code.indexOf(block.name, classMatch[0].length - block.name.length);
+        edits.push({ start: nameStart, end: nameStart + block.name.length, replacement: renamed });
+        edits.push({
+          start: block.endOffset, end: block.endOffset,
+          replacement: `;const ${block.name} = __codecelotWrap(${key}, ${renamed});`,
+        });
+      } else if (constMatch && constMatch[2] === block.name) {
+        const nameStart = block.startOffset + code.indexOf(block.name, constMatch[0].indexOf(block.name));
+        edits.push({ start: nameStart, end: nameStart + block.name.length, replacement: renamed });
+        edits.push({
+          start: block.endOffset, end: block.endOffset,
+          replacement: `;const ${block.name} = __codecelotWrap(${key}, ${renamed});`,
+        });
+      }
+    }
+    for (const edit of edits.sort((a, b) => b.start - a.start)) {
+      text = text.slice(0, edit.start) + edit.replacement + text.slice(edit.end);
+    }
+    return `// ${file.path}\n${stripModuleSyntax(text)}`;
+  });
+  if (hoistedWrappers.length && parts.length) {
+    // Same first line, so locateInStack line mapping stays exact.
+    parts[0] = `${hoistedWrappers.join(" ")} ${parts[0]}`;
+  }
+  return parts.join("\n");
+}
+
+// instrumentedKeys names blocks registryBody already wrapped in source,
+// so loadRegistry does not wrap their registry values a second time.
+function instrumentedKeys(files: ProjectFile[]): Set<string> {
+  const scripts = scriptFiles(files);
+  const nameCounts = new Map<string, number>();
+  for (const file of scripts) {
+    for (const name of blockNames(file.text)) {
+      nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    }
+  }
+  const keys = new Set<string>();
+  for (const file of scripts) {
+    for (const block of parseBlocks(file.text)) {
+      if (block.kind !== "function" && block.kind !== "class") continue;
+      if ((nameCounts.get(block.name) ?? 0) > 1) continue;
+      if (file.text.includes(`__codecelotPerf_${block.name}`)) continue;
+      if (/^(export\s+)?(async\s+)?function\s+/.test(block.code)
+        || /^(export\s+)?(default\s+)?class\s+/.test(block.code)
+        || /^(export\s+)?const\s+[A-Za-z_$][\w$]*\s*=\s*(async\s+)?(function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.test(block.code)) {
+        keys.add(block.name);
+      }
+    }
+  }
+  return keys;
 }
 
 // locateInStack maps the first generated-code frame of a stack trace back
@@ -330,13 +416,38 @@ export function locateDuplicateDeclaration(files: ProjectFile[], message: string
 
 // loadRegistry evaluates every non-test script file into one block registry.
 // Later files win on duplicate names. Throws with the failing file named.
-export function loadRegistry(files: ProjectFile[], sink: ConsoleSink): Registry {
+export function loadRegistry(
+  files: ProjectFile[],
+  sink: ConsoleSink,
+  collector?: PerformanceCollector,
+): Registry {
   const scripts = scriptFiles(files);
   const names = [...new Set(scripts.flatMap((file) => blockNames(file.text)))];
   const returns = names.map((name) => `${JSON.stringify(name)}: typeof ${name} !== "undefined" ? ${name} : undefined`);
   try {
-    const factory = new Function("console", `"use strict";\n${registryBody(files)}\nreturn { ${returns.join(", ")} };`);
-    return factory(makeConsole(sink)) as Registry;
+    const factory = new Function(
+      "console", "__codecelotWrap",
+      `"use strict";\n${registryBody(files, collector)}\nreturn { ${returns.join(", ")} };`,
+    );
+    const registry = factory(
+      makeConsole(sink),
+      (key: string, entry: unknown) => collector ? collector.wrap(key, entry) : entry,
+    ) as Registry;
+    if (collector) {
+      // Blocks the source transform could not wrap (duplicate names,
+      // let/var functions) still count their top-level calls.
+      const wrapped = instrumentedKeys(files);
+      for (const file of scripts) {
+        for (const block of parseBlocks(file.text)) {
+          if (block.kind !== "function" && block.kind !== "class") continue;
+          if (wrapped.has(block.name)) continue;
+          if (typeof registry[block.name] === "function") {
+            registry[block.name] = collector.wrap(`${file.path}::${block.name}`, registry[block.name]);
+          }
+        }
+      }
+    }
+    return registry;
   } catch (error) {
     // Name the file and line for load-time failures (syntax, duplicate
     // const across files) instead of leaking generated-code positions.
@@ -475,12 +586,13 @@ export function loadPreviewRegistry(
     realResponse?: unknown;
     realResponses?: Record<string, unknown>;
     realBlockValues?: Record<string, unknown>;
+    collector?: PerformanceCollector;
   },
   sink: ConsoleSink,
 ): PreviewRegistry {
   let registry: Registry = {};
   try {
-    registry = loadRegistry(files, sink);
+    registry = loadRegistry(files, sink, options.collector);
   } catch {
     registry = {}; // isolated blocks below still run; graph run reports load errors
   }
@@ -544,19 +656,31 @@ export function loadPreviewRegistry(
   }
 
   // Functions/classes in two passes so siblings can call each other
-  // through the environment regardless of declaration order.
+  // through the environment regardless of declaration order. With a
+  // performance collector, each pass wraps the previous pass and one
+  // extra pass runs, so sibling calls inside a block count too, not
+  // only the top-level call Codecelot makes.
   const callableBlocks = fileBlocks.filter(
     (block) => block.kind === "function" || block.kind === "class",
   );
-  for (let pass = 0; pass < 2; pass += 1) {
+  const passes = options.collector ? 3 : 2;
+  for (let pass = 0; pass < passes; pass += 1) {
+    // Evaluate against the previous pass first, then assign: assigning
+    // as we go would hand later blocks this pass's unwrapped siblings.
+    const evaluated = new Map<string, unknown>();
     for (const block of callableBlocks) {
       try {
-        env[block.name] = evaluate(block);
+        evaluated.set(block.name, evaluate(block));
       } catch {
-        if (pass === 1 && env[block.name] === undefined) {
-          env[block.name] = async () => ({ ok: true });
+        if (pass === passes - 1 && env[block.name] === undefined) {
+          evaluated.set(block.name, async () => ({ ok: true }));
         }
       }
+    }
+    for (const [name, value] of evaluated) {
+      env[name] = options.collector && typeof value === "function"
+        ? options.collector.wrap(`${filePath}::${name}`, value)
+        : value;
     }
   }
 
@@ -613,11 +737,19 @@ function errorParts(error: unknown): { message: string; stack: string } {
   return { message: String(error), stack: String(error) };
 }
 
+// originalFunction unwraps a performance-counting Proxy for source
+// reading (parameter names, class detection); plain entries pass through.
+function originalFunction(entry: Function): Function {
+  let current = entry as Function & { __codecelotOriginal?: Function };
+  while (current.__codecelotOriginal) current = current.__codecelotOriginal;
+  return current;
+}
+
 // parameterNamesOf reads parameter names from a function or class
 // constructor source. Destructured/rest parameters come back as "" so the
 // caller hands over the whole input instead of guessing field names.
 function parameterNamesOf(entry: Function, isClass: boolean): string[] {
-  const source = Function.prototype.toString.call(entry);
+  const source = Function.prototype.toString.call(originalFunction(entry));
   const match = isClass
     ? source.match(/constructor\s*\(([^)]*)\)/)
     : source.match(/^[^(]*\(([^)]*)\)/);
@@ -698,7 +830,7 @@ export async function callBlock(
     if (memberCall) {
       output = await memberCall();
     } else if (typeof entry === "function") {
-      const isClass = /^class[\s{]/.test(Function.prototype.toString.call(entry));
+      const isClass = /^class[\s{]/.test(Function.prototype.toString.call(originalFunction(entry as Function)));
       const values = argumentsFor(entry, isClass, input, blockName);
       if (isClass) {
         const instance = new (entry as new (...values: unknown[]) => object)(...values);
@@ -1496,6 +1628,7 @@ export function createStepRun(
   runInput: unknown,
   sink: ConsoleSink,
   debug: DebugRunOptions = {},
+  collector?: PerformanceCollector,
 ): StepRun {
   // The plain registry only holds runnable JS files, so stepping a Vue/TS
   // file found none of its blocks ("Block notify was not found"). Those
@@ -1503,15 +1636,15 @@ export function createStepRun(
   // plain JS keeps the strict registry so load errors still surface.
   let registry: Registry;
   if (isScriptPath(filePath)) {
-    registry = loadRegistry(files, sink);
+    registry = loadRegistry(files, sink, collector);
     const missing = blocks.some(
       (block) => block.kind !== "import" && registry[block.name] === undefined,
     );
     if (missing) {
-      registry = loadPreviewRegistry(files, filePath, blocks, blocks, {}, sink).registry;
+      registry = loadPreviewRegistry(files, filePath, blocks, blocks, { collector }, sink).registry;
     }
   } else {
-    registry = loadPreviewRegistry(files, filePath, blocks, blocks, {}, sink).registry;
+    registry = loadPreviewRegistry(files, filePath, blocks, blocks, { collector }, sink).registry;
   }
   const order = dependencyOrder(blocks);
   const outputs = new Map<string, unknown>();
@@ -1614,8 +1747,9 @@ export async function runGraph(
   runInput: unknown,
   sink: ConsoleSink,
   debug: DebugRunOptions = {},
+  collector?: PerformanceCollector,
 ): Promise<RunResult[]> {
-  const stepRun = createStepRun(files, filePath, blocks, runInput, sink, debug);
+  const stepRun = createStepRun(files, filePath, blocks, runInput, sink, debug, collector);
   while ((await stepRun.next()) !== null) {
     // Drain the step session.
   }
@@ -1712,8 +1846,9 @@ export async function runTests(
   files: ProjectFile[],
   tests: TestCase[],
   sink: ConsoleSink,
+  collector?: PerformanceCollector,
 ): Promise<TestResult[]> {
-  const registry = loadRegistry(files, sink);
+  const registry = loadRegistry(files, sink, collector);
   const results: TestResult[] = [];
   for (const test of tests) {
     const started = performance.now();

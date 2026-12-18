@@ -109,8 +109,9 @@ dependency, build, `.git`, and `.codecelot` folders.
   a stale-model failure, and proof with no drift comparison is not a
   pass. The bundled `RULE.md` skill explains how to write these
   rules well.
-- Performance numbers come from real runs: last time, average, run
-  count, slowest block marked, and change against a saved baseline.
+- Performance numbers come from real runs: calls, self-time average/
+  total/last/p95, heat share, slowest marked, baseline regressions,
+  and budget breaches. Heap delta only when the browser exposes it.
   Network performance is per route: average, p95, max, calls, and
   errors. Use these numbers when you claim a change is faster or
   slower. Do not guess.

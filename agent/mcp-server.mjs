@@ -138,7 +138,7 @@ const builtInTools = [
     description: "List recent live events (requests and runtime errors) from the running preview. Read-only.",
     inputSchema: objectSchema({ limit: limitProperty }) },
   { name: "performance_report", annotations: readOnlyAnnotations,
-    description: "Report measured per-block performance from saved graph and test runs. Read-only.",
+    description: "Report measured per-block performance from saved graph/chain/test runs: calls, self-time average/total/last/p95/max, share/heat, baseline regression, budget breaches, errors, heap delta when measured. Read-only.",
     inputSchema: objectSchema({}) },
   { name: "network_performance", annotations: readOnlyAnnotations,
     description: "Report per-route request timing from live capture: average, p95, max, calls, errors. Read-only.",
