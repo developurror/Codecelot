@@ -535,7 +535,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .usedByFile { color: var(--muted); font-family: ui-monospace, monospace; font-size: 11px; }
 .consumerResults .previewOutput { margin: 2px 0 4px; }
 .consumerResults .runResultOk, .consumerResults .runResultFailed { margin: 0; }
-.consoleBody { min-height: 4.5em; max-height: 60vh; overflow: auto; padding-bottom: 10px; }
+.consoleBody { min-height: 4.5em; max-height: 26vh; overflow: auto; padding-bottom: 10px; }
 .block.failed { border-color: #e06c6c; box-shadow: 0 0 0 1px #e06c6c; }
 .block.failed .blockHeader { color: #e06c6c; }
 .wire.failedWire { stroke: #e06c6c; }
@@ -574,8 +574,19 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .checkpointList { border-top: 1px solid var(--border, #333); margin-top: 8px; padding-top: 4px; }
 .checkpointRow { display: flex; justify-content: space-between; gap: 8px; align-items: center; font-size: 12px; }
 .checkpointRow button { display: inline-flex; gap: 5px; align-items: center; }
-.terminalBox { border-top: 1px solid var(--border, #333); margin-top: 8px; padding-top: 8px; display: grid; gap: 6px; }
-.terminalBox input { flex: 1; min-width: 0; }
+.terminalBox { border-top: 1px solid var(--border, #333); margin-top: 8px; padding: 8px 14px 12px; display: flex; flex-direction: column; gap: 6px; }
+.terminalHeader { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; }
+.terminalTabs { display: flex; flex-wrap: wrap; gap: 4px; }
+.terminalTab { display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.terminalTab.active { border-color: var(--tabColor, var(--accent)); }
+.terminalTab button { border: 0; background: transparent; padding: 3px 6px; font-size: 12px; display: inline-flex; align-items: center; gap: 5px; }
+.terminalTabClose { color: var(--muted); }
+.terminalDot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); display: inline-block; }
+.terminalDot.running { background: #57c98a; }
+.terminalHost { height: 360px; min-height: 220px; background: #0b0e14; border: 1px solid var(--border); border-radius: 8px; padding: 4px; overflow: hidden; }
+.terminalHost .xterm { height: 100%; }
+.terminalError { color: #e06c6c; padding: 0; }
+.singleViewWorkspace .terminalHost { height: min(70vh, 720px); }
 
 /* Slice 6: editor parity, groups, relationships, pop-out */
 .popOutButton { width: 32px; height: 32px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }

@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { LspManager } from "./lsp.mjs";
 import { EslintRunner } from "./eslint.mjs";
 import { PureBlockRunner } from "./pure-blocks.mjs";
+import { TerminalManager } from "./pty.mjs";
 
 const workspaceRoot = process.env.CODECELOT_WORKSPACE_ROOT || "/workspace";
 const agentHome = process.env.AGENT_HOME || "/agent-home";
@@ -1469,6 +1470,16 @@ const pureBlockRunner = new PureBlockRunner({
   childEnv,
 });
 
+// Interactive terminal sessions: a real shell on a PTY in this
+// container only, starting in the project folder, checkpoint first.
+const terminalManager = new TerminalManager({
+  workspaceRoot,
+  agentHome,
+  projectDirFor: projectDir,
+  childEnv,
+  checkpoint: makeCheckpoint,
+});
+
 function sendJson(response, status, value) {
   response.writeHead(status, { "Content-Type": "application/json" });
   response.end(JSON.stringify(value));
@@ -1559,6 +1570,39 @@ const server = createServer(async (request, response) => {
         .filter((entry) => !project || entry.project === project)
         .map(processView);
       sendJson(response, 200, { processes: list });
+    } else if (request.method === "POST" && url.pathname === "/terminal/start") {
+      const body = await readBody(request);
+      sendJson(response, 200, await terminalManager.start(body));
+    } else if (request.method === "GET" && url.pathname === "/terminal") {
+      sendJson(response, 200, { sessions: terminalManager.list(url.searchParams.get("project") || "") });
+    } else if (request.method === "GET" && url.pathname === "/terminal/stream") {
+      // NDJSON: status, replayed output after ?since=<seq>, then live
+      // output/exit events. Disconnecting only unsubscribes; the shell
+      // keeps running for reconnect.
+      const id = url.searchParams.get("id") || "";
+      const since = Math.max(0, Number(url.searchParams.get("since") || 0));
+      terminalManager.session(id);
+      response.writeHead(200, { "Content-Type": "application/x-ndjson" });
+      const send = (event) => {
+        if (!response.writableEnded) response.write(JSON.stringify(event) + "\n");
+      };
+      const unsubscribe = terminalManager.stream(id, since, send);
+      if (terminalManager.session(id).status !== "running") {
+        unsubscribe();
+        response.end();
+        return;
+      }
+      const heartbeat = setInterval(() => send({ type: "heartbeat" }), 25000);
+      request.on("close", () => { clearInterval(heartbeat); unsubscribe(); });
+    } else if (request.method === "POST" && url.pathname === "/terminal/input") {
+      const body = await readBody(request);
+      sendJson(response, 200, { session: terminalManager.input(body.id, body.data) });
+    } else if (request.method === "POST" && url.pathname === "/terminal/resize") {
+      const body = await readBody(request);
+      sendJson(response, 200, { session: terminalManager.resize(body.id, body.cols, body.rows) });
+    } else if (request.method === "POST" && url.pathname === "/terminal/stop") {
+      const body = await readBody(request);
+      sendJson(response, 200, { session: terminalManager.stop(body.id) });
     } else if (request.method === "GET" && url.pathname === "/preview-events") {
       const since = Number(url.searchParams.get("since") || 0);
       sendJson(response, 200, {

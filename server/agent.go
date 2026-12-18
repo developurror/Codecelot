@@ -137,3 +137,31 @@ func (config serverConfig) handleAgentPreviewEvents(response http.ResponseWriter
 func (config serverConfig) handleAgentCaptureArm(response http.ResponseWriter, request *http.Request) {
 	config.proxyAgent(response, request, "/capture/arm")
 }
+
+// Interactive terminal sessions run in the agent container only. The
+// stream is NDJSON (status, replayed output, live output/exit); the
+// proxy flushes each chunk, and the UI reconnects with its last
+// sequence number when a stream ends.
+func (config serverConfig) handleAgentTerminalStart(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/terminal/start")
+}
+
+func (config serverConfig) handleAgentTerminalList(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/terminal")
+}
+
+func (config serverConfig) handleAgentTerminalStream(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/terminal/stream")
+}
+
+func (config serverConfig) handleAgentTerminalInput(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/terminal/input")
+}
+
+func (config serverConfig) handleAgentTerminalResize(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/terminal/resize")
+}
+
+func (config serverConfig) handleAgentTerminalStop(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/terminal/stop")
+}

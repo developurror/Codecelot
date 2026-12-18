@@ -736,3 +736,26 @@ test("performance depth surface is wired concisely", () => {
   assert.match(styles, /\.block\.heatBlock/);
   assert.match(styles, /\.perfBudgetRow input/);
 });
+
+// PTY terminal: xterm panel in Console, sessions, concise tooltip,
+// old one-command box gone.
+test("terminal panel surface is wired concisely", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const panel = readFileSync(new URL("./TerminalPanel.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(app, /<TerminalPanel/);
+  assert.doesNotMatch(app, /runTerminalCommand|terminalCommand/);
+  assert.match(panel, /from "@xterm\/xterm"/);
+  assert.match(panel, /@xterm\/xterm\/css\/xterm\.css/);
+  assert.match(panel, /\/api\/agent\/terminal\/start/);
+  assert.match(panel, /\/api\/agent\/terminal\/stream\?id=/);
+  assert.match(panel, /\/api\/agent\/terminal\/input/);
+  assert.match(panel, /\/api\/agent\/terminal\/resize/);
+  assert.match(panel, /\/api\/agent\/terminal\/stop/);
+  assert.match(panel, /New terminal session/);
+  assert.match(panel, /No terminal session\./);
+  assert.match(panel, /Real shell in the agent container, project folder\. Checkpoint first\./);
+  assert.doesNotMatch(panel, /No shell: no pipes/);
+  assert.match(styles, /\.terminalHost \{/);
+  assert.match(styles, /\.terminalTab\.active/);
+});

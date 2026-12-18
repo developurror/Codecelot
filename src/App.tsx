@@ -1,6 +1,9 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseBlocks, type CodeBlock } from "./blocks";
 import { OcelotMark } from "./OcelotMark.tsx";
+// xterm.js is heavy; load the terminal panel only when Console opens.
+const TerminalPanel = lazy(() =>
+  import("./TerminalPanel.tsx").then((module) => ({ default: module.TerminalPanel })));
 import { applyProposalToText, normalizeProposal, proposalActionLabel, proposalSummary, ruleFromProposal, stripEchoedInstructions, type ProposalMode } from "./proposals.ts";
 import {
   chainJobResult, diffLines, firstChainValues, permissionRows, ruleJobResult,
@@ -461,7 +464,7 @@ const tabHelp: Record<InspectorTab, string> = {
   History: "Timeline snapshots of the open file (automatic on edit pauses, save, and around agent writes; restore or diff any of them) and Git: branch, stage, discard, commit, push, pull, log, diff. No credentials are stored; a remote that needs a login fails plainly.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API and Harness (OpenCode) share the same tools over MCP: read, write, and run checks, each allowed, asked, or denied in Settings ▸ Agent ▸ Tool permissions. Edits take a checkpoint first; proposals wait for your Accept.",
   Skills: "Two bundled skills, always listed and on by default, loading as-is with no file needed: CODECELOT.md (working in the editor) and RULE.md (clean, safe, fast code and effective rules). Plus every agent skill file here: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. Load all skills switches every skill on or off; each skill also has its own switch. Writing a copy of a bundled skill creates an editable file you can use instead — only one version of each loads. Ask the agent to improve a written skill and it proposes a change for your Accept.",
-  Console: "Output from runs, tests, rules, and Debugger. Terminal runs one command in the agent container, no shell.",
+  Console: "Output from runs, tests, rules, and Debugger, plus a real terminal shell in the agent container.",
   About: "What this version does, and where its settings and metadata live.",
 };
 
@@ -778,8 +781,6 @@ export function App() {
   const [checkpointDiff, setCheckpointDiff] = useState<CheckpointDiffState | null>(null);
   const [agentFileNote, setAgentFileNote] = useState("");
   const [agentChainSteps, setAgentChainSteps] = useState<ChainJobStep[]>([]);
-  const [terminalCommand, setTerminalCommand] = useState("");
-  const [terminalBusy, setTerminalBusy] = useState(false);
   // History tab: timeline snapshots for the open file + local Git.
   const [timelineEntries, setTimelineEntries] = useState<TimelineEntry[]>([]);
   const [timelineExpanded, setTimelineExpanded] = useState(false);
@@ -7181,34 +7182,6 @@ export function App() {
     }
   }
 
-  // Terminal: one argv command in the agent container, no shell,
-  // so no pipes or redirects. A real PTY/xterm comes later.
-  async function runTerminalCommand() {
-    const words = terminalCommand.match(/"([^"]*)"|'([^']*)'|\S+/g)?.map((word) =>
-      word.replace(/^["']|["']$/g, ""),
-    ) ?? [];
-    if (words.length === 0 || !project || terminalBusy) return;
-    setTerminalBusy(true);
-    consoleSink(`$ ${terminalCommand}`);
-    try {
-      const result = await apiJson<{ code: number; stdout: string; stderr: string }>("/api/agent/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project, command: words }),
-      });
-      if (result.stdout) result.stdout.trimEnd().split("\n").forEach(consoleSink);
-      if (result.stderr) result.stderr.trimEnd().split("\n").forEach((line) => consoleSink(`stderr: ${line}`));
-      consoleSink(`exit code ${result.code}`);
-      await loadEntries(project);
-      await loadProjectFiles(project);
-      await refreshCheckpoints();
-    } catch (error) {
-      consoleSink(error instanceof Error ? error.message : "command failed");
-    } finally {
-      setTerminalBusy(false);
-    }
-  }
-
   function draftRequest(kind: "node" | "test" | "rule") {
     const text = (draftInputs[kind] ?? "").trim();
     if (!text) return;
@@ -10316,20 +10289,16 @@ export function App() {
                     <p key={index} className="consoleLine">{line}</p>
                   ))}
                 </div>
-                <div className="terminalBox">
-                  <span>Terminal <span className="lightbulb" title="Runs one command in the agent container, in the project folder. No shell: no pipes or redirects. A checkpoint is saved first. Start the agent with: docker compose --profile agent up"><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></span>
-                  <div className="chatInputRow">
-                    <input
-                      value={terminalCommand}
-                      placeholder="npm test"
-                      onChange={(event) => setTerminalCommand(event.target.value)}
-                      onKeyDown={(event) => { if (event.key === "Enter") void runTerminalCommand(); }}
-                    />
-                    <button type="button" disabled={terminalBusy || !terminalCommand.trim() || !project} onClick={() => void runTerminalCommand()}>
-                      {terminalBusy ? <span className="spinner" /> : null} Run
-                    </button>
-                  </div>
-                </div>
+                <Suspense fallback={<p className="panelText">Loading terminal…</p>}>
+                <TerminalPanel
+                  project={project}
+                  onSessionChange={() => {
+                    if (!project) return;
+                    void loadEntries(project).then(() => loadProjectFiles(project)).catch(() => {});
+                    void refreshCheckpoints().catch(() => {});
+                  }}
+                />
+                </Suspense>
               </>
             ) : activeTab === "About" ? (
               <>

@@ -206,10 +206,19 @@ network, and the browser only talks to the server. The sidecar speaks ACP
 to OpenCode over stdio: initialize, session/new in the project folder,
 session/prompt, streamed updates, permission requests answered by policy
 (read/edit inside the project allowed, the rest denied by default).
-Before each harness turn and terminal command it saves a checkpoint: a
-hidden git ref (`refs/codecelot/checkpoints/...`) for git projects, a
-capped file copy otherwise. Terminal (commands) runs one argv command
-without a shell; a real PTY comes later. The agent can reach the internet
+Before each harness turn, terminal command, and terminal session it
+saves a checkpoint: a hidden git ref (`refs/codecelot/checkpoints/...`)
+for git projects, a capped file copy otherwise. The Console terminal
+is a real PTY: `agent/pty-helper.py` (python3 in the agent image)
+owns the pseudo-terminal and spawns bash (sh fallback) in the project
+folder with a scrubbed environment and per-project history on the
+agent volume; `agent/pty.mjs` caps sessions (4), input, and the
+replay buffer, and streams output as NDJSON with sequence numbers so
+the xterm.js panel can reconnect without losing the session. The
+browser never picks the shell, argv, environment, or a folder outside
+the project. Agent tools still run argv commands without a shell; the
+interactive terminal is the user's, not an agent tool. The agent can
+reach the internet
 for model APIs and the host only through `host.docker.internal` for a
 local model; it has no Docker socket, home folder, or SSH keys.
 

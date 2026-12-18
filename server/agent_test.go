@@ -78,3 +78,44 @@ func TestAgentPureBlocksProxyForwards(t *testing.T) {
 		t.Fatalf("pure-blocks proxy reply = %d %s", recorder.Code, recorder.Body.String())
 	}
 }
+
+// The terminal routes forward to the sidecar session endpoints.
+func TestAgentTerminalProxyForwards(t *testing.T) {
+	var paths []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		paths = append(paths, request.Method+" "+request.URL.Path+"?"+request.URL.RawQuery)
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"sessions":[]}`))
+	}))
+	defer upstream.Close()
+	t.Setenv("CODECELOT_AGENT_URL", upstream.URL)
+	config := serverConfig{workspaceRoot: t.TempDir(), webRoot: t.TempDir(), configDir: t.TempDir()}
+	calls := []struct {
+		method  string
+		target  string
+		handler func(http.ResponseWriter, *http.Request)
+	}{
+		{"POST", "/api/agent/terminal/start", config.handleAgentTerminalStart},
+		{"GET", "/api/agent/terminal?project=demo", config.handleAgentTerminalList},
+		{"GET", "/api/agent/terminal/stream?id=3&since=9", config.handleAgentTerminalStream},
+		{"POST", "/api/agent/terminal/input", config.handleAgentTerminalInput},
+		{"POST", "/api/agent/terminal/resize", config.handleAgentTerminalResize},
+		{"POST", "/api/agent/terminal/stop", config.handleAgentTerminalStop},
+	}
+	for _, call := range calls {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(call.method, call.target, strings.NewReader(`{}`))
+		call.handler(recorder, request)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("%s reply = %d %s", call.target, recorder.Code, recorder.Body.String())
+		}
+	}
+	want := []string{
+		"POST /terminal/start?", "GET /terminal?project=demo",
+		"GET /terminal/stream?id=3&since=9", "POST /terminal/input?",
+		"POST /terminal/resize?", "POST /terminal/stop?",
+	}
+	if strings.Join(paths, ",") != strings.Join(want, ",") {
+		t.Fatalf("upstream paths = %v, want %v", paths, want)
+	}
+}
