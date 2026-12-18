@@ -676,6 +676,10 @@ test("debugger depth surface is wired with honest pause limits", () => {
   assert.match(app, /resumeDebug\("step"\)/);
   assert.match(app, /resumeDebug\("stop"\)/);
   assert.match(app, /Pause on error/);
+  assert.match(
+    app,
+    /className="switchRow debugSwitch">\s*<span className="switchControl">\s*<input\s+type="checkbox"\s+role="switch"\s+aria-label="Pause on error"[\s\S]*?<span className="switchTrack" aria-hidden="true" \/>\s*<\/span>\s*<span>Pause on error<\/span>/,
+  );
   assert.match(app, /Pin watch/);
   assert.match(app, /Snapshot scrubber/);
   assert.match(app, /Evaluate in snapshot/);
