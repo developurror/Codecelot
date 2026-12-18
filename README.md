@@ -85,7 +85,10 @@ Early. This repo has:
   window, copy the host command for compose/Dockerfile projects, and
   monitor a host app at its localhost address, with the full network
   request list (click a request to inspect it, click again to close)
-- a Console panel with output from runs, tests, rules, and Debugger
+- a Console panel with output from runs, tests, rules, and Debugger,
+  plus a real terminal: interactive bash sessions (prompt, colours,
+  Ctrl-C, arrow-key history, resize, several sessions) on a PTY in
+  the agent container, starting in the project folder
 - History panel: timeline snapshots of the open file (automatic on
   edit pauses, save, and around agent writes; diff or restore any of
   them) and Git (branch, stage, ignore untracked files, discard,
@@ -113,13 +116,13 @@ Early. This repo has:
   `CLAUDE.md`, Cursor rules, Copilot instructions, `skills/*.md`) in
   one place — view, edit, add, Load all skills, or switch each one
 - optional agent container with the OpenCode harness: it edits inside
-  its container after a checkpoint you can restore; a Terminal
-  (commands) box runs one command there, no shell
+  its container after a checkpoint you can restore; the terminal
+  shell also lives only in that container (no host, no Docker socket)
 - a small server, and a Docker setup that shares only the workspace folder
 - a small example project in `examples/todo-crud`
 
-Not here yet: a real terminal (PTY), other harnesses
-(Claude Code, Codex), language servers beyond TypeScript/JavaScript/Vue.
+Not here yet: other harnesses (Claude Code, Codex), language servers
+beyond TypeScript/JavaScript/Vue.
 
 ## Run with Docker
 
@@ -211,7 +214,8 @@ The harness agent also gets Codecelot's tools over MCP, so it can
 inspect, check, edit, and run the same way the direct route does,
 under the same permission settings. The agent container sees only the workspace folder. It cannot see your
 home folder, SSH keys, or Docker. A checkpoint is saved before each
-harness turn and each terminal command; restore it from the Chat panel.
+harness turn, terminal command, and terminal session; restore it
+from the Chat panel.
 Harness logins live in a Docker volume named `agent-home`.
 Free tiers may train on what you send; use throwaway code there.
 A local provider can reach a model server on your computer

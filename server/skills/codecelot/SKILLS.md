@@ -182,7 +182,7 @@ Rules for tests:
 - `run_terminal_command` runs one argv command without a shell,
   confined to the project. Use it for the project's own checks, for
   example its test, type-check, or ESLint command when the project has
-  one installed. There is no interactive terminal or PTY tool.
+  one installed. The user has an interactive terminal; it is not an agent tool.
 - `monitor_health` checks a localhost-style URL. The running app can
   light graph blocks and feed `live_events`, `network_errors`, and
   `runtime_errors` when it is reached through Codecelot's preview or
