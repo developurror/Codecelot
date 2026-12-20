@@ -15,7 +15,9 @@ permissions you set.
 Codecelot runs on your computer. Your projects live in one workspace
 folder, and only that folder is shared with the editor.
 
-<!-- Screenshots: the three screenshots added by hand belong here. -->
+<img width="1920" height="956" alt="image" src="https://github.com/user-attachments/assets/81cf62eb-e633-4204-a9b5-bce7ebc6c1f0" />
+<img width="1920" height="956" alt="image" src="https://github.com/user-attachments/assets/4ef9f7ad-1ba8-4ab4-ba4a-c3af5c7bde5b" />
+<img width="1920" height="956" alt="image" src="https://github.com/user-attachments/assets/9de499a6-aa83-41b1-8909-c5adaade1490" />
 
 ## Tools
 
