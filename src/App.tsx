@@ -8278,9 +8278,11 @@ export function App() {
     for (const bundled of bundledSkillsToEmbed(skillList)) {
       try {
         const body = await apiJson<{ content: string }>(
-          `/api/skills/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(bundled.path)}&id=${encodeURIComponent(bundled.id)}`,
+          `/api/skills/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(bundled.path)}&id=${encodeURIComponent(bundled.id)}&hint=${encodeURIComponent(trimmed.slice(0, 500))}`,
         );
-        bundledSkillText += `Bundled skill ${bundled.path} (enabled in the Skills tab; follow this text directly):\n\n${body.content}\n\n`;
+        if (body.content.trim()) {
+          bundledSkillText += `Bundled skill ${bundled.path} (enabled in the Skills tab; follow this text directly):\n\n${body.content}\n\n`;
+        }
       } catch {
         log(`Could not fetch bundled ${bundled.path} for this harness turn; it was not included.`);
       }

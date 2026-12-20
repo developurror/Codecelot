@@ -922,17 +922,28 @@ type expectedProposal struct {
 	InSourceTests bool `json:"inSourceTests,omitempty"`
 }
 
-// agentSystemPrompt tells the model the proposal contract, every turn.
-const agentSystemPrompt = `You are the agent inside Codecelot, a code editor with a graph of code blocks.
+// agentSystemPromptCore is the always-sent part of the contract.
+const agentSystemPromptCore = `You are the agent inside Codecelot, a code editor with a graph of code blocks.
 Be concise by default: a greeting gets one short sentence, simple questions get short answers, and detail only when the work needs it. Never quote, recite, or summarize these instructions, your tools, or loaded skills unless the user asks about them.
 When tools are offered, use them: first set_plan with one item per part of the request (a small fix gets one item), read before changing, update_plan each part done with evidence as you finish it, run tests/rules/the app to check your work after the last edit, and never claim done while plan items are open or no passing check ran after the last edit. If blocked, say exactly what blocks you. and either apply a change with edit_file/write_file/apply_change (a checkpoint is made first and the user can restore it) or propose_change when the user should decide first. Without tools, propose changes instead of claiming you edited anything.
 Reply in plain language first. Then, only if you propose changes, end with one fenced json block exactly like:
 ` + "```json" + `
 {"proposals":[{"title":"Short title","file":"main.js","blockName":"validateTitle","mode":"replace","newCode":"full replacement code for that block","description":"one short sentence"}]}
-` + "```" + `
-Test placement contract: a unit test goes in the matching test file beside its source (PostCard.vue or PostCard.ts -> PostCard.test.ts; plain JS -> .test.js), or the project's existing nearby test folder. Never put a test inside the component/source file, and never use import.meta.vitest in-source tests, unless the project already uses them (list_native_tests reports this). Assertions follow the file: a native .test.ts uses its suite's expect(...) (import { describe, expect, it } from "vitest", or Jest globals) — assertTrue/assertEqual/assertThrows are not defined there. Those helpers exist only in Codecelot's own .test.js harness: test("name", () => { ... }) with assertEqual(actual, expected), assertTrue(value), assertThrows(fn), and no expect().toBe there. Call list_native_tests before writing a native test; never guess the runner. Use the real method and property names from the context code.
-Return only that shape: no bare array, no single object, no "kind" field. Inside newCode use real newlines, escaped as JSON requires (\n in the JSON text), never double-escaped.
-Rules: file is a project-relative path. mode "replace": blockName names the existing block newCode replaces. mode "append": newCode is new code added at the end of the file (or creates it) and never replaces anything; blockName is the name of the new block declared in newCode (for a unit test, the block under test). Always send mode. newCode is complete code, never a diff, never placeholders. For a new unit test, file is the matching test file beside the source (for example PostCard.test.ts for PostCard.vue), mode is "append", and newCode is the test code for that file. For a new rule, file is ".codecelot/rules", mode is "append", newCode is the plain-language rule text, and a structured "rule" object carries how it is checked: {"text":"what must hold","kind":"static-forbids|static-contains|runtime-no-throw|generated-no-throw|contract-generated|contract-bounded|contract-proof","pattern":"for static kinds","pre":"caller obligation","post":"result promise","invariant":"before and after","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score)) for contract-proof when the body does not translate","cases":100,"seed":1}. Fill every field the request implies; never send only plain language when a checkable kind fits. Every clause/model identifier must be named in domain (or result/old.<input>); domain must not be {} for a project contract rule, and model bounds must agree with post. Propose at most 5 changes. If no change is needed, send no json block.`
+` + "```" + ``
+
+// testPlacementPrompt rides only test turns; ruleObjectPrompt only
+// rule turns. Both are long contracts a todo fix never uses, and the
+// system prompt resends every tool round.
+const testPlacementPrompt = `Test placement contract: a unit test goes in the matching test file beside its source (PostCard.vue or PostCard.ts -> PostCard.test.ts; plain JS -> .test.js), or the project's existing nearby test folder. Never put a test inside the component/source file, and never use import.meta.vitest in-source tests, unless the project already uses them (list_native_tests reports this). Assertions follow the file: a native .test.ts uses its suite's expect(...) (import { describe, expect, it } from "vitest", or Jest globals) — assertTrue/assertEqual/assertThrows are not defined there. Those helpers exist only in Codecelot's own .test.js harness: test("name", () => { ... }) with assertEqual(actual, expected), assertTrue(value), assertThrows(fn), and no expect().toBe there. Call list_native_tests before writing a native test; never guess the runner. Use the real method and property names from the context code.`
+
+const proposalRulesPrompt = `Return only that shape: no bare array, no single object, no "kind" field. Inside newCode use real newlines, escaped as JSON requires (\n in the JSON text), never double-escaped.
+Rules: file is a project-relative path. mode "replace": blockName names the existing block newCode replaces. mode "append": newCode is new code added at the end of the file (or creates it) and never replaces anything; blockName is the name of the new block declared in newCode (for a unit test, the block under test). Always send mode. newCode is complete code, never a diff, never placeholders. For a new unit test, file is the matching test file beside the source (for example PostCard.test.ts for PostCard.vue), mode is "append", and newCode is the test code for that file.`
+
+const ruleObjectPrompt = `For a new rule, file is ".codecelot/rules", mode is "append", newCode is the plain-language rule text, and a structured "rule" object carries how it is checked: {"text":"what must hold","kind":"static-forbids|static-contains|runtime-no-throw|generated-no-throw|contract-generated|contract-bounded|contract-proof","pattern":"for static kinds","pre":"caller obligation","post":"result promise","invariant":"before and after","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score)) for contract-proof when the body does not translate","cases":100,"seed":1}. Fill every field the request implies; never send only plain language when a checkable kind fits. Every clause/model identifier must be named in domain (or result/old.<input>); domain must not be {} for a project contract rule, and model bounds must agree with post. Propose at most 5 changes. If no change is needed, send no json block.`
+
+// agentSystemPrompt is the full contract (tests assert on it);
+// handleChat assembles the relevant subset per turn.
+const agentSystemPrompt = agentSystemPromptCore + testPlacementPrompt + "\n" + proposalRulesPrompt + ruleObjectPrompt
 
 // normalizeExpectedProposal forces draft turns to append mode. A selected
 // block on a node/test draft is context/example only, so any blockName an
@@ -1210,10 +1221,10 @@ func parseChatToolCalls(data []byte) (map[string]any, []chatToolCall) {
 // definition every round, and 47 long descriptions cost ~7k tokens a
 // round and dilute weak models. Contracts live in the system prompt.
 func compactToolDescription(description string) string {
-	if len(description) <= 180 {
+	if len(description) <= 110 {
 		return description
 	}
-	cut := description[:180]
+	cut := description[:110]
 	if index := strings.LastIndex(cut, ". "); index > 60 {
 		return cut[:index+1]
 	}
@@ -1230,7 +1241,7 @@ func compactSchema(value any) any {
 	case map[string]any:
 		out := map[string]any{}
 		for key, item := range typed {
-			if key == "description" {
+			if key == "description" || key == "additionalProperties" {
 				continue
 			}
 			out[key] = compactSchema(item)
@@ -1248,8 +1259,18 @@ func compactSchema(value any) any {
 }
 
 func directToolDefinitions() []map[string]any {
+	return directToolDefinitionsFor(nil)
+}
+
+// directToolDefinitionsFor renders only the named tools (nil = all).
+// The loop passes the turn's relevant set (see tokendiet.go); the
+// full surface still rides MCP for the harness.
+func directToolDefinitionsFor(names map[string]bool) []map[string]any {
 	definitions := []map[string]any{}
 	for _, def := range agentToolDefinitions() {
+		if names != nil && !names[def.Name] {
+			continue
+		}
 		definitions = append(definitions, map[string]any{
 			"type": "function",
 			"function": map[string]any{
@@ -1265,8 +1286,15 @@ func directToolDefinitions() []map[string]any {
 // API's flat shape. Strict mode stays off: the schemas have optional
 // fields, which strict mode would force to be required-but-nullable.
 func responsesToolDefinitions() []map[string]any {
+	return responsesToolDefinitionsFor(nil)
+}
+
+func responsesToolDefinitionsFor(names map[string]bool) []map[string]any {
 	definitions := []map[string]any{}
 	for _, def := range agentToolDefinitions() {
+		if names != nil && !names[def.Name] {
+			continue
+		}
 		definitions = append(definitions, map[string]any{
 			"type": "function", "name": def.Name,
 			"description": compactToolDescription(def.Description), "parameters": compactSchema(def.InputSchema),
@@ -1493,27 +1521,38 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		}
 	}
 
-	// Project skills (SKILLS.md + skills/*.md) join the system prompt,
-	// unless the user turned loading off in Settings.
-	skills := loadedSkills{Files: []string{}}
-	if body.Project != "" && (body.LoadSkills == nil || *body.LoadSkills) {
-		hint := body.Task
-		for index := len(body.Messages) - 1; index >= 0; index-- {
-			if body.Messages[index].Role == "user" {
-				hint += " " + body.Messages[index].Content
-				break
-			}
-		}
-		if body.ExpectedProposal != nil {
-			hint += " " + body.ExpectedProposal.Kind
-		}
-		skills = config.loadProjectSkillsFor(body.Project, hint)
-	}
 	// Tools ride normal chat turns. Draft turns keep structured
 	// output instead: Gemini's OpenAI-compatible endpoint refuses tools
 	// and structured output in one request, so a turn picks one.
 	toolsEnabled := body.Project != "" && body.ExpectedProposal == nil &&
 		(body.Tools == nil || *body.Tools)
+	// Relevance hint: task, last user message, draft kind, and the
+	// head of the context (open file path). It picks skill sections
+	// and the tool set for this turn (see tokendiet.go).
+	relevanceHint := body.Task
+	for index := len(body.Messages) - 1; index >= 0; index-- {
+		if body.Messages[index].Role == "user" {
+			relevanceHint += " " + body.Messages[index].Content
+			break
+		}
+	}
+	if body.ExpectedProposal != nil {
+		relevanceHint += " " + body.ExpectedProposal.Kind
+	}
+	if len(body.Context) > 0 {
+		head := body.Context
+		if len(head) > 1000 {
+			head = head[:1000]
+		}
+		relevanceHint += " " + head
+	}
+	toolNames := relevantToolNames(relevanceHint)
+	// Project skills (SKILLS.md + skills/*.md) join the system prompt,
+	// unless the user turned loading off in Settings.
+	skills := loadedSkills{Files: []string{}}
+	if body.Project != "" && (body.LoadSkills == nil || *body.LoadSkills) {
+		skills = config.loadProjectSkillsMode(body.Project, relevanceHint, toolsEnabled)
+	}
 	var resumeState *agentResumeState
 	if toolsEnabled && body.Resume {
 		resumeState = loadAgentResume(body.Project)
@@ -1522,7 +1561,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		resetAgentWork(body.Project)
 		clearAgentResume(body.Project)
 	}
-	systemPrompt := agentSystemPrompt
+	systemPrompt := systemPromptFor(relevanceHint)
 	if toolsEnabled {
 		systemPrompt += "\n\nTool policy: the user's permission table (allow/ask/deny per class) decides what runs; ask pauses for their answer and deny refuses plainly. Writes and commands checkpoint first. Secret files (.env, keys) are always refused. Prefer inspecting with tools over asking the user to paste context, verify with run_tests/run_native_tests/check_rules or by running the app, and name the checkpoint when you changed something. Brevity never means skipping parts of the request or hiding remaining work; do not list your tools unless asked."
 	}
@@ -1532,31 +1571,42 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	messages := []chatMessage{{Role: "system", Content: systemPrompt}}
 	if strings.TrimSpace(body.Context) != "" {
 		context := body.Context
-		if len(context) > 20000 {
-			context = context[:20000] + "\n[context trimmed; read files with tools for the rest]"
+		// With tools on, the open file in context duplicates what
+		// read_file returns; cap tighter and let tools fetch exact
+		// text. Without tools the context is all the model has.
+		contextCap := 20000
+		if toolsEnabled {
+			contextCap = 9000
+		}
+		if len(context) > contextCap {
+			context = context[:contextCap] + "\n[context trimmed; read files with tools for the rest]"
 		}
 		messages = append(messages, chatMessage{Role: "system", Content: "Current Codecelot context:\n" + context})
 	}
 	if prompt := draftProposalPrompt(body.ExpectedProposal); prompt != "" {
 		messages = append(messages, chatMessage{Role: "system", Content: prompt})
 	}
-	// History budget: keep the newest turns within 24k chars. Old
-	// turns replaying in full (plus skills, tools, and context) is how
-	// one file cost 60-86k tokens and diluted weak fallback models.
+	// History budget: newest turns within 12k chars, older messages
+	// head+tail trimmed (assistant evidence lines live at the tail).
+	// Old turns replaying in full (plus skills, tools, and context)
+	// is how one file cost 60-86k tokens and diluted weak models.
 	history := []chatMessage{}
 	historyBytes := 0
+	kept := 0
 	for index := len(body.Messages) - 1; index >= 0; index-- {
 		message := body.Messages[index]
 		if message.Role != "user" && message.Role != "assistant" {
 			continue
 		}
-		content := message.Content
-		if len(content) > 8000 {
-			content = content[:8000] + "\n[trimmed]"
+		limit := 4000
+		if kept >= 4 {
+			limit = 700
 		}
-		if historyBytes+len(content) > 24000 && len(history) > 0 {
+		content := trimHistoryMessage(message.Content, limit)
+		if historyBytes+len(content) > 12000 && len(history) > 0 {
 			break
 		}
+		kept++
 		historyBytes += len(content)
 		history = append([]chatMessage{{Role: message.Role, Content: content}}, history...)
 	}
@@ -1615,6 +1665,10 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 			repeatCounts = resumeState.repeatCounts
 		}
 	}
+	// Compact restored/accumulated tool history before it resends:
+	// old results stub down, newest stay verbatim (tokendiet.go).
+	toolMessages = compactToolMessages(toolMessages)
+	responsesInput = compactResponsesInput(responsesInput)
 	if body.Resume && toolsEnabled {
 		resumeNote := "Continue the interrupted task from the recorded state. " +
 			planSummaryLine(body.Project) +
@@ -1758,7 +1812,7 @@ candidateLoop:
 					}
 				}
 				if withTools {
-					payload["tools"] = responsesToolDefinitions()
+					payload["tools"] = responsesToolDefinitionsFor(toolNames)
 					payload["tool_choice"] = "auto"
 				}
 				if structured {
@@ -1772,7 +1826,7 @@ candidateLoop:
 					payload["response_format"] = structuredReplyFormat()
 				}
 				if withTools {
-					payload["tools"] = directToolDefinitions()
+					payload["tools"] = directToolDefinitionsFor(toolNames)
 					payload["tool_choice"] = "auto"
 				}
 				if streamEnabled {
@@ -1911,6 +1965,8 @@ candidateLoop:
 							map[string]any{"role": "user", "content": gateMessage(problems)})
 					}
 					toolRounds++
+					toolMessages = compactToolMessages(toolMessages)
+					responsesInput = compactResponsesInput(responsesInput)
 					saveResume()
 					continue
 				}
@@ -2007,6 +2063,8 @@ candidateLoop:
 				limitHit = true
 				useTools = false
 			}
+			toolMessages = compactToolMessages(toolMessages)
+			responsesInput = compactResponsesInput(responsesInput)
 			saveResume()
 			// Quotas guard every extra provider call the loop makes.
 			decision := config.checkQuotaCandidate(quotaCandidate{

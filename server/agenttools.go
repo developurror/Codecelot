@@ -102,22 +102,26 @@ func agentToolDefinitions() []readToolDef {
 	proposalProperties := map[string]any{
 		"title": stringArg("Short title for the change, one short phrase"),
 		"file":  pathArg, "path": pathArg,
-		"blockName":   stringArg("Block the change targets or adds"),
-		"mode":        stringArg("append, replace, or file (whole file)"),
-		"newCode":     stringArg("Complete new code for the block, append, or whole file"),
-		"content":     stringArg("Complete whole-file content"),
-		"oldText":     stringArg("Exact existing text to replace"),
-		"newText":     stringArg("Text that replaces oldText"),
-		"description": stringArg("One short sentence: what the change does. Never repeat tool or draft instructions"),
-		"rule":        ruleProposalSchema(),
+		"blockName":     stringArg("Block the change targets or adds"),
+		"mode":          stringArg("append, replace, or file (whole file)"),
+		"newCode":       stringArg("Complete new code for the block, append, or whole file"),
+		"content":       stringArg("Complete whole-file content"),
+		"oldText":       stringArg("Existing text to replace; whitespace differences are matched when unique"),
+		"newText":       stringArg("Text that replaces oldText"),
+		"contextBefore": stringArg("Optional exact text before the edit, to pin which occurrence"),
+		"contextAfter":  stringArg("Optional exact text after the edit, to pin which occurrence"),
+		"description":   stringArg("One short sentence: what the change does. Never repeat tool or draft instructions"),
+		"rule":          ruleProposalSchema(),
 	}
 	defs = append(defs,
 		readToolDef{Name: "edit_file", Annotations: writeAnnotations,
-			Description: "Replace exact text in one project file. oldText must match exactly; a checkpoint is made before writing and the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
+			Description: "Replace text in one project file. Exact oldText first; if it differs only in indentation, trailing whitespace, blank lines, or line endings and the region is unique, it still matches and newText is reindented (the result says so). contextBefore/contextAfter exact anchors pin which occurrence when oldText repeats. A checkpoint is made before writing and the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
 			InputSchema: toolSchema(map[string]any{
-				"path": pathArg, "oldText": stringArg("Exact existing text"),
+				"path": pathArg, "oldText": stringArg("Existing text to replace"),
 				"newText":             stringArg("Replacement text"),
 				"expectedOccurrences": intArg("How many times oldText must occur, default 1"),
+				"contextBefore":       stringArg("Optional exact text before the edit, to pin which occurrence"),
+				"contextAfter":        stringArg("Optional exact text after the edit, to pin which occurrence"),
 			}, "path", "oldText", "newText")},
 		readToolDef{Name: "write_file", Annotations: destructiveAnnotations,
 			Description: "Write a whole project file, creating folders as needed. A checkpoint is made before writing and the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
@@ -1007,6 +1011,7 @@ type fileChange struct {
 	newText string
 	exists  bool
 	diff    string
+	note    string // how the edit matched, when not plain exact
 }
 
 // readChangeTarget loads the current file, or reports it missing.
@@ -1060,11 +1065,12 @@ func editChange(projectRoot string, args map[string]any) (fileChange, error) {
 		return fileChange{}, fmt.Errorf("%s does not exist yet; use write_file to create it", path)
 	}
 	expected := argInt(args, "expectedOccurrences", 1, 1, 1000)
-	found := strings.Count(current, oldText)
-	if found != expected {
-		return fileChange{}, fmt.Errorf("oldText occurs %d times in %s, expected %d; read the file and give exact text", found, path, expected)
+	before, _ := rawArgString(args, "contextBefore")
+	after, _ := rawArgString(args, "contextAfter")
+	next, note, err := resolveEdit(current, path, oldText, newText, expected, before, after)
+	if err != nil {
+		return fileChange{}, err
 	}
-	next := strings.Replace(current, oldText, newText, expected)
 	if err := checkNewText(path, next); err != nil {
 		return fileChange{}, err
 	}
@@ -1072,7 +1078,7 @@ func editChange(projectRoot string, args map[string]any) (fileChange, error) {
 		return fileChange{}, err
 	}
 	return fileChange{path: path, oldText: current, newText: next, exists: true,
-		diff: unifiedDiff(path, current, next)}, nil
+		diff: unifiedDiff(path, current, next), note: note}, nil
 }
 
 // wholeFileChange computes a write_file / content replacement.
@@ -1356,12 +1362,17 @@ func (config serverConfig) applyFileChange(ctx context.Context, project, project
 	if !change.exists {
 		verb = "Created"
 	}
+	summary := fmt.Sprintf("%s %s (%d bytes) and verified it there. Checkpoint %s made first; Restore undoes it.",
+		verb, change.path, len(change.newText), checkpointID(checkpoint))
+	if change.note != "" {
+		summary += " " + change.note
+	}
 	return readToolResult{
-		Summary: fmt.Sprintf("%s %s (%d bytes) and verified it there. Checkpoint %s made first; Restore undoes it.",
-			verb, change.path, len(change.newText), checkpointID(checkpoint)),
+		Summary: summary,
 		Data: map[string]any{
 			"path": change.path, "created": !change.exists,
 			"bytes": len(change.newText), "verified": true, "checkpoint": checkpoint, "diff": change.diff,
+			"matchNote": change.note,
 		},
 		Blocks: touchedBlocks(change.path, change.newText),
 		Files:  []string{change.path}, Edited: true,
