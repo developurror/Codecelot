@@ -580,7 +580,7 @@ repo mixes languages or a promise names a concrete type.
 
 ### What is it?
 
-A second bundled skill beside `CODECELOT.md`, listed in the Skills
+A bundled skill beside `CODECELOT.md` and `TDD.md`, listed in the Skills
 tab and enabled by default, teaching the agent: the honest ladder,
 how to write contract rules, how to choose a check level, how to use
 the performance tools (`performance_report`, `network_performance`,

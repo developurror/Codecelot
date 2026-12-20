@@ -91,3 +91,45 @@ func TestBundledRuleSkillListedAndInSync(t *testing.T) {
 		t.Fatal("skills/rule/RULE.md and server/skills/rule/RULE.md differ; keep them identical")
 	}
 }
+
+// The bundled TDD.md skill is listed beside CODECELOT.md/RULE.md,
+// enabled by default, viewable, in sync, and all three bundled
+// skills fit the direct-chat load cap together without truncation.
+func TestBundledTDDSkillListedAndInSync(t *testing.T) {
+	handler, workspaceRoot := skillsTestHandler(t)
+	project := filepath.Join(workspaceRoot, "demo")
+	writeSkillFile(t, filepath.Join(project, "main.js"), "function main() {}")
+	recorder := doProviderRequest(handler, http.MethodGet, "/api/skills?project=demo", "")
+	skills := skillListFromBody(t, recorder.Body.String())
+	tdd := skillByID(t, skills, bundledTDDID)
+	if tdd.Path != "TDD.md" || !tdd.Enabled || !tdd.Bundled || tdd.Written || tdd.Group != "tdd" {
+		t.Fatalf("bundled TDD skill wrong: %+v", tdd)
+	}
+	recorder = doProviderRequest(handler, http.MethodGet,
+		"/api/skills/file?project=demo&path=TDD.md&id="+bundledTDDID, "")
+	if !strings.Contains(recorder.Body.String(), "Tests and rules first") {
+		t.Fatalf("bundled TDD skill not viewable: %s", recorder.Body.String())
+	}
+	for _, want := range []string{
+		"minimum specs (tests)", "limits (rules)", "ask before",
+		"3 columns desktop, 1 mobile", "CardGallery.test.ts",
+		"list_native_tests", "run_native_tests", "assertTrue",
+		"generated cases are", "not proof", "not checked yet",
+		"Never weaken a test or rule",
+	} {
+		if !strings.Contains(bundledTDDSkill, want) {
+			t.Fatalf("bundled TDD skill missing %q", want)
+		}
+	}
+	repoCopy, err := os.ReadFile(filepath.Join("..", "skills", "tdd", "TDD.md"))
+	if err == nil && string(repoCopy) != bundledTDDSkill {
+		t.Fatal("skills/tdd/TDD.md and server/skills/tdd/TDD.md differ; keep them identical")
+	}
+	config := serverConfig{workspaceRoot: workspaceRoot, configDir: t.TempDir()}
+	loaded := config.loadProjectSkills("demo")
+	if loaded.Truncated || len(loaded.Files) != 3 ||
+		loaded.Files[2] != "TDD.md (bundled)" ||
+		!strings.Contains(loaded.Text, "Tests and rules first") {
+		t.Fatalf("bundled skills should fit load cap together: truncated=%v files=%+v", loaded.Truncated, loaded.Files)
+	}
+}

@@ -18,6 +18,7 @@ test("new skill names become skills/<name>.md, shaped paths kept", () => {
   assert.deepEqual(skills.newSkillPath("testing.md"), { path: "skills/testing.md" });
   assert.deepEqual(skills.newSkillPath("AGENTS.md"), { path: "AGENTS.md" });
   assert.deepEqual(skills.newSkillPath("codecelot.md"), { path: "CODECELOT.md" });
+  assert.deepEqual(skills.newSkillPath("tdd.md"), { path: "TDD.md" });
   assert.deepEqual(skills.newSkillPath(".cursor/rules/style.mdc"), { path: ".cursor/rules/style.mdc" });
   assert.deepEqual(skills.newSkillPath(".github/muse-instructions.md"),
     { path: ".github/muse-instructions.md" });

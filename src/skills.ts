@@ -17,13 +17,14 @@ export interface AgentSkillFile {
   bundled: boolean;
   copy: boolean;
   written: boolean;
-  group: string; // "codecelot" | "rule" for bundled/copy, else ""
+  group: string; // "codecelot" | "rule" | "tdd" for bundled/copy, else ""
 }
 
 // skillKindIcons picks one Font Awesome icon per skill kind.
 export const skillKindIcons: Record<string, string> = {
   codecelot: "fa-book-open",
   rule: "fa-shield-halved",
+  tdd: "fa-vial",
   skills: "fa-book-open",
   agents: "fa-robot",
   claude: "fa-message",
@@ -54,13 +55,13 @@ export function normalizeSkillFiles(raw: unknown): AgentSkillFile[] {
 }
 
 // isBundledGroup: a bundled entry or a written copy of one. Each
-// group (codecelot, rule) loads exactly one version at a time.
+// group (codecelot, rule, tdd) loads exactly one version at a time.
 export function isBundledGroup(file: AgentSkillFile): boolean {
   return file.group !== "" || file.bundled || file.copy;
 }
 
 function groupKey(file: AgentSkillFile): string {
-  return file.group || (file.path === "RULE.md" ? "rule" : "codecelot");
+  return file.group || (file.path === "RULE.md" ? "rule" : file.path === "TDD.md" ? "tdd" : "codecelot");
 }
 
 // allSkillsLoaded drives the Load all skills switch. Each bundled
@@ -107,7 +108,7 @@ export function newSkillPath(input: string): { path: string } | { error: string 
   if (trimmed.includes("..") || trimmed.startsWith("/")) {
     return { error: "Skill path must stay inside the project" };
   }
-  const rootSkill = /^(codecelot|rule|skills|agents|claude)\.md$/i.exec(trimmed);
+  const rootSkill = /^(codecelot|rule|tdd|skills|agents|claude)\.md$/i.exec(trimmed);
   if (rootSkill) return { path: `${rootSkill[1].toUpperCase()}.md` };
   if (!trimmed.includes("/")) {
     const name = trimmed.replace(/\.md$/i, "");
@@ -118,12 +119,12 @@ export function newSkillPath(input: string): { path: string } | { error: string 
   }
   const lower = trimmed.toLowerCase();
   const shaped =
-    /(^|\/)(codecelot|rule|skills|agents|claude)\.md$/.test(lower) ||
+    /(^|\/)(codecelot|rule|tdd|skills|agents|claude)\.md$/.test(lower) ||
     lower.endsWith(".github/muse-instructions.md") ||
     (lower.includes(".cursor/rules/") && (lower.endsWith(".md") || lower.endsWith(".mdc"))) ||
     /(^|\/)skills\/[^/]+\.md$/.test(lower);
   if (!shaped) {
-    return { error: "Path must be CODECELOT.md, RULE.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules/*.md, .github/muse-instructions.md, or skills/*.md" };
+    return { error: "Path must be CODECELOT.md, RULE.md, TDD.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules/*.md, .github/muse-instructions.md, or skills/*.md" };
   }
   return { path: trimmed };
 }

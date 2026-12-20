@@ -1,13 +1,13 @@
 package main
 
 // Agent skills tab backend: every agent-markdown file a project
-// carries (CODECELOT.md, RULE.md, SKILLS.md, AGENTS.md, CLAUDE.md,
+// carries (CODECELOT.md, RULE.md, TDD.md, SKILLS.md, AGENTS.md, CLAUDE.md,
 // Cursor rules, Copilot instructions, skills/*.md), with per-skill
 // enable/disable kept in the config folder so the project itself is
-// not polluted. Two bundled skills are virtual entries, listed and
+// not polluted. Three bundled skills are virtual entries, listed and
 // enabled by default, usable without writing anything: CODECELOT.md
-// (how to work in the editor) and RULE.md (clean, safe, fast code
-// and effective rules). Writing a copy creates a real file beside
+// (how to work in the editor), RULE.md (clean, safe, fast code
+// and effective rules), and TDD.md (tests and rules first). Writing a copy creates a real file beside
 // its bundled entry; bundled and copy form one group per skill, so
 // only one version of each loads with chat. Enabled skills are what
 // direct chat loads; harness chat reads the written files and gets
@@ -36,6 +36,8 @@ const bundledSkillPath = "CODECELOT.md"
 const bundledSkillID = "bundled:CODECELOT.md"
 const bundledRulePath = "RULE.md"
 const bundledRuleID = "bundled:RULE.md"
+const bundledTDDPath = "TDD.md"
+const bundledTDDID = "bundled:TDD.md"
 
 // bundledSkillDef is one virtual bundled skill. Group ties the
 // bundled entry to its written copy: one member loads at a time.
@@ -47,6 +49,7 @@ func bundledSkillDefs() []bundledSkillDef {
 	return []bundledSkillDef{
 		{bundledSkillPath, bundledSkillID, "Codecelot editor skill", "codecelot", "codecelot", bundledCodecelotSkill},
 		{bundledRulePath, bundledRuleID, "Rules skill", "rule", "rule", bundledRuleSkill},
+		{bundledTDDPath, bundledTDDID, "TDD skill", "tdd", "tdd", bundledTDDSkill},
 	}
 }
 
@@ -84,7 +87,7 @@ type agentSkillFile struct {
 	Bundled bool `json:"bundled"`
 	Copy    bool `json:"copy"`
 	Written bool `json:"written"`
-	// Group is "codecelot" or "rule" for a bundled entry or its
+	// Group is "codecelot", "rule", or "tdd" for a bundled entry or its
 	// copy, "" for ordinary written skills.
 	Group string `json:"group"`
 }
@@ -107,6 +110,11 @@ func classifyAgentSkillPath(path string) (label string, kind string, ok bool) {
 			return "Rules skill copy", "rule", true
 		}
 		return "Rules skill", "rule", true
+	case name == bundledTDDPath:
+		if clean == bundledTDDPath {
+			return "TDD skill copy", "tdd", true
+		}
+		return "TDD skill", "tdd", true
 	case name == "SKILLS.md":
 		return "Skills", "skills", true
 	case name == "AGENTS.md":
@@ -139,8 +147,8 @@ func skillLoadRank(path string) int {
 	depth := strings.Count(clean, "/")
 	_, kind, _ := classifyAgentSkillPath(clean)
 	base := map[string]int{
-		"codecelot": 0, "rule": 1, "skills": 2, "agents": 3, "claude": 4,
-		"copilot": 5, "cursor": 6, "skill": 7,
+		"codecelot": 0, "rule": 1, "tdd": 2, "skills": 3, "agents": 4, "claude": 5,
+		"copilot": 6, "cursor": 7, "skill": 8,
 	}[kind]
 	return base*100 + depth
 }
@@ -416,7 +424,7 @@ func (config serverConfig) skillFileFromQuery(response http.ResponseWriter, requ
 	}
 	if _, _, ok := classifyAgentSkillPath(path); !ok {
 		writeError(response, http.StatusBadRequest,
-			fmt.Errorf("%s is not an agent skill file (CODECELOT.md, RULE.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules, Copilot instructions, skills/*.md)", path))
+			fmt.Errorf("%s is not an agent skill file (CODECELOT.md, RULE.md, TDD.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules, Copilot instructions, skills/*.md)", path))
 		return "", "", "", false
 	}
 	absolutePath, err := resolveProjectPath(projectRoot, path)
@@ -498,7 +506,7 @@ func (config serverConfig) handleAgentSkillWrite(response http.ResponseWriter, r
 	}
 	if _, _, ok := classifyAgentSkillPath(path); !ok {
 		writeError(response, http.StatusBadRequest,
-			fmt.Errorf("%s is not an agent skill file (CODECELOT.md, RULE.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules, Copilot instructions, skills/*.md)", path))
+			fmt.Errorf("%s is not an agent skill file (CODECELOT.md, RULE.md, TDD.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules, Copilot instructions, skills/*.md)", path))
 		return
 	}
 	if len(body.Content) > maxAgentSkillBytes {

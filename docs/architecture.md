@@ -457,14 +457,14 @@ Stylelint without a config is named instead of run into its error;
 Prettier/Biome without a config use their defaults and say so.
 
 The Skills tab (same slice) is the one home for agent markdown:
-`server/agent_skills.go` discovers `CODECELOT.md`, `RULE.md`, `SKILLS.md`,
+`server/agent_skills.go` discovers `CODECELOT.md`, `RULE.md`, `TDD.md`, `SKILLS.md`,
 `AGENTS.md`, `CLAUDE.md` (nested copies included),
 `.cursor/rules/*.md|mdc`, `.github/muse-instructions.md`, and
 `skills/*.md`, skipping dependency/output folders and symlinks that
-escape the project. Two bundled skills are virtual entries
-(`CODECELOT.md` editor skill and `RULE.md` rules skill;
-`bundled: true, written: false`, ids `bundled:CODECELOT.md` and
-`bundled:RULE.md`): always listed, enabled by default, viewable in
+escape the project. Three bundled skills are virtual entries
+(`CODECELOT.md` editor, `RULE.md` rules, and `TDD.md`
+tests-and-rules-first skills; `bundled: true, written: false`,
+ids `bundled:CODECELOT.md`, `bundled:RULE.md`, `bundled:TDD.md`): always listed, enabled by default, viewable in
 the tab, and loaded directly with no project file. Write a copy
 creates a real file beside its bundled entry (`copy: true`; a legacy
 root `SKILLS.md` holding exactly the editor skill text counts as its
