@@ -26,6 +26,13 @@ import (
 // providerRequestTimeout caps one provider call so chat cannot hang forever.
 const providerRequestTimeout = 60 * time.Second
 
+// segmentTokenBudget caps estimated resent input tokens per tool
+// segment. The 140k cap let one todo segment burn ~148k over 18
+// rounds at 3/4 done; 80k stops thrash earlier and Continue
+// resumes on compacted history. A healthy todo loop measures
+// ~47k in the A/B simulation, so 80k leaves headroom.
+const segmentTokenBudget = 80000
+
 // maxProviderBodyBytes caps provider responses and chat requests.
 const maxProviderBodyBytes = 1 << 20
 
@@ -1690,7 +1697,6 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	// starts a fresh segment on compacted history instead of
 	// silently burning the user's quota in one turn.
 	segmentTokens := 0
-	const segmentTokenBudget = 140000
 	gateBounces := 0
 	limitHit := false
 	lastToolFailed := false
@@ -2022,6 +2028,24 @@ candidateLoop:
 				// no work sends the model back with the gaps named.
 				replyText, _ := providerReplyText(current, data)
 				problems := gateProblems(body.Project, replyText, len(toolProposals), taskLikeRequest(body.Messages), lastToolFailed)
+				if len(problems) > 0 && onlyVerifyOpen(body.Project) {
+					// Only proof remains: run verify_app server-side
+					// instead of bouncing the model into another
+					// full-price round to guess a check. A pass
+					// closes the plan and the final answer stands.
+					if root, rootErr := resolveProjectRoot(config.workspaceRoot, body.Project); rootErr == nil {
+						if result, ran, _ := config.autoVerifyApp(request.Context(), body.Project, root); ran {
+							stream.emit(map[string]any{"type": "notice",
+								"message": "Only verification remained; server ran verify_app: " + result.Summary})
+							toolEvents = append(toolEvents, map[string]any{
+								"id": result.EventID, "name": "verify_app", "title": "verify_app",
+								"status": map[bool]string{true: "failed", false: "completed"}[result.Status == "failed"],
+								"detail": result.Summary,
+							})
+							problems = gateProblems(body.Project, replyText, len(toolProposals), taskLikeRequest(body.Messages), false)
+						}
+					}
+				}
 				if replyCutOff(data) {
 					problems = append([]string{"your reply was cut off by output limits; continue from where it stopped"}, problems...)
 				}
@@ -2063,6 +2087,13 @@ candidateLoop:
 			} else {
 				toolMessages = append(toolMessages, assistantMessage)
 			}
+			// Identical calls in one batch (duplicate update_plan
+			// is the live example) execute once; duplicates reuse
+			// the first result instead of re-running the tool.
+			batchSeen := map[string]struct {
+				content, status, detail string
+				failed                  bool
+			}{}
 			for _, call := range calls {
 				toolCallsMade++
 				event := map[string]any{
@@ -2073,7 +2104,14 @@ candidateLoop:
 					"title": call.Name, "status": "running",
 				}})
 				var content string
-				if toolCallsMade > maxToolCalls {
+				batchKey := call.Name + "\x00" + call.Arguments
+				if duplicate, seen := batchSeen[batchKey]; seen {
+					toolCallsMade--
+					content = duplicate.content
+					event["status"] = duplicate.status
+					event["detail"] = "duplicate call in same batch ignored; first result reused"
+					lastToolFailed = duplicate.failed
+				} else if toolCallsMade > maxToolCalls {
 					limitHit = true
 					content = `{"error":"tool call limit for this turn reached; the turn will be reported incomplete, not done"}`
 					event["status"] = "failed"
@@ -2184,6 +2222,12 @@ candidateLoop:
 							}
 						}
 					}
+				}
+				if _, seen := batchSeen[batchKey]; !seen {
+					batchSeen[batchKey] = struct {
+						content, status, detail string
+						failed                  bool
+					}{content, fmt.Sprint(event["status"]), fmt.Sprint(event["detail"]), lastToolFailed}
 				}
 				diagRecordTool(call.Name, event["status"] == "failed")
 				toolEvents = append(toolEvents, event)

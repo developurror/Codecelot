@@ -985,15 +985,29 @@ Offering all 47 tools every round cost ~9.7k chars of tool JSON on
 a todo-fix turn and dilutes weak models; removing tools outright
 would strand tasks that need them. Lazy discovery plus
 auto-enable keeps every tool reachable at core-set prices. The
-measured A/B (scripted weak model, same todo prompt): loop input
-59.6k -> 46.8k tokens (-21%) with the same 1-turn verified finish
-and 0 false-done accepted; plain chat stays cheaper (~8.1k) with
-2 false-done claims. The loop buys reliability; this work cuts its
-price, it does not make it free.
+measured A/B (scripted weak model, same todo prompt, now including
+the live thrash shape: duplicate `update_plan` in one batch plus
+`run_native_tests` with no suite while verification is open): loop
+input 59.6k -> 42.0k tokens, 6 -> 5 provider calls, same 1-turn
+verified finish and 0 false-done accepted; plain chat stays
+cheaper (~8.1k) with 2 false-done claims. The loop buys
+reliability; this work cuts its price, it does not make it free.
 Stuck-after-success is handled deterministically: `verify_app`
 health-checks the running app and runs a self-cleaning CRUD smoke
 (create/list/toggle/rename/delete a marked item, confirm gone)
 against its API; a pass is verification evidence and auto-closes
-matching plan items. When edits are verified but plan items remain
-open, the gate reports already-done bookkeeping only — close items,
-do not re-check — and diagnostics (`?project=`) names that state.
+matching plan items. When only the verification item remains open
+(plan 3/4 in the live test), the server runs `verify_app` itself —
+starting the app through the sidecar when it is not answering,
+permission table permitting — instead of spending model rounds
+guessing a check; a `run_native_tests` call with no detected suite
+while verification is open is substituted the same way, and the
+completion gate tries it before bouncing. Duplicate `update_plan`
+/ `set_plan` calls are idempotent (first evidence and recorded
+progress are kept, identical calls in one batch execute once).
+The segment token budget is 80k estimated resent tokens (was
+140k, which let one segment reach ~148k at 3/4 done); Continue
+resumes on compacted history. When edits are verified but plan
+items remain open, the gate reports already-done bookkeeping
+only — close items, do not re-check — and diagnostics
+(`?project=`) names that state.

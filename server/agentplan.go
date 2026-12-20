@@ -39,6 +39,11 @@ type agentWorkState struct {
 	// custom...) that burned rounds and tokens without new evidence.
 	checkFailures map[string]int
 	failEdits     map[string]int
+	// autoVerifyEdits is the edit count at the last server-run
+	// verify_app attempt (-1 = never). Auto-verify runs once per
+	// edit sequence; a new edit re-arms it, an unchanged repeat
+	// would be the thrash it exists to stop.
+	autoVerifyEdits int
 }
 
 var agentWork = struct {
@@ -51,7 +56,7 @@ func workState(project string) *agentWorkState {
 	defer agentWork.Unlock()
 	state := agentWork.byProject[project]
 	if state == nil {
-		state = &agentWorkState{}
+		state = &agentWorkState{autoVerifyEdits: -1}
 		agentWork.byProject[project] = state
 	}
 	return state
@@ -99,8 +104,25 @@ func setAgentPlan(project string, raw any) ([]planItem, error) {
 	}
 	state := workState(project)
 	agentWork.Lock()
+	defer agentWork.Unlock()
+	// Duplicate set_plan with identical items keeps recorded
+	// progress instead of resetting done items to todo. Weak
+	// models re-emit the plan mid-task; resetting it manufactures
+	// open work and extra rounds.
+	if len(state.plan) == len(items) {
+		same := true
+		for index := range items {
+			if state.plan[index].ID != items[index].ID ||
+				state.plan[index].Text != items[index].Text {
+				same = false
+				break
+			}
+		}
+		if same {
+			return append([]planItem{}, state.plan...), nil
+		}
+	}
 	state.plan = items
-	agentWork.Unlock()
 	return items, nil
 }
 
@@ -157,6 +179,73 @@ func openPlanItems(project string) []planItem {
 		}
 	}
 	return open
+}
+
+// verifyPlanItem reports whether a plan item is the verification
+// step itself (verify/test/check the app), as opposed to building
+// a part of it.
+func verifyPlanItem(item planItem) bool {
+	lower := strings.ToLower(item.Text)
+	for _, keyword := range []string{"verify", "test suite", "run tests",
+		"crud", "smoke", "health", "functionality", "app works",
+		"check the app", "check it works", "end to end", "end-to-end"} {
+		if strings.Contains(lower, keyword) {
+			return true
+		}
+	}
+	return false
+}
+
+// planVerifyOpen reports an open verification item.
+func planVerifyOpen(project string) bool {
+	for _, item := range openPlanItems(project) {
+		if verifyPlanItem(item) {
+			return true
+		}
+	}
+	return false
+}
+
+// onlyVerifyOpen reports every open item is verification: the work
+// is built, only proof remains. That is when the server runs
+// verify_app itself instead of spending model rounds guessing
+// which check fits (run_native_tests with no suite, run_tests on
+// a server file, ...).
+func onlyVerifyOpen(project string) bool {
+	open := openPlanItems(project)
+	if len(open) == 0 {
+		return false
+	}
+	for _, item := range open {
+		if !verifyPlanItem(item) {
+			return false
+		}
+	}
+	return true
+}
+
+// claimAutoVerify reserves the one auto-verify attempt for the
+// current edit sequence. False means it already ran unchanged.
+func claimAutoVerify(project string) bool {
+	state := workState(project)
+	agentWork.Lock()
+	defer agentWork.Unlock()
+	if state.autoVerifyEdits == state.edits {
+		return false
+	}
+	state.autoVerifyEdits = state.edits
+	return true
+}
+
+// releaseAutoVerify undoes a claim when auto-verify could not run
+// at all, so a later trigger (app started by hand) can still try.
+func releaseAutoVerify(project string) {
+	state := workState(project)
+	agentWork.Lock()
+	defer agentWork.Unlock()
+	if state.autoVerifyEdits == state.edits {
+		state.autoVerifyEdits = -1
+	}
 }
 
 // recordAgentEdit sequences one applied edit.
@@ -344,6 +433,11 @@ func planSummaryLine(project string) string {
 	}
 	if report.Edits > 0 && !report.Verified {
 		line += " Not verified yet: a passing check must run after the last edit before you finish."
+		if onlyVerifyOpen(project) {
+			line += " Only verification remains: the server auto-runs verify_app; " +
+				"if it could not, call verify_app on the app URL yourself. " +
+				"Do not cycle run_native_tests/run_tests unless a suite was detected."
+		}
 	}
 	return line
 }

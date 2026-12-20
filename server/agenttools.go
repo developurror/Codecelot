@@ -2410,22 +2410,78 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 		result.EventID = recordToolEvent(project, result)
 		return result, nil
 	}
+	// Wrong-check substitution: run_native_tests with no detected
+	// suite (or a command arg without runner custom) while a
+	// verify item is open is the thrash from the live test — two
+	// failed rounds, verify_app never chosen. The server runs
+	// verify_app instead and says so in the summary.
+	if name == "run_native_tests" && planVerifyOpen(project) {
+		suites := detectNativeSuites(projectRoot)
+		chosen, _, _ := chosenNativeSuite(projectRoot, suites)
+		validCustom := argString(args, "runner") == "custom" && argString(args, "command") != ""
+		if chosen == nil && !validCustom {
+			if result, ran, note := config.autoVerifyApp(ctx, project, projectRoot); ran {
+				result.Summary = "run_native_tests has no suite to run in this project; " +
+					"server ran verify_app instead: " + result.Summary
+				return result, nil
+			} else if note != "" {
+				return finish(readToolResult{}, fmt.Errorf(
+					"run_native_tests: no native test suite detected, and server auto-verify could not run (%s). "+
+						"Do not guess a runner or retry run_native_tests; %s",
+					note, verifyGuidance(projectRoot, name)))
+			}
+		}
+	}
 	if name == "set_plan" || name == "update_plan" {
 		var items []planItem
 		var planErr error
+		duplicate := false
 		if name == "set_plan" {
+			before := agentPlan(project)
 			items, planErr = setAgentPlan(project, args["items"])
+			duplicate = planErr == nil && len(before) > 0 &&
+				fmt.Sprint(before) == fmt.Sprint(items)
 		} else {
-			items, planErr = updateAgentPlan(project, argString(args, "id"),
-				argString(args, "status"), argString(args, "evidence"))
+			// Duplicate update_plan (same item, same status) is
+			// idempotent: keep the first evidence, say so, and
+			// do not manufacture another round of bookkeeping.
+			id, status := argString(args, "id"), strings.ToLower(strings.TrimSpace(argString(args, "status")))
+			for _, item := range agentPlan(project) {
+				if item.ID == id && item.Status == status && status != "" {
+					duplicate = true
+					items = agentPlan(project)
+					break
+				}
+			}
+			if !duplicate {
+				items, planErr = updateAgentPlan(project, id, status,
+					argString(args, "evidence"))
+			}
 		}
 		if planErr != nil {
 			return finish(readToolResult{}, planErr)
 		}
-		return finish(readToolResult{
-			Summary: planSummaryLine(project),
-			Data:    map[string]any{"plan": items},
-		}, nil)
+		summary := planSummaryLine(project)
+		data := map[string]any{"plan": items}
+		if duplicate {
+			summary = "Duplicate " + name + " ignored; already recorded. " + summary
+			data["duplicate"] = true
+		}
+		// Only verification remains and edits are unverified: the
+		// server proves it now instead of spending model rounds
+		// choosing a check.
+		if report := agentWorkReport(project); onlyVerifyOpen(project) &&
+			report.Edits > 0 && !report.Verified {
+			if result, ran, note := config.autoVerifyApp(ctx, project, projectRoot); ran {
+				summary += " " + result.Summary + " " + planSummaryLine(project)
+				data["autoVerify"] = result.Data
+				data["plan"] = agentPlan(project)
+			} else if note != "" {
+				summary += " Server auto-verify could not run: " + note + "."
+				data["autoVerifyNote"] = note
+			}
+		}
+		return finish(readToolResult{Summary: summary, Data: data}, nil)
 	}
 	if isReadTool(name) {
 		if err := config.checkPermission(ctx, project, name, class, "Read with "+name, "", ""); err != nil {

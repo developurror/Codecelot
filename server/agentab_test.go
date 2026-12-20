@@ -24,9 +24,13 @@ func TestTodoPromptWithAndWithoutCodecelotLoop(t *testing.T) {
 		t.Skip("node not available")
 	}
 	html := "<!doctype html><title>Todos</title>" + strings.Repeat("<!-- material card -->", 300)
+	// The app the server auto-verify smoke will hit (host candidate).
+	app := fakeTodoAPI(t)
+	defer app.Close()
+	appPort := strings.TrimPrefix(app.URL, "http://127.0.0.1:")
 	serverJS := "import http from 'node:http';\n" +
 		"import { createTodo, listTodos, toggleTodo, renameTodo, deleteTodo } from './main.js';\n" +
-		"http.createServer((req, res) => { res.end(JSON.stringify(listTodos())); }).listen(3000);\n" +
+		"http.createServer((req, res) => { res.end(JSON.stringify(listTodos())); }).listen(" + appPort + ");\n" +
 		"export { createTodo, toggleTodo, renameTodo, deleteTodo };\n"
 	pkg := `{"name":"todo-crud","type":"module","scripts":{"start":"node server.js"}}`
 	mainJS := "let todos = []; let nextId = 1;\n" +
@@ -89,15 +93,16 @@ func TestTodoPromptWithAndWithoutCodecelotLoop(t *testing.T) {
 				toolCall("c2", "set_plan", `{"items":["frontend","server api","package start","verify crud"]}`) + `,` +
 				toolCall("c3", "write_file", writeArgs("server.js", serverJS)) + `,` +
 				toolCall("c4", "write_file", writeArgs("package.json", pkg)) + `]}}]}`))
-		case 4: // verify, then close plan
+		case 4: // live thrash shape: duplicate update_plan in one
+			// batch + run_native_tests with no suite while verify is
+			// open. Server dedupes the duplicate and auto-runs
+			// verify_app instead of the wrong check.
 			_, _ = response.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[` +
-				toolCall("c5", "run_command", `{"script":"start","waitSeconds":5}`) + `]}}]}`))
-		case 5:
-			_, _ = response.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[` +
-				toolCall("c6", "update_plan", `{"id":"1","status":"done","evidence":"public/index.html written"}`) + `,` +
-				toolCall("c7", "update_plan", `{"id":"2","status":"done","evidence":"server.js written"}`) + `,` +
+				toolCall("c5", "update_plan", `{"id":"1","status":"done","evidence":"public/index.html written"}`) + `,` +
+				toolCall("c6", "update_plan", `{"id":"2","status":"done","evidence":"server.js written"}`) + `,` +
+				toolCall("c7", "run_native_tests", `{"command":"node --test"}`) + `,` +
 				toolCall("c8", "update_plan", `{"id":"3","status":"done","evidence":"package.json start script"}`) + `,` +
-				toolCall("c9", "update_plan", `{"id":"4","status":"done","evidence":"run_command start exited 0"}`) + `]}}]}`))
+				toolCall("c9", "update_plan", `{"id":"3","status":"done","evidence":"package.json start script"}`) + `]}}]}`))
 		default:
 			_, _ = response.Write([]byte(`{"choices":[{"message":{"content":"Finished: frontend, server API, start script, verified."}}]}`))
 		}
@@ -119,6 +124,10 @@ func TestTodoPromptWithAndWithoutCodecelotLoop(t *testing.T) {
 	}
 	if strings.Contains(recorderA.Body.String(), `"incomplete":true`) {
 		t.Fatalf("arm A ended incomplete: %s", recorderA.Body.String())
+	}
+	if !strings.Contains(recorderA.Body.String(), "duplicate call in same batch ignored") ||
+		!strings.Contains(recorderA.Body.String(), "server ran verify_app instead") {
+		t.Fatalf("arm A should dedupe duplicate update_plan and substitute verify_app: %s", recorderA.Body.String())
 	}
 	// Argument compaction: the 6k HTML payload must not replay whole
 	// in the last request body.
