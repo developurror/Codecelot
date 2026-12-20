@@ -4,7 +4,7 @@ import { OcelotMark } from "./OcelotMark.tsx";
 // xterm.js is heavy; load the terminal panel only when Console opens.
 const TerminalPanel = lazy(() =>
   import("./TerminalPanel.tsx").then((module) => ({ default: module.TerminalPanel })));
-import { applyProposalToText, normalizeProposal, proposalActionLabel, proposalSummary, ruleFromProposal, stripEchoedInstructions, type ProposalMode } from "./proposals.ts";
+import { applyProposalToText, formatTestPlacementIssues, normalizeProposal, proposalActionLabel, proposalSummary, ruleFromProposal, stripEchoedInstructions, testPlacementIssues, type ProposalMode, type TestPlacementIssue } from "./proposals.ts";
 import {
   chainJobResult, diffLines, firstChainValues, permissionRows, ruleJobResult,
   testJobResult, testMatchesJob, withPermission,
@@ -103,8 +103,9 @@ import {
 } from "./runner.ts";
 import { createPureBlockExecutor } from "./pureBlocks.ts";
 import {
-  detectNativeSuites, isNativeConfigPath, parseNativeResult, sanitizeNativeChoice,
-  splitCustomCommand, type NativeChoice, type NativeResult, type NativeSuite,
+  detectNativeSuites, harnessTestFile, isNativeConfigPath, matchingTestFile,
+  parseNativeResult, sanitizeNativeChoice, splitCustomCommand, usesInSourceVitest,
+  type NativeChoice, type NativeResult, type NativeSuite,
 } from "./nativeTests.ts";
 import {
   PerformanceCollector, baselineFromRows, emptyPerformance, formatBytes,
@@ -286,6 +287,7 @@ interface Proposal {
   newCode: string; code?: string; description?: string; diff?: string;
   rule?: Rule;
   ruleIssues?: RuleValidationIssue[];
+  testIssues?: TestPlacementIssue[];
   state: "pending" | "applied" | "rejected";
 }
 interface ExpectedProposal {
@@ -293,6 +295,7 @@ interface ExpectedProposal {
   // blockName is only a rule's scope. For node/test drafts the selected
   // block is context/example only, never a block to replace.
   blockName?: string; contextBlockName?: string;
+  inSourceTests?: boolean;
 }
 interface ChatEntry {
   role: "user" | "assistant";
@@ -521,7 +524,7 @@ const tabColors: Record<InspectorTab, string> = {
 
 const tabHelp: Record<InspectorTab, string> = {
   Project: "Project tree. Click a file to open it, manage files and folders, edit the selected block's description and ports.",
-  "Unit tests": "Unit tests for the open file or selected block. Write test(\"block\", \"what it should do\", { input, expected }) or test(\"name\", () => { assertEqual(a, b); assertTrue(x); assertThrows(fn); }) in a .test.js file.",
+  "Unit tests": "Tests live in the matching test file beside the source (PostCard.vue -> PostCard.test.ts, suite expect assertions), never inside the component unless the project already uses in-source Vitest. Codecelot spec cards live in .test.js with assertEqual/assertTrue/assertThrows.",
   Rules: "Rules each block must obey, plus project-wide rules when no block is selected. Contract rules state preconditions, postconditions, and invariants over a domain (numbers, text, lists, objects, operation sequences); results are labelled by strength: static, runtime, generated cases, bounded exhaustive, or proof checked (code subset) when Z3 proves a translated simple pure JS/TS/Vue body, or proof checked (model) when Z3 proves the stated result model. A model is also compared with the actual block on generated cases (drift guard); a mismatch is a stale-model warning. Counterexamples are saved on the rule and replayed first. Generated cases are never a proof.",
   Performance: "Block calls, self time, heat, budgets, regressions, live Monitor health and preview, and network timings. Heap delta only where the browser exposes it.",
   Preview: "Run and Debug: visual debugger. Run a graph chain (one selected block, or Shift-click connected blocks to add steps) and watch inputs, outputs, errors, mocks, and live capture from the running app.",
@@ -3940,10 +3943,16 @@ export function App() {
     }
   }
 
-  // matchingTestFile names the test file for the open source file.
-  const matchingTestFile = currentFile.includes(".test.")
-    ? currentFile
-    : currentFile.replace(/\.(js|mjs|cjs)$/, ".test.$1");
+  // matchingTestPath is the native test file beside the open source
+  // (PostCard.vue -> PostCard.test.ts); harnessTestPath is Codecelot's
+  // own spec-card file. Drafted tests go to the matching file, never
+  // inside the component/source itself.
+  const matchingTestPath = matchingTestFile(currentFile);
+  const harnessTestPath = harnessTestFile(currentFile);
+  const inSourceTestsUsed = useMemo(
+    () => usesInSourceVitest([...sourceFiles, ...liveSourceFiles, ...projectFiles]),
+    [sourceFiles, liveSourceFiles, projectFiles],
+  );
 
   async function addTestAction() {
     if (!project || !currentFile) return;
@@ -3953,18 +3962,18 @@ export function App() {
     }
     setBusy("Adding test");
     try {
-      const existing = projectFiles.find((file) => file.path === matchingTestFile);
+      const existing = projectFiles.find((file) => file.path === harnessTestPath);
       const text = appendSpecTest(existing?.text ?? `// Unit tests for ${currentFile}.\n`, {
         blockName: scopeName,
         description: "New test",
         input: {},
         expected: {},
       });
-      if (!(await writeTestFile(matchingTestFile, text))) return;
+      if (!(await writeTestFile(harnessTestPath, text))) return;
       const loaded = await loadProjectFiles(project);
-      const updated = loaded.find((file) => file.path === matchingTestFile);
+      const updated = loaded.find((file) => file.path === harnessTestPath);
       if (updated) setTestEditor({ path: updated.path, text: updated.text, saved: updated.text });
-      log(`Test card added for ${scopeName} in ${matchingTestFile}. Edit its title, input, and expected output.`);
+      log(`Test card added for ${scopeName} in ${harnessTestPath}. Edit its title, input, and expected output.`);
     } catch (error) {
       log(error instanceof Error ? error.message : "could not add test");
     } finally {
@@ -4264,13 +4273,13 @@ export function App() {
 
   // Test editor follows the Unit tests tab: editor shows the test file.
   useEffect(() => {
-    if (activeTab !== "Unit tests" || !matchingTestFile) return;
-    const existing = projectFiles.find((file) => file.path === matchingTestFile);
+    if (activeTab !== "Unit tests" || !harnessTestPath) return;
+    const existing = projectFiles.find((file) => file.path === harnessTestPath);
     const saved = existing?.text ?? "";
-    const draft = draftsRef.current.get(`${project}::${matchingTestFile}::test`);
-    setTestEditor({ path: matchingTestFile, text: draft ?? saved, saved });
+    const draft = draftsRef.current.get(`${project}::${harnessTestPath}::test`);
+    setTestEditor({ path: harnessTestPath, text: draft ?? saved, saved });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, matchingTestFile]);
+  }, [activeTab, harnessTestPath]);
 
   async function saveTestEditor() {
     if (!project || !testEditor) return;
@@ -8349,17 +8358,35 @@ export function App() {
     if (!text) return;
     setDraftInputs({ ...draftInputs, [kind]: "" });
     setActiveTab("Chat with your agent");
+    // A drafted test lands in the matching test file beside the source
+    // (PostCard.vue -> PostCard.test.ts), never inside the component.
+    // In-source Vitest is the exception, only when the project already
+    // uses it. Assertions follow the file: suite expect(...) in a
+    // native .test.ts, Codecelot assert helpers only in .test.js.
+    const suite = chosenNativeSuite();
+    const nativeRunner = suite && !("error" in suite) ? suite.runner : null;
+    const testTarget = inSourceTestsUsed && currentFile && !/\.test\./.test(currentFile)
+      ? currentFile
+      : matchingTestPath || "main.test.js";
+    const existingTest = [...sourceFiles, ...liveSourceFiles, ...projectFiles]
+      .find((file) => file.path === testTarget);
+    const nativeAssertions = testTarget === currentFile && inSourceTestsUsed
+      ? `This project already uses in-source Vitest tests, so append inside if (import.meta.vitest) { const { describe, expect, it } = import.meta.vitest; ... } and use expect(...). assertTrue/assertEqual/assertThrows are not defined there.`
+      : /\.test\.(ts|tsx|mts|cts)$/.test(testTarget) || nativeRunner === "vitest" || nativeRunner === "jest"
+        ? `Use the native suite's assertions: import { describe, expect, it } from "vitest" (Jest: its globals) plus an import of the component/module under test, and write expect(value).toBe(true) / expect(actual).toEqual(expected). assertTrue/assertEqual/assertThrows are not defined in ${testTarget}; they exist only in Codecelot's own .test.js harness. Never use import.meta.vitest or put the test inside ${currentFile || "the source file"}.`
+        : `Use exactly test("name", () => { ... }) with assertEqual(actual, expected), assertTrue(value), assertThrows(fn). No expect().toBe, no jest/vitest APIs in Codecelot's .test.js harness.`;
+    const testGuidance = `${nativeAssertions}${existingTest ? ` ${testTarget} already exists; reuse its imports and helpers, do not redeclare them. Existing text:\n${existingTest.text.slice(0, 4000)}` : ""} Use the real method names from the selected block code${selectedBlock ? `:\n${selectedBlock.code}` : ""}.`;
     const ask =
       kind === "node"
         ? `Draft a new code block for ${currentFile || "the open file"}: ${text}. Propose it as new code appended to that file (mode "append").${selectedBlock ? ` The selected block ${selectedBlock.name} is context/example only: do not replace, remove, or rename it.` : ""} newCode is only the new block.`
         : kind === "test"
-          ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${matchingTestFile}: ${text}. Append it (mode "append"); do not replace ${selectedBlock ? selectedBlock.name : "any existing block"}. Use exactly test("name", () => { ... }) with assertEqual(actual, expected), assertTrue(value), assertThrows(fn). No expect().toBe, no jest/vitest APIs. Use the real method names from the selected block code${selectedBlock ? `:\n${selectedBlock.code}` : ""}. A method that only console.log(...)s returns undefined; capture console.log in the test and assertEqual the captured text.`
+          ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${testTarget}: ${text}. Append it (mode "append"); do not replace ${selectedBlock ? selectedBlock.name : "any existing block"}. ${testGuidance}`
           : `Draft a new ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}. Use file ".codecelot/rules", mode "append", newCode as the plain-language rule text, and a structured "rule" object: {"text":"what must hold","kind":"static-forbids|static-contains|runtime-no-throw|generated-no-throw|contract-generated|contract-bounded|contract-proof","pattern":"for static kinds","pre":"caller obligation","post":"result promise, for example result >= 1","invariant":"before and after","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score)) for contract-proof","cases":100,"seed":1}. Fill every field the request implies: a page/result bound is contract-generated with post and domain; a clamp proof is contract-proof with post, domain, and model; no console.log is static-forbids with pattern "console.log". Never send only plain language when a checkable kind fits. Reply, title, and description: one short sentence each; never repeat these instructions.`;
     const expectedProposal: ExpectedProposal =
       kind === "node"
         ? { kind, file: currentFile || "main.js", mode: "append", contextBlockName: selectedBlock?.name }
         : kind === "test"
-          ? { kind, file: matchingTestFile || "main.test.js", mode: "append", contextBlockName: selectedBlock?.name }
+          ? { kind, file: testTarget, mode: "append", contextBlockName: selectedBlock?.name, inSourceTests: testTarget === currentFile && inSourceTestsUsed }
           : { kind, file: ".codecelot/rules", mode: "append", blockName: selectedBlock?.name, contextBlockName: selectedBlock?.name };
     // The chat bubble shows only the user's request; the template
     // above is instructions for the agent, kept in collapsed details.
@@ -8367,7 +8394,7 @@ export function App() {
       kind === "node"
         ? `Draft a new code block for ${currentFile || "the open file"}: ${text}`
         : kind === "test"
-          ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${matchingTestFile}: ${text}`
+          ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${testTarget}: ${text}`
           : `Draft a ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}`;
     void sendChat(ask, expectedProposal, false, undefined, { displayText });
   }
@@ -8495,7 +8522,16 @@ export function App() {
       log(summary);
       return { ok: result?.ok === true, summary };
     }
-    const isTestFile = /\.test\.(js|mjs|cjs)$/.test(proposal.file);
+    const suiteForProposal = chosenNativeSuite();
+    const liveTestIssues = testPlacementIssues(proposal, {
+      inSourceTestsUsed,
+      nativeRunner: suiteForProposal && !("error" in suiteForProposal)
+        ? suiteForProposal.runner : null,
+    });
+    if (liveTestIssues.length) {
+      throw new Error(`Test placement needs fixing before it can be applied: ${formatTestPlacementIssues(liveTestIssues)} Nothing was changed.`);
+    }
+    const isTestFile = /\.(test|spec)\.(js|mjs|cjs|jsx|ts|mts|cts|tsx)$/.test(proposal.file);
     const existing = projectFiles.find((file) => file.path === proposal.file);
     let baseText = existing?.text ?? "";
     let fileExisted = Boolean(existing);
@@ -8511,7 +8547,7 @@ export function App() {
     if (isTestFile && !baseText.trim()) baseText = "// Unit tests.\n";
     // Append mode never replaces an existing block, even when blockName
     // matches one; a duplicate declared name throws before any write.
-    const nextText = applyProposalToText(baseText, proposal);
+    const nextText = applyProposalToText(baseText, { ...proposal, testIssues: undefined });
     await apiJson(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(proposal.file)}`, {
       method: "PUT",
       body: nextText,
@@ -10050,7 +10086,7 @@ export function App() {
                   <span className="lightbulb" title={tabHelp["Unit tests"]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 <p className="panelText">
-                  {scopeName ? `Tests for ${scopeName}` : `Tests for ${currentFile || "this file"}`} · {matchingTestFile}
+                  {scopeName ? `Tests for ${scopeName}` : `Tests for ${currentFile || "this file"}`} · {matchingTestPath}
                 </p>
                 <div className="panelActions testRunActions">
                   <button type="button" className="magentaButton" disabled={Boolean(busy) || selectedTests.length === 0} title={scopeName ? `Run tests for ${scopeName}` : "Select a block first"} onClick={() => void runTestsScope("selected")}>
@@ -10120,7 +10156,7 @@ export function App() {
                   {visibleTests.length} shown · {fileTests.length} in file · {collectedTests.length} in project
                   {testResults.length ? ` · ${testResults.filter((result) => result.ok).length}/${testResults.length} passed` : " · not run yet"}
                 </p>
-                {visibleTests.length === 0 ? <p className="panelText">No tests yet. Add one, or write test(...) in {matchingTestFile}.</p> : null}
+                {visibleTests.length === 0 ? <p className="panelText">No tests yet. Add one, or write test(...) in {matchingTestPath}.</p> : null}
                 {groupedVisibleTests.map(([group, tests]) => (
                   <div key={group} className="testGroup">
                     <div className="testGroupHeading">
@@ -11073,6 +11109,12 @@ export function App() {
                               })
                               : proposal.ruleIssues ?? [];
                             const proposalRuleErrors = ruleValidationErrors(proposalRuleIssues);
+                            const cardSuite = chosenNativeSuite();
+                            const proposalTestIssues = testPlacementIssues(proposal, {
+                              inSourceTestsUsed,
+                              nativeRunner: cardSuite && !("error" in cardSuite)
+                                ? cardSuite.runner : null,
+                            });
                             return (
                             <div key={proposalIndex} className="proposalCard">
                               <strong>{proposal.state === "pending" ? "Proposal ready — not applied yet" : `Proposal ${proposal.state}`}: {proposal.title}</strong>
@@ -11099,6 +11141,19 @@ export function App() {
                                   </ul>
                                 </div>
                               ) : null}
+                              {proposalTestIssues.length ? (
+                                <div className="ruleValidationIssues" role="alert">
+                                  <strong>This drafted test needs fixing before Accept:</strong>
+                                  <ul>
+                                    {proposalTestIssues.map((issue, issueIndex) => (
+                                      <li key={issueIndex} className="ruleValidationError">
+                                        <i className="fa-solid fa-circle-exclamation" aria-hidden="true" />{" "}
+                                        <strong>{issue.field}:</strong> {issue.message} <span>Fix: {issue.suggestion}</span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              ) : null}
                               <details>
                                 <summary>{proposal.file === ".codecelot/rules" ? "Structured rule" : "Code"}</summary>
                                 <pre className="stackTrace">{proposal.rule ? JSON.stringify(proposal.rule, null, 2) : proposal.newCode}</pre>
@@ -11107,9 +11162,9 @@ export function App() {
                                 <div className="panelActions">
                                   <button
                                     type="button"
-                                    disabled={Boolean(busy) || proposalRuleErrors.length > 0}
-                                    title={proposalRuleErrors.length
-                                      ? "Fix the rule definition errors above, or Reject and ask the agent to redraft it."
+                                    disabled={Boolean(busy) || proposalRuleErrors.length > 0 || proposalTestIssues.length > 0}
+                                    title={proposalRuleErrors.length || proposalTestIssues.length
+                                      ? "Fix the errors above, or Reject and ask the agent to redraft it."
                                       : undefined}
                                     onClick={() => void resolveProposal(entryIndex, proposalIndex, true)}
                                   >

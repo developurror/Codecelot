@@ -117,7 +117,12 @@ import/export lines are stripped, every block from every script file is
 collected into one registry, and blocks call each other across files.
 Run graph executes boxes in dependency order and writes input, output or
 error, and time into each box's status view; a failed box turns red.
-Unit tests live in `.test.js` files, either as a spec
+Unit tests live in the matching test file beside the source
+(`PostCard.vue` -> `PostCard.test.ts`, native suite `expect`
+assertions), never inside the component/source unless the project
+already uses in-source Vitest tests; agent writes that misplace a
+test or use `assertTrue` in a native file are refused with the fix.
+Codecelot's own spec cards live in `.test.js`, either as a spec
 (`test("block", "what it should do", { input, expected })`) or as a
 function with `assertEqual`, `assertTrue`, and `assertThrows`. Rules are
 per block plus project-wide and labelled by how they were checked:

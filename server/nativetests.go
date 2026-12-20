@@ -300,9 +300,17 @@ func nativeSuitesData(projectRoot string) (map[string]any, string) {
 			"chosen": chosen != nil && chosen.ID == suite.ID,
 		})
 	}
+	inSourceEvidence := projectInSourceVitest(projectRoot)
+	placement := map[string]any{
+		"pattern":          "matching test file beside the source: PostCard.vue or PostCard.ts -> PostCard.test.ts, plain JS -> .test.js (an existing nearby test folder convention wins)",
+		"inSourceVitest":   inSourceEvidence != "",
+		"inSourceEvidence": inSourceEvidence,
+		"guidance":         "Never put a test inside the component/source file or use import.meta.vitest in-source tests unless inSourceVitest is true. A native .test.ts uses the suite's expect(...) assertions; assertTrue/assertEqual/assertThrows exist only in Codecelot's own .test.js harness and are not defined in native test files.",
+	}
 	data := map[string]any{
-		"nativeSuites": listed,
-		"choice":       choice,
+		"nativeSuites":  listed,
+		"choice":        choice,
+		"testPlacement": placement,
 	}
 	if chosen == nil {
 		data["chosenSuite"] = nil
@@ -322,7 +330,10 @@ func nativeSuitesData(projectRoot string) (map[string]any, string) {
 	if explicit {
 		origin = "chosen by the user in the Unit tests panel"
 	}
-	summary := fmt.Sprintf("native suite: %s (%s, %s), command %q in %s; run it with run_native_tests",
+	summary := fmt.Sprintf("native suite: %s (%s, %s), command %q in %s; run it with run_native_tests. Tests go in the matching test file beside the source (PostCard.vue -> PostCard.test.ts) with the suite's expect assertions, never inside the component or with assertTrue",
 		chosen.Label, chosen.Evidence, origin, strings.Join(chosen.Command, " "), where)
+	if inSourceEvidence != "" {
+		summary += fmt.Sprintf("; this project already uses in-source Vitest tests (%s), so that style is allowed here", inSourceEvidence)
+	}
 	return data, summary
 }

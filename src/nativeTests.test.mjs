@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   detectNativeSuites,
+  harnessTestFile,
+  matchingTestFile,
   parseNativeResult,
   splitCustomCommand,
+  usesInSourceVitest,
 } from "./nativeTests.ts";
 
 const suite = (runner) => ({ runner, label: runner, dir: "", command: [runner] });
@@ -118,4 +121,16 @@ test("missing runner and no tests are plain errors", () => {
   const none = parseNativeResult(suite("vitest"), 1, "No test files found, exiting with code 1", "");
   assert.equal(none.status, "error");
   assert.match(none.summary, /no tests found/);
+});
+
+test("matching test file sits beside the source, never the source itself", () => {
+  assert.equal(matchingTestFile("client/src/components/PostCard.vue"), "client/src/components/PostCard.test.ts");
+  assert.equal(matchingTestFile("src/PostCard.ts"), "src/PostCard.test.ts");
+  assert.equal(matchingTestFile("src/Card.tsx"), "src/Card.test.tsx");
+  assert.equal(matchingTestFile("src/math.js"), "src/math.test.js");
+  assert.equal(matchingTestFile("src/PostCard.test.ts"), "src/PostCard.test.ts");
+  assert.equal(harnessTestFile("client/src/components/PostCard.vue"), "client/src/components/PostCard.test.js");
+  assert.equal(usesInSourceVitest([{ path: "src/a.ts", text: "if (import.meta.vitest) {}" }]), true);
+  assert.equal(usesInSourceVitest([{ path: "vitest.config.ts", text: "test: { includeSource: ['src/**/*'] }" }]), true);
+  assert.equal(usesInSourceVitest([{ path: "src/a.ts", text: "export const a = 1;" }]), false);
 });

@@ -140,8 +140,10 @@ func TestDraftTestPromptCarriesHarnessContract(t *testing.T) {
 			t.Fatalf("draft prompt missing %q: %s", want, prompt)
 		}
 	}
-	if !strings.Contains(agentSystemPrompt, "Test harness contract") {
-		t.Fatal("system prompt missing harness contract")
+	if !strings.Contains(agentSystemPrompt, "Test placement contract") ||
+		!strings.Contains(agentSystemPrompt, "PostCard.test.ts") ||
+		!strings.Contains(agentSystemPrompt, "assertTrue/assertEqual/assertThrows are not defined there") {
+		t.Fatal("system prompt missing test placement contract")
 	}
 }
 

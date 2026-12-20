@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyProposalToText, normalizeProposal, proposalActionLabel, proposalSummary, ruleFromProposal, stripEchoedInstructions } from "./proposals.ts";
+import { applyProposalToText, normalizeProposal, proposalActionLabel, proposalSummary, ruleFromProposal, stripEchoedInstructions, testPlacementIssues } from "./proposals.ts";
 
 const catFile = `class Cat {
 \tconstructor(color) {
@@ -273,4 +273,49 @@ test("normalizeProposal carries rule definition errors for drafts", () => {
       post: "result >= 1", domain: { page: { min: 0, max: 200 } }, cases: 100, seed: 1 },
   });
   assert.equal(good.ruleIssues, undefined);
+});
+
+test("test placement: in-source test in a component is refused with the matching file", () => {
+  const code = "if (import.meta.vitest) { const { test } = import.meta.vitest; test(\"renders\", () => { assertTrue(true); }); }";
+  const issues = testPlacementIssues({
+    file: "client/src/components/PostCard.vue", mode: "append", newCode: code,
+  });
+  assert.equal(issues.length, 1);
+  assert.match(issues[0].message, /in-source Vitest/);
+  assert.match(issues[0].suggestion, /PostCard\.test\.ts/);
+  // A project that already uses in-source tests may keep that style.
+  assert.deepEqual(testPlacementIssues(
+    { file: "client/src/components/PostCard.vue", mode: "append", newCode: code },
+    { inSourceTestsUsed: true },
+  ), []);
+  const proposal = normalizeProposal({
+    title: "PostCard test", file: "client/src/components/PostCard.vue",
+    mode: "append", newCode: code,
+  });
+  assert.equal(proposal.testIssues.length, 1);
+  assert.throws(() => applyProposalToText("<script setup></script>", proposal), /PostCard\.test\.ts/);
+});
+
+test("test placement: assertTrue is not defined in a native .test.ts", () => {
+  const issues = testPlacementIssues({
+    file: "client/src/components/PostCard.test.ts", mode: "append",
+    newCode: 'test("renders", () => { assertTrue(true); });',
+  });
+  assert.equal(issues.length, 1);
+  assert.match(issues[0].message, /assertTrue is not defined/);
+  assert.match(issues[0].suggestion, /expect\(value\)\.toBe\(true\)/);
+  assert.deepEqual(testPlacementIssues({
+    file: "client/src/components/PostCard.test.ts", mode: "append",
+    newCode: 'import { expect, it } from "vitest"; it("renders", () => { expect(true).toBe(true); });',
+  }), []);
+  // The same helper is correct in Codecelot's .test.js harness.
+  assert.deepEqual(testPlacementIssues({
+    file: "src/math.test.js", mode: "append",
+    newCode: 'test("adds", () => { assertTrue(true); });',
+  }), []);
+  // But not when the chosen native suite owns .test.js files.
+  assert.equal(testPlacementIssues(
+    { file: "src/math.test.js", mode: "append", newCode: 'test("adds", () => { assertTrue(true); });' },
+    { nativeRunner: "vitest" },
+  ).length, 1);
 });
