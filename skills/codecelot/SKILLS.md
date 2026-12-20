@@ -243,10 +243,12 @@ your reply with exactly one fenced json block in exactly this shape:
 
 Draft turns ask for exactly one proposal for a known target:
 
-- Draft a code block: `file` is the open file, `"mode":"append"`,
-  `blockName` is the name of the new block declared in `newCode`, and
-  `newCode` is only the new block. The selected block is
-  context/example only; never replace, remove, or rename it.
+- Draft a component: component is universal—a function, data,
+  class, UI component, API client/handler, whole-file module, or
+  abstract system representation. `file` is the open file,
+  `"mode":"append"`, `blockName` names the new component declared in
+  `newCode`, and `newCode` is only it plus supporting declarations.
+  The selected block is context/example only; never replace it.
 - Draft a unit test: `file` is the matching test file beside the
   source (`PostCard.test.ts` for `PostCard.vue`), `"mode":"append"`,
   `blockName` is the block under test, `newCode` is the test code

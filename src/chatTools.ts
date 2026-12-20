@@ -232,7 +232,7 @@ export type DraftKind = "node" | "test" | "rule";
 // file instead of its matching test file.
 export function cleanDraftRequest(kind: DraftKind, text: string): string {
   const leads: Record<DraftKind, RegExp> = {
-    node: /^draft a new code block(?:\s+for\s+(?:the open file|\S+))?\s*:\s*/i,
+    node: /^draft (?:a new component|current new node|a new code block|a new node)(?:\s+for\s+(?:the open file|\S+))?\s*:\s*/i,
     test: /^draft a new unit test(?:\s+for\s+.+?)?(?:\s+in\s+\S+)?\s*:\s*/i,
     rule: /^draft a new (?:project-wide rule|rule(?:\s+for\s+\S+)?)\s*:\s*/i,
   };
@@ -249,7 +249,7 @@ export function cleanDraftRequest(kind: DraftKind, text: string): string {
 function cleanDuplicatedDraftDisplay(display: string): string {
   const prefixes: { kind: DraftKind; prefix: RegExp }[] = [
     { kind: "test", prefix: /^(Draft a new unit test(?: for .+?)? in .+?):\s*([\s\S]*)$/ },
-    { kind: "node", prefix: /^(Draft a new code block for .+?):\s*([\s\S]*)$/ },
+    { kind: "node", prefix: /^(Draft a new (?:component|code block) for .+?):\s*([\s\S]*)$/ },
     { kind: "rule", prefix: /^(Draft a (?:new )?(?:project-wide rule|rule for .+?)):\s*([\s\S]*)$/ },
   ];
   for (const { kind, prefix } of prefixes) {
@@ -265,15 +265,15 @@ function cleanDuplicatedDraftDisplay(display: string): string {
 // saved before displayText existed: the template wrapped the user's
 // words in instructions meant for the agent, not for the chat bubble.
 function legacyDraftDisplay(text: string): string {
-  const drafts: { prefix: RegExp; marker: string; label: string }[] = [
+  const drafts: { prefix: RegExp; marker: string | string[]; label: string }[] = [
     {
       prefix: /^Draft a new (project-wide rule|rule for .+?): /,
       marker: '. Use file ".codecelot/rules"',
       label: "Draft a $1",
     },
     {
-      prefix: /^Draft a new (code block for .+?): /,
-      marker: ". Propose it as new code appended to that file",
+      prefix: /^Draft a new ((?:component|code block) for .+?): /,
+      marker: [". Component is universal:", ". Propose it as new code appended to that file"],
       label: "Draft a new $1",
     },
     {
@@ -285,7 +285,11 @@ function legacyDraftDisplay(text: string): string {
   for (const draft of drafts) {
     const prefix = draft.prefix.exec(text);
     if (!prefix) continue;
-    const markerAt = text.indexOf(draft.marker, prefix[0].length);
+    const markers = Array.isArray(draft.marker) ? draft.marker : [draft.marker];
+    const markerAt = markers
+      .map((marker) => text.indexOf(marker, prefix[0].length))
+      .filter((at) => at >= 0)
+      .sort((a, b) => a - b)[0] ?? -1;
     if (markerAt < 0) continue;
     const request = text.slice(prefix[0].length, markerAt).trim().replace(/\.\.$/, ".");
     if (request) return cleanDuplicatedDraftDisplay(`${draft.label.replace("$1", prefix[1])}: ${request}`);

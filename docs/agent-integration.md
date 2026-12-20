@@ -294,7 +294,7 @@ work that needs it.
 | Tier | Tasks | Default (Google AI Studio preset) |
 | --- | --- | --- |
 | Light | Draft a description, docstring, commit message, rename suggestions, explain one block briefly, draft a unit test or rule from a short description | `gemini-3.5-flash-lite` (or Gemma 4) |
-| Standard | Chat about one file, explain an error, draft a node, fix one block, Ask-agent from an annotation | `gemini-3.8-flash` |
+| Standard | Chat about one file, explain an error, draft a component, fix one block, Ask-agent from an annotation | `gemini-3.8-flash` |
 | Heavy | Multi-file change, debugging across the graph, architecture questions, auto-fix attempts, long chains of tool calls | `gemini-4-hydrogen` |
 
 ### How is it made?

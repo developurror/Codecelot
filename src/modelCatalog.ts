@@ -195,7 +195,7 @@ export const harnessModelOptions: HarnessModelOption[] = [
 
 export const tierJobLabels: Record<TaskTier, string> = {
   light: "Draft tests/rules, docstrings, brief explanations",
-  standard: "Chat, Ask agent, draft a node, fix one block",
+  standard: "Chat, Ask agent, draft a component, fix one block",
   heavy: "Auto-fix, multi-file work, hard debugging",
 };
 

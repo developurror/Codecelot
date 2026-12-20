@@ -975,8 +975,8 @@ func draftProposalPrompt(expected *expectedProposal) string {
 	var example, meaning string
 	switch normalized.Kind {
 	case "node":
-		example = fmt.Sprintf(`{"proposals":[{"title":"...","file":%q,"blockName":"NewBlockName","mode":"append","description":"...","newCode":"..."}]}`, normalized.File)
-		meaning = "blockName is the name of the NEW block declared in newCode, never an existing block. newCode is only the new appended code."
+		example = fmt.Sprintf(`{"proposals":[{"title":"...","file":%q,"blockName":"NewComponentName","mode":"append","description":"...","newCode":"..."}]}`, normalized.File)
+		meaning = "Component is universal: choose the form the request and project call for—a function, data, class, UI component, API client or handler, whole-file module, or abstract representation of a larger system. blockName is the name of the NEW component declared in newCode, never an existing block. newCode is only the new component and its supporting declarations."
 	case "test":
 		example = fmt.Sprintf(`{"proposals":[{"title":"...","file":%q,"blockName":%q,"mode":"append","description":"...","newCode":"..."}]}`, normalized.File, normalized.ContextBlockName)
 		meaning = "blockName names the block under test; the test itself is appended and replaces nothing."
@@ -2249,7 +2249,7 @@ func recoverDraftProposal(reply string, expected expectedProposal) (string, []pr
 		return strings.TrimSpace(reply), []proposal{}
 	}
 	titles := map[string]string{
-		"node": "Drafted code block",
+		"node": "Drafted component",
 		"test": "Drafted unit test",
 		"rule": "Drafted rule",
 	}
