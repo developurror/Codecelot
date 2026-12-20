@@ -577,7 +577,7 @@ test("eslint and skills tab wiring, duplicates removed", () => {
   assert.doesNotMatch(app, /already loads with chat when its switch is on/);
   assert.match(styles, /\.skillList \{/);
   // One copy action per bundled skill in the modal, from one list.
-  assert.match(app, /\["CODECELOT\.md", "RULE\.md"\]\.map/);
+  assert.match(app, /\["CODECELOT\.md", "RULE\.md", "TDD\.md"\]\.map/);
   // Skills UI: Add skill opens a modal form, the list refreshes itself
   // after adding (no Refresh button). Load all skills flips every
   // individual switch (bulk toggle, in-between state shown); there is

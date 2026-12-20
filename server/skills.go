@@ -24,6 +24,9 @@ var bundledCodecelotSkill string
 //go:embed skills/rule/RULE.md
 var bundledRuleSkill string
 
+//go:embed skills/tdd/TDD.md
+var bundledTDDSkill string
+
 // maxSkillBytes caps the total skill text sent to a model, headers
 // included, so a huge SKILLS.md cannot crowd out the code context.
 const maxSkillBytes = 32 << 10 // 32 KiB

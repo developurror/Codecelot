@@ -126,9 +126,10 @@ Early. This repo has:
 - project ESLint diagnostics in the editor and on the graph (the
   project's own ESLint and config, run in the agent container), with
   a Fix with ESLint button and opt-in fix on save
-- Skills tab: two bundled skills (`CODECELOT.md` for working in
+- Skills tab: three bundled skills (`CODECELOT.md` for working in
   the editor, `RULE.md` for clean, safe, fast code and effective
-  rules; always listed, on by default, load as-is, no file needed)
+  rules, `TDD.md` for agreeing minimum specs/limits and writing
+  tests and rules first; always listed, on by default, load as-is)
   plus every agent instruction file (`SKILLS.md`, `AGENTS.md`,
   `CLAUDE.md`, Cursor rules, Copilot instructions, `skills/*.md`) in
   one place — view, edit, add, Load all skills, or switch each one
@@ -247,11 +248,12 @@ edit, add new ones from the Add skill button, and switch which ones
 load with chat — Load all skills flips every switch, and a skill that
 is on is loaded (direct chat adds the enabled skills to the system
 prompt, capped at 32 KiB; harness chat is told to read exactly the
-enabled written files). Two bundled skills are always listed with a bundled badge and
+enabled written files). Three bundled skills are always listed with a bundled badge and
 enabled by default, loading directly with no project file needed:
-`CODECELOT.md` explains Codecelot itself, and `RULE.md` teaches
-clean, safe, fast code and how to write rules the checker can
-check. To customize one, Write a copy creates an editable file
+`CODECELOT.md` explains Codecelot itself, `RULE.md` teaches
+clean, safe, fast code and checkable rules, and `TDD.md` teaches
+agreeing minimum specs (tests) and limits (rules) before coding,
+then writing both first. To customize one, Write a copy creates an editable file
 beside its bundled entry and loads the copy instead — only one
 version of each ever loads. The wand button asks your
 agent to improve a written skill; it proposes a change in chat and

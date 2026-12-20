@@ -299,7 +299,7 @@ const builtInTools = [
       switch: ["boolean", "Switch to it after creating."],
     }, ["name"]) },
   { name: "list_skills", annotations: checkAnnotations,
-    description: "List agent skills with enabled-for-loading state. Two bundled skills always appear as virtual CODECELOT.md and RULE.md (bundled true, written false — their text is in your prompt when enabled); a written file with the same name is its copy and the two never load together. The user toggles loading in the Skills tab.",
+    description: "List agent skills with enabled-for-loading state. Three bundled skills always appear as virtual CODECELOT.md, RULE.md, and TDD.md (bundled true, written false — their text is in your prompt when enabled); a written file with the same name is its copy and bundled/copy never load together. The user toggles loading in the Skills tab.",
     inputSchema: objectSchema({}) },
   { name: "propose_skill_change", annotations: writeAnnotations,
     description: "Propose an improvement to one agent skill file for user Accept/Reject with diff. Path must be a skill file. Nothing written until accepted; accepting checkpoints first. path+content or path+oldText+newText.",

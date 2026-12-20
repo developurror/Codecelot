@@ -532,7 +532,7 @@ const tabHelp: Record<InspectorTab, string> = {
   Run: "Run package and manual commands in the agent container, or copy host commands for compose and Dockerfile projects. Monitor lives in Performance.",
   History: "Timeline snapshots of the open file (automatic on edit pauses, save, and around agent writes; restore or diff any of them) and Git: branch, stage, discard, commit, push, pull, log, diff. No credentials are stored; a remote that needs a login fails plainly.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API and Harness (OpenCode) share the same tools over MCP: read, write, and run checks, each allowed, asked, or denied in Settings ▸ Agent ▸ Tool permissions. Edits take a checkpoint first; proposals wait for your Accept.",
-  Skills: "Two bundled skills, always listed and on by default, loading as-is with no file needed: CODECELOT.md (working in the editor) and RULE.md (clean, safe, fast code and effective rules). Plus every agent skill file here: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. Load all skills switches every skill on or off; each skill also has its own switch. Writing a copy of a bundled skill creates an editable file you can use instead — only one version of each loads. Ask the agent to improve a written skill and it proposes a change for your Accept.",
+  Skills: "Three bundled skills, always listed and on by default, loading as-is with no file needed: CODECELOT.md (working in the editor), RULE.md (clean, safe, fast code and effective rules), and TDD.md (agree minimum specs and limits, write tests and rules first). Plus every agent skill file here: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. Load all skills switches every skill on or off; each skill also has its own switch. Writing a copy of a bundled skill creates an editable file you can use instead — only one version of each loads. Ask the agent to improve a written skill and it proposes a change for your Accept.",
   Console: "Output from runs, tests, rules, and Debugger, plus a real terminal shell in the agent container.",
   About: "What this version does, and where its settings and metadata live.",
 };
@@ -9576,7 +9576,7 @@ export function App() {
   };
 
   // addBundledSkillCopy writes an editable copy of one bundled
-  // skill (CODECELOT.md or RULE.md) into the project. The bundled
+  // skill (CODECELOT.md, RULE.md, or TDD.md) into the project. The bundled
   // entry stays listed beside it; the copy takes over loading, so
   // only one version of that skill is ever sent to chat.
   const addBundledSkillCopy = async (path: string) => {
@@ -10825,7 +10825,7 @@ export function App() {
                     <span className="lightbulb" title="Switches every skill on or off. Each skill also has its own switch; a skill that is on is loaded with chat (direct chat adds enabled skills to the system prompt, capped at 32 KiB; harness chat reads the enabled written files and gets the bundled text in its prompt). The bundled skill and a written copy never load together: Load all keeps the version in use."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                   </div>
                   {skillsNote ? <p className="skillsNote">{skillsNote}</p> : null}
-                  {!project ? <p className="skillsEmpty">Open a project to see its skills. The bundled editor skill is listed for every project.</p> : null}
+                  {!project ? <p className="skillsEmpty">Open a project to see its skills. The bundled skills are listed for every project.</p> : null}
                   <ul className="skillList">
                     {skillFiles.map((file) => (
                       <li key={file.id} className={`skillRow${file.enabled ? "" : " skillDisabled"}${skillDraft?.id === file.id ? " skillSelected" : ""}`}>
@@ -10834,7 +10834,7 @@ export function App() {
                         {file.bundled ? <span className="skillBadge">bundled</span> : null}
                         {file.copy ? <span className="skillBadge">copy</span> : null}
                         {!file.bundled && !file.copy ? <span className="skillLabel">{file.label}</span> : null}
-                        <button type="button" className="iconButton" title={file.bundled ? "View the bundled editor skill here. Write a copy to customize it." : "View and edit here"} onClick={() => void openSkillDraft(file)}>
+                        <button type="button" className="iconButton" title={file.bundled ? "View the bundled skill here. Write a copy to customize it." : "View and edit here"} onClick={() => void openSkillDraft(file)}>
                           <i className="fa-solid fa-pen" aria-hidden="true" />
                         </button>
                         <button
@@ -10936,7 +10936,7 @@ export function App() {
                     <div className="modal skillAddModal" role="dialog" aria-modal="true" aria-label="Add a skill" onClick={(event) => event.stopPropagation()}>
                       <h2>Add a skill</h2>
                       <p className="panelText skillModalText">
-                        Create a skill file by name or path. The bundled skills (CODECELOT.md and RULE.md) already load as-is; write a copy only to customize one.
+                        Create a skill file by name or path. The bundled skills (CODECELOT.md, RULE.md, and TDD.md) already load as-is; write a copy only to customize one.
                       </p>
                       <label className="skillAddField">
                         Skill name or path
@@ -10954,7 +10954,7 @@ export function App() {
                       </label>
                       {skillsNote ? <p className="skillsNote skillModalNote">{skillsNote}</p> : null}
                       <div className="skillModalActions">
-                        {["CODECELOT.md", "RULE.md"].map((path) => (
+                        {["CODECELOT.md", "RULE.md", "TDD.md"].map((path) => (
                           <button
                             key={path}
                             type="button"
