@@ -65,8 +65,10 @@ const proposalProperties = {
   mode: ["string", "append, replace, or file (whole file)."],
   newCode: ["string", "Complete new code for the block, append, or whole file."],
   content: ["string", "Complete whole-file content."],
-  oldText: ["string", "Exact existing text to replace."],
+  oldText: ["string", "Existing text to replace; whitespace differences are matched when unique."],
   newText: ["string", "Text that replaces oldText."],
+  contextBefore: ["string", "Optional exact text before the edit, to pin which occurrence."],
+  contextAfter: ["string", "Optional exact text after the edit, to pin which occurrence."],
   description: ["string", "One short sentence: what the change does. Never repeat tool or draft instructions."],
   rule: ["object", "Structured rule for file .codecelot/rules: text, kind, pattern, pre/post/invariant, domain object, model, cases, seed. Accept stores it in .codecelot/project.json and checks it.", {
     properties: {
@@ -159,12 +161,14 @@ const builtInTools = [
       evidence: ["string", "Required for done/blocked."],
     }, ["id", "status"]) },
   { name: "edit_file", annotations: writeAnnotations,
-    description: "Replace exact text in one project file. A checkpoint is made before writing; the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
+    description: "Replace text in one project file. Exact oldText first; indentation/trailing-whitespace/blank-line/line-ending differences still match when the region is unique, with newText reindented. contextBefore/contextAfter anchors pin which occurrence. A checkpoint is made before writing; the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
     inputSchema: objectSchema({
       path: fileProperty,
-      oldText: ["string", "Exact existing text."],
+      oldText: ["string", "Existing text to replace."],
       newText: ["string", "Replacement text."],
       expectedOccurrences: ["integer", "How many times oldText must occur, default 1."],
+      contextBefore: ["string", "Optional exact text before the edit, to pin which occurrence."],
+      contextAfter: ["string", "Optional exact text after the edit, to pin which occurrence."],
     }, ["path", "oldText", "newText"]) },
   { name: "write_file", annotations: destructiveAnnotations,
     description: "Write a whole project file, creating folders as needed. A checkpoint is made before writing; the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source, never in-source (see test placement contract).",

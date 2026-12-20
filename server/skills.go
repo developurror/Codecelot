@@ -63,10 +63,18 @@ func (config serverConfig) loadProjectSkills(projectName string) loadedSkills {
 }
 
 // loadProjectSkillsFor loads enabled skills relevant to the turn.
-// Bundled RULE.md (12 KiB) only rides rule/proof turns and TDD.md
-// only build/test turns; resending all three every round was a large
-// slice of the 60-86k token turns. Project skills always load.
 func (config serverConfig) loadProjectSkillsFor(projectName, hint string) loadedSkills {
+	return config.loadProjectSkillsMode(projectName, hint, true)
+}
+
+// loadProjectSkillsMode loads enabled skills relevant to the turn.
+// Bundled RULE.md (12 KiB) only rides rule/proof/performance turns
+// and TDD.md only test/new-build turns; CODECELOT.md and RULE.md
+// send core sections plus the situational ones the request touches
+// (see tokendiet.go). Resending all three whole every round was a
+// large slice of the 131k-token todo turn. Project skills always
+// load in full.
+func (config serverConfig) loadProjectSkillsMode(projectName, hint string, toolsEnabled bool) loadedSkills {
 	loaded := loadedSkills{Files: []string{}}
 	projectRoot, err := resolveProjectRoot(config.workspaceRoot, projectName)
 	if err != nil {
@@ -82,11 +90,11 @@ func (config serverConfig) loadProjectSkillsFor(projectName, hint string) loaded
 	for _, skill := range config.skillCandidates(projectName, projectRoot) {
 		if skill.Bundled && skill.Group == "rule" &&
 			!strings.Contains(lowerHint, "rule") && !strings.Contains(lowerHint, "proof") &&
-			!strings.Contains(lowerHint, "law") {
+			!strings.Contains(lowerHint, "law") && !strings.Contains(lowerHint, "performance") &&
+			!strings.Contains(lowerHint, "slow") {
 			continue
 		}
-		if skill.Bundled && skill.Group == "tdd" &&
-			!taskVerbPattern.MatchString(hint) && !strings.Contains(lowerHint, "test") {
+		if skill.Bundled && skill.Group == "tdd" && !tddRelevant(hint) {
 			continue
 		}
 		if text.Len() >= maxSkillBytes {
@@ -113,6 +121,9 @@ func (config serverConfig) loadProjectSkillsFor(projectName, hint string) loaded
 				continue
 			}
 			content, truncated = read, readTruncated
+		}
+		if skill.Group != "" {
+			content = relevantSkillText(skill.Group, content, hint, toolsEnabled)
 		}
 		if strings.TrimSpace(content) == "" {
 			continue

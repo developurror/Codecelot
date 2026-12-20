@@ -445,8 +445,22 @@ func (config serverConfig) handleAgentSkillRead(response http.ResponseWriter, re
 	// written copy with the same display name. A bare path with no
 	// copy on disk still resolves to the bundled text.
 	if def, isBundled := bundledSkillByID(request.URL.Query().Get("id")); isBundled {
+		content := def.Content
+		// Harness turns pass a relevance hint: same section filter
+		// and rule/tdd gating as direct chat (tokendiet.go). No hint
+		// (Skills tab viewing) returns the full text.
+		if hint := request.URL.Query().Get("hint"); hint != "" {
+			lowerHint := strings.ToLower(hint)
+			if def.Group == "rule" && !hintHas(lowerHint, "rule", "proof", "law", "performance", "slow") {
+				content = ""
+			} else if def.Group == "tdd" && !tddRelevant(hint) {
+				content = ""
+			} else {
+				content = relevantSkillText(def.Group, content, hint, true)
+			}
+		}
 		writeJSON(response, http.StatusOK, map[string]any{
-			"id": def.ID, "path": def.Path, "content": def.Content,
+			"id": def.ID, "path": def.Path, "content": content,
 			"bundled": true, "copy": false, "written": false, "group": def.Group,
 		})
 		return

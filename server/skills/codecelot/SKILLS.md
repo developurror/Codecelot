@@ -164,8 +164,12 @@ Rules for tests:
   Nothing is written until they accept. Prefer it when the user should
   decide first, when the change is large, or when no checkpoint can be
   made.
-- `edit_file` replaces exact text and can require an exact occurrence
-  count. `write_file` writes a whole file and can refuse to overwrite
+- `edit_file` replaces text: exact first, and indentation/trailing-
+  whitespace/blank-line differences still match when the region is
+  unique (newText is reindented; the result says so). When oldText
+  repeats, add `contextBefore`/`contextAfter` exact anchors or more
+  surrounding lines instead of retrying blindly. `write_file` writes
+  a whole file and can refuse to overwrite
   with `createOnly`. `apply_change` applies a block append/replace,
   whole-file, or exact-text change now.
 - Direct writes checkpoint first through the agent container. Without
