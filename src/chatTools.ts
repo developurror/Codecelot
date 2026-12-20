@@ -223,6 +223,44 @@ export interface ChatDisplayEntry {
   displayText?: string;
 }
 
+export type DraftKind = "node" | "test" | "rule";
+
+// cleanDraftRequest removes a redundant generated-style lead from the
+// user's draft text. The draft box already names the job and target;
+// keeping a lead such as "Draft a new unit test in PostCard.vue:"
+// would duplicate the generated prefix and could point at the source
+// file instead of its matching test file.
+export function cleanDraftRequest(kind: DraftKind, text: string): string {
+  const leads: Record<DraftKind, RegExp> = {
+    node: /^draft a new code block(?:\s+for\s+(?:the open file|\S+))?\s*:\s*/i,
+    test: /^draft a new unit test(?:\s+for\s+.+?)?(?:\s+in\s+\S+)?\s*:\s*/i,
+    rule: /^draft a new (?:project-wide rule|rule(?:\s+for\s+\S+)?)\s*:\s*/i,
+  };
+  let cleaned = text.trim();
+  while (leads[kind].test(cleaned)) {
+    cleaned = cleaned.replace(leads[kind], "").trim();
+  }
+  return cleaned;
+}
+
+// cleanDuplicatedDraftDisplay repairs a friendly bubble saved before
+// cleanDraftRequest existed: generated prefix first, then the same
+// draft lead again inside the request, sometimes with a wrong target.
+function cleanDuplicatedDraftDisplay(display: string): string {
+  const prefixes: { kind: DraftKind; prefix: RegExp }[] = [
+    { kind: "test", prefix: /^(Draft a new unit test(?: for .+?)? in .+?):\s*([\s\S]*)$/ },
+    { kind: "node", prefix: /^(Draft a new code block for .+?):\s*([\s\S]*)$/ },
+    { kind: "rule", prefix: /^(Draft a (?:new )?(?:project-wide rule|rule for .+?)):\s*([\s\S]*)$/ },
+  ];
+  for (const { kind, prefix } of prefixes) {
+    const match = prefix.exec(display.trim());
+    if (!match) continue;
+    const request = cleanDraftRequest(kind, match[2]);
+    return request ? `${match[1]}: ${request}` : display.trim();
+  }
+  return display.trim();
+}
+
 // legacyDraftDisplay recovers the friendly request from a draft prompt
 // saved before displayText existed: the template wrapped the user's
 // words in instructions meant for the agent, not for the chat bubble.
@@ -250,7 +288,7 @@ function legacyDraftDisplay(text: string): string {
     const markerAt = text.indexOf(draft.marker, prefix[0].length);
     if (markerAt < 0) continue;
     const request = text.slice(prefix[0].length, markerAt).trim().replace(/\.\.$/, ".");
-    if (request) return `${draft.label.replace("$1", prefix[1])}: ${request}`;
+    if (request) return cleanDuplicatedDraftDisplay(`${draft.label.replace("$1", prefix[1])}: ${request}`);
   }
   return "";
 }
@@ -260,7 +298,7 @@ function legacyDraftDisplay(text: string): string {
 // text itself. The full prompt stays in text for the agent/history.
 export function chatDisplayText(entry: ChatDisplayEntry): string {
   const display = entry.displayText?.trim();
-  if (display) return display;
+  if (display) return cleanDuplicatedDraftDisplay(display);
   return legacyDraftDisplay(entry.text.trim()) || entry.text;
 }
 
@@ -268,7 +306,11 @@ export function chatDisplayText(entry: ChatDisplayEntry): string {
 // predates it, so saved history carries the friendly request beside
 // the full prompt instead of re-deriving it on every render.
 export function withChatDisplayText<T extends ChatDisplayEntry>(entry: T): T {
-  if (entry.displayText?.trim()) return entry;
+  const stored = entry.displayText?.trim();
+  if (stored) {
+    const display = cleanDuplicatedDraftDisplay(stored);
+    return display === stored ? entry : { ...entry, displayText: display };
+  }
   const display = legacyDraftDisplay(entry.text.trim());
   return display && display !== entry.text ? { ...entry, displayText: display } : entry;
 }
