@@ -615,6 +615,7 @@ function processView(entry) {
     status: entry.status,
     startedAt: entry.startedAt,
     exitCode: entry.exitCode,
+    exitSignal: entry.exitSignal || null,
     logs: entry.logs,
   };
 }
@@ -686,25 +687,66 @@ async function startProcess(project, dir, script, command) {
     entry.status = "failed";
     appendLog(`\n${error.message}\n`);
   });
-  child.on("close", (code) => {
-    if (entry.status === "running") entry.status = code === 0 ? "exited" : "failed";
+  child.on("close", (code, signal) => {
+    entry.closed = true;
+    entry.exitSignal = signal || null;
+    if (entry.status === "running" || entry.status === "stopping") {
+      // The wrapper (npm/sh) exiting is not proof the server
+      // grandchild died; stopProcess verifies the whole group.
+      entry.status = entry.stopRequested ? "stopping" : code === 0 ? "exited" : "failed";
+    }
     entry.exitCode = code;
   });
   processes.set(entry.id, entry);
   return entry;
 }
 
-// stopProcess kills the process group: SIGTERM, SIGKILL after 5 seconds.
-function stopProcess(id) {
+// stopProcess kills the whole process group and waits until it has
+// actually exited: SIGTERM first, SIGKILL after a grace period for
+// servers that ignore SIGTERM (npm wrappers included). Returning
+// "stopped" before the exit is verified is how a server kept
+// serving while every layer claimed it was stopped.
+async function stopProcess(id) {
   const entry = processes.get(Number(id));
   if (!entry) throw new Error("process not found");
-  if (entry.status !== "running") return entry;
-  entry.status = "stopped";
-  try { process.kill(-entry.child.pid, "SIGTERM"); } catch { entry.child.kill("SIGTERM"); }
-  setTimeout(() => {
-    try { process.kill(-entry.child.pid, "SIGKILL"); } catch { /* already gone */ }
-  }, 5000).unref();
-  return entry;
+  if (entry.status !== "running" && entry.status !== "stopping") return entry;
+  if (entry.stopPromise) return entry.stopPromise;
+  entry.stopRequested = true;
+  entry.status = "stopping";
+  const signalGroup = (signal) => {
+    try { process.kill(-entry.child.pid, signal); return true; } catch { /* group gone */ }
+    try { return entry.child.kill(signal); } catch { return false; }
+  };
+  const groupAlive = () => {
+    try { process.kill(-entry.child.pid, 0); return true; } catch { return false; }
+  };
+  const waitGroupGone = async (ms) => {
+    const deadline = Date.now() + ms;
+    while (groupAlive() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return !groupAlive();
+  };
+  entry.stopPromise = (async () => {
+    signalGroup("SIGTERM");
+    if (!await waitGroupGone(2000)) {
+      signalGroup("SIGKILL");
+      await waitGroupGone(3000);
+    }
+    if (!groupAlive()) {
+      entry.status = "stopped";
+    } else {
+      // Honest state: still alive after SIGKILL (unkillable wait,
+      // or a grandchild escaped the group). Callers must not claim
+      // the server stopped.
+      entry.status = "running";
+      entry.stopRequested = false;
+      entry.stopPromise = null;
+      entry.logs = (entry.logs + "\n[stop failed: process still running after SIGTERM and SIGKILL]\n").slice(-maxOutputBytes);
+    }
+    return entry;
+  })();
+  return entry.stopPromise;
 }
 
 
@@ -1678,7 +1720,7 @@ const server = createServer(async (request, response) => {
       sendJson(response, 200, { process: processView(entry), checkpoint: entry.checkpoint });
     } else if (request.method === "POST" && url.pathname === "/process/stop") {
       const body = await readBody(request);
-      sendJson(response, 200, { process: processView(stopProcess(body.id)) });
+      sendJson(response, 200, { process: processView(await stopProcess(body.id)) });
     } else if (request.method === "GET" && url.pathname === "/process") {
       const project = url.searchParams.get("project") || "";
       const list = [...processes.values()]
