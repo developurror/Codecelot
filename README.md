@@ -27,7 +27,7 @@ folder, and only that folder is shared with the editor.
   and replace, remappable shortcuts. Linting applies on save, never
   while you type. Language servers add diagnostics, completion, hover,
   go-to-definition, peek definition, rename, references, and code
-  actions. Settings ▸ Linting lists languages with their frameworks
+  actions. Settings ▸ Language support lists languages with their frameworks
   underneath (TypeScript/JavaScript with React, Vue, Angular, Svelte,
   Astro; Python, Go, Rust, C/C++, HTML/CSS/JSON/YAML and more bundled;
   Java, C#, PHP, Ruby, Swift, Dart and others when their open server is

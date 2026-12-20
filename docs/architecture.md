@@ -379,7 +379,7 @@ array form, regex finds, `path.resolve`/`join`,
 `fileURLToPath(new URL(...))`, `import.meta.dirname`; dynamic forms
 are skipped, first match wins), and VS Code settings, and
 layers them over Codecelot's lint settings with a named source per
-rule, shown in Settings ▸ Linting. Indent, trim, end-of-line, and
+rule, shown in Settings ▸ Language support. Indent, trim, end-of-line, and
 final-newline rules apply on save; config files are never rewritten.
 Vite aliases, then tsconfig aliases/baseUrl, resolve the Project
 panel's import/export connections across TS/Vue sources.
@@ -398,7 +398,7 @@ no diagnostics or completion in testing, so a project 3.x copy is
 named in the status note and the bundled standalone server runs
 instead. The editor syncs the whole file (block/member slices spliced
 back, unsaved edits included) after typing pauses for the configured
-delay (default 2.5s; Settings ▸ Linting can switch to on-save only),
+delay (default 2.5s; Settings ▸ Language support can switch to on-save only),
 polls diagnostics while the text is unchanged, and shows them in
 a strip above the editor, sandwiched under the first error line, and
 as badges on the graph blocks they fall in. Displayed diagnostics

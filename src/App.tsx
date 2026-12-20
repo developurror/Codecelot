@@ -729,7 +729,7 @@ export function App() {
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"General" | "Agent" | "Providers" | "Shortcuts" | "Linting">("General");
+  const [settingsTab, setSettingsTab] = useState<"General" | "Agent" | "Providers" | "Shortcuts" | "Language support" | "Linting">("General");
   const [languagePreview, setLanguagePreview] = useState<{
     label: string; languageId: string; code: string;
   } | null>(null);
@@ -1960,7 +1960,7 @@ export function App() {
 
   async function requestCompletion(triggerCharacter = "", typed?: { displayText: string; caret: number }) {
     if (!lspEnabled) {
-      log(lspStatus?.note || "Language server is off or unavailable for this file. Settings ▸ Linting has the toggle; the agent container must be running.");
+      log(lspStatus?.note || "Language server is off or unavailable for this file. Settings ▸ Language support has the toggle; the agent container must be running.");
       return;
     }
     const seq = ++completionSeqRef.current;
@@ -2250,7 +2250,7 @@ export function App() {
             ...previous,
             status: "error",
             error: lspStatus?.note
-              || "Language server is off or unavailable for this file. Settings ▸ Linting has the toggle; the agent container must be running.",
+              || "Language server is off or unavailable for this file. Settings ▸ Language support has the toggle; the agent container must be running.",
           }
         : previous);
       return;
@@ -13098,7 +13098,7 @@ export function App() {
           <div className="modal modalWide" role="dialog" aria-label="Settings" onClick={(event) => event.stopPropagation()}>
             <h2>Settings</h2>
             <nav className="settingsTabs" aria-label="Settings sections">
-              {(["General", "Agent", "Providers", "Shortcuts", "Linting"] as const).map((tab) => (
+              {(["General", "Agent", "Providers", "Shortcuts", "Language support", "Linting"] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -13726,7 +13726,7 @@ export function App() {
             <p className="panelText">Fixed typing behaviour, not remappable: Enter keeps indentation, brackets close themselves, Home goes to first text.</p>
               </>
             ) : null}
-            {settingsTab === "Linting" ? (
+            {settingsTab === "Language support" ? (
               <div className="settingsSection">
             <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Open LSP language servers run in the agent container (see list below; GDScript connects to Godot, external servers must be installed in the container). No VS Code extensions are run. Auto-detect uses file extension; a file pick wins, then detection, then the project pick for unknown extensions. With auto-detect off, the project pick is forced. Choices persist per project in browser settings. Project Prettier, Biome, and Stylelint run there too, only when you click Format/Check/Fix in the editor tools. tsconfig extends chains and Vite aliases (read statically, never executed) feed import wires. Agent skill files live in the Skills tab."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <Switch className="settingsSwitch" label="Honour project configs (EditorConfig, tsconfig, VS Code settings)" checked={settings.honourProjectConfigs} onChange={(checked) => setSettings((previous) => ({ ...previous, honourProjectConfigs: checked }))} />
@@ -13809,11 +13809,6 @@ export function App() {
                 </div>
               );
             })()}
-            <Switch className="settingsSwitch" label="Project ESLint in the agent container (diagnostics for JavaScript, TypeScript, and Vue; uses the project's own ESLint and config)" checked={settings.eslintEnabled} onChange={(checked) => setSettings((previous) => ({ ...previous, eslintEnabled: checked }))} />
-            <Switch className="settingsSwitch" label="ESLint fix on save (opt-in; off by default. The Fix with ESLint button in the editor always asks first by being clicked)" checked={settings.eslintFixOnSave} disabled={!settings.eslintEnabled} onChange={(checked) => setSettings((previous) => ({ ...previous, eslintFixOnSave: checked }))} />
-            <p className="panelText">
-              {eslintStatusLabel(eslintResult, settings.eslintEnabled, Boolean(currentFile) && eslintFileSupported(currentFile))}
-            </p>
             <label className="settingsRow">
               <span>Diagnostics update</span>
               <select
@@ -13904,7 +13899,7 @@ export function App() {
                                       return parts.join(" · ") || config.label;
                                     })()
                                   : config.detail || (kind === "eslint"
-                                    ? (settings.eslintEnabled ? "run in the agent container" : "detected; ESLint is off above")
+                                    ? (settings.eslintEnabled ? "run in the agent container" : "detected; ESLint is off in Settings ▸ Linting")
                                     : kind === "prettier" || kind === "biome" || kind === "stylelint"
                                       ? "explicit runs in the agent container"
                                       : config.label)}
@@ -13916,7 +13911,7 @@ export function App() {
                   })}
                 </div>
               ) : (
-                <p className="panelText">No project configs detected in {project}. Codecelot's built-in lint rules below apply.</p>
+                <p className="panelText">No project configs detected in {project}. Codecelot's built-in lint rules in Settings ▸ Linting apply.</p>
               )
             ) : (
               <p className="panelText">Open a project to see its detected configs.</p>
@@ -13942,7 +13937,16 @@ export function App() {
                 })()}
               </div>
             ) : null}
+              </div>
+            ) : null}
+            {settingsTab === "Linting" ? (
+              <div className="settingsSection">
             <h3>Linting <span className="lightbulb" title="Applied when you Save file, never while you type unless you opt in. Blocks keep the position they were written in."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            <Switch className="settingsSwitch" label="Project ESLint in the agent container (diagnostics for JavaScript, TypeScript, and Vue; uses the project's own ESLint and config)" checked={settings.eslintEnabled} onChange={(checked) => setSettings((previous) => ({ ...previous, eslintEnabled: checked }))} />
+            <Switch className="settingsSwitch" label="ESLint fix on save (opt-in; off by default. The Fix with ESLint button in the editor always asks first by being clicked)" checked={settings.eslintFixOnSave} disabled={!settings.eslintEnabled} onChange={(checked) => setSettings((previous) => ({ ...previous, eslintFixOnSave: checked }))} />
+            <p className="panelText">
+              {eslintStatusLabel(eslintResult, settings.eslintEnabled, Boolean(currentFile) && eslintFileSupported(currentFile))}
+            </p>
             <label className="settingsRow">
               <span>Indentation</span>
               <select
