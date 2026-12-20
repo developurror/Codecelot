@@ -672,11 +672,11 @@ test("agent rule draft persists structured rule, refreshes list, checks", () => 
   assert.match(app, /structured "rule" object/);
   assert.match(app, /contract-proof with post, domain, and model/);
   assert.match(app, /const rule = ruleFromProposal\(proposal\);/);
-  assert.match(app, /await saveMetadata\(nextMeta\);/);
+  assert.match(app, /if \(!await saveMetadata\(nextMeta\)\)/);
   assert.match(app, /setRuleDraft\(rules\);/);
-  assert.match(app, /setExpandedRules\(new Set\(\[rules\.length - 1\]\)\);/);
+  assert.match(app, /setExpandedRules\(new Set\(\[ruleIndex\]\)\);/);
   assert.match(app, /checkRulesAction\(\{ meta: nextMeta, fromAgent: true \}\)/);
-  assert.match(app, /Rule added to \.codecelot\/project\.json and checked/);
+  assert.match(app, /Rule verified in \.codecelot\/project\.json and checked/);
   assert.doesNotMatch(app, /put the rule in plain language as newCode/);
   assert.doesNotMatch(app, /Rule added\. Set how it is checked/);
 });
@@ -844,4 +844,21 @@ test("terminal panel surface is wired concisely", () => {
   assert.doesNotMatch(panel, /No shell: no pipes/);
   assert.match(styles, /\.terminalHost \{/);
   assert.match(styles, /\.terminalTab\.active/);
+});
+
+test("all proposal types verify persistence before applied", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  // File proposals: node, test, skill, replace, and whole-file.
+  assert.match(app, /Unsaved text is the real base for an append/);
+  assert.match(app, /has unsaved edits\. Save or discard them before applying this proposal/);
+  assert.match(app, /Proposal was not verified in \$\{proposal\.file\} after writing, so it is not marked applied/);
+  assert.match(app, /\[\.\.\.sources, \.\.\.liveSources, \.\.\.loaded\]/);
+  // Rules: fresh disk metadata, duplicate-safe, verified save.
+  assert.match(app, /Rules append to fresh disk metadata/);
+  assert.match(app, /duplicateIndex/);
+  assert.match(app, /Rule was not verified in \.codecelot\/project\.json, so it is not marked applied/);
+  assert.match(app, /metadata was not verified in \.codecelot\/project\.json after writing/);
+  // Auto-fix must not mark older unrelated pending proposals.
+  assert.match(app, /Mark only this auto-fix turn's proposals/);
+  assert.match(app, /entryIndex !== lastEntryIndex/);
 });
