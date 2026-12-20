@@ -13,6 +13,31 @@ Angular 22 project, fake-Godot TCP session, routing/version tests.
 Not yet: TextMate/tree-sitter grammars, Vue tsserver bridge, React
 graph polish, Unreal database/host decision, DAP.
 
+Update (same day): Settings ▸ Linting is now a hierarchy — language
+category, frameworks as subcategories — with auto-detect by file type,
+a manual project pick, a manual open-file pick (file wins; auto beats
+project so mixed projects stay correct; project fills unknown
+extensions; auto off forces the project pick), persisted per project.
+Clicking any language/framework row shows a syntax-highlighted code
+preview. Bundled in the agent image: TypeScript/JavaScript, React,
+Vue, Angular, Svelte, Astro, HTML, CSS, Tailwind, JSON, YAML,
+Markdown, Dockerfile, Bash, Prisma, C/C++ (clangd), Python
+(basedpyright), Go (gopls), Rust (rust-analyzer). GDScript connects to
+Godot. Reliable open servers not bundled (toolchain size or version
+matching) are selectable as "external" and run only when their fixed
+command is installed in the container, otherwise named plainly: Java
+(JDT LS, EPL-2.0), Kotlin, C#/F# (OmniSharp/FsAutoComplete, MIT), PHP
+(Phpactor, MIT; Intelephense excluded for proprietary terms), Ruby
+(Ruby LSP, MIT), Swift (SourceKit-LSP), Dart/Flutter, Elixir/Phoenix
+(ElixirLS), Erlang, Haskell (HLS), Scala (Metals), OCaml, Lua, Zig
+(ZLS), Julia, R, Perl, Clojure, PowerShell, Solidity. Frameworks
+sharing a language server (Next.js, Nuxt, Django/Flask/FastAPI,
+Spring, Laravel, Rails, ASP.NET/Unity, Flutter, Phoenix, Unreal, Qt,
+Godot) are listed under their language with marker detection. DAP
+adapters are named per language in the registry (js-debug, debugpy,
+Delve, CodeLLDB, Godot 6006, …) but not wired yet — planned, not
+claimed.
+
 ## Short answer
 
 Codecelot should **not** try to run VS Code extensions as extensions. It should speak the open protocols those extensions use:

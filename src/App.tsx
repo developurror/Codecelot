@@ -162,12 +162,17 @@ import {
   completionPopupPosition, definitionPreviewLines, diagnosticSeverityLabel,
   diagnosticsByBlock, diagnosticsSyncDelay, filterCompletionItems,
   flattenProjectDiagnostics,
-  hoverPlainText, lspFileSupported, offsetToPosition, positionToOffset,
+  hoverPlainText, offsetToPosition, positionToOffset,
   projectDiagnosticCounts, wordAtCaret, wordBeforeCaret, worstSeverity,
   type LspCodeAction, type LspCompletionItem, type LspDefinition,
   type LspDiagnostic, type LspStatus, type LspWorkspaceEdit,
 } from "./lsp.ts";
-import { languages, languageDetected, languageForPath } from "./languages.ts";
+import {
+  defaultLanguageSettings, languageGroups, languageDetected, noLanguageId,
+  resolveLanguage, sanitizeLanguageSettings, withFileLanguage,
+  withProjectLanguage, type LanguageSettings,
+} from "./languages.ts";
+import { exampleForFramework, exampleForLanguage } from "./languageExamples.ts";
 import {
   operationIcon, operationLabel, resultSummary, resultText,
   type ProjectToolId, type ProjectToolInfo, type ProjectToolOperation,
@@ -375,6 +380,7 @@ interface Settings {
   fallbackCrossProvider: boolean;
   honourProjectConfigs: boolean;
   languageServer: boolean;
+  languageSettings: LanguageSettings;
   languageDiagnosticsMode: "idle" | "save";
   languageDiagnosticsDelayMs: number;
   languageCompletionDelayMs: number;
@@ -564,6 +570,7 @@ const defaultSettings: Settings = {
   fallbackCrossProvider: false,
   honourProjectConfigs: true,
   languageServer: true,
+  languageSettings: defaultLanguageSettings,
   languageDiagnosticsMode: "idle",
   languageDiagnosticsDelayMs: 2500,
   languageCompletionDelayMs: 350,
@@ -651,6 +658,7 @@ export function App() {
       fallbackCrossProvider: loaded.fallbackCrossProvider === true,
       honourProjectConfigs: loaded.honourProjectConfigs !== false,
       languageServer: loaded.languageServer !== false,
+      languageSettings: sanitizeLanguageSettings(loaded.languageSettings),
       languageDiagnosticsMode: loaded.languageDiagnosticsMode === "save" ? "save" : "idle",
       languageDiagnosticsDelayMs: clampLspDelay(loaded.languageDiagnosticsDelayMs, 2500, 500, 10000),
       eslintEnabled: loaded.eslintEnabled !== false,
@@ -722,6 +730,9 @@ export function App() {
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"General" | "Agent" | "Providers" | "Shortcuts" | "Linting">("General");
+  const [languagePreview, setLanguagePreview] = useState<{
+    label: string; languageId: string; code: string;
+  } | null>(null);
   const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null);
   const [usageNote, setUsageNote] = useState("");
   const [quotaData, setQuotaData] = useState<QuotaData | null>(null);
@@ -1621,15 +1632,22 @@ export function App() {
   const lspWholeText = lspSlice
     ? fileText.slice(0, lspSlice.startOffset) + editorText + fileText.slice(lspSlice.endOffset)
     : editorText;
+  const projectPaths = entries.map((entry) => entry.path);
+  const resolvedLanguage = resolveLanguage(
+    settings.languageSettings, project, currentFile, projectPaths,
+  );
   const lspEnabled = settings.languageServer && Boolean(project) && Boolean(currentFile)
-    && lspFileSupported(currentFile) && !showingTests;
+    && Boolean(resolvedLanguage.language) && !showingTests;
 
   const lspCall = useCallback(async (body: Record<string, unknown>): Promise<LspStatus | null> => {
     try {
       return await apiJson<LspStatus>("/api/agent/lsp", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify({
+          ...body,
+          language: body.language ?? resolvedLanguage.language?.id ?? "",
+        }),
       });
     } catch (error) {
       // Agent container down is the common case; say so plainly in the
@@ -1639,7 +1657,7 @@ export function App() {
         note: error instanceof Error ? error.message : "language server unavailable",
       };
     }
-  }, []);
+  }, [resolvedLanguage.language?.id]);
 
   // Diagnostics refresh only after typing goes idle (or on save in
   // save mode). While dirty, the displayed diagnostics stay frozen:
@@ -1651,22 +1669,30 @@ export function App() {
   // buildLspDocuments is the whole project document set for multi-file
   // diagnostics: loaded source files, whole-file unsaved drafts, and
   // the open file's current text on top.
-  const buildLspDocuments = useCallback((): { path: string; text: string }[] => {
+  const buildLspDocuments = useCallback((): { path: string; text: string; language: string }[] => {
     const byPath = new Map<string, string>();
     for (const file of [...liveSourceFiles, ...sourceFiles]) {
-      if (lspFileSupported(file.path)) byPath.set(file.path, file.text);
+      if (resolveLanguage(settings.languageSettings, project, file.path, projectPaths).language) {
+        byPath.set(file.path, file.text);
+      }
     }
     const prefix = `${project}::`;
     for (const [key, text] of draftsRef.current) {
       if (!key.startsWith(prefix) || !key.endsWith("::whole")) continue;
       const path = key.slice(prefix.length, -"::whole".length);
-      if (lspFileSupported(path)) byPath.set(path, text);
+      if (resolveLanguage(settings.languageSettings, project, path, projectPaths).language) {
+        byPath.set(path, text);
+      }
     }
-    if (currentFile && lspFileSupported(currentFile)) {
+    if (currentFile && resolvedLanguage.language) {
       byPath.set(currentFile, lspWholeTextRef.current);
     }
-    return [...byPath.entries()].map(([path, text]) => ({ path, text }));
-  }, [liveSourceFiles, sourceFiles, project, currentFile]);
+    return [...byPath.entries()].map(([path, text]) => ({
+      path, text,
+      language: resolveLanguage(settings.languageSettings, project, path, projectPaths).language?.id ?? "",
+    }));
+  }, [liveSourceFiles, sourceFiles, project, currentFile,
+    settings.languageSettings, resolvedLanguage.language, entries]);
   const buildLspDocumentsRef = useRef(buildLspDocuments);
   buildLspDocumentsRef.current = buildLspDocuments;
   useEffect(() => {
@@ -1720,7 +1746,8 @@ export function App() {
     return () => { window.clearTimeout(timer); window.clearInterval(poll); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lspEnabled, project, currentFile, lspWholeText, isDirty,
-    settings.languageDiagnosticsMode, settings.languageDiagnosticsDelayMs, lspCall]);
+    settings.languageDiagnosticsMode, settings.languageDiagnosticsDelayMs, lspCall,
+    resolvedLanguage.language?.id, resolvedLanguage.source]);
 
   // --- Project ESLint (agent container) ---
   // Same timing rule as language diagnostics: refresh after typing
@@ -12317,9 +12344,9 @@ export function App() {
                 <button type="button" className="iconButton" title="Close find" onClick={() => setFindOpen(false)}><i className="fa-solid fa-xmark" aria-hidden="true" /></button>
               </div>
             ) : null}
-            {currentFile && !showingTests && ((settings.languageServer && lspFileSupported(currentFile)) || (settings.eslintEnabled && eslintFileSupported(currentFile))) ? (
+            {currentFile && !showingTests && ((settings.languageServer && Boolean(resolvedLanguage.language)) || (settings.eslintEnabled && eslintFileSupported(currentFile))) ? (
               <div className="lspStrip" role="status">
-                {settings.languageServer && lspFileSupported(currentFile) ? (
+                {settings.languageServer && Boolean(resolvedLanguage.language) ? (
                 <span className="lspStripLabel" title={lspStatus?.note || "Language server in the agent container: diagnostics, completion, hover, go to definition."}>
                   <i className="fa-solid fa-language" aria-hidden="true" />{" "}
                   {lspStatus
@@ -12348,7 +12375,7 @@ export function App() {
                     ) : null}
                   </>
                 ) : null}
-                {settings.languageServer && lspFileSupported(currentFile) ? (
+                {settings.languageServer && Boolean(resolvedLanguage.language) ? (
                   <button
                     type="button"
                     className="lspProjectChip"
@@ -12568,6 +12595,7 @@ export function App() {
                       end: realOffsetToPadded(peekHover.end, editorSpacers),
                     } : null,
                     showingTests ? "tests.test.ts" : currentFile,
+                    showingTests ? "typescript" : resolvedLanguage.language?.id ?? "",
                   ).map((lineTokens, lineIndex) => {
                     const paddedCaretLine = caretLine + spacerLinesBeforeLine(caretLine);
                     return (
@@ -13700,9 +13728,87 @@ export function App() {
             ) : null}
             {settingsTab === "Linting" ? (
               <div className="settingsSection">
-            <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Open LSP language servers (TypeScript/React, Vue, Angular templates, clangd for C/C++; GDScript connects to Godot) and the project's own ESLint run in the agent container for diagnostics. No VS Code extensions are run. Project Prettier, Biome, and Stylelint run there too, only when you click Format/Check/Fix in the editor tools. tsconfig extends chains and Vite aliases (read statically, never executed) feed import wires. Agent skill files live in the Skills tab."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Open LSP language servers run in the agent container (see list below; GDScript connects to Godot, external servers must be installed in the container). No VS Code extensions are run. Auto-detect uses file extension; a file pick wins, then detection, then the project pick for unknown extensions. With auto-detect off, the project pick is forced. Choices persist per project in browser settings. Project Prettier, Biome, and Stylelint run there too, only when you click Format/Check/Fix in the editor tools. tsconfig extends chains and Vite aliases (read statically, never executed) feed import wires. Agent skill files live in the Skills tab."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <Switch className="settingsSwitch" label="Honour project configs (EditorConfig, tsconfig, VS Code settings)" checked={settings.honourProjectConfigs} onChange={(checked) => setSettings((previous) => ({ ...previous, honourProjectConfigs: checked }))} />
-            <Switch className="settingsSwitch" label="Language servers in the agent container (diagnostics, completion, hover, definition, rename, references, code actions: TypeScript, JavaScript, React, Vue, Angular templates, C/C++, GDScript via Godot)" checked={settings.languageServer} onChange={(checked) => setSettings((previous) => ({ ...previous, languageServer: checked }))} />
+            <Switch className="settingsSwitch" label="Language servers (diagnostics, completion, hover, definition, rename, references, code actions)" checked={settings.languageServer} onChange={(checked) => setSettings((previous) => ({ ...previous, languageServer: checked }))} />
+
+            <Switch className="settingsSwitch" label="Auto-detect language by file type" checked={settings.languageSettings.autoDetect} onChange={(checked) => setSettings((previous) => ({ ...previous, languageSettings: { ...previous.languageSettings, autoDetect: checked } }))} />
+            <label className="settingsRow">
+              <span>Project language{project ? ` (${project})` : ""}</span>
+              <select
+                value={project ? settings.languageSettings.projects[project]?.project ?? "" : ""}
+                disabled={!project}
+                onChange={(event) => setSettings((previous) => ({ ...previous, languageSettings: withProjectLanguage(previous.languageSettings, project, event.target.value) }))}
+              >
+                <option value="">No project pick</option>
+                <option value={noLanguageId}>No language support</option>
+                {languageGroups().map((group) => (
+                  <optgroup key={group.category} label={group.category}>
+                    {group.entries.map((language) => (
+                      <option key={language.id} value={language.id}>
+                        {language.framework ? `${language.framework} (${language.label})` : language.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </label>
+            <label className="settingsRow">
+              <span>Open file language{currentFile ? ` (${currentFile})` : ""}</span>
+              <select
+                value={project && currentFile ? settings.languageSettings.projects[project]?.files[currentFile] ?? "" : ""}
+                disabled={!project || !currentFile}
+                onChange={(event) => setSettings((previous) => ({ ...previous, languageSettings: withFileLanguage(previous.languageSettings, project, currentFile, event.target.value) }))}
+              >
+                <option value="">Use auto / project</option>
+                <option value={noLanguageId}>No language support</option>
+                {languageGroups().map((group) => (
+                  <optgroup key={group.category} label={group.category}>
+                    {group.entries.map((language) => (
+                      <option key={language.id} value={language.id}>
+                        {language.framework ? `${language.framework} (${language.label})` : language.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </label>
+            <p className="panelText">
+              {currentFile
+                ? resolvedLanguage.language
+                  ? `Applied to ${currentFile}: ${resolvedLanguage.language.label} (${resolvedLanguage.source === "file" ? "file pick" : resolvedLanguage.source === "project" ? "project pick" : "auto-detected"}) · ${resolvedLanguage.language.server}`
+                  : `Applied to ${currentFile}: no language support (${resolvedLanguage.source === "file" || resolvedLanguage.source === "project" ? "manual pick" : settings.languageSettings.autoDetect ? "unknown file type; pick a language above" : "auto-detect off; pick a project/file language"})`
+                : "Open a file to see which language support applies."}
+            </p>
+
+            {(() => {
+              const preview = languagePreview ?? (resolvedLanguage.language ? {
+                label: resolvedLanguage.language.framework
+                  ?? resolvedLanguage.language.label,
+                languageId: resolvedLanguage.language.id,
+                code: exampleForLanguage(resolvedLanguage.language.id),
+              } : {
+                label: "TypeScript / JavaScript", languageId: "typescript",
+                code: exampleForLanguage("typescript"),
+              });
+              return (
+                <div className="languagePreview">
+                  <div className="languageConfigKind">
+                    Preview · {preview.label}
+                    <span className="languageConfigDetail"> click a language/framework below</span>
+                  </div>
+                  <pre className="languagePreviewCode" aria-label={`${preview.label} code example`}>
+                    {tokensByLine(preview.code, "", preview.languageId).map((line, lineIndex) => (
+                      <span key={lineIndex} className="codeLine">
+                        {line.length ? line.map((token, tokenIndex) => (
+                          <span key={tokenIndex} className={token.className}>{token.text}</span>
+                        )) : " "}
+                      </span>
+                    ))}
+                  </pre>
+                </div>
+              );
+            })()}
             <Switch className="settingsSwitch" label="Project ESLint in the agent container (diagnostics for JavaScript, TypeScript, and Vue; uses the project's own ESLint and config)" checked={settings.eslintEnabled} onChange={(checked) => setSettings((previous) => ({ ...previous, eslintEnabled: checked }))} />
             <Switch className="settingsSwitch" label="ESLint fix on save (opt-in; off by default. The Fix with ESLint button in the editor always asks first by being clicked)" checked={settings.eslintFixOnSave} disabled={!settings.eslintEnabled} onChange={(checked) => setSettings((previous) => ({ ...previous, eslintFixOnSave: checked }))} />
             <p className="panelText">
@@ -13745,17 +13851,32 @@ export function App() {
                 : "Off. The built-in save-time type check still runs."}
             </p>
             <div className="languageConfigs">
-              {languages.map((language) => {
-                const paths = [...sourceFiles, ...liveSourceFiles, ...projectFiles].map((file) => file.path);
-                const detected = languageDetected(language, paths);
-                const current = currentFile ? languageForPath(currentFile)?.id === language.id : false;
-                return (
-                  <div key={language.id} className="languageConfigRow" title={language.needs}>
-                    <span>{language.label}{current ? " · open file" : detected ? " · detected" : ""}</span>
-                    <span className="languageConfigDetail">{language.server} · {language.licence}</span>
-                  </div>
-                );
-              })}
+              {languageGroups().map((group) => (
+                <div key={group.category} className="languageConfigGroup">
+                  <div className="languageConfigKind">{group.category}</div>
+                  {group.entries.map((language) => {
+                    const detected = languageDetected(language, projectPaths);
+                    const current = resolvedLanguage.language?.id === language.id;
+                    return (
+                      <button key={language.id} type="button" className="languageConfigRow languagePreviewRow" title={`${language.needs} DAP: ${language.dap}. Click for code preview.`} onClick={() => setLanguagePreview({ label: language.framework ?? language.label, languageId: language.id, code: exampleForLanguage(language.id) })}>
+                        <span>{language.framework ? `↳ ${language.framework}` : language.label}{current ? " · open file" : detected ? " · detected" : ""}</span>
+                        <span className="languageConfigDetail">{language.status} · {language.server} · {language.licence}</span>
+                      </button>
+                    );
+                  })}
+                  {group.frameworks.map((framework) => {
+                    const detected = framework.detect.some((marker) =>
+                      projectPaths.some((entry) => entry.split("/").pop() === marker
+                        || entry.endsWith(marker)));
+                    return (
+                      <button key={framework.label} type="button" className="languageConfigRow languagePreviewRow" title={`${framework.note}. Click for code preview.`} onClick={() => setLanguagePreview({ label: framework.label, languageId: framework.label === "Nuxt" ? "vue" : group.entries[0]?.id ?? "typescript", code: exampleForFramework(framework.label) })}>
+                        <span>↳ {framework.label}{detected ? " · detected" : ""}</span>
+                        <span className="languageConfigDetail">{framework.note}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
             </div>
             {project ? (
               languageConfigs.length > 0 ? (

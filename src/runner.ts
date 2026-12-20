@@ -182,7 +182,7 @@ export function isRuleSourcePath(path: string): boolean {
   if (/^\.env(?:\.|$)/i.test(name) || /\.(?:pem|key|p12|pfx)$/i.test(name)) return false;
   if (/\.min\.(?:js|mjs|cjs|css)$/i.test(name)) return false;
   if (/^(?:Dockerfile|Makefile|CMakeLists\.txt)$/.test(name)) return true;
-  return /\.(?:js|jsx|ts|tsx|mjs|cjs|vue|svelte|html?|css|scss|sass|less|py|rb|php|go|rs|java|kt|kts|swift|c|h|cpp|hpp|cc|cs|sh|bash|zsh|sql|graphql|gql)$/i.test(name);
+  return /\.(?:js|jsx|ts|tsx|mjs|cjs|vue|svelte|html?|css|scss|sass|less|py|rb|php|go|rs|java|kt|kts|swift|c|h|cpp|hpp|cc|cs|sh|bash|zsh|sql|graphql|gql|gd|astro|prisma|yaml|yml|toml)$/i.test(name);
 }
 
 // blankKeepLines replaces text with spaces, keeping newlines, so line

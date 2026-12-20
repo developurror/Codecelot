@@ -487,7 +487,9 @@ test("language support wiring: detection, effective lint, connections", () => {
   assert.match(app, /matchesBinding\(event, shortcuts\.definition\)/);
   assert.match(app, /diagnosticsByBlock\(mergedDiagnostics, blocks\)/);
   assert.match(app, /Language server unavailable:/);
-  assert.match(app, /Language servers in the agent container \(diagnostics, completion, hover, definition, rename, references, code actions/);
+  assert.match(app, /Language servers \(diagnostics, completion, hover, definition, rename, references, code actions/);
+  assert.match(app, /Auto-detect language by file type/);
+  assert.match(app, /languagePreviewCode/);
   assert.match(styles, /\.completionPopup \{/);
   assert.match(styles, /\.block\.hasDiagnostics \{/);
 });

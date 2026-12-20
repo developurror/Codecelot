@@ -93,7 +93,7 @@ export interface LspDefinition {
 // lspFileSupported says whether a language server here speaks this
 // file. Mirrors agent/lsp.mjs.
 export function lspFileSupported(filePath: string): boolean {
-  return /\.(vue|tsx?|jsx?|mjs|cjs|html|cpp|cc|cxx|c|hpp|hh|hxx|h|gd)$/i.test(filePath);
+  return /\.(vue|tsx?|jsx?|mjs|cjs|html|cpp|cc|cxx|c|hpp|hh|hxx|h|gd|pyi?|go|rs)$/i.test(filePath);
 }
 
 // offsetToPosition converts a text offset to an LSP position. LSP
