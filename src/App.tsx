@@ -317,6 +317,7 @@ interface ChatEntry {
   parts?: ChatPart[];
   proposals?: Proposal[];
   retryDraft?: { prompt: string; displayText?: string; expectedProposal: ExpectedProposal };
+  incomplete?: boolean;
   structured?: boolean;
   structuredFallback?: boolean;
   toolsFallback?: boolean;
@@ -344,6 +345,7 @@ interface DirectChatResult {
   fallbackNote?: string;
   usage?: ChatUsage;
   quotaWarnings?: string[];
+  incomplete?: boolean;
 }
 
 // Presets are named by company. Cloud and local are separate sections:
@@ -6858,7 +6860,7 @@ export function App() {
       selectedBlock
         ? `Selected block ${selectedBlock.name} (${selectedBlock.kind}):\n${selectedBlock.code}`
         : "No block selected.",
-      `Whole open file:\n${fileText.slice(0, 12000)}`,
+      selectedBlock ? "" : `Whole open file:\n${fileText.slice(0, 6000)}`,
       `Unit tests: ${visibleTests.map((test) => `${test.blockName}: ${test.description}`).join("; ") || "none"}`,
       `Project rules: ${metadata.projectRules.map((rule) => rule.enabled === false ? `${rule.text} (off)` : rule.text).join("; ") || "none"}`,
       selectedBlock
@@ -7174,6 +7176,7 @@ export function App() {
           fallbackNote: result.fallbackNote,
           usage: result.usage,
           quotaWarnings: result.quotaWarnings,
+          incomplete: result.incomplete,
           retryDraft:
             expectedProposal && proposals.length === 0
               ? { prompt: trimmed, displayText: displayText || undefined, expectedProposal }
@@ -7195,7 +7198,7 @@ export function App() {
         log(`${choice.provider.name} rejected streaming; answered without it and will skip streaming this session.`);
       }
       if (result.skillFiles && result.skillFiles.length > 0) {
-        log(`Loaded project skills: ${result.skillFiles.join(", ")}${result.skillsTruncated ? " (trimmed at 32 KiB)" : ""}.`);
+        log(`Loaded project skills: ${result.skillFiles.join(", ")}${result.skillsTruncated ? " (trimmed at the skill cap)" : ""}.`);
       }
       return proposals;
     } catch (error) {
@@ -8250,7 +8253,11 @@ export function App() {
       }
     }
     const skillPrompt = `${bundledSkillText}${enabledSkills.length ? `Before starting, read these agent skill files and follow them: ${enabledSkills.join(", ")}.\n\n` : ""}`;
-    const promptText = `${skillPrompt}Codecelot tools are available over MCP (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, rule_templates, network_errors, runtime_errors, live_events, performance_report, network_performance, list_skills; plus write/run tools such as propose_change, propose_skill_change, run_tests, check_rules, proof_obligation, rule_templates, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
+    // Recent turns ride along (capped): a fresh ACP session with no
+    // history re-claims or redoes earlier work.
+    const recentHistory = history.slice(0, -1).slice(-6)
+      .map((entry) => `${entry.role}: ${entry.text.slice(0, 1500)}`).join("\n");
+    const promptText = `${skillPrompt}Codecelot tools are available over MCP (set_plan first: one item per part of the request; update_plan done with evidence; a passing check after the last edit before claiming done; read tools: (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, rule_templates, network_errors, runtime_errors, live_events, performance_report, network_performance, list_skills; plus write/run tools such as propose_change, propose_skill_change, run_tests, check_rules, proof_obligation, rule_templates, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.${recentHistory ? `\n\nRecent conversation:\n${recentHistory}` : ""}\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
     let harnessOk = false;
     let quotaBlockedHarness = false;
     try {
@@ -10963,7 +10970,7 @@ export function App() {
                       </span>
                       <span>Load all skills</span>
                     </label>
-                    <span className="lightbulb" title="Switches every skill on or off. Each skill also has its own switch; a skill that is on is loaded with chat (direct chat adds enabled skills to the system prompt, capped at 32 KiB; harness chat reads the enabled written files and gets the bundled text in its prompt). The bundled skill and a written copy never load together: Load all keeps the version in use."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                    <span className="lightbulb" title="Switches every skill on or off. Each skill also has its own switch; a skill that is on is loaded with chat (direct chat adds enabled skills to the system prompt, capped at 36 KiB; harness chat reads the enabled written files and gets the bundled text in its prompt). The bundled skill and a written copy never load together: Load all keeps the version in use."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                   </div>
                   {skillsNote ? <p className="skillsNote">{skillsNote}</p> : null}
                   {!project ? <p className="skillsEmpty">Open a project to see its skills. The bundled skills are listed for every project.</p> : null}
@@ -11232,6 +11239,15 @@ export function App() {
                                 onClick={() => void sendChat(entry.retryDraft!.prompt, entry.retryDraft!.expectedProposal, false, undefined, { displayText: entry.retryDraft!.displayText })}
                               >
                                 {chatBusy ? <span className="spinner" /> : null} Retry draft
+                              </button>
+                            </div>
+                          ) : null}
+                          {entry.incomplete ? (
+                            <div className="draftWarning">
+                              <span>Incomplete — the completion check found open or unverified work.</span>
+                              <button type="button" disabled={chatBusy}
+                                onClick={() => void sendChat("Continue: finish every open plan item from the original request, run a passing check after the last edit, and update_plan each item done with evidence. Do not claim done until verified.")}>
+                                {chatBusy ? <span className="spinner" /> : null} Continue
                               </button>
                             </div>
                           ) : null}

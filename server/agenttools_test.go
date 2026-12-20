@@ -99,8 +99,8 @@ func agentToolFixture(t *testing.T) (serverConfig, http.Handler, *fakeSidecar, s
 
 func TestAgentToolDefinitionsAndClasses(t *testing.T) {
 	defs := agentToolDefinitions()
-	if len(defs) != 45 {
-		t.Fatalf("tool count %d, want 45", len(defs))
+	if len(defs) != 47 {
+		t.Fatalf("tool count %d, want 47", len(defs))
 	}
 	byName := map[string]readToolDef{}
 	for _, def := range defs {

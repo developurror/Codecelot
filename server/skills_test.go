@@ -64,7 +64,7 @@ func TestChatLoadsProjectSkillsIntoSystemPrompt(t *testing.T) {
 	writeSkillFile(t, filepath.Join(project, "skills", "a-first.md"), "A-SKILL-MARKER")
 	writeSkillFile(t, filepath.Join(project, "skills", "notes.txt"), "NOT-A-SKILL-MARKER")
 
-	chat := `{"providerId":"fake","project":"demo","loadSkills":true,"messages":[{"role":"user","content":"hi"}]}`
+	chat := `{"providerId":"fake","project":"demo","loadSkills":true,"messages":[{"role":"user","content":"hi, build it with rules and tests"}]}`
 	providerRequest, responseBody := chatWithSkills(t, handler, chat)
 	for _, want := range []string{"## Project skills", "ROOT-SKILL-MARKER", "A-SKILL-MARKER", "B-SKILL-MARKER"} {
 		if !strings.Contains(providerRequest, want) {
@@ -91,7 +91,7 @@ func TestChatSkillsToggleOffExcludesSkills(t *testing.T) {
 	handler, workspaceRoot := skillsTestHandler(t)
 	writeSkillFile(t, filepath.Join(workspaceRoot, "demo", "SKILLS.md"), "ROOT-SKILL-MARKER")
 
-	chat := `{"providerId":"fake","project":"demo","loadSkills":false,"messages":[{"role":"user","content":"hi"}]}`
+	chat := `{"providerId":"fake","project":"demo","loadSkills":false,"messages":[{"role":"user","content":"hi, build it with rules and tests"}]}`
 	providerRequest, responseBody := chatWithSkills(t, handler, chat)
 	if strings.Contains(providerRequest, "ROOT-SKILL-MARKER") || strings.Contains(providerRequest, "## Project skills") {
 		t.Fatalf("toggle off still sent skills: %s", providerRequest)

@@ -13,7 +13,7 @@ const allToolNames = [
   "block_wires", "relationships", "list_tests", "list_native_tests", "list_rules", "rule_templates",
   "network_errors", "runtime_errors", "live_events",
   "performance_report", "network_performance",
-  "edit_file", "write_file", "propose_change", "apply_change", "delete_file",
+  "set_plan", "update_plan", "edit_file", "write_file", "propose_change", "apply_change", "delete_file",
   "run_tests", "run_native_tests", "check_rules", "proof_obligation", "run_chain", "project_status",
   "install_project", "run_command", "run_terminal_command", "stop_command",
   "monitor_health", "list_checkpoints", "restore_checkpoint",
@@ -229,7 +229,7 @@ test("tools/list uses server definitions, tools/call forwards write tools and re
     // while structuredContent keeps the full object.
     const big = await mcp.request("tools/call", { name: "read_file", arguments: { path: "big.txt" } });
     assert.ok(big.result.content[0].text.length <= 16000);
-    assert.match(big.result.content[0].text, /\[truncated:/);
+    assert.equal(JSON.parse(big.result.content[0].text).truncated, true);
     assert.equal(big.result.structuredContent.data.content.length, 40000);
   } finally {
     mcp.stop();

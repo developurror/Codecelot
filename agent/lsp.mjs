@@ -89,7 +89,15 @@ export function manualLanguage(id) {
 // server here speaks it.
 export function languageIdForPath(filePath, manualId = "") {
   const manual = manualLanguage(manualId);
-  if (manual) return manual.languageId;
+  if (manual) {
+    // A TypeScript/JavaScript pick must not open plain .js as
+    // typescript: that type-checks Node code strictly and flags
+    // http/fs/process/implicit-any as errors (the 22-diagnostic
+    // server.js screenshot). Plain JS stays javascript.
+    if (manualId === "typescript" && /\.(js|mjs|cjs)$/i.test(filePath)) return "javascript";
+    if (manualId === "react" && /\.jsx$/i.test(filePath)) return "javascriptreact";
+    return manual.languageId;
+  }
   if (/\.vue$/i.test(filePath)) return "vue";
   if (/\.tsx$/i.test(filePath)) return "typescriptreact";
   if (/\.ts$/i.test(filePath)) return "typescript";
@@ -908,8 +916,17 @@ class LspSession {
       // wait on a capability Codecelot does not offer.
       let result = null;
       if (message.method === "workspace/configuration") {
-        result = (message.params?.items ?? []).map((item) =>
-          item?.section === "vue.server.excludeStyleLanguages" ? [] : {});
+        result = (message.params?.items ?? []).map((item) => {
+          if (item?.section === "vue.server.excludeStyleLanguages") return [];
+          // Plain JS without a jsconfig is not type-checked (VS Code's
+          // implicitProjectConfig default). Answering {} let tsserver
+          // strict-check server.js and invent Node errors. A project
+          // jsconfig/tsconfig with checkJs still wins for its files.
+          if (item?.section === "javascript" || item?.section === "typescript") {
+            return { implicitProjectConfig: { checkJs: false } };
+          }
+          return {};
+        });
       } else if (message.method === "workspace/applyEdit") {
         // Capture, do not apply: the editor applies the returned edit
         // as unsaved text after the user's explicit code-action click.

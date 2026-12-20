@@ -53,9 +53,9 @@ var toolClass = map[string]string{
 	"git_status": "read", "git_diff": "read", "git_log": "read",
 	"file_history": "read", "list_skills": "read",
 	"run_tests": "runChecks", "run_native_tests": "runChecks", "check_rules": "runChecks", "run_chain": "runChecks",
-	"list_native_tests": "read",
-	"proof_obligation":  "read",
-	"edit_file":         "write", "write_file": "write", "propose_change": "write",
+	"list_native_tests": "read", "set_plan": "read", "update_plan": "read",
+	"proof_obligation": "read",
+	"edit_file":        "write", "write_file": "write", "propose_change": "write",
 	"apply_change": "write", "propose_skill_change": "write",
 	"git_stage": "write", "git_unstage": "write", "git_commit": "write",
 	"git_branch": "write", "git_init": "write",
@@ -113,23 +113,23 @@ func agentToolDefinitions() []readToolDef {
 	}
 	defs = append(defs,
 		readToolDef{Name: "edit_file", Annotations: writeAnnotations,
-			Description: "Replace exact text in one project file. oldText must match exactly; a checkpoint is made before writing and the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source (PostCard.vue -> PostCard.test.ts) with the suite's expect assertions, never inside the component/source or as import.meta.vitest in-source tests unless the project already uses them; assertTrue/assertEqual/assertThrows exist only in Codecelot's .test.js harness and are refused in native test files.",
+			Description: "Replace exact text in one project file. oldText must match exactly; a checkpoint is made before writing and the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
 			InputSchema: toolSchema(map[string]any{
 				"path": pathArg, "oldText": stringArg("Exact existing text"),
 				"newText":             stringArg("Replacement text"),
 				"expectedOccurrences": intArg("How many times oldText must occur, default 1"),
 			}, "path", "oldText", "newText")},
 		readToolDef{Name: "write_file", Annotations: destructiveAnnotations,
-			Description: "Write a whole project file, creating folders as needed. A checkpoint is made before writing and the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source (PostCard.vue -> PostCard.test.ts) with the suite's expect assertions, never inside the component/source or as import.meta.vitest in-source tests unless the project already uses them; assertTrue/assertEqual/assertThrows exist only in Codecelot's .test.js harness and are refused in native test files.",
+			Description: "Write a whole project file, creating folders as needed. A checkpoint is made before writing and the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
 			InputSchema: toolSchema(map[string]any{
 				"path": pathArg, "content": stringArg("Complete file content"),
 				"createOnly": boolArgSchema("Refuse when the file already exists"),
 			}, "path", "content")},
 		readToolDef{Name: "propose_change", Annotations: writeAnnotations,
-			Description: "Propose a change for the user to Accept or Reject in chat, with a diff. Nothing is written until the user accepts. Use file+mode+newCode, path+content, or path+oldText+newText. For a rule, file is .codecelot/rules, mode append, newCode is the rule text, and rule is the structured rule object (kind, pattern, pre/post/invariant, domain, model, cases, seed); Accept stores it in .codecelot/project.json, shows it in the Rules list, and checks it. Poorly defined rules (empty domain, clause/model identifiers outside the domain, missing promise/model) are refused with plain fixes to redraft. Tests go in the matching test file beside the source (PostCard.vue -> PostCard.test.ts) with the suite's expect assertions, never inside the component/source or as import.meta.vitest in-source tests unless the project already uses them; assertTrue/assertEqual/assertThrows exist only in Codecelot's .test.js harness and are refused in native test files.",
+			Description: "Propose a change for the user to Accept or Reject in chat, with a diff. Nothing is written until the user accepts. Use file+mode+newCode, path+content, or path+oldText+newText. For a rule, file is .codecelot/rules, mode append, newCode is the rule text, and rule is the structured rule object (kind, pattern, pre/post/invariant, domain, model, cases, seed); Accept stores it in .codecelot/project.json, shows it in the Rules list, and checks it. Poorly defined rules (empty domain, clause/model identifiers outside the domain, missing promise/model) are refused with plain fixes to redraft. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
 			InputSchema: toolSchema(proposalProperties)},
 		readToolDef{Name: "apply_change", Annotations: writeAnnotations,
-			Description: "Apply a change now: file+mode+newCode, path+content, or path+oldText+newText. A checkpoint is made before writing and the result carries the diff. Rules are the exception: use propose_change with file .codecelot/rules and a structured rule object, so Accept stores and checks the rule in the editor. Tests go in the matching test file beside the source (PostCard.vue -> PostCard.test.ts) with the suite's expect assertions, never inside the component/source or as import.meta.vitest in-source tests unless the project already uses them; assertTrue/assertEqual/assertThrows exist only in Codecelot's .test.js harness and are refused in native test files.",
+			Description: "Apply a change now: file+mode+newCode, path+content, or path+oldText+newText. A checkpoint is made before writing and the result carries the diff. Rules are the exception: use propose_change with file .codecelot/rules and a structured rule object, so Accept stores and checks the rule in the editor. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
 			InputSchema: toolSchema(proposalProperties)},
 		readToolDef{Name: "delete_file", Annotations: destructiveAnnotations,
 			Description: "Delete one project file. A checkpoint is made first. Secret files are refused.",
@@ -281,6 +281,17 @@ func agentToolDefinitions() []readToolDef {
 				"newText":     stringArg("Text that replaces oldText"),
 				"description": stringArg("What the improvement does and why"),
 			}, "path")},
+		readToolDef{Name: "set_plan", Annotations: checkAnnotations,
+			Description: "Record the plan for this task BEFORE changing anything: one item per part of the user's request (for a todo app: add, edit, delete, toggle done, list rendering, persistence, tests). The server keeps the plan; every write/check result reports what remains, and the turn cannot finish cleanly with open items. A small fix gets a one-item plan. Re-call to replace the plan when the request changes.",
+			InputSchema: toolSchema(map[string]any{
+				"items": map[string]any{"type": "array", "description": "Plan items, strings or {id, text}", "items": map[string]any{}},
+			}, "items")},
+		readToolDef{Name: "update_plan", Annotations: checkAnnotations,
+			Description: "Move one plan item to todo, doing, done, or blocked. Done requires evidence naming what proves it (the check that ran and its result, the file, observed behaviour); blocked requires the exact blocker. Update items as you finish each part, not all at the end.",
+			InputSchema: toolSchema(map[string]any{
+				"id": stringArg("Plan item id from set_plan"), "status": stringArg("todo, doing, done, or blocked"),
+				"evidence": stringArg("Required for done/blocked: what proves it, or the blocker"),
+			}, "id", "status")},
 		readToolDef{Name: "git_init", Annotations: writeAnnotations,
 			Description: "Start a Git repository in the project folder (git init -b main), when it is not in one yet.",
 			InputSchema: toolSchema(map[string]any{})},
@@ -2239,8 +2250,46 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 			return readToolResult{}, err
 		}
 		result.Tool = name
+		if result.Edited {
+			recordAgentEdit(project)
+		}
+		if verificationTools[name] {
+			if passed, why := checkPassed(name, result); passed {
+				result.Status = "passed"
+			} else if strings.Contains(why, "nothing was checked") {
+				result.Status = "unchecked"
+				result.Summary = "NOT VERIFIED: " + result.Summary
+			} else {
+				result.Status = "failed"
+				result.Summary = "FAILED: " + result.Summary
+			}
+		}
+		recordAgentVerify(project, name, result)
+		if result.Edited || verificationTools[name] || name == "set_plan" || name == "update_plan" {
+			report := agentWorkReport(project)
+			result.Plan = planSummaryLine(project)
+			verified := report.Verified
+			result.Verified = &verified
+		}
 		result.EventID = recordToolEvent(project, result)
 		return result, nil
+	}
+	if name == "set_plan" || name == "update_plan" {
+		var items []planItem
+		var planErr error
+		if name == "set_plan" {
+			items, planErr = setAgentPlan(project, args["items"])
+		} else {
+			items, planErr = updateAgentPlan(project, argString(args, "id"),
+				argString(args, "status"), argString(args, "evidence"))
+		}
+		if planErr != nil {
+			return finish(readToolResult{}, planErr)
+		}
+		return finish(readToolResult{
+			Summary: planSummaryLine(project),
+			Data:    map[string]any{"plan": items},
+		}, nil)
 	}
 	if isReadTool(name) {
 		if err := config.checkPermission(ctx, project, name, class, "Read with "+name, "", ""); err != nil {
