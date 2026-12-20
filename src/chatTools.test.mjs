@@ -171,6 +171,11 @@ test("draft bubbles show the friendly request, not the agent template", () => {
     chatDisplayText({ text: nodePrompt }),
     "Draft a new code block for main.js: a clamp helper",
   );
+  const componentPrompt = "Draft a new component for main.js: a card gallery. Component is universal: choose the form the request and project call for.";
+  assert.equal(
+    chatDisplayText({ text: componentPrompt }),
+    "Draft a new component for main.js: a card gallery",
+  );
   const testPrompt = 'Draft a new unit test for clamp in main.test.js: bounds hold. Append it (mode "append"); do not replace clamp. Use exactly test("name", () => { ... }).';
   assert.equal(
     chatDisplayText({ text: testPrompt }),
@@ -201,6 +206,14 @@ test("draft requests drop a redundant lead naming the wrong target", () => {
   assert.equal(
     cleanDraftRequest("node", "Draft a new code block for main.js: a clamp helper"),
     "a clamp helper",
+  );
+  assert.equal(
+    cleanDraftRequest("node", "Draft a new component for main.js: a card gallery"),
+    "a card gallery",
+  );
+  assert.equal(
+    cleanDraftRequest("node", "Draft current new node: a card gallery"),
+    "a card gallery",
   );
   assert.equal(
     cleanDraftRequest("rule", "Draft a new project-wide rule: no console.log"),

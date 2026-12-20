@@ -152,15 +152,17 @@ func TestDraftNodePromptAppendContextOnly(t *testing.T) {
 	for _, want := range []string{
 		`mode "append"`,
 		`selected block "Cat" is context/example only: do not replace, remove, or rename it`,
-		`{"proposals":[{"title":"...","file":"main.js","blockName":"NewBlockName","mode":"append"`,
-		"blockName is the name of the NEW block declared in newCode, never an existing block",
+		`{"proposals":[{"title":"...","file":"main.js","blockName":"NewComponentName","mode":"append"`,
+		"Component is universal",
+		"function, data, class, UI component, API client or handler, whole-file module, or abstract representation of a larger system",
+		"blockName is the name of the NEW component declared in newCode, never an existing block",
 	} {
 		if !strings.Contains(prompt, want) {
-			t.Fatalf("node draft prompt missing %q: %s", want, prompt)
+			t.Fatalf("component draft prompt missing %q: %s", want, prompt)
 		}
 	}
 	if strings.Contains(prompt, `"blockName":"Cat"`) {
-		t.Fatalf("node draft prompt must not name the selected block as target: %s", prompt)
+		t.Fatalf("component draft prompt must not name the selected block as target: %s", prompt)
 	}
 }
 

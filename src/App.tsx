@@ -8386,7 +8386,7 @@ export function App() {
     const testGuidance = `${nativeAssertions}${existingTest ? ` ${testTarget} already exists; reuse its imports and helpers, do not redeclare them. Existing text:\n${existingTest.text.slice(0, 4000)}` : ""} Use the real method names from the selected block code${selectedBlock ? `:\n${selectedBlock.code}` : ""}.`;
     const ask =
       kind === "node"
-        ? `Draft a new code block for ${currentFile || "the open file"}: ${text}. Propose it as new code appended to that file (mode "append").${selectedBlock ? ` The selected block ${selectedBlock.name} is context/example only: do not replace, remove, or rename it.` : ""} newCode is only the new block.`
+        ? `Draft a new component for ${currentFile || "the open file"}: ${text}. Component is universal: choose the form the request and project call for—a function, data, class, UI component, API client or handler, whole-file module, or abstract representation of a larger system. Propose the coherent new component as code appended to that file (mode "append").${selectedBlock ? ` The selected block ${selectedBlock.name} is context/example only: do not replace, remove, or rename it.` : ""} newCode is only the new component and its supporting declarations.`
         : kind === "test"
           ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${testTarget}: ${text}. Append it (mode "append"); do not replace ${selectedBlock ? selectedBlock.name : "any existing block"}. ${testGuidance}`
           : `Draft a new ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}. Use file ".codecelot/rules", mode "append", newCode as the plain-language rule text, and a structured "rule" object: {"text":"what must hold","kind":"static-forbids|static-contains|runtime-no-throw|generated-no-throw|contract-generated|contract-bounded|contract-proof","pattern":"for static kinds","pre":"caller obligation","post":"result promise, for example result >= 1","invariant":"before and after","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score)) for contract-proof","cases":100,"seed":1}. Fill every field the request implies: a page/result bound is contract-generated with post and domain; a clamp proof is contract-proof with post, domain, and model; no console.log is static-forbids with pattern "console.log". Never send only plain language when a checkable kind fits. Reply, title, and description: one short sentence each; never repeat these instructions.`;
@@ -8400,7 +8400,7 @@ export function App() {
     // above is instructions for the agent, kept in collapsed details.
     const displayText =
       kind === "node"
-        ? `Draft a new code block for ${currentFile || "the open file"}: ${text}`
+        ? `Draft a new component for ${currentFile || "the open file"}: ${text}`
         : kind === "test"
           ? `Draft a new unit test${selectedBlock ? ` for ${selectedBlock.name}` : ""} in ${testTarget}: ${text}`
           : `Draft a ${selectedBlock ? `rule for ${selectedBlock.name}` : "project-wide rule"}: ${text}`;
@@ -10079,7 +10079,7 @@ export function App() {
                 </div>
                 {newBlockForm ? (
                   <div className="properties newBlockForm">
-                    <div className="panelHeading"><span>New code block</span><span className="lightbulb" title="Creates a real block in the open file. Draft current new node below asks your agent instead."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></div>
+                    <div className="panelHeading"><span>New code block</span><span className="lightbulb" title="Creates a real block in the open file. Draft a new component below asks your agent instead."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></div>
                     <label>
                       Kind
                       <select value={newBlockForm.kind} onChange={(event) => setNewBlockForm({ ...newBlockForm, kind: event.target.value as typeof newBlockForm.kind })}>
@@ -10192,7 +10192,7 @@ export function App() {
                 ) : (
                   <p className="panelText">Select a block in the graph to edit its description and ports.</p>
                 )}
-                {draftBox("node", "Draft current new node", "Describe here what you want this code block to do")}
+                {draftBox("node", "Draft a new component", "Describe the component: function, data, class, UI, API, file, or system")}
               </>
             ) : activeTab === "Unit tests" ? (
               <div className="testPanel">
