@@ -167,6 +167,7 @@ import {
   type LspCodeAction, type LspCompletionItem, type LspDefinition,
   type LspDiagnostic, type LspStatus, type LspWorkspaceEdit,
 } from "./lsp.ts";
+import { languages, languageDetected, languageForPath } from "./languages.ts";
 import {
   operationIcon, operationLabel, resultSummary, resultText,
   type ProjectToolId, type ProjectToolInfo, type ProjectToolOperation,
@@ -12566,6 +12567,7 @@ export function App() {
                       start: realOffsetToPadded(peekHover.start, editorSpacers),
                       end: realOffsetToPadded(peekHover.end, editorSpacers),
                     } : null,
+                    showingTests ? "tests.test.ts" : currentFile,
                   ).map((lineTokens, lineIndex) => {
                     const paddedCaretLine = caretLine + spacerLinesBeforeLine(caretLine);
                     return (
@@ -13698,9 +13700,9 @@ export function App() {
             ) : null}
             {settingsTab === "Linting" ? (
               <div className="settingsSection">
-            <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Language servers (TypeScript, Vue) and the project's own ESLint run in the agent container for diagnostics. Project Prettier, Biome, and Stylelint run there too, only when you click Format/Check/Fix in the editor tools. tsconfig extends chains and Vite aliases (read statically, never executed) feed import wires. Agent skill files live in the Skills tab."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Open LSP language servers (TypeScript/React, Vue, Angular templates, clangd for C/C++; GDScript connects to Godot) and the project's own ESLint run in the agent container for diagnostics. No VS Code extensions are run. Project Prettier, Biome, and Stylelint run there too, only when you click Format/Check/Fix in the editor tools. tsconfig extends chains and Vite aliases (read statically, never executed) feed import wires. Agent skill files live in the Skills tab."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <Switch className="settingsSwitch" label="Honour project configs (EditorConfig, tsconfig, VS Code settings)" checked={settings.honourProjectConfigs} onChange={(checked) => setSettings((previous) => ({ ...previous, honourProjectConfigs: checked }))} />
-            <Switch className="settingsSwitch" label="Language server in the agent container (diagnostics, completion, hover, definition, rename, references, code actions for TypeScript, JavaScript, and Vue)" checked={settings.languageServer} onChange={(checked) => setSettings((previous) => ({ ...previous, languageServer: checked }))} />
+            <Switch className="settingsSwitch" label="Language servers in the agent container (diagnostics, completion, hover, definition, rename, references, code actions: TypeScript, JavaScript, React, Vue, Angular templates, C/C++, GDScript via Godot)" checked={settings.languageServer} onChange={(checked) => setSettings((previous) => ({ ...previous, languageServer: checked }))} />
             <Switch className="settingsSwitch" label="Project ESLint in the agent container (diagnostics for JavaScript, TypeScript, and Vue; uses the project's own ESLint and config)" checked={settings.eslintEnabled} onChange={(checked) => setSettings((previous) => ({ ...previous, eslintEnabled: checked }))} />
             <Switch className="settingsSwitch" label="ESLint fix on save (opt-in; off by default. The Fix with ESLint button in the editor always asks first by being clicked)" checked={settings.eslintFixOnSave} disabled={!settings.eslintEnabled} onChange={(checked) => setSettings((previous) => ({ ...previous, eslintFixOnSave: checked }))} />
             <p className="panelText">
@@ -13739,9 +13741,22 @@ export function App() {
                   ? lspStatus.available
                     ? `Running: ${lspStatus.server ?? "language server"}${lspStatus.note ? `. ${lspStatus.note}` : ""}`
                     : `Unavailable: ${lspStatus.note ?? "agent container not running"}`
-                  : "Open a TypeScript, JavaScript, or Vue file; the server starts in the agent container (docker compose --profile agent up). Project servers and TypeScript win over the bundled ones."
+                  : "Open a supported file; its server starts in the agent container (docker compose --profile agent up). Project servers and TypeScript win over the bundled ones."
                 : "Off. The built-in save-time type check still runs."}
             </p>
+            <div className="languageConfigs">
+              {languages.map((language) => {
+                const paths = [...sourceFiles, ...liveSourceFiles, ...projectFiles].map((file) => file.path);
+                const detected = languageDetected(language, paths);
+                const current = currentFile ? languageForPath(currentFile)?.id === language.id : false;
+                return (
+                  <div key={language.id} className="languageConfigRow" title={language.needs}>
+                    <span>{language.label}{current ? " · open file" : detected ? " · detected" : ""}</span>
+                    <span className="languageConfigDetail">{language.server} · {language.licence}</span>
+                  </div>
+                );
+              })}
+            </div>
             {project ? (
               languageConfigs.length > 0 ? (
                 <div className="languageConfigs">

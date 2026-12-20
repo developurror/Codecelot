@@ -24,7 +24,7 @@ Or run it from anywhere and name the install folder; it clones there:
 
 ```sh
 ./install.sh --dir ~/codecelot
-./install.sh --dir ~/codecelot --agent --port 18080
+./install.sh --dir ~/codecelot --agent
 ```
 
 Each run does the same steps, in this order:
@@ -39,7 +39,11 @@ Each run does the same steps, in this order:
    creates stay yours.
 4. Check for an update (below).
 5. `docker compose up --build -d`, then wait for
-   `http://127.0.0.1:<port>/api/health` to answer.
+   `http://127.0.0.1:<port>/api/health` to answer. The default port
+   is 18080 (8080 is too often another local UI, such as llama.cpp);
+   when it is taken, install.sh scans upward for a free port and
+   prints the real address. An explicit `--port`/`CODECELOT_PORT`
+   is honoured or refused plainly when taken, never silently swapped.
 
 `--agent` also starts the optional agent container. If the agent container
 is already running, a restart keeps it even without the flag.

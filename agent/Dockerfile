@@ -4,21 +4,27 @@
 FROM node:24-alpine
 
 # Bundled language servers (open licenses, no VS Code extensions):
-# typescript-language-server + TypeScript (Apache-2.0) and Volar
-# @vue/language-server (MIT). Volar is pinned to 2.2.10, the last line
-# with a standalone mode; 3.x needs a tsserver bridge (see agent/lsp.mjs).
+# typescript-language-server + TypeScript (Apache-2.0), Volar
+# @vue/language-server (MIT), @angular/language-server ngserver (MIT,
+# used only when its major matches the project's @angular/core), and
+# clangd via clang-extra-tools (Apache-2.0 WITH LLVM-exception; g++
+# brings the standard library headers clangd reads). Volar is pinned
+# to 2.2.10, the last line with a standalone mode; 3.x needs a
+# tsserver bridge (see agent/lsp.mjs). GDScript has no bundled server:
+# Godot itself serves LSP on TCP 6005 and Codecelot connects to it.
 # Project copies win when they can run standalone.
 # bash + python3 power the interactive terminal: python3 owns the PTY
 # (agent/pty-helper.py), bash is the shell. No Docker socket, no host
 # folders: the shell lives and dies inside this container.
 # go, cargo, and py3-pytest power native test suites (Unit tests tab);
 # Vitest/Jest use the project's own install.
-RUN apk add --no-cache git bash python3 go cargo py3-pytest \
+RUN apk add --no-cache git bash python3 go cargo py3-pytest clang-extra-tools g++ \
     && npm install --global --no-audit --no-fund \
       opencode-ai@1.19.6 \
       typescript-language-server@6.1.0 \
       typescript@5.9.3 \
-      @vue/language-server@2.2.10
+      @vue/language-server@2.2.10 \
+      @angular/language-server@22.3.4
 
 WORKDIR /agent
 COPY agent/sidecar.mjs ./sidecar.mjs

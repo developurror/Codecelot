@@ -25,7 +25,8 @@ folder, and only that folder is shared with the editor.
   and replace, remappable shortcuts. Linting applies on save, never
   while you type. Language servers add diagnostics, completion, hover,
   go-to-definition, peek definition, rename, references, and code
-  actions for TypeScript, JavaScript, and Vue.
+  actions for TypeScript, JavaScript, React, Vue, Angular templates,
+  and C/C++ (clangd); GDScript connects to Godot's own language server.
 - **Graph** — boxes and wires for the open file. Click a box to edit it,
   Shift-click connected boxes to build a chain, pop any view out into
   its own window. Views can move between centre, left, right, top, and
@@ -68,10 +69,15 @@ its own Docker; [docs/install-update.md](docs/install-update.md) explains
 why, and what a portable version would take.
 
 ```sh
-./install.sh
+./run.sh
 ```
 
-Open http://localhost:8080
+`run.sh` starts the editor and the agent container, then opens
+Codecelot in its own browser window. `./install.sh` is the same start
+without the agent container and without opening a browser.
+
+Open http://localhost:18080 (install.sh prints the exact address; if
+18080 is taken by another program it picks the next free port)
 
 `install.sh` checks Docker, clones Codecelot if you run it with
 `--dir PATH` outside a checkout, checks the repo for a newer version,
@@ -87,13 +93,14 @@ Or run Compose by hand:
 docker compose up --build
 ```
 
-If port 8080 is already used by another program, pick another port:
+Compose publishes http://localhost:18080 by default. If that port is
+already used by another program, pick another port:
 
 ```sh
-CODECELOT_PORT=18080 docker compose up --build
+CODECELOT_PORT=18081 docker compose up --build
 ```
 
-Then open http://localhost:18080
+Then open http://localhost:18081
 
 Projects live in `./workspace`. Only that folder is shared with the
 container. Nothing else on your computer is visible inside it.
