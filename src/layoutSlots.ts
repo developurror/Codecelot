@@ -62,6 +62,17 @@ export function occupantOf(layout: LayoutState, slot: SlotId): ViewId | null {
   return viewIds.find((view) => layout.slots[view] === slot) ?? null;
 }
 
+// collapseChevron names the Font Awesome chevron direction for a side
+// panel: collapse points toward its edge, restore points back toward
+// the centre. Centre has no collapse control, so it returns "".
+export function collapseChevron(slot: SlotId, collapsed: boolean): string {
+  if (slot === "centre") return "";
+  if (collapsed) {
+    return slot === "left" ? "right" : slot === "right" ? "left" : slot === "top" ? "down" : "up";
+  }
+  return slot === "left" ? "left" : slot === "right" ? "right" : slot === "top" ? "up" : "down";
+}
+
 export function freeSlots(layout: LayoutState, view: ViewId): SlotId[] {
   return allowedSlots(view).filter((slot) => occupantOf(layout, slot) === null);
 }
@@ -93,6 +104,7 @@ export function moveView(layout: LayoutState, view: ViewId, target: SlotId): Lay
   }
   next.slots[view] = target;
   next.home[view] = target;
+  if (target === "centre") next.collapsed[view] = false;
   next.pending = null;
   return next;
 }
@@ -119,8 +131,10 @@ export function resolvePending(layout: LayoutState, displacedSlot: SlotId): Layo
   const next = clone(layout);
   next.slots[displaced] = displacedSlot;
   next.home[displaced] = displacedSlot;
+  if (displacedSlot === "centre") next.collapsed[displaced] = false;
   next.slots[view] = target;
   next.home[view] = target;
+  if (target === "centre") next.collapsed[view] = false;
   next.poppedOut = next.poppedOut.filter((entry) => entry !== view && entry !== displaced);
   next.pending = null;
   return next;
@@ -140,6 +154,7 @@ export function popOutView(layout: LayoutState, view: ViewId): LayoutState {
   const next = clone(layout);
   if (next.slots[view]) next.home[view] = next.slots[view] as SlotId;
   next.slots[view] = null;
+  next.collapsed[view] = false;
   if (!next.poppedOut.includes(view)) next.poppedOut.push(view);
   return next;
 }
@@ -152,6 +167,7 @@ export function returnView(layout: LayoutState, view: ViewId): LayoutState {
   const target = next.home[view];
   const displaced = occupantOf(next, target);
   next.slots[view] = target;
+  if (target === "centre") next.collapsed[view] = false;
   if (displaced && displaced !== view) {
     next.slots[displaced] = null;
     next.pending = { view, target, displaced, applied: true };
@@ -198,6 +214,11 @@ export function sanitizeLayout(raw: unknown, panelSide?: "left" | "right"): Layo
         layout.poppedOut.push(view);
       }
     }
+  }
+  // Collapse is a side-panel state. A centre view always stays open,
+  // including layouts saved before its restore control was reachable.
+  for (const view of viewIds) {
+    if (layout.slots[view] === "centre") layout.collapsed[view] = false;
   }
   for (const slot of slotIds) {
     const size = saved.sizes?.[slot];

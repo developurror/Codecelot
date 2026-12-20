@@ -37,7 +37,29 @@ test("popped-out view fills its window, not a slot cell", () => {
   assert.match(styles, /\.singleViewWorkspace > \.graphPane,\s*\.singleViewWorkspace > \.editorPane,\s*\.singleViewWorkspace > \.inspector \{[^}]*grid-area: centre;[^}]*width: 100%;[^}]*height: 100%;[^}]*max-width: none;[^}]*max-height: none;/s);
   // Collapsed slot state must not shrink a popped-out tools/editor view.
   assert.match(app, /const toolsCollapsed = !singleView && layout\.collapsed\.tools;/);
-  assert.match(app, /const editorCollapsed = !singleView && layout\.collapsed\.editor;/);
+  assert.match(app, /const editorCollapsed = !singleView && layout\.slots\.editor !== "centre" && layout\.collapsed\.editor;/);
+});
+
+// Regression: collapsing the graph on the right hid the canvas that
+// contained its only restore chevron, leaving clipped graph-bar icons
+// and no way back. Every side view now restores from a rail outside
+// its content; expanded collapse buttons sit first in their bars.
+test("every collapsed side view keeps a reachable restore rail", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(app, /const collapseButton = \(view: ViewId\) => \{/);
+  assert.match(app, /const collapsedViewRail = \(view: ViewId\) => \{/);
+  assert.match(app, /\{graphCollapsed \? collapsedViewRail\("graph"\) : null\}/);
+  assert.match(app, /\{editorCollapsed \? collapsedViewRail\("editor"\) : null\}/);
+  assert.match(app, /<div className="graphBar">\s*\{collapseButton\("graph"\)\}/);
+  assert.match(app, /<div className="editorBar">\s*\{collapseButton\("editor"\)\}/);
+  assert.match(app, /\{collapseButton\("tools"\)\}/);
+  assert.doesNotMatch(app, /layout\.collapsed\.graph \? "Show the Graph view"/);
+  assert.match(styles, /\.graphPane\.collapsed \.graphBar,\s*\.graphPane\.collapsed \.graphCanvas,\s*\.editorPane\.collapsed \.editorBar \{ display: none; \}/);
+  assert.match(styles, /\.collapsedViewRail\.slot-left, \.collapsedViewRail\.slot-right \{[^}]*flex-direction: column; width: 44px;/s);
+  assert.match(styles, /\.collapsedViewRail\.slot-top, \.collapsedViewRail\.slot-bottom \{[^}]*flex-direction: row; width: 100%; height: 44px;/s);
+  assert.match(styles, /\.inspector\.slot-left \.inspectorTabs \.collapseToggleButton,[\s\S]*?position: sticky; bottom: 0;/);
+  assert.match(styles, /\.inspector\.slot-top \.inspectorTabs \.collapseToggleButton,[\s\S]*?position: sticky; right: 0;/);
 });
 
 // Regression: live matching was fed allBlocksByFile, built from
