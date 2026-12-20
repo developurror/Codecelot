@@ -898,6 +898,7 @@ type proposal struct {
 	Diff        string                `json:"diff,omitempty"`
 	Rule        *ruleProposal         `json:"rule,omitempty"`
 	RuleIssues  []ruleValidationIssue `json:"ruleIssues,omitempty"`
+	TestIssues  []testPlacementIssue  `json:"testIssues,omitempty"`
 }
 
 type chatMessage struct {
@@ -916,6 +917,9 @@ type expectedProposal struct {
 	// block travels as ContextBlockName: example/context, never a target.
 	BlockName        string `json:"blockName,omitempty"`
 	ContextBlockName string `json:"contextBlockName,omitempty"`
+	// InSourceTests marks a test draft whose project already uses
+	// in-source Vitest tests, so the source file stays the target.
+	InSourceTests bool `json:"inSourceTests,omitempty"`
 }
 
 // agentSystemPrompt tells the model the proposal contract, every turn.
@@ -926,9 +930,9 @@ Reply in plain language first. Then, only if you propose changes, end with one f
 ` + "```json" + `
 {"proposals":[{"title":"Short title","file":"main.js","blockName":"validateTitle","mode":"replace","newCode":"full replacement code for that block","description":"one short sentence"}]}
 ` + "```" + `
-Test harness contract: a unit test is exactly test("name", () => { ... }) using only assertEqual(actual, expected), assertTrue(value), and assertThrows(fn). Never use expect().toBe or any jest/vitest API; they do not exist here. Use the real method and property names from the context code. A method that only console.log(...)s returns undefined; to assert its output, capture console.log inside the test and assertEqual the captured text.
+Test placement contract: a unit test goes in the matching test file beside its source (PostCard.vue or PostCard.ts -> PostCard.test.ts; plain JS -> .test.js), or the project's existing nearby test folder. Never put a test inside the component/source file, and never use import.meta.vitest in-source tests, unless the project already uses them (list_native_tests reports this). Assertions follow the file: a native .test.ts uses its suite's expect(...) (import { describe, expect, it } from "vitest", or Jest globals) — assertTrue/assertEqual/assertThrows are not defined there. Those helpers exist only in Codecelot's own .test.js harness: test("name", () => { ... }) with assertEqual(actual, expected), assertTrue(value), assertThrows(fn), and no expect().toBe there. Call list_native_tests before writing a native test; never guess the runner. Use the real method and property names from the context code.
 Return only that shape: no bare array, no single object, no "kind" field. Inside newCode use real newlines, escaped as JSON requires (\n in the JSON text), never double-escaped.
-Rules: file is a project-relative path. mode "replace": blockName names the existing block newCode replaces. mode "append": newCode is new code added at the end of the file (or creates it) and never replaces anything; blockName is the name of the new block declared in newCode (for a unit test, the block under test). Always send mode. newCode is complete code, never a diff, never placeholders. For a new unit test, file is the .test.js file, mode is "append", and newCode is one test(...) call. For a new rule, file is ".codecelot/rules", mode is "append", newCode is the plain-language rule text, and a structured "rule" object carries how it is checked: {"text":"what must hold","kind":"static-forbids|static-contains|runtime-no-throw|generated-no-throw|contract-generated|contract-bounded|contract-proof","pattern":"for static kinds","pre":"caller obligation","post":"result promise","invariant":"before and after","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score)) for contract-proof when the body does not translate","cases":100,"seed":1}. Fill every field the request implies; never send only plain language when a checkable kind fits. Every clause/model identifier must be named in domain (or result/old.<input>); domain must not be {} for a project contract rule, and model bounds must agree with post. Propose at most 5 changes. If no change is needed, send no json block.`
+Rules: file is a project-relative path. mode "replace": blockName names the existing block newCode replaces. mode "append": newCode is new code added at the end of the file (or creates it) and never replaces anything; blockName is the name of the new block declared in newCode (for a unit test, the block under test). Always send mode. newCode is complete code, never a diff, never placeholders. For a new unit test, file is the matching test file beside the source (for example PostCard.test.ts for PostCard.vue), mode is "append", and newCode is the test code for that file. For a new rule, file is ".codecelot/rules", mode is "append", newCode is the plain-language rule text, and a structured "rule" object carries how it is checked: {"text":"what must hold","kind":"static-forbids|static-contains|runtime-no-throw|generated-no-throw|contract-generated|contract-bounded|contract-proof","pattern":"for static kinds","pre":"caller obligation","post":"result promise","invariant":"before and after","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score)) for contract-proof when the body does not translate","cases":100,"seed":1}. Fill every field the request implies; never send only plain language when a checkable kind fits. Every clause/model identifier must be named in domain (or result/old.<input>); domain must not be {} for a project contract rule, and model bounds must agree with post. Propose at most 5 changes. If no change is needed, send no json block.`
 
 // normalizeExpectedProposal forces draft turns to append mode. A selected
 // block on a node/test draft is context/example only, so any blockName an
@@ -944,6 +948,12 @@ func normalizeExpectedProposal(expected *expectedProposal) {
 			expected.ContextBlockName = strings.TrimSpace(expected.BlockName)
 		}
 		expected.BlockName = ""
+	}
+	// A test draft aimed at a source/component file redirects to the
+	// matching test file beside it, unless the project already uses
+	// in-source Vitest tests.
+	if expected.Kind == "test" && !expected.InSourceTests {
+		expected.File = matchingTestFile(strings.TrimSpace(expected.File))
 	}
 }
 
@@ -980,8 +990,16 @@ Expected return format, exactly this shape and nothing else:
 %s No bare array, no single object, no "kind" field. Inside newCode use real newlines, escaped as JSON requires, never double-escaped.
 Put the drafted code only inside that proposal's newCode. Do not put a separate code fence or the drafted code in the reply text. Title, description, and reply text are one short sentence each; never repeat these instructions in them.`, normalized.Kind, normalized.File, contextNote, example, meaning)
 	if normalized.Kind == "test" {
-		prompt += `
-Test harness contract: write exactly test("name", () => { ... }) using only assertEqual(actual, expected), assertTrue(value), and assertThrows(fn). Never use expect().toBe or any jest/vitest API; they do not exist here. Use the real method and property names from the selected block code in context; do not invent methods. A method that only console.log(...)s returns undefined; to assert its output, capture console.log inside the test and assertEqual the captured text.`
+		if normalized.InSourceTests {
+			prompt += `
+This project already uses in-source Vitest tests: append inside if (import.meta.vitest) { const { describe, expect, it } = import.meta.vitest; ... } and use expect(...). assertTrue/assertEqual/assertThrows are not defined there. Use the real method and property names from the selected block code in context; do not invent methods.`
+		} else if nativeTestFilePattern.MatchString(normalized.File) {
+			prompt += fmt.Sprintf(`
+Test placement contract: the test goes in %s beside the source, never inside the component/source file and never as an import.meta.vitest in-source test. Import the component/module under test and the suite's assertions (import { describe, expect, it } from "vitest", or the Jest globals); write expect(value).toBe(true) / expect(actual).toEqual(expected). assertTrue/assertEqual/assertThrows are not defined in a native test file; they exist only in Codecelot's own .test.js harness. Reuse existing imports in that file instead of redeclaring them. Use the real method and property names from the selected block code in context; do not invent methods.`, normalized.File)
+		} else {
+			prompt += `
+Test harness contract: write exactly test("name", () => { ... }) using only assertEqual(actual, expected), assertTrue(value), and assertThrows(fn). Never use expect().toBe or any jest/vitest API; they do not exist in Codecelot's .test.js harness. Use the real method and property names from the selected block code in context; do not invent methods. A method that only console.log(...)s returns undefined; to assert its output, capture console.log inside the test and assertEqual the captured text.`
+		}
 	}
 	return prompt
 }
@@ -2417,6 +2435,7 @@ func cleanProposal(item proposal) (proposal, bool) {
 		}
 	} else {
 		item.Rule = nil
+		item.TestIssues = testPlacementIssues(item.File, item.NewCode, false, "")
 	}
 	if item.File == "" || strings.TrimSpace(item.NewCode) == "" {
 		return proposal{}, false

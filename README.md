@@ -57,7 +57,10 @@ Early. This repo has:
   values land; Reset starts stepping over.
   Errors point at the exact line in the editor. Saving checks simple
   type mistakes, like giving a true/false value a piece of text
-- unit tests in `.test.js` files, run from the Unit tests panel,
+- unit tests in the matching test file beside the source
+  (`PostCard.vue` -> `PostCard.test.ts` with the suite's `expect`
+  assertions; Codecelot spec cards in `.test.js`), never inside the
+  component unless the project already uses in-source Vitest tests,
   plus the project's native test suite (Vitest, Jest, pytest,
   go test, cargo test, or a custom command) detected from its
   files, chosen in the same panel, run in the agent container

@@ -318,6 +318,11 @@ test("agent write/run tools are wired in the UI", () => {
   assert.match(app, /job\.tool === "run_tests" \? await runAgentTestJob\(args\)/);
   assert.match(app, /job\.tool === "run_native_tests" \? await runAgentNativeJob\(args\)/);
   assert.match(app, /Native test suite/);
+  // Drafted tests land in the matching .test.ts beside the source,
+  // with suite assertions; misplaced tests block Accept.
+  assert.match(app, /const matchingTestPath = matchingTestFile\(currentFile\)/);
+  assert.match(app, /assertTrue\/assertEqual\/assertThrows are not defined in/);
+  assert.match(app, /proposalTestIssues\.length > 0/);
   assert.match(app, /detectNativeSuites\(paths, texts\)/);
   assert.match(app, /nativeTestSuite: choice/);
   assert.match(app, /job\.tool === "check_rules" \? await runAgentRuleJob\(args\)/);
@@ -631,7 +636,7 @@ test("project static rules scan all sources; rule cards expand with a switch", (
   assert.match(app, /definition error/);
   assert.match(app, /ruleValidationIssues/);
   assert.match(app, /proposalRuleErrors\.length > 0/);
-  assert.match(app, /Fix the rule definition errors above/);
+  assert.match(app, /Fix the errors above/);
   assert.match(styles, /\.ruleValidationError \{/);
 });
 

@@ -113,23 +113,23 @@ func agentToolDefinitions() []readToolDef {
 	}
 	defs = append(defs,
 		readToolDef{Name: "edit_file", Annotations: writeAnnotations,
-			Description: "Replace exact text in one project file. oldText must match exactly; a checkpoint is made before writing and the result carries the diff. Secret files are refused.",
+			Description: "Replace exact text in one project file. oldText must match exactly; a checkpoint is made before writing and the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source (PostCard.vue -> PostCard.test.ts) with the suite's expect assertions, never inside the component/source or as import.meta.vitest in-source tests unless the project already uses them; assertTrue/assertEqual/assertThrows exist only in Codecelot's .test.js harness and are refused in native test files.",
 			InputSchema: toolSchema(map[string]any{
 				"path": pathArg, "oldText": stringArg("Exact existing text"),
 				"newText":             stringArg("Replacement text"),
 				"expectedOccurrences": intArg("How many times oldText must occur, default 1"),
 			}, "path", "oldText", "newText")},
 		readToolDef{Name: "write_file", Annotations: destructiveAnnotations,
-			Description: "Write a whole project file, creating folders as needed. A checkpoint is made before writing and the result carries the diff. Secret files are refused.",
+			Description: "Write a whole project file, creating folders as needed. A checkpoint is made before writing and the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source (PostCard.vue -> PostCard.test.ts) with the suite's expect assertions, never inside the component/source or as import.meta.vitest in-source tests unless the project already uses them; assertTrue/assertEqual/assertThrows exist only in Codecelot's .test.js harness and are refused in native test files.",
 			InputSchema: toolSchema(map[string]any{
 				"path": pathArg, "content": stringArg("Complete file content"),
 				"createOnly": boolArgSchema("Refuse when the file already exists"),
 			}, "path", "content")},
 		readToolDef{Name: "propose_change", Annotations: writeAnnotations,
-			Description: "Propose a change for the user to Accept or Reject in chat, with a diff. Nothing is written until the user accepts. Use file+mode+newCode, path+content, or path+oldText+newText. For a rule, file is .codecelot/rules, mode append, newCode is the rule text, and rule is the structured rule object (kind, pattern, pre/post/invariant, domain, model, cases, seed); Accept stores it in .codecelot/project.json, shows it in the Rules list, and checks it. Poorly defined rules (empty domain, clause/model identifiers outside the domain, missing promise/model) are refused with plain fixes to redraft.",
+			Description: "Propose a change for the user to Accept or Reject in chat, with a diff. Nothing is written until the user accepts. Use file+mode+newCode, path+content, or path+oldText+newText. For a rule, file is .codecelot/rules, mode append, newCode is the rule text, and rule is the structured rule object (kind, pattern, pre/post/invariant, domain, model, cases, seed); Accept stores it in .codecelot/project.json, shows it in the Rules list, and checks it. Poorly defined rules (empty domain, clause/model identifiers outside the domain, missing promise/model) are refused with plain fixes to redraft. Tests go in the matching test file beside the source (PostCard.vue -> PostCard.test.ts) with the suite's expect assertions, never inside the component/source or as import.meta.vitest in-source tests unless the project already uses them; assertTrue/assertEqual/assertThrows exist only in Codecelot's .test.js harness and are refused in native test files.",
 			InputSchema: toolSchema(proposalProperties)},
 		readToolDef{Name: "apply_change", Annotations: writeAnnotations,
-			Description: "Apply a change now: file+mode+newCode, path+content, or path+oldText+newText. A checkpoint is made before writing and the result carries the diff. Rules are the exception: use propose_change with file .codecelot/rules and a structured rule object, so Accept stores and checks the rule in the editor.",
+			Description: "Apply a change now: file+mode+newCode, path+content, or path+oldText+newText. A checkpoint is made before writing and the result carries the diff. Rules are the exception: use propose_change with file .codecelot/rules and a structured rule object, so Accept stores and checks the rule in the editor. Tests go in the matching test file beside the source (PostCard.vue -> PostCard.test.ts) with the suite's expect assertions, never inside the component/source or as import.meta.vitest in-source tests unless the project already uses them; assertTrue/assertEqual/assertThrows exist only in Codecelot's .test.js harness and are refused in native test files.",
 			InputSchema: toolSchema(proposalProperties)},
 		readToolDef{Name: "delete_file", Annotations: destructiveAnnotations,
 			Description: "Delete one project file. A checkpoint is made first. Secret files are refused.",
@@ -1030,6 +1030,9 @@ func editChange(projectRoot string, args map[string]any) (fileChange, error) {
 	if err := checkNewText(path, next); err != nil {
 		return fileChange{}, err
 	}
+	if err := validateTestPlacementChange(projectRoot, path, addedLines(oldText, newText), next); err != nil {
+		return fileChange{}, err
+	}
 	return fileChange{path: path, oldText: current, newText: next, exists: true,
 		diff: unifiedDiff(path, current, next)}, nil
 }
@@ -1056,6 +1059,9 @@ func wholeFileChange(projectRoot string, args map[string]any) (fileChange, error
 	}
 	if exists && argBool(args, "createOnly") {
 		return fileChange{}, fmt.Errorf("%s already exists and createOnly was set", path)
+	}
+	if err := validateTestPlacementChange(projectRoot, path, addedLines(current, content), content); err != nil {
+		return fileChange{}, err
 	}
 	return fileChange{path: path, oldText: current, newText: content, exists: exists,
 		diff: unifiedDiff(path, current, content)}, nil
@@ -1175,6 +1181,13 @@ func proposalChange(projectRoot string, args map[string]any) (fileChange, propos
 		next = strings.Join(kept, "\n")
 	}
 	if err := checkNewText(path, next); err != nil {
+		return fileChange{}, proposal{}, err
+	}
+	added := newCode
+	if mode == "file" {
+		added = addedLines(current, next)
+	}
+	if err := validateTestPlacementChange(projectRoot, path, added, next); err != nil {
 		return fileChange{}, proposal{}, err
 	}
 	change := fileChange{path: path, oldText: current, newText: next, exists: exists,

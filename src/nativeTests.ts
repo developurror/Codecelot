@@ -60,6 +60,42 @@ export function nativeCommand(runner: NativeRunnerId): string[] {
   }
 }
 
+// matchingTestFile names the native test file beside one source file:
+// PostCard.vue and PostCard.ts both pair with PostCard.test.ts, a .tsx
+// component with .test.tsx, plain JS with .test.js. A test file pairs
+// with itself. Existing nearby conventions (for example __tests__/)
+// still win when the project already has them; this is the default
+// target, never the source/component file itself.
+export function matchingTestFile(path: string): string {
+  const clean = path.replace(/\\/g, "/");
+  if (!clean || /\.test\.[^/]+$/i.test(clean) || /\.spec\.[^/]+$/i.test(clean)) return clean;
+  if (/\.(vue|svelte|ts|mts|cts)$/i.test(clean)) {
+    return clean.replace(/\.(vue|svelte|ts|mts|cts)$/i, ".test.ts");
+  }
+  if (/\.tsx$/i.test(clean)) return clean.replace(/\.tsx$/i, ".test.tsx");
+  if (/\.(js|mjs|cjs|jsx)$/i.test(clean)) {
+    return clean.replace(/\.(js|mjs|cjs|jsx)$/i, ".test.$1");
+  }
+  return `${clean}.test.ts`;
+}
+
+// harnessTestFile names Codecelot's own spec-card file (.test.js with
+// assertEqual/assertTrue/assertThrows). It is deliberately separate
+// from a native .test.ts file, whose assertions come from its suite.
+export function harnessTestFile(path: string): string {
+  return matchingTestFile(path).replace(/\.test\.(ts|tsx|mts|cts)$/i, ".test.js");
+}
+
+// usesInSourceVitest reports whether project texts already use
+// Vitest in-source tests (import.meta.vitest or includeSource), the
+// one case where a test may live inside its source file.
+export function usesInSourceVitest(files: { path: string; text: string }[]): boolean {
+  return files.some((file) =>
+    /\bimport\.meta\.vitest\b/.test(file.text)
+    || (/(^|\/)(vitest|vite)\.config\.[^/]+$/i.test(file.path)
+      && /\bincludeSource\b/.test(file.text)));
+}
+
 function dirOf(path: string): string {
   const at = path.lastIndexOf("/");
   return at < 0 ? "" : path.slice(0, at);

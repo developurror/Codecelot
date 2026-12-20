@@ -3,6 +3,7 @@
 // block; file proposals replace (or create) the whole file.
 import { parseBlocks } from "./blocks.ts";
 import { appendCodeToFile } from "./editor.ts";
+import { matchingTestFile } from "./nativeTests.ts";
 import {
   normalizeRuleLanguage, validateRuleDefinition, type RuleValidationIssue,
 } from "./proof.ts";
@@ -26,6 +27,16 @@ export interface ProposalChange {
   // this object in .codecelot/project.json, never as a text file.
   rule?: Rule;
   ruleIssues?: RuleValidationIssue[]; // definition errors block Accept; warnings are shown
+  testIssues?: TestPlacementIssue[]; // misplaced tests / wrong assertions block Accept
+}
+
+// TestPlacementIssue is one plain fix for a drafted test: wrong file
+// (inside the component/source) or assertions its suite does not have.
+export interface TestPlacementIssue {
+  field: string;
+  message: string;
+  suggestion: string;
+  severity: "error";
 }
 
 export interface NormalizedProposal extends ProposalChange {
@@ -263,6 +274,86 @@ export function proposalCode(proposal: ProposalChange): string {
 
 const proposalModes: ProposalMode[] = ["append", "replace", "file"];
 
+const testFilePattern = /\.(test|spec)\.(js|mjs|cjs|jsx|ts|mts|cts|tsx)$/i;
+const codecelotAssertPattern = /\b(assertEqual|assertTrue|assertThrows)\s*\(/g;
+
+function definedNames(code: string): Set<string> {
+  const names = new Set<string>();
+  for (const match of code.matchAll(/\b(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/g)) {
+    names.add(match[1]);
+  }
+  for (const match of code.matchAll(/\bimport\s*\{([^}]*)\}/g)) {
+    for (const part of match[1].split(",")) {
+      const name = part.trim().split(/\s+as\s+/).pop()?.trim();
+      if (name) names.add(name);
+    }
+  }
+  return names;
+}
+
+// testPlacementIssues checks where a drafted test lands and which
+// assertions it uses. Tests belong in the matching test file beside
+// the source (PostCard.vue -> PostCard.test.ts), never inside the
+// component/source, unless the project already uses in-source Vitest
+// tests. assertTrue/assertEqual/assertThrows exist only in
+// Codecelot's own .test.js harness; a native .test.ts file uses its
+// suite's assertions (expect(...).toBe/toEqual), so assertTrue there
+// is simply not defined.
+export function testPlacementIssues(
+  proposal: ProposalChange,
+  options: { inSourceTestsUsed?: boolean; nativeRunner?: string | null } = {},
+): TestPlacementIssue[] {
+  const file = proposal.file.replace(/\\/g, "/");
+  if (!file || file === ".codecelot/rules") return [];
+  const code = proposalCode(proposal);
+  if (!code.trim()) return [];
+  const issues: TestPlacementIssue[] = [];
+  const inSource = /\bimport\.meta\.vitest\b/.test(code);
+  const testCall = /\b(?:test|it|describe)\s*\(\s*(["'`])/.test(code)
+    && (/\bexpect\s*\(/.test(code) || /\bassert(?:Equal|True|Throws)?\s*\(/.test(code)
+      || /\bdescribe\s*\(/.test(code) || inSource);
+  if (!testFilePattern.test(file) && (inSource || testCall) && !options.inSourceTestsUsed) {
+    const target = matchingTestFile(file);
+    issues.push({
+      field: "file",
+      severity: "error",
+      message: inSource
+        ? `This puts an in-source Vitest test (import.meta.vitest) inside ${file}.`
+        : `This puts a unit test inside ${file} instead of its test file.`,
+      suggestion: `Put the test in ${target} beside the source (or the project's existing nearby test folder), import the component/module there, and drop the import.meta.vitest wrapper. In-source tests are only for projects that already use them.`,
+    });
+  }
+  const defined = definedNames(code);
+  const harnessAsserts = [...code.matchAll(codecelotAssertPattern)]
+    .map((match) => match[1])
+    .filter((name, index, all) => all.indexOf(name) === index && !defined.has(name));
+  const nativeTestFile = /\.(test|spec)\.(ts|mts|cts|tsx)$/i.test(file)
+    || (testFilePattern.test(file)
+      && (options.nativeRunner === "vitest" || options.nativeRunner === "jest"));
+  if (nativeTestFile && harnessAsserts.length) {
+    issues.push({
+      field: "assertions",
+      severity: "error",
+      message: `${harnessAsserts.join(", ")} ${harnessAsserts.length === 1 ? "is" : "are"} not defined in ${file}; those helpers exist only in Codecelot's own .test.js harness.`,
+      suggestion: "Use the suite's assertions: import { describe, expect, it } from \"vitest\" (or the Jest globals) and write expect(value).toBe(true) / expect(actual).toEqual(expected).",
+    });
+  }
+  if (testFilePattern.test(file) && options.nativeRunner === null && /\bexpect\s*\(/.test(code)
+    && !defined.has("expect")) {
+    issues.push({
+      field: "assertions",
+      severity: "error",
+      message: `expect(...) is not defined in ${file}; no native test suite is detected for this project.`,
+      suggestion: "Either use Codecelot's harness assertions (assertEqual/assertTrue/assertThrows in a .test.js file) or set up the project's native suite first, then use its expect(...).",
+    });
+  }
+  return issues;
+}
+
+export function formatTestPlacementIssues(issues: TestPlacementIssue[]): string {
+  return issues.map((issue) => `${issue.message} Fix: ${issue.suggestion}`).join(" ");
+}
+
 
 // Phrases from Codecelot's own draft instructions. A model echoing them
 // into a title, description, or reply is leakage, not a summary.
@@ -348,6 +439,14 @@ export function normalizeProposal(raw: unknown): NormalizedProposal | null {
     typeof entry.title === "string" ? entry.title : "", fallbackTitle, 100);
   const description = proposalSummary(
     typeof entry.description === "string" ? entry.description : "");
+  const rawTestIssues = Array.isArray(entry.testIssues)
+    ? entry.testIssues.filter((issue): issue is TestPlacementIssue =>
+      Boolean(issue) && typeof issue === "object"
+      && typeof (issue as TestPlacementIssue).message === "string")
+    : undefined;
+  const testIssues = rawTestIssues?.length
+    ? rawTestIssues
+    : testPlacementIssues({ file, blockName, mode, newCode: code });
   return {
     title,
     file,
@@ -359,6 +458,7 @@ export function normalizeProposal(raw: unknown): NormalizedProposal | null {
     diff: typeof entry.diff === "string" && entry.diff ? entry.diff : undefined,
     ...(rule ? { rule } : {}),
     ...(ruleIssues?.length ? { ruleIssues } : {}),
+    ...(testIssues.length ? { testIssues } : {}),
   };
 }
 
@@ -380,7 +480,7 @@ export function declaredNames(code: string): string[] {
 export function isAppendProposal(proposal: ProposalChange): boolean {
   if (proposal.mode === "append") return true;
   if (proposal.mode === "replace" || proposal.mode === "file") return false;
-  return !proposal.blockName || /\.test\.(js|mjs|cjs)$/.test(proposal.file);
+  return !proposal.blockName || testFilePattern.test(proposal.file);
 }
 
 // proposalActionLabel says plainly what Accept will do.
@@ -418,6 +518,11 @@ function appendCode(baseText: string, proposal: ProposalChange): string {
 // block (a drafted test's blockName names the block under test). File
 // mode is the whole file, exactly as proposed, new or existing.
 export function applyProposalToText(baseText: string, proposal: ProposalChange): string {
+  if (proposal.testIssues?.length) {
+    throw new Error(
+      `Test placement needs fixing before it can be applied: ${formatTestPlacementIssues(proposal.testIssues)} Nothing was changed.`,
+    );
+  }
   if (proposal.mode === "file") return proposalCode(proposal);
   if (!isAppendProposal(proposal) && proposal.blockName) {
     const target = parseBlocks(baseText).find((block) => block.name === proposal.blockName);

@@ -65,8 +65,8 @@ dependency, build, `.git`, and `.codecelot` folders.
 - `run_tests` runs the same runner as the Unit tests tab, for the whole
   project or one file or block. Results light the graph.
 - Native suite: `list_native_tests` names the detected runner, the
-  user's chosen suite, and its exact command. Run it with
-  `run_native_tests` (no arguments); never guess a runner.
+  user's chosen suite, its exact command, and `testPlacement`. Run it
+  with `run_native_tests` (no arguments); never guess a runner.
 - `check_rules` runs the same checker as the Rules tab, for the whole
   project or one file or block, and returns evidence per rule. Broken
   results carry `locations` (file, line, column, snippet); fix from
@@ -91,35 +91,30 @@ dependency, build, `.git`, and `.codecelot` folders.
 
 - Run graph runs the open file's blocks in dependency order. Each box
   shows its latest input, output or error, and time. A failed box is red.
-- Unit tests live in `.test.js` files next to the code they test.
-  Spec-card tests and `test(...)` calls are both listed by `list_tests`.
-- Rules say what a block, or the whole project, must never break. Each
-  result is labelled by strength: static check, runtime check,
-  generated cases, bounded exhaustive, proof checked (code subset)
-  for a translated simple pure JS/TS/Vue body, proof checked
-  (model), proof checked (model) + generated drift guard, model
-  drift, or not checked yet. Contract rules state preconditions, postconditions,
-  and invariants over number, string, array, object, and
-  operation-sequence domains; failures return a shrunk
-  counterexample, which is saved on the rule and replayed first on
-  the next check. Generated cases are never a proof. Only a Z3
-  `unsat` earns a proof label. Simple pure bodies translate
-  automatically (code subset, mathematical numbers); otherwise the
-  stated model is proved and the drift guard compares
-  the model with the actual block on generated cases, a mismatch is
-  a stale-model failure, and proof with no drift comparison is not a
-  pass. The bundled `RULE.md` skill explains how to write these
-  rules well.
-- Performance numbers come from real runs: calls, self-time average/
-  total/last/p95, heat share, slowest marked, baseline regressions,
-  and budget breaches. Heap delta only when the browser exposes it.
-  Network performance is per route: average, p95, max, calls, and
-  errors. Use these numbers when you claim a change is faster or
-  slower. Do not guess.
+- Tests live in the matching test file beside the source:
+  `PostCard.vue`/`PostCard.ts` -> `PostCard.test.ts`, plain JS ->
+  `.test.js` (an existing nearby test folder wins). Never inside the
+  component/source, never `import.meta.vitest` in-source, unless the
+  project already uses in-source tests (`testPlacement` says so).
+  Spec-card tests and `test(...)` calls are listed by `list_tests`.
+- Rules say what a block/project must never break, labelled by
+  strength: static, runtime, generated cases, bounded exhaustive,
+  proof checked (code subset/model, model + drift guard), model
+  drift, or not checked yet. Generated cases are never a proof; only
+  Z3 `unsat` earns a proof label. Failures return a shrunk saved
+  counterexample, replayed first. Bundled `RULE.md` has the detail.
+- Performance numbers come from real runs (calls, self-time, heat,
+  regressions, budgets; heap only when exposed). Use them for
+  faster/slower claims; do not guess.
 
 ## The test harness (exact)
 
-A unit test is one of these two shapes, in a `.test.js` file:
+Native tests (`.test.ts`) use the suite's assertions:
+`import { describe, expect, it } from "vitest"` (Jest: its globals),
+import the component/module, `expect(value).toBe(true)`.
+`assertTrue`/`assertEqual`/`assertThrows` are not defined there.
+
+Codecelot's own harness test is one of these two shapes, in `.test.js`:
 
 ```js
 test("name of the test", () => {
@@ -135,11 +130,9 @@ test("blockName", "what it should do", { input: { title: "x" }, expected: { ok: 
 
 Rules for tests:
 
-- Only `test`, `assertEqual(actual, expected)`, `assertTrue(value)`, and
-  `assertThrows(fn)` exist. Never use `expect().toBe`, jest, vitest, or
-  any other test library in a Codecelot `.test.js` file; they do not
-  exist in this harness. A project's own separate test suite is
-  different: run it with its own command and follow its conventions.
+- In `.test.js` only `test`/`assertEqual`/`assertTrue`/`assertThrows`
+  exist. Never use `expect().toBe` there; in native `.test.ts` the
+  reverse holds.
 - Use the real method and property names from the code you were given.
   Do not invent methods.
 - A method that only `console.log(...)`s returns `undefined`. To check
@@ -268,9 +261,10 @@ Draft turns ask for exactly one proposal for a known target:
   `blockName` is the name of the new block declared in `newCode`, and
   `newCode` is only the new block. The selected block is
   context/example only; never replace, remove, or rename it.
-- Draft a unit test: `file` is the `.test.js` file, `"mode":"append"`,
-  `blockName` is the block under test, `newCode` is one `test(...)`
-  call appended to the test file.
+- Draft a unit test: `file` is the matching test file beside the
+  source (`PostCard.test.ts` for `PostCard.vue`), `"mode":"append"`,
+  `blockName` is the block under test, `newCode` is the test code
+  with that file's assertions (suite `expect` in `.test.ts`).
 - Draft a rule: `file` is `.codecelot/rules`, `"mode":"append"`,
   `blockName` is the block the rule scopes to (omit it for a
   project-wide rule), `newCode` is the plain-language rule text, and
