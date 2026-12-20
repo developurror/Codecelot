@@ -149,7 +149,11 @@ Codecelot works fully without an agent. To add one:
    answered. An interrupted turn offers Continue, which resumes from
    the saved plan and tool results instead of starting over. The same tab shows today's token use, models cooling
    down, and quotas (requests, tokens, or estimated cost, daily or
-   monthly) that pause automatic tasks at the limit.
+   monthly) that pause automatic tasks at the limit. A turn also has
+   its own token budget: past it, the turn stops incomplete with
+   Continue instead of silently burning quota, and a check that
+   failed twice with no edit between is refused with the fitting
+   check named, so the agent cannot loop on the wrong test runner.
 3. Set what the agent may do without asking — allow, ask, or deny per
    kind of tool. Secret files like `.env` are always refused, a
    checkpoint is saved before every write or command, and proposals

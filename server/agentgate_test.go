@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -123,4 +125,46 @@ func TestToolResultTrimmingStaysValidJSON(t *testing.T) {
 func quoteJSON(text string) string {
 	encoded, _ := json.Marshal(text)
 	return string(encoded)
+}
+
+// Anti-thrash: same check failing twice with no edit blocks the
+// third run; an edit re-arms it. Guidance names the fitting check.
+func TestCheckThrashBlockedUntilEdit(t *testing.T) {
+	resetAgentWork("demo")
+	fail := readToolResult{Summary: "server.js line 14: import.meta may only appear in a module",
+		Data: map[string]any{"total": float64(1), "failed": float64(1)}}
+	recordAgentEdit("demo")
+	if got := recordAgentVerify("demo", "run_tests", fail); got != 1 {
+		t.Fatalf("first failure count %d", got)
+	}
+	if checkThrashBlocked("demo", "run_tests") {
+		t.Fatal("one failure must not block")
+	}
+	if got := recordAgentVerify("demo", "run_tests", fail); got != 2 {
+		t.Fatalf("second failure count %d", got)
+	}
+	if !checkThrashBlocked("demo", "run_tests") {
+		t.Fatal("two failures, no edit: third run must block")
+	}
+	if checkThrashBlocked("demo", "run_command") {
+		t.Fatal("run_command is never thrash-blocked (it starts apps)")
+	}
+	recordAgentEdit("demo")
+	if checkThrashBlocked("demo", "run_tests") {
+		t.Fatal("an edit must re-arm the check")
+	}
+}
+
+func TestVerifyGuidancePicksFittingCheck(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "package.json"),
+		[]byte(`{"name":"todo","scripts":{"start":"node server.js"}}`), 0o644)
+	guidance := verifyGuidance(root, "run_tests")
+	if !strings.Contains(guidance, "monitor_health") || !strings.Contains(guidance, "wrong check") {
+		t.Fatalf("start-script guidance wrong: %s", guidance)
+	}
+	_ = os.WriteFile(filepath.Join(root, "vitest.config.ts"), []byte("export default {}"), 0o644)
+	if guidance := verifyGuidance(root, "run_tests"); !strings.Contains(guidance, "run_native_tests") {
+		t.Fatalf("native suite guidance wrong: %s", guidance)
+	}
 }

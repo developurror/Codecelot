@@ -9,7 +9,10 @@ package main
 // edit and passed is.
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 )
@@ -29,6 +32,13 @@ type agentWorkState struct {
 	verifySummary string
 	verifyFailed  string
 	edits         int
+	// checkFailures counts consecutive failures per check tool with
+	// no edit between them; failEdits is the edit count at the last
+	// failure. Re-running the same failing check unchanged is the
+	// thrash loop (run_tests import.meta, node --test, native
+	// custom...) that burned rounds and tokens without new evidence.
+	checkFailures map[string]int
+	failEdits     map[string]int
 }
 
 var agentWork = struct {
@@ -213,23 +223,52 @@ func checkPassed(name string, result readToolResult) (bool, string) {
 }
 
 // recordAgentVerify sequences one check tool result. Only a passing
-// check after the last edit counts as verification.
-func recordAgentVerify(project, name string, result readToolResult) {
+// check after the last edit counts as verification. It returns how
+// many times this check has now failed with no edit between.
+func recordAgentVerify(project, name string, result readToolResult) int {
 	if !verificationTools[name] {
-		return
+		return 0
 	}
 	passed, why := checkPassed(name, result)
 	state := workState(project)
 	agentWork.Lock()
+	defer agentWork.Unlock()
 	state.seq++
+	if state.checkFailures == nil {
+		state.checkFailures = map[string]int{}
+		state.failEdits = map[string]int{}
+	}
 	if passed {
 		state.lastVerifySeq = state.seq
 		state.verifySummary = name + ": " + result.Summary
 		state.verifyFailed = ""
-	} else {
-		state.verifyFailed = name + ": " + result.Summary + " (" + why + ")"
+		delete(state.checkFailures, name)
+		return 0
 	}
-	agentWork.Unlock()
+	state.verifyFailed = name + ": " + result.Summary + " (" + why + ")"
+	if state.failEdits[name] == state.edits {
+		state.checkFailures[name]++
+	} else {
+		state.checkFailures[name] = 1
+		state.failEdits[name] = state.edits
+	}
+	return state.checkFailures[name]
+}
+
+// checkThrashBlocked reports whether re-running this check now would
+// repeat a failure twice seen with no edit since. The caller refuses
+// with guidance instead of spending another round on it.
+func checkThrashBlocked(project, name string) bool {
+	// run_command/run_terminal_command also start apps and probe
+	// routes, so they are never blocked here; identical repeats
+	// are already refused by the loop's repeat counter.
+	if !verificationTools[name] || name == "run_command" || name == "run_terminal_command" {
+		return false
+	}
+	state := workState(project)
+	agentWork.Lock()
+	defer agentWork.Unlock()
+	return state.checkFailures[name] >= 2 && state.failEdits[name] == state.edits
 }
 
 // workReport is the completion evidence for one project: plan, edits,
@@ -295,4 +334,33 @@ func planSummaryLine(project string) string {
 		line += " Not verified yet: a passing check must run after the last edit before you finish."
 	}
 	return line
+}
+
+// verifyGuidance names the one check that fits this project, from
+// its files, so a weak model stops cycling through run_tests /
+// node --test / run_native_tests guessing. Native suite first (the
+// project's own runner), then start-script + monitor for apps with
+// no suite, then Codecelot block tests.
+func verifyGuidance(projectRoot, failedTool string) string {
+	if suites := detectNativeSuites(projectRoot); len(suites) > 0 && failedTool != "run_native_tests" {
+		return "use run_native_tests with no command argument (detected " +
+			suites[0].Label + "); do not guess a runner"
+	}
+	if raw, err := os.ReadFile(filepath.Join(projectRoot, "package.json")); err == nil {
+		var pkg struct {
+			Scripts map[string]string `json:"scripts"`
+		}
+		if json.Unmarshal(raw, &pkg) == nil {
+			if pkg.Scripts["test"] != "" && failedTool != "run_command" {
+				return "use run_command with script \"test\" (the project's own test script)"
+			}
+			if pkg.Scripts["start"] != "" {
+				return "start the app with run_command script \"start\", then monitor_health, " +
+					"and exercise the changed routes; a server file failing inside run_tests " +
+					"(import.meta/module errors) means run_tests is the wrong check for it, not that the app is broken"
+			}
+		}
+	}
+	return "fix the named failure first, or verify by running the app/command that exercises the change; " +
+		"do not re-run the same failing check unchanged"
 }

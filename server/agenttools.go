@@ -2327,6 +2327,14 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 	if info, err := os.Stat(projectRoot); err != nil || !info.IsDir() {
 		return readToolResult{}, fmt.Errorf("project %q not found", project)
 	}
+	if checkThrashBlocked(project, name) {
+		// Deterministic anti-thrash: the same check failed twice
+		// with no edit since. Refuse the repeat and name the check
+		// that fits this project instead of burning another round.
+		return readToolResult{}, fmt.Errorf(
+			"%s already failed twice with no edit since; re-running it unchanged proves nothing. Either edit the cause first, or %s",
+			name, verifyGuidance(projectRoot, name))
+	}
 	finish := func(result readToolResult, err error) (readToolResult, error) {
 		if err != nil {
 			recordToolEvent(project, readToolResult{
@@ -2349,7 +2357,11 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 				result.Summary = "FAILED: " + result.Summary
 			}
 		}
-		recordAgentVerify(project, name, result)
+		if failures := recordAgentVerify(project, name, result); failures >= 2 {
+			result.Summary += fmt.Sprintf(
+				" This check has failed %d times with no edit between; do not run it again unchanged — %s.",
+				failures, verifyGuidance(projectRoot, name))
+		}
 		if result.Edited || verificationTools[name] || name == "set_plan" || name == "update_plan" {
 			report := agentWorkReport(project)
 			result.Plan = planSummaryLine(project)
