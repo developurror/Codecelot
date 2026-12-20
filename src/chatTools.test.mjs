@@ -4,6 +4,7 @@ import {
   appendLineToParts,
   chatDisplayText,
   checkpointIdOf,
+  cleanDraftRequest,
   appendTextToParts,
   appendToolToParts,
   dedupeToolCalls,
@@ -181,6 +182,43 @@ test("draft bubbles show the friendly request, not the agent template", () => {
     "Draft a project-wide rule: no console.log",
   );
   assert.equal(chatDisplayText({ text: "hello there" }), "hello there");
+});
+
+test("draft requests drop a redundant lead naming the wrong target", () => {
+  // Regression: the friendly bubble showed the generated prefix for
+  // PostCard.test.ts, then the user's lead again naming PostCard.vue.
+  assert.equal(
+    cleanDraftRequest(
+      "test",
+      "Draft a new unit test in client/src/components/PostCard.vue:\ncreate a test for the PostCard component",
+    ),
+    "create a test for the PostCard component",
+  );
+  assert.equal(
+    cleanDraftRequest("test", "Draft a new unit test for clamp in main.js: bounds hold"),
+    "bounds hold",
+  );
+  assert.equal(
+    cleanDraftRequest("node", "Draft a new code block for main.js: a clamp helper"),
+    "a clamp helper",
+  );
+  assert.equal(
+    cleanDraftRequest("rule", "Draft a new project-wide rule: no console.log"),
+    "no console.log",
+  );
+  // Ordinary requests pass through untouched.
+  assert.equal(cleanDraftRequest("test", "bounds hold for clamp"), "bounds hold for clamp");
+  const duplicated =
+    "Draft a new unit test in client/src/components/PostCard.test.ts: Draft a new unit test in client/src/components/PostCard.vue: create a test";
+  assert.equal(
+    chatDisplayText({ text: "full prompt", displayText: duplicated }),
+    "Draft a new unit test in client/src/components/PostCard.test.ts: create a test",
+  );
+  const repaired = withChatDisplayText({ role: "user", text: "full prompt", displayText: duplicated });
+  assert.equal(
+    repaired.displayText,
+    "Draft a new unit test in client/src/components/PostCard.test.ts: create a test",
+  );
 });
 
 test("persisted legacy entries gain display text beside the full prompt", () => {

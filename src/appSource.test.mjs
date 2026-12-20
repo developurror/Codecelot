@@ -693,6 +693,7 @@ test("draft template hides behind friendly chat display text", () => {
   assert.match(app, /\{ role: "user", text: trimmed, \.\.\.\(displayText \? \{ displayText \} : \{\}\) \}/);
   assert.match(app, /messages: history\.map\(\(entry\) => \(\{ role: entry\.role, content: entry\.text \}\)\)/);
   assert.match(app, /withChatDisplayText\(entry\)/);
+  assert.match(app, /const text = cleanDraftRequest\(kind, draftInputs\[kind\] \?\? ""\);/);
   assert.match(app, /<p>\{chatDisplayText\(entry\)\}<\/p>/);
   assert.match(app, /<summary>Details sent to the agent<\/summary>/);
   assert.doesNotMatch(app, /<p>\{entry\.text\}<\/p>/);

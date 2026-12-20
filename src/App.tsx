@@ -57,6 +57,7 @@ import {
   appendTextToParts,
   chatDisplayText,
   checkpointIdOf,
+  cleanDraftRequest,
   appendToolToParts,
   parseChatStreamChunk,
   partsToText,
@@ -8356,7 +8357,10 @@ export function App() {
   }
 
   function draftRequest(kind: "node" | "test" | "rule") {
-    const text = (draftInputs[kind] ?? "").trim();
+    // Strip a redundant "Draft a new ..." lead: the generated prompt
+    // below adds the correct target (for tests, the matching test
+    // file), so a lead naming the source file must not survive.
+    const text = cleanDraftRequest(kind, draftInputs[kind] ?? "");
     if (!text) return;
     setDraftInputs({ ...draftInputs, [kind]: "" });
     setActiveTab("Chat with your agent");
