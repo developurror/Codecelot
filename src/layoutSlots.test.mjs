@@ -99,3 +99,46 @@ test("sanitize migrates the old panelSide setting", () => {
   assert.equal(slots.sanitizeLayout(null, "left").slots.tools, "left");
   assert.equal(slots.sanitizeLayout(null, "right").slots.tools, "right");
 });
+
+test("collapse chevrons point to the edge, restore points to centre", () => {
+  assert.equal(slots.collapseChevron("left", false), "left");
+  assert.equal(slots.collapseChevron("left", true), "right");
+  assert.equal(slots.collapseChevron("right", false), "right");
+  assert.equal(slots.collapseChevron("right", true), "left");
+  assert.equal(slots.collapseChevron("top", false), "up");
+  assert.equal(slots.collapseChevron("top", true), "down");
+  assert.equal(slots.collapseChevron("bottom", false), "down");
+  assert.equal(slots.collapseChevron("bottom", true), "up");
+  assert.equal(slots.collapseChevron("centre", false), "");
+  assert.equal(slots.collapseChevron("centre", true), "");
+});
+
+test("centre views cannot stay collapsed", () => {
+  const saved = slots.sanitizeLayout({
+    slots: { graph: "right", editor: "centre", tools: "left" },
+    collapsed: { graph: true, editor: true, tools: true },
+  });
+  assert.equal(saved.collapsed.graph, true);
+  assert.equal(saved.collapsed.editor, false);
+  assert.equal(saved.collapsed.tools, true);
+
+  let layout = slots.defaultLayout();
+  layout.slots.graph = "right";
+  layout.slots.tools = "left";
+  layout.collapsed.graph = true;
+  layout = slots.moveView(layout, "graph", "centre");
+  assert.equal(layout.slots.graph, "centre");
+  assert.equal(layout.collapsed.graph, false);
+});
+
+test("pop-out and return cannot trap a view collapsed", () => {
+  let layout = slots.defaultLayout();
+  layout.slots.graph = "right";
+  layout.slots.tools = "left";
+  layout.collapsed.graph = true;
+  layout = slots.popOutView(layout, "graph");
+  assert.equal(layout.collapsed.graph, false);
+  layout = slots.returnView(layout, "graph");
+  assert.equal(layout.slots.graph, "right");
+  assert.equal(layout.collapsed.graph, false);
+});

@@ -119,6 +119,7 @@ import { agentPreviewUrl, detectInstallTargets, detectRunConfigs, filterRunConfi
 import {
   allowedSlots,
   cancelPending,
+  collapseChevron,
   defaultLayout,
   displacedOptions,
   moveView,
@@ -682,7 +683,8 @@ export function App() {
   // A popped-out view always shows expanded in its own window; the
   // collapsed state belongs to its slot in the main window.
   const toolsCollapsed = !singleView && layout.collapsed.tools;
-  const editorCollapsed = !singleView && layout.collapsed.editor;
+  const graphCollapsed = !singleView && layout.slots.graph !== "centre" && layout.collapsed.graph;
+  const editorCollapsed = !singleView && layout.slots.editor !== "centre" && layout.collapsed.editor;
   const setViewCollapsed = (view: ViewId, collapsed: boolean) =>
     setLayout((previous) => ({ ...previous, collapsed: { ...previous.collapsed, [view]: collapsed } }));
   const savedSession = useMemo(
@@ -9416,6 +9418,44 @@ export function App() {
       <i className="fa-solid fa-up-right-from-square" aria-hidden="true" />
     </button>
   );
+  // One collapse control for every side view. It lives outside the
+  // view's own content, so hiding that content can never hide restore.
+  const collapseButton = (view: ViewId) => {
+    const slot = layout.slots[view];
+    if (singleView || !slot || slot === "centre") return null;
+    const collapsed = layout.collapsed[view];
+    const label = collapsed ? `Show the ${viewLabels[view]}` : `Hide the ${viewLabels[view]}`;
+    return (
+      <button
+        type="button"
+        className="iconButton collapseToggleButton"
+        title={label}
+        aria-label={label}
+        aria-expanded={!collapsed}
+        onClick={() => setViewCollapsed(view, !collapsed)}
+      >
+        <i className={`fa-solid fa-chevron-${collapseChevron(slot, collapsed)}`} aria-hidden="true" />
+      </button>
+    );
+  };
+  const collapsedViewRail = (view: ViewId) => {
+    const slot = layout.slots[view];
+    if (!slot || slot === "centre") return null;
+    const icons: Record<ViewId, string> = {
+      editor: "fa-code",
+      graph: "fa-diagram-project",
+      tools: "fa-screwdriver-wrench",
+    };
+    return (
+      <div className={`collapsedViewRail slot-${slot}`} aria-label={`${viewLabels[view]} collapsed`}>
+        {collapseButton(view)}
+        <span className="collapsedViewIcon" title={viewLabels[view]} aria-hidden="true">
+          <i className={`fa-solid ${icons[view]}`} />
+        </span>
+        <span className="collapsedViewLabel">{viewLabels[view]}</span>
+      </div>
+    );
+  };
 
   // Apply-while-typing lint is opt-in; default never touches typed text.
   useEffect(() => {
@@ -9933,24 +9973,7 @@ export function App() {
         ))}
         <span className="inspectorTabsSpacer" />
         {popOutButton("tools", "the Tool view")}
-        {!singleView ? (
-        <button
-          type="button"
-          className="inspectorTabButton"
-          title={toolsCollapsed ? "Show the Tool view" : "Hide the Tool view"}
-          onClick={() => setViewCollapsed("tools", !toolsCollapsed)}
-        >
-          <i
-            className={`fa-solid ${
-              toolsSlot === "top" ? (toolsCollapsed ? "fa-chevron-down" : "fa-chevron-up")
-                : toolsSlot === "bottom" ? (toolsCollapsed ? "fa-chevron-up" : "fa-chevron-down")
-                : toolsSlot === "right" ? (toolsCollapsed ? "fa-chevron-left" : "fa-chevron-right")
-                : (toolsCollapsed ? "fa-chevron-right" : "fa-chevron-left")
-            }`}
-            aria-hidden="true"
-          />
-        </button>
-        ) : null}
+        {collapseButton("tools")}
       </nav>
       {toolsCollapsed ? null : (
         <div
@@ -11759,12 +11782,14 @@ export function App() {
         {viewVisible("tools") ? inspector : null}
         {viewVisible("graph") ? (
         <section
-          className={`graphPane${layout.collapsed.graph && !singleView ? " collapsed" : ""}`}
+          className={`graphPane slot-${layout.slots.graph ?? layout.home.graph}${graphCollapsed ? " collapsed" : ""}`}
           aria-label="Graph view"
           style={singleView ? undefined : { gridArea: layout.slots.graph ?? undefined }}
         >
           {slotResizeHandle("graph")}
+          {graphCollapsed ? collapsedViewRail("graph") : null}
           <div className="graphBar">
+            {collapseButton("graph")}
             <div className="fileTabs" role="tablist" aria-label="Open files">
               {openTabs.map((tab) => {
                 const dirty = dirtyFiles.includes(tab.path);
@@ -12185,11 +12210,6 @@ export function App() {
                 <i className="fa-solid fa-fire" aria-hidden="true" /> Heat
               </button>
               {popOutButton("graph", "the Graph view")}
-              {!singleView ? (
-                <button type="button" title={layout.collapsed.graph ? "Show the Graph view" : "Hide the Graph view"} onClick={() => setViewCollapsed("graph", !layout.collapsed.graph)}>
-                  <i className={`fa-solid ${layout.collapsed.graph ? "fa-chevron-down" : "fa-chevron-up"}`} aria-hidden="true" />
-                </button>
-              ) : null}
             </div>
             <span className="graphHint">Click a block · hold Shift for connected next blocks · shift-click to chain · Esc clears · drag to pan · Shift+scroll to zoom</span>
           </div>
@@ -12198,12 +12218,14 @@ export function App() {
 
         {viewVisible("editor") ? (
       <section
-        className="editorPane"
+        className={`editorPane slot-${layout.slots.editor ?? layout.home.editor}${editorCollapsed ? " collapsed" : ""}`}
         aria-label="Text editor"
         style={singleView ? undefined : { gridArea: layout.slots.editor ?? undefined }}
       >
         {slotResizeHandle("editor")}
+        {editorCollapsed ? collapsedViewRail("editor") : null}
         <div className="editorBar">
+          {collapseButton("editor")}
           <span
             className="editorTitle"
             title="Drag left or right to slide the title"
@@ -12236,16 +12258,6 @@ export function App() {
             {busy === "Saving" || busy === "Saving tests" ? <span className="spinner" /> : null}
             {showingTests ? `Save tests (${formatBinding(settings.shortcuts.save)})` : editorMode === "member" ? `Save method (${formatBinding(settings.shortcuts.save)})` : editorMode === "block" ? `Save block (${formatBinding(settings.shortcuts.save)})` : `Save file (${formatBinding(settings.shortcuts.save)})`}
           </button>
-          {!singleView ? (
-          <button
-            type="button"
-            className="iconButton"
-            title={editorCollapsed ? "Show the editor" : "Hide the editor"}
-            onClick={() => setViewCollapsed("editor", !editorCollapsed)}
-          >
-            <i className={`fa-solid ${editorCollapsed ? "fa-chevron-up" : "fa-chevron-down"}`} aria-hidden="true" />
-          </button>
-          ) : null}
         </div>
         {!editorCollapsed ? (
           <>

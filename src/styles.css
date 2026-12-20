@@ -1050,7 +1050,43 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   overflow: hidden;
 }
 .slotWorkspace > .editorPane { border-top: none; }
-.graphPane.collapsed .graphCanvas, .graphPane.collapsed .graphHint { display: none; }
+/* Collapsed side views keep only a restore rail. The rail is outside
+   the pane content, so graph/editor/tool content cannot clip it. */
+.graphPane.collapsed .graphBar,
+.graphPane.collapsed .graphCanvas,
+.editorPane.collapsed .editorBar { display: none; }
+.graphPane.slot-left, .editorPane.slot-left { border-right: 1px solid var(--border); }
+.graphPane.slot-right, .editorPane.slot-right { border-left: 1px solid var(--border); }
+.graphPane.slot-top, .editorPane.slot-top { border-bottom: 1px solid var(--border); }
+.graphPane.slot-bottom, .editorPane.slot-bottom { border-top: 1px solid var(--border); }
+.collapseToggleButton {
+  width: 32px; height: 32px; padding: 0; flex: 0 0 auto;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--surface); color: var(--muted); font-size: 13px;
+}
+.collapseToggleButton:hover { background: var(--surfaceRaised); color: var(--text); }
+.collapsedViewRail {
+  display: flex; align-items: center; gap: 6px; padding: 6px;
+  background: var(--surface); color: var(--muted);
+  min-width: 0; min-height: 0; overflow: hidden;
+}
+.collapsedViewRail.slot-left, .collapsedViewRail.slot-right {
+  flex-direction: column; width: 44px; height: 100%;
+}
+.collapsedViewRail.slot-top, .collapsedViewRail.slot-bottom {
+  flex-direction: row; width: 100%; height: 44px;
+}
+.collapsedViewIcon {
+  width: 32px; height: 32px; flex: 0 0 auto;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--accent); font-size: 15px;
+}
+.collapsedViewLabel {
+  font-size: 11px; font-weight: 600; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.collapsedViewRail.slot-left .collapsedViewLabel,
+.collapsedViewRail.slot-right .collapsedViewLabel { writing-mode: vertical-rl; }
 .centrePlaceholder {
   grid-area: centre;
   display: flex;
@@ -1089,6 +1125,26 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   width: auto;
   flex-direction: row;
   padding: 6px 8px;
+}
+/* A long tool-tab rail scrolls; its collapse/restore chevron stays
+   pinned to the visible end instead of scrolling away with the tabs. */
+.inspectorTabs { min-width: 0; min-height: 0; }
+.inspector.slot-left .inspectorTabs, .inspector.slot-right .inspectorTabs {
+  overflow-x: hidden; overflow-y: auto; scrollbar-width: thin;
+}
+.inspector.slot-top .inspectorTabs, .inspector.slot-bottom .inspectorTabs {
+  overflow-x: auto; overflow-y: hidden; scrollbar-width: thin;
+}
+.inspectorTabs .inspectorTabButton,
+.inspectorTabs .popOutButton,
+.inspectorTabs .collapseToggleButton { flex: 0 0 auto; }
+.inspector.slot-left .inspectorTabs .collapseToggleButton,
+.inspector.slot-right .inspectorTabs .collapseToggleButton {
+  position: sticky; bottom: 0; z-index: 2; background: #14171e;
+}
+.inspector.slot-top .inspectorTabs .collapseToggleButton,
+.inspector.slot-bottom .inspectorTabs .collapseToggleButton {
+  position: sticky; right: 0; z-index: 2; background: #14171e;
 }
 
 /* Popped-out view (?view=...): no slot tracks. The one view fills the
