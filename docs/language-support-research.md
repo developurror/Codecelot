@@ -3,7 +3,7 @@
 Research date: 2026-12-20.
 
 First draft built the same day: language registry (`src/languages.ts`,
-status list in Settings ▸ Language support), C++/GDScript highlighting, Angular
+grouped preview dropdown in Settings ▸ Language support), C++/GDScript highlighting, Angular
 ngserver routing (project copy wins; bundled 22.3.4 only on @angular/core
 major match, otherwise a plain install message), clangd in the agent
 image with compile-database detection, and GDScript over TCP to a
@@ -190,7 +190,7 @@ Rules:
 
 ## Phases
 
-1. **Registry + highlighting**: language table, TextMate engine, C++/GDScript/Angular HTML grammars with licence manifest, Language support status list.
+1. **Registry + highlighting**: language table, TextMate engine, C++/GDScript/Angular HTML grammars with licence manifest, Language support grouped preview dropdown.
 2. **Angular**: ngserver routing, version match, template diagnostics/completion/definition, real Angular project test.
 3. **React polish**: TSX graph components/hooks/props, JSX folding/highlight tests.
 4. **Vue bridge**: tsserver forwarding, unpin Volar, project version support.

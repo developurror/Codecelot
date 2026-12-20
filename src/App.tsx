@@ -168,7 +168,7 @@ import {
   type LspDiagnostic, type LspStatus, type LspWorkspaceEdit,
 } from "./lsp.ts";
 import {
-  defaultLanguageSettings, languageGroups, languageDetected, noLanguageId,
+  defaultLanguageSettings, languageGroups, languagePreviewGroups, noLanguageId,
   resolveLanguage, sanitizeLanguageSettings, withFileLanguage,
   withProjectLanguage, type LanguageSettings,
 } from "./languages.ts";
@@ -730,9 +730,7 @@ export function App() {
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"General" | "Agent" | "Providers" | "Shortcuts" | "Language support" | "Linting">("General");
-  const [languagePreview, setLanguagePreview] = useState<{
-    label: string; languageId: string; code: string;
-  } | null>(null);
+  const [languagePreview, setLanguagePreview] = useState<string | null>(null);
   const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null);
   const [usageNote, setUsageNote] = useState("");
   const [quotaData, setQuotaData] = useState<QuotaData | null>(null);
@@ -13728,7 +13726,7 @@ export function App() {
             ) : null}
             {settingsTab === "Language support" ? (
               <div className="settingsSection">
-            <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Open LSP language servers run in the agent container (see list below; GDScript connects to Godot, external servers must be installed in the container). No VS Code extensions are run. Auto-detect uses file extension; a file pick wins, then detection, then the project pick for unknown extensions. With auto-detect off, the project pick is forced. Choices persist per project in browser settings. Project Prettier, Biome, and Stylelint run there too, only when you click Format/Check/Fix in the editor tools. tsconfig extends chains and Vite aliases (read statically, never executed) feed import wires. Agent skill files live in the Skills tab."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Open LSP language servers run in the agent container (preview dropdown below; GDScript connects to Godot, external servers must be installed in the container). No VS Code extensions are run. Auto-detect uses file extension; a file pick wins, then detection, then the project pick for unknown extensions. With auto-detect off, the project pick is forced. Choices persist per project in browser settings. Project Prettier, Biome, and Stylelint run there too, only when you click Format/Check/Fix in the editor tools. tsconfig extends chains and Vite aliases (read statically, never executed) feed import wires. Agent skill files live in the Skills tab."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <Switch className="settingsSwitch" label="Honour project configs (EditorConfig, tsconfig, VS Code settings)" checked={settings.honourProjectConfigs} onChange={(checked) => setSettings((previous) => ({ ...previous, honourProjectConfigs: checked }))} />
             <Switch className="settingsSwitch" label="Language servers (diagnostics, completion, hover, definition, rename, references, code actions)" checked={settings.languageServer} onChange={(checked) => setSettings((previous) => ({ ...previous, languageServer: checked }))} />
 
@@ -13782,23 +13780,42 @@ export function App() {
             </p>
 
             {(() => {
-              const preview = languagePreview ?? (resolvedLanguage.language ? {
-                label: resolvedLanguage.language.framework
-                  ?? resolvedLanguage.language.label,
-                languageId: resolvedLanguage.language.id,
-                code: exampleForLanguage(resolvedLanguage.language.id),
-              } : {
-                label: "TypeScript / JavaScript", languageId: "typescript",
-                code: exampleForLanguage("typescript"),
-              });
+              const previewGroups = languagePreviewGroups(
+                projectPaths, resolvedLanguage.language?.id ?? "",
+              );
+              const previewOptions = previewGroups.flatMap((group) => group.options);
+              const preview = previewOptions.find((option) => option.value === languagePreview)
+                ?? previewOptions.find((option) =>
+                  option.value === `language:${resolvedLanguage.language?.id ?? "typescript"}`)
+                ?? previewOptions[0];
+              const code = preview.exampleKind === "framework"
+                ? exampleForFramework(preview.exampleKey)
+                : exampleForLanguage(preview.exampleKey);
               return (
                 <div className="languagePreview">
-                  <div className="languageConfigKind">
-                    Preview · {preview.label}
-                    <span className="languageConfigDetail"> click a language/framework below</span>
-                  </div>
+                  <label className="settingsRow languagePreviewPicker">
+                    <span>Preview example</span>
+                    <select
+                      aria-label="Language or framework preview example"
+                      value={preview.value}
+                      onChange={(event) => setLanguagePreview(event.target.value)}
+                    >
+                      {previewGroups.map((group) => (
+                        <optgroup key={group.category} label={group.category}>
+                          {group.options.map((option) => (
+                            <option key={option.value} value={option.value}>
+                              {option.label}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                  </label>
+                  <p className="languagePreviewStatus" title={preview.title}>
+                    {preview.detail}
+                  </p>
                   <pre className="languagePreviewCode" aria-label={`${preview.label} code example`}>
-                    {tokensByLine(preview.code, "", preview.languageId).map((line, lineIndex) => (
+                    {tokensByLine(code, "", preview.languageId).map((line, lineIndex) => (
                       <span key={lineIndex} className="codeLine">
                         {line.length ? line.map((token, tokenIndex) => (
                           <span key={tokenIndex} className={token.className}>{token.text}</span>
@@ -13845,34 +13862,6 @@ export function App() {
                   : "Open a supported file; its server starts in the agent container (docker compose --profile agent up). Project servers and TypeScript win over the bundled ones."
                 : "Off. The built-in save-time type check still runs."}
             </p>
-            <div className="languageConfigs">
-              {languageGroups().map((group) => (
-                <div key={group.category} className="languageConfigGroup">
-                  <div className="languageConfigKind">{group.category}</div>
-                  {group.entries.map((language) => {
-                    const detected = languageDetected(language, projectPaths);
-                    const current = resolvedLanguage.language?.id === language.id;
-                    return (
-                      <button key={language.id} type="button" className="languageConfigRow languagePreviewRow" title={`${language.needs} DAP: ${language.dap}. Click for code preview.`} onClick={() => setLanguagePreview({ label: language.framework ?? language.label, languageId: language.id, code: exampleForLanguage(language.id) })}>
-                        <span>{language.framework ? `↳ ${language.framework}` : language.label}{current ? " · open file" : detected ? " · detected" : ""}</span>
-                        <span className="languageConfigDetail">{language.status} · {language.server} · {language.licence}</span>
-                      </button>
-                    );
-                  })}
-                  {group.frameworks.map((framework) => {
-                    const detected = framework.detect.some((marker) =>
-                      projectPaths.some((entry) => entry.split("/").pop() === marker
-                        || entry.endsWith(marker)));
-                    return (
-                      <button key={framework.label} type="button" className="languageConfigRow languagePreviewRow" title={`${framework.note}. Click for code preview.`} onClick={() => setLanguagePreview({ label: framework.label, languageId: framework.label === "Nuxt" ? "vue" : group.entries[0]?.id ?? "typescript", code: exampleForFramework(framework.label) })}>
-                        <span>↳ {framework.label}{detected ? " · detected" : ""}</span>
-                        <span className="languageConfigDetail">{framework.note}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
             {project ? (
               languageConfigs.length > 0 ? (
                 <div className="languageConfigs">
