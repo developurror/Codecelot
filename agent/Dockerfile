@@ -8,7 +8,13 @@ FROM node:24-alpine
 # @vue/language-server (MIT), @angular/language-server ngserver (MIT,
 # used only when its major matches the project's @angular/core), and
 # clangd via clang-extra-tools (Apache-2.0 WITH LLVM-exception; g++
-# brings the standard library headers clangd reads). Volar is pinned
+# brings the standard library headers clangd reads), basedpyright
+# for Python (MIT, npm), gopls for Go (BSD-3-Clause, apk), and
+# rust-analyzer for Rust (MIT OR Apache-2.0, apk), plus MIT/Apache
+# npm servers: Svelte, Astro, HTML/CSS/JSON/Markdown (extracted),
+# YAML, Dockerfile, Bash, Tailwind, Prisma. Java/C#/PHP/Ruby/Swift/
+# Dart/Elixir/etc. are external: fixed commands looked up in the
+# container, named plainly when absent (see agent/lsp.mjs). Volar is pinned
 # to 2.2.10, the last line with a standalone mode; 3.x needs a
 # tsserver bridge (see agent/lsp.mjs). GDScript has no bundled server:
 # Godot itself serves LSP on TCP 6005 and Codecelot connects to it.
@@ -18,13 +24,22 @@ FROM node:24-alpine
 # folders: the shell lives and dies inside this container.
 # go, cargo, and py3-pytest power native test suites (Unit tests tab);
 # Vitest/Jest use the project's own install.
-RUN apk add --no-cache git bash python3 go cargo py3-pytest clang-extra-tools g++ \
+RUN apk add --no-cache git bash python3 go gopls cargo rust-analyzer py3-pytest clang-extra-tools g++ \
     && npm install --global --no-audit --no-fund \
       opencode-ai@1.19.6 \
       typescript-language-server@6.1.0 \
       typescript@5.9.3 \
       @vue/language-server@2.2.10 \
-      @angular/language-server@22.3.4
+      @angular/language-server@22.3.4 \
+      basedpyright@1.40.2 \
+      svelte-language-server@0.19.2 \
+      @astrojs/language-server@2.17.4 \
+      vscode-langservers-extracted@4.10.0 \
+      yaml-language-server@2.0.0 \
+      dockerfile-language-server-nodejs@0.15.0 \
+      bash-language-server@5.8.1 \
+      @tailwindcss/language-server@0.16.0 \
+      @prisma/language-server@31.13.0
 
 WORKDIR /agent
 COPY agent/sidecar.mjs ./sidecar.mjs

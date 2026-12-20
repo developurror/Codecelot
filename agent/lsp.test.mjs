@@ -134,10 +134,10 @@ test("language ids and server kinds", () => {
   assert.equal(languageIdForPath("client/src/views/Feed.vue"), "vue");
   assert.equal(languageIdForPath("a/b.tsx"), "typescriptreact");
   assert.equal(languageIdForPath("a/b.mjs"), "javascript");
-  assert.equal(languageIdForPath("README.md"), "");
+  assert.equal(languageIdForPath("README.md"), "markdown");
   assert.equal(serverKindForPath("Feed.vue"), "vue");
   assert.equal(serverKindForPath("main.ts"), "typescript");
-  assert.equal(serverKindForPath("style.css"), "");
+  assert.equal(serverKindForPath("style.css"), "css");
 });
 
 test("document sync publishes diagnostics, fix clears them", async () => {
@@ -183,7 +183,7 @@ test("completion, hover, and definition round-trip", async () => {
 
 test("unsupported and secret files are honestly unavailable", async () => {
   const { manager } = await makeManager();
-  const css = await manager.handle({ action: "status", project: "demo", path: "style.css" });
+  const css = await manager.handle({ action: "status", project: "demo", path: "notes.txt" });
   assert.equal(css.available, false);
   assert.match(css.note, /no language server/);
   const secret = await manager.handle({ action: "status", project: "demo", path: ".env" });
@@ -347,6 +347,14 @@ test("routing covers Angular templates, C++, GDScript, React", () => {
   assert.equal(languageIdForPath("Source/Player.c"), "c");
   assert.equal(serverKindForPath("scripts/player.gd"), "gdscript");
   assert.equal(serverKindForPath("src/App.tsx"), "typescript");
+  assert.equal(serverKindForPath("main.py"), "python");
+  assert.equal(serverKindForPath("main.go"), "go");
+  assert.equal(serverKindForPath("src/main.rs"), "rust");
+  assert.equal(serverKindForPath("App.svelte"), "svelte");
+  assert.equal(serverKindForPath("Main.java"), "java");
+  assert.equal(serverKindForPath("notes.txt", "python"), "python");
+  assert.equal(languageIdForPath("notes.txt", "rust"), "rust");
+  assert.equal(serverKindForPath("notes.txt", "bogus"), "");
 });
 
 async function angularFixture(coreVersion, { projectServer = false, bundledVersion = "22.3.4" } = {}) {

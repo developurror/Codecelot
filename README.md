@@ -25,8 +25,13 @@ folder, and only that folder is shared with the editor.
   and replace, remappable shortcuts. Linting applies on save, never
   while you type. Language servers add diagnostics, completion, hover,
   go-to-definition, peek definition, rename, references, and code
-  actions for TypeScript, JavaScript, React, Vue, Angular templates,
-  and C/C++ (clangd); GDScript connects to Godot's own language server.
+  actions. Settings ▸ Linting lists languages with their frameworks
+  underneath (TypeScript/JavaScript with React, Vue, Angular, Svelte,
+  Astro; Python, Go, Rust, C/C++, HTML/CSS/JSON/YAML and more bundled;
+  Java, C#, PHP, Ruby, Swift, Dart and others when their open server is
+  installed in the container; GDScript connects to Godot). Auto-detect
+  by file type, or pick the language per project or per file; click a
+  row for a highlighted code preview.
 - **Graph** — boxes and wires for the open file. Click a box to edit it,
   Shift-click connected boxes to build a chain, pop any view out into
   its own window. Views can move between centre, left, right, top, and

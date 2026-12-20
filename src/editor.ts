@@ -41,20 +41,104 @@ const gdscriptKeywords = new Set([
   "var", "void", "while", "yield",
 ]);
 
+const pythonKeywords = new Set([
+  "and", "as", "assert", "async", "await", "break", "class", "continue",
+  "def", "del", "elif", "else", "except", "False", "finally", "for", "from",
+  "global", "if", "import", "in", "is", "lambda", "None", "nonlocal", "not",
+  "or", "pass", "raise", "return", "True", "try", "while", "with", "yield",
+]);
+const goKeywords = new Set([
+  "break", "case", "chan", "const", "continue", "default", "defer", "else",
+  "fallthrough", "for", "func", "go", "goto", "if", "import", "interface",
+  "map", "package", "range", "return", "select", "struct", "switch", "type",
+  "var", "true", "false", "nil", "iota",
+]);
+const rustKeywords = new Set([
+  "as", "async", "await", "break", "const", "continue", "crate", "dyn",
+  "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let",
+  "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self",
+  "Self", "static", "struct", "super", "trait", "true", "type", "unsafe",
+  "use", "where", "while",
+]);
+
+const javaKeywords = new Set(["abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const", "continue", "default", "do", "double", "else", "enum", "extends", "final", "finally", "float", "for", "goto", "if", "implements", "import", "instanceof", "int", "interface", "long", "native", "new", "package", "private", "protected", "public", "return", "short", "static", "strictfp", "super", "switch", "synchronized", "this", "throw", "throws", "transient", "try", "void", "volatile", "while", "true", "false", "null", "var", "record", "sealed", "permits", "yield"]);
+const csharpKeywords = new Set(["abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event", "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is", "lock", "long", "namespace", "new", "null", "object", "operator", "out", "override", "params", "private", "protected", "public", "readonly", "record", "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "var", "virtual", "void", "volatile", "while", "async", "await", "nameof", "when", "where", "yield"]);
+const phpKeywords = new Set(["abstract", "and", "array", "as", "break", "callable", "case", "catch", "class", "clone", "const", "continue", "declare", "default", "do", "echo", "else", "elseif", "empty", "enddeclare", "endfor", "endforeach", "endif", "endswitch", "endwhile", "extends", "final", "finally", "fn", "for", "foreach", "function", "global", "goto", "if", "implements", "include", "instanceof", "insteadof", "interface", "isset", "list", "match", "namespace", "new", "or", "print", "private", "protected", "public", "require", "return", "static", "switch", "throw", "trait", "try", "unset", "use", "var", "while", "xor", "yield", "true", "false", "null"]);
+const rubyKeywords = new Set(["alias", "and", "begin", "BEGIN", "break", "case", "class", "def", "defined", "do", "else", "elsif", "end", "END", "ensure", "false", "for", "if", "in", "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "return", "self", "super", "then", "true", "undef", "unless", "until", "when", "while", "yield", "require", "attr_accessor", "attr_reader", "attr_writer", "lambda", "proc", "raise", "puts"]);
+const swiftKeywords = new Set(["associatedtype", "class", "deinit", "enum", "extension", "fileprivate", "func", "import", "init", "inout", "internal", "let", "open", "operator", "private", "precedencegroup", "protocol", "public", "rethrows", "static", "struct", "subscript", "typealias", "var", "break", "case", "continue", "default", "defer", "do", "else", "fallthrough", "for", "guard", "if", "in", "repeat", "return", "switch", "where", "while", "as", "Any", "catch", "false", "is", "nil", "super", "self", "Self", "throw", "throws", "true", "try", "async", "await", "actor", "some"]);
+const dartKeywords = new Set(["abstract", "as", "assert", "async", "await", "break", "case", "catch", "class", "const", "continue", "covariant", "default", "deferred", "do", "dynamic", "else", "enum", "export", "extends", "extension", "external", "factory", "false", "final", "finally", "for", "Function", "get", "hide", "if", "implements", "import", "in", "interface", "is", "late", "library", "mixin", "new", "null", "of", "on", "operator", "part", "required", "rethrow", "return", "sealed", "set", "show", "static", "super", "switch", "sync", "this", "throw", "true", "try", "type", "typedef", "var", "void", "when", "while", "with", "yield"]);
+const elixirKeywords = new Set(["def", "defmodule", "defprotocol", "defimpl", "defrecord", "defmacro", "defmacrop", "defp", "alias", "import", "require", "use", "if", "unless", "cond", "case", "when", "and", "or", "not", "in", "true", "false", "nil", "do", "end", "fn", "receive", "try", "catch", "rescue", "after", "quote", "unquote", "super"]);
+const haskellKeywords = new Set(["case", "class", "data", "default", "deriving", "do", "else", "foreign", "if", "import", "in", "infix", "infixl", "infixr", "instance", "let", "module", "newtype", "of", "then", "type", "where", "as", "hiding", "qualified"]);
+const scalaKeywords = new Set(["abstract", "case", "catch", "class", "def", "do", "else", "extends", "false", "final", "finally", "for", "forSome", "if", "implicit", "import", "lazy", "match", "new", "null", "object", "override", "package", "private", "protected", "return", "sealed", "super", "this", "throw", "trait", "try", "true", "type", "val", "var", "while", "with", "yield", "given", "enum", "export", "extension", "inline", "opaque", "open", "transparent", "using"]);
+const luaKeywords = new Set(["and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"]);
+const zigKeywords = new Set(["addrspace", "align", "allowzero", "and", "anyframe", "anytype", "asm", "async", "await", "break", "callconv", "catch", "comptime", "const", "continue", "defer", "else", "enum", "errdefer", "error", "export", "extern", "false", "fn", "for", "if", "inline", "noalias", "noinline", "nosuspend", "null", "opaque", "or", "orelse", "packed", "pub", "resume", "return", "linksection", "struct", "suspend", "switch", "test", "threadlocal", "true", "try", "type", "undefined", "union", "unreachable", "usingnamespace", "var", "volatile", "while"]);
+const juliaKeywords = new Set(["baremodule", "begin", "break", "catch", "const", "continue", "do", "else", "elseif", "end", "export", "false", "finally", "for", "function", "global", "if", "import", "let", "local", "macro", "module", "mutable", "primitive", "quote", "return", "struct", "true", "try", "using", "where", "while", "abstract", "type", "isa"]);
+const clojureKeywords = new Set(["def", "defn", "defmacro", "let", "fn", "if", "do", "loop", "recur", "quote", "var", "throw", "try", "catch", "finally", "new", "set", "ns", "in-ns", "refer", "require", "import", "use", "when", "cond", "case", "and", "or", "not", "nil", "true", "false"]);
+const powershellKeywords = new Set(["begin", "break", "catch", "class", "continue", "data", "define", "do", "dynamicparam", "else", "elseif", "end", "enum", "exit", "filter", "finally", "for", "foreach", "from", "function", "if", "in", "inlinescript", "parallel", "param", "process", "return", "sequence", "switch", "throw", "trap", "try", "until", "using", "var", "while", "workflow"]);
+const solidityKeywords = new Set(["abstract", "anonymous", "as", "assembly", "break", "calldata", "catch", "constant", "constructor", "continue", "contract", "delete", "do", "else", "emit", "enum", "error", "event", "external", "fallback", "false", "for", "function", "if", "immutable", "import", "indexed", "interface", "internal", "is", "library", "mapping", "memory", "modifier", "mutable", "new", "override", "payable", "pragma", "private", "public", "pure", "receive", "require", "return", "returns", "revert", "storage", "struct", "true", "try", "type", "unchecked", "using", "view", "virtual", "while"]);
+const bashKeywords = new Set(["if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do", "done", "in", "function", "time", "coproc", "echo", "printf", "read", "local", "export", "return", "exit", "set", "shift", "source", "alias", "unalias", "bg", "fg", "jobs", "kill", "wait", "test", "true", "false"]);
+const cssKeywords = new Set(["important", "media", "supports", "keyframes", "font-face", "import", "charset", "namespace", "page", "layer", "container", "property"]);
+const prismaKeywords = new Set(["model", "enum", "type", "datasource", "generator", "relation", "map", "id", "default", "unique", "index"]);
+const dockerKeywords = new Set(["FROM", "RUN", "CMD", "COPY", "ADD", "ENTRYPOINT", "ENV", "ARG", "WORKDIR", "EXPOSE", "USER", "VOLUME", "LABEL", "HEALTHCHECK", "SHELL", "STOPSIGNAL", "ONBUILD"]);
+const ocamlKeywords = new Set(["and", "as", "assert", "begin", "class", "constraint", "do", "done", "downto", "else", "end", "exception", "external", "false", "for", "fun", "function", "functor", "if", "in", "include", "inherit", "initializer", "lazy", "let", "match", "method", "module", "mutable", "new", "nonrec", "object", "of", "open", "or", "private", "rec", "sig", "struct", "then", "to", "true", "try", "type", "val", "virtual", "when", "while", "with"]);
+const erlangKeywords = new Set(["after", "begin", "case", "catch", "cond", "div", "end", "fun", "if", "let", "of", "query", "receive", "rem", "try", "when", "xor", "band", "bor", "bxor", "bsl", "bsr", "not", "and", "or"]);
+const perlKeywords = new Set(["my", "our", "local", "sub", "use", "package", "return", "if", "elsif", "else", "unless", "while", "until", "for", "foreach", "next", "last", "redo", "goto", "die", "warn", "print", "say", "given", "when", "default", "state"]);
+const rKeywords = new Set(["function", "if", "else", "repeat", "while", "for", "in", "next", "break", "TRUE", "FALSE", "NULL", "Inf", "NaN", "NA", "library", "require", "return"]);
+
 // highlightKind picks the keyword/comment rules for one file path.
-export function highlightKind(filePath = ""): "cpp" | "gdscript" | "script" {
-  if (/\.(cpp|cc|cxx|c|hpp|hh|hxx|h)$/i.test(filePath)) return "cpp";
-  if (/\.gd$/i.test(filePath)) return "gdscript";
-  return "script";
+export type HighlightKind = string;
+const extensionKinds: [RegExp, string][] = [
+  [/\.(cpp|cc|cxx|c|hpp|hh|hxx|h)$/i, "cpp"], [/\.gd$/i, "gdscript"],
+  [/\.pyi?$/i, "python"], [/\.go$/i, "go"], [/\.rs$/i, "rust"],
+  [/\.svelte$/i, "svelte"], [/\.astro$/i, "astro"],
+  [/\.html?$/i, "html"], [/\.(css|scss|less)$/i, "css"],
+  [/\.jsonc?$/i, "json"], [/\.ya?ml$/i, "yaml"],
+  [/\.(md|markdown)$/i, "markdown"], [/\.prisma$/i, "prisma"],
+  [/\.(sh|bash|zsh)$/i, "shellscript"], [/\.java$/i, "java"],
+  [/\.kts?$/i, "kotlin"], [/\.cs$/i, "csharp"], [/\.fsx?$/i, "fsharp"],
+  [/\.php$/i, "php"], [/\.(rb|rake|gemspec)$/i, "ruby"],
+  [/\.swift$/i, "swift"], [/\.dart$/i, "dart"], [/\.exs?$/i, "elixir"],
+  [/\.(erl|hrl)$/i, "erlang"], [/\.lhs?$/i, "haskell"],
+  [/\.(scala|sc|sbt)$/i, "scala"], [/\.mli?$/i, "ocaml"],
+  [/\.lua$/i, "lua"], [/\.zon?$/i, "zig"], [/\.jl$/i, "julia"],
+  [/\.(r|rmd)$/i, "r"], [/\.p[lm]$/i, "perl"],
+  [/\.(clj|cljs|cljc|edn)$/i, "clojure"], [/\.ps[dm]1$/i, "powershell"],
+  [/\.sol$/i, "solidity"],
+];
+export function highlightKind(filePath = "", languageId = ""): HighlightKind {
+  if (languageId === "c") return "cpp";
+  if (languageId === "react" || languageId === "typescript"
+    || languageId === "typescriptreact" || languageId === "javascript") return "script";
+  if (languageId === "tailwind") return "html";
+  if (languageId === "bash") return "shellscript";
+  if (languageId) return languageId;
+  if (/(^|\/)dockerfile(\.|$)/i.test(filePath)) return "dockerfile";
+  return extensionKinds.find(([pattern]) => pattern.test(filePath))?.[1] ?? "script";
 }
+const keywordSets: Record<string, Set<string>> = {
+  cpp: cppKeywords, gdscript: gdscriptKeywords, python: pythonKeywords,
+  go: goKeywords, rust: rustKeywords, java: javaKeywords,
+  kotlin: new Set([...javaKeywords, "fun", "val", "var", "when", "object", "companion", "data", "sealed", "suspend", "init", "constructor", "by", "is", "as", "in", "out", "reified", "inline", "crossinline", "noinline", "tailrec", "operator", "infix", "external", "internal", "open", "override", "lateinit", "const", "typealias", "where", "get", "set", "field", "property", "receiver", "param", "delegate", "file", "dynamic", "expect", "actual", "annotation", "enum", "interface", "class", "fun", "if", "else", "for", "while", "do", "try", "catch", "finally", "throw", "return", "break", "continue", "true", "false", "null", "this", "super", "package", "import", "private", "protected", "public", "abstract", "final"]),
+  csharp: csharpKeywords, fsharp: new Set(["abstract","and","as","assert","base","begin","class","default","delegate","do","done","downcast","downto","elif","else","end","exception","extern","false","finally","fixed","for","fun","function","global","if","in","inherit","inline","interface","internal","lazy","let","match","member","module","mutable","namespace","new","null","of","open","or","override","private","public","rec","return","sig","static","struct","then","to","true","try","type","upcast","use","val","void","when","while","with","yield","async","await"]),
+  php: phpKeywords, ruby: rubyKeywords, swift: swiftKeywords,
+  dart: dartKeywords, elixir: elixirKeywords, erlang: erlangKeywords,
+  haskell: haskellKeywords, scala: scalaKeywords, ocaml: ocamlKeywords,
+  lua: luaKeywords, zig: zigKeywords, julia: juliaKeywords, r: rKeywords,
+  perl: perlKeywords, clojure: clojureKeywords,
+  powershell: powershellKeywords, solidity: solidityKeywords,
+  shellscript: bashKeywords, css: cssKeywords, prisma: prismaKeywords,
+  dockerfile: dockerKeywords,
+};
+const hashCommentKinds = new Set(["gdscript", "python", "ruby", "elixir", "perl", "r", "julia", "shellscript", "yaml", "dockerfile", "powershell"]);
+const dashCommentKinds = new Set(["lua", "haskell"]);
 
 // highlightCode tokenizes source for the editor overlay. Keyword and
 // comment rules follow the file: C++ preprocessor lines, GDScript
 // # comments, @annotations and $NodePaths; JS/TS/Vue/React/Angular
 // templates keep the script rules.
-export function highlightCode(source: string, filePath = ""): Token[] {
-  const kind = highlightKind(filePath);
-  const words = kind === "cpp" ? cppKeywords : kind === "gdscript" ? gdscriptKeywords : keywords;
+export function highlightCode(source: string, filePath = "", languageId = ""): Token[] {
+  const kind = highlightKind(filePath, languageId);
+  const words = keywordSets[kind] ?? keywords;
   const tokens: Token[] = [];
   let index = 0;
   const push = (text: string, className: string) => {
@@ -63,14 +147,35 @@ export function highlightCode(source: string, filePath = ""): Token[] {
   while (index < source.length) {
     const rest = source.slice(index);
     let match: RegExpMatchArray | null;
-    if (kind === "cpp" && index === source.lastIndexOf("\n", index - 1) + 1
+    if ((kind === "angular" || kind === "vue" || kind === "svelte")
+      && (match = rest.match(/^\{\{[\s\S]*?\}\}|^\*[A-Za-z]+|^@[A-Za-z]+|^\([A-Za-z]+\)|^:[A-Za-z-]+/))) {
+      push(match[0], "tok-keyword");
+    } else if ((kind === "script" || kind === "html" || kind === "vue" || kind === "svelte" || kind === "astro" || kind === "angular")
+      && (match = rest.match(/^<!--[\s\S]*?-->/))) {
+      push(match[0], "tok-comment");
+    } else if ((kind === "script" || kind === "html" || kind === "vue" || kind === "svelte" || kind === "astro" || kind === "angular")
+      && (match = rest.match(/^<\/?[A-Za-z][\w.-]*/))) {
+      push(match[0], "tok-keyword");
+    } else if (kind === "markdown" && index === source.lastIndexOf("\n", index - 1) + 1
+      && (match = rest.match(/^#{1,6}[^\n]*/))) {
+      push(match[0], "tok-keyword");
+    } else if (kind === "ocaml" && (match = rest.match(/^\(\*[\s\S]*?\*\)/))) {
+      push(match[0], "tok-comment");
+    } else if (dashCommentKinds.has(kind) && (match = rest.match(/^--[^\n]*/))) {
+      push(match[0], "tok-comment");
+    } else if (kind === "clojure" && (match = rest.match(/^;[^\n]*/))) {
+      push(match[0], "tok-comment");
+    } else if (kind === "erlang" && (match = rest.match(/^%[^\n]*/))) {
+      push(match[0], "tok-comment");
+    } else if (kind === "cpp" && index === source.lastIndexOf("\n", index - 1) + 1
       && (match = rest.match(/^\s*#[^\n]*/))) {
       push(match[0], "tok-keyword");
-    } else if (kind === "gdscript" && (match = rest.match(/^#[^\n]*/))) {
+    } else if (hashCommentKinds.has(kind) && (match = rest.match(/^#[^\n]*/))) {
       push(match[0], "tok-comment");
-    } else if (kind === "gdscript" && (match = rest.match(/^@[A-Za-z_]\w*/))) {
+    } else if ((match = rest.match(/^@[A-Za-z_][\w.]*/)) && kind !== "css" && kind !== "json") {
       push(match[0], "tok-keyword");
-    } else if (kind === "gdscript" && (match = rest.match(/^\$[A-Za-z_][\w/]*/))) {
+    } else if ((kind === "gdscript" || kind === "php" || kind === "powershell")
+      && (match = rest.match(/^\$[A-Za-z_][\w/]*/))) {
       push(match[0], "tok-property");
     } else if ((match = rest.match(/^\/\/[^\n]*/)) || (match = rest.match(/^\/\*[\s\S]*?\*\//))) {
       push(match[0], "tok-comment");
@@ -78,6 +183,13 @@ export function highlightCode(source: string, filePath = ""): Token[] {
       push(match[0], "tok-string");
     } else if ((match = rest.match(/^\b\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?\b/))) {
       push(match[0], "tok-number");
+    } else if ((kind === "json" || kind === "yaml")
+      && (match = rest.match(/^[A-Za-z_][\w-]*(?=\s*:)/))) {
+      push(match[0], "tok-property");
+    } else if (kind === "css" && (match = rest.match(/^[.#][A-Za-z_][\w-]*/))) {
+      push(match[0], "tok-class");
+    } else if (kind === "clojure" && (match = rest.match(/^:[A-Za-z_][\w/-]*/))) {
+      push(match[0], "tok-property");
     } else if ((match = rest.match(/^[A-Za-z_$][\w$]*/))) {
       const word = match[0];
       const after = rest.slice(word.length);
@@ -98,8 +210,8 @@ export function highlightCode(source: string, filePath = ""): Token[] {
 }
 
 // tokensByLine splits tokens into per-line token lists for the overlay.
-export function tokensByLine(source: string, filePath = ""): Token[][] {
-  return tokensByLineWithMatches(source, [], -1, null, filePath);
+export function tokensByLine(source: string, filePath = "", languageId = ""): Token[][] {
+  return tokensByLineWithMatches(source, [], -1, null, filePath, languageId);
 }
 
 // tokensByLineWithMatches is tokensByLine plus find-match flags: tokens
@@ -113,10 +225,11 @@ export function tokensByLineWithMatches(
   currentIndex: number,
   peekHoverRange: { start: number; end: number } | null = null,
   filePath = "",
+  languageId = "",
 ): Token[][] {
   const lines: Token[][] = [[]];
   let offset = 0;
-  for (const token of highlightCode(source, filePath)) {
+  for (const token of highlightCode(source, filePath, languageId)) {
     const tokenStart = offset;
     offset += token.text.length;
     // Cut points inside this token: match starts/ends and newlines.

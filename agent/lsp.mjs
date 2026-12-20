@@ -4,7 +4,9 @@
 // (@vue/language-server, MIT), Angular templates through ngserver
 // (@angular/language-server, MIT), C/C++ through clangd
 // (Apache-2.0 WITH LLVM-exception), and GDScript through the Godot
-// editor's own LSP over TCP. Project dependencies win when they can
+// editor's own LSP over TCP, Python through basedpyright (MIT), Go
+// through gopls (BSD-3-Clause), Rust through rust-analyzer
+// (MIT OR Apache-2.0). Project dependencies win when they can
 // run standalone; otherwise the servers bundled in the agent image are
 // used, with the project's own types. No VS Code extensions,
 // proprietary or otherwise: LSP is the open standard. See
@@ -32,11 +34,62 @@ const maxDocumentsBytes = 8 * 1024 * 1024;
 const maxWorkspaceEditFiles = 100;
 const maxWorkspaceEdits = 2000;
 const requestTimeoutMs = 20000;
-const maxSessions = 6;
+const maxSessions = 10;
+
+// Manual language picks from Settings: id -> LSP languageId + server
+// kind. Fixed allowlist; the client can never name a command.
+export const manualLanguages = {
+  typescript: { languageId: "typescript", kind: "typescript" },
+  react: { languageId: "typescriptreact", kind: "typescript" },
+  vue: { languageId: "vue", kind: "vue" },
+  angular: { languageId: "html", kind: "angular" },
+  cpp: { languageId: "cpp", kind: "cpp" },
+  gdscript: { languageId: "gdscript", kind: "gdscript" },
+  python: { languageId: "python", kind: "python" },
+  go: { languageId: "go", kind: "go" },
+  rust: { languageId: "rust", kind: "rust" },
+  svelte: { languageId: "svelte", kind: "svelte" },
+  astro: { languageId: "astro", kind: "astro" },
+  html: { languageId: "html", kind: "html" },
+  css: { languageId: "css", kind: "css" },
+  tailwind: { languageId: "css", kind: "tailwind" },
+  json: { languageId: "json", kind: "json" },
+  yaml: { languageId: "yaml", kind: "yaml" },
+  markdown: { languageId: "markdown", kind: "markdown" },
+  dockerfile: { languageId: "dockerfile", kind: "dockerfile" },
+  bash: { languageId: "shellscript", kind: "bash" },
+  prisma: { languageId: "prisma", kind: "prisma" },
+  java: { languageId: "java", kind: "java" },
+  kotlin: { languageId: "kotlin", kind: "kotlin" },
+  csharp: { languageId: "csharp", kind: "csharp" },
+  fsharp: { languageId: "fsharp", kind: "fsharp" },
+  php: { languageId: "php", kind: "php" },
+  ruby: { languageId: "ruby", kind: "ruby" },
+  swift: { languageId: "swift", kind: "swift" },
+  dart: { languageId: "dart", kind: "dart" },
+  elixir: { languageId: "elixir", kind: "elixir" },
+  erlang: { languageId: "erlang", kind: "erlang" },
+  haskell: { languageId: "haskell", kind: "haskell" },
+  scala: { languageId: "scala", kind: "scala" },
+  ocaml: { languageId: "ocaml", kind: "ocaml" },
+  lua: { languageId: "lua", kind: "lua" },
+  zig: { languageId: "zig", kind: "zig" },
+  julia: { languageId: "julia", kind: "julia" },
+  r: { languageId: "r", kind: "r" },
+  perl: { languageId: "perl", kind: "perl" },
+  clojure: { languageId: "clojure", kind: "clojure" },
+  powershell: { languageId: "powershell", kind: "powershell" },
+  solidity: { languageId: "solidity", kind: "solidity" },
+};
+export function manualLanguage(id) {
+  return manualLanguages[String(id ?? "")] ?? null;
+}
 
 // languageIdForPath names the LSP language for one file, "" when no
 // server here speaks it.
-export function languageIdForPath(filePath) {
+export function languageIdForPath(filePath, manualId = "") {
+  const manual = manualLanguage(manualId);
+  if (manual) return manual.languageId;
   if (/\.vue$/i.test(filePath)) return "vue";
   if (/\.tsx$/i.test(filePath)) return "typescriptreact";
   if (/\.ts$/i.test(filePath)) return "typescript";
@@ -47,19 +100,57 @@ export function languageIdForPath(filePath) {
   if (/\.c$/i.test(filePath)) return "c";
   if (/\.h$/i.test(filePath)) return "cpp";
   if (/\.gd$/i.test(filePath)) return "gdscript";
+  if (/\.pyi?$/i.test(filePath)) return "python";
+  if (/\.go$/i.test(filePath)) return "go";
+  if (/\.rs$/i.test(filePath)) return "rust";
+  if (/\.svelte$/i.test(filePath)) return "svelte";
+  if (/\.astro$/i.test(filePath)) return "astro";
+  if (/\.(css|scss|less)$/i.test(filePath)) return "css";
+  if (/\.jsonc?$/i.test(filePath)) return "json";
+  if (/\.ya?ml$/i.test(filePath)) return "yaml";
+  if (/\.(md|markdown)$/i.test(filePath)) return "markdown";
+  if (/(^|\/)dockerfile(\.|$)/i.test(filePath)) return "dockerfile";
+  if (/\.(sh|bash|zsh)$/i.test(filePath)) return "shellscript";
+  if (/\.prisma$/i.test(filePath)) return "prisma";
+  if (/\.java$/i.test(filePath)) return "java";
+  if (/\.kts?$/i.test(filePath)) return "kotlin";
+  if (/\.cs$/i.test(filePath)) return "csharp";
+  if (/\.fsx?$/i.test(filePath)) return "fsharp";
+  if (/\.php$/i.test(filePath)) return "php";
+  if (/\.(rb|rake|gemspec)$/i.test(filePath)) return "ruby";
+  if (/\.swift$/i.test(filePath)) return "swift";
+  if (/\.dart$/i.test(filePath)) return "dart";
+  if (/\.exs?$/i.test(filePath)) return "elixir";
+  if (/\.(erl|hrl)$/i.test(filePath)) return "erlang";
+  if (/\.lhs?$/i.test(filePath)) return "haskell";
+  if (/\.(scala|sc|sbt)$/i.test(filePath)) return "scala";
+  if (/\.mli?$/i.test(filePath)) return "ocaml";
+  if (/\.lua$/i.test(filePath)) return "lua";
+  if (/\.zon?$/i.test(filePath)) return "zig";
+  if (/\.jl$/i.test(filePath)) return "julia";
+  if (/\.rmd$/i.test(filePath) || /\.r$/i.test(filePath)) return "r";
+  if (/\.p[lm]$/i.test(filePath)) return "perl";
+  if (/\.clj[cs]?$/i.test(filePath) || /\.edn$/i.test(filePath)) return "clojure";
+  if (/\.ps[dm]1$/i.test(filePath)) return "powershell";
+  if (/\.sol$/i.test(filePath)) return "solidity";
   return "";
 }
 
 // serverKindForPath picks which server owns one file: "vue",
 // "typescript" (also React), "angular" (templates), "cpp" (clangd),
 // or "gdscript" (Godot over TCP); "" when none does.
-export function serverKindForPath(filePath) {
+export function serverKindForPath(filePath, manualId = "") {
+  const manual = manualLanguage(manualId);
+  if (manual) return manual.kind;
   const languageId = languageIdForPath(filePath);
   if (languageId === "vue") return "vue";
   if (languageId === "html") return "angular";
   if (languageId === "cpp" || languageId === "c") return "cpp";
   if (languageId === "gdscript") return "gdscript";
-  return languageId ? "typescript" : "";
+  if (languageId === "shellscript") return "bash";
+  if (languageId) return languageId === "typescriptreact" || languageId === "javascriptreact"
+    || languageId === "javascript" ? "typescript" : languageId;
+  return "";
 }
 
 // isSecretPath refuses language help on secret files, same spirit as
@@ -117,9 +208,9 @@ export function bundledDir(env = process.env) {
 // resolveServer decides what to spawn for one file. Returns
 // { argv, source, serverLabel, note, tsdk, tsserverPath } or
 // { unavailable: "plain reason" } when nothing can run.
-export function resolveServer(projectDir, filePath, env = process.env) {
-  const kind = serverKindForPath(filePath);
-  if (!kind) return { unavailable: `no language server for ${path.basename(filePath)} yet (TypeScript, JavaScript, React, Vue, Angular templates, C/C++, and GDScript)` };
+export function resolveServer(projectDir, filePath, env = process.env, manualId = "") {
+  const kind = serverKindForPath(filePath, manualId);
+  if (!kind) return { unavailable: `no language server for ${path.basename(filePath)} yet (pick a language in Settings \u25b8 Linting, or use TypeScript, React, Vue, Angular, C/C++, GDScript, Python, Go, Rust)` };
   if (isSecretPath(filePath)) return { unavailable: "language server stays off secret files" };
   // Test hook: a fake server command as JSON, e.g.
   // {"typescript":["node","/tmp/fake-lsp.mjs"]}. Internal only.
@@ -135,6 +226,11 @@ export function resolveServer(projectDir, filePath, env = process.env) {
   if (kind === "gdscript") return resolveGodot(env);
   if (kind === "cpp") return resolveClangd(projectDir, filePath, env);
   if (kind === "angular") return resolveAngular(projectDir, filePath, bundled);
+  if (kind === "python" || kind === "go" || kind === "rust") {
+    return resolveBundledBinary(kind, bundled, env);
+  }
+  if (bundledNpmServers[kind]) return resolveBundledNpm(kind, bundled);
+  if (externalServers[kind]) return resolveExternal(kind, projectDir, filePath, env);
   const projectTypescript = findPackage(projectDir, filePath, "typescript");
   const bundledTypescript = path.join(bundled, "typescript");
   const tsdk = projectTypescript
@@ -195,6 +291,123 @@ export function resolveServer(projectDir, filePath, env = process.env) {
   };
 }
 
+
+
+// Bundled npm servers: fixed package/bin/args, MIT/Apache, no shell.
+export const bundledNpmServers = {
+  svelte: { label: "svelte-language-server (bundled)", bin: "svelte-language-server/bin/server.js", args: ["--stdio"], note: "Svelte; project types/config read from project" },
+  astro: { label: "@astrojs/language-server (bundled)", bin: "@astrojs/language-server/bin/nodeServer.js", args: ["--stdio"], note: "Astro; project types read from project" },
+  html: { label: "vscode-html-language-server (bundled, extracted)", bin: "vscode-langservers-extracted/bin/vscode-html-language-server", args: ["--stdio"], note: "plain HTML; Angular templates use the Angular entry" },
+  css: { label: "vscode-css-language-server (bundled, extracted)", bin: "vscode-langservers-extracted/bin/vscode-css-language-server", args: ["--stdio"], note: "CSS/SCSS/Less" },
+  json: { label: "vscode-json-language-server (bundled, extracted)", bin: "vscode-langservers-extracted/bin/vscode-json-language-server", args: ["--stdio"], note: "JSON/JSONC; remote schemas may need network" },
+  yaml: { label: "yaml-language-server (bundled)", bin: "yaml-language-server/bin/yaml-language-server", args: ["--stdio"], note: "YAML; remote schemas may need network" },
+  markdown: { label: "vscode-markdown-language-server (bundled, extracted)", bin: "vscode-langservers-extracted/bin/vscode-markdown-language-server", args: ["--stdio"], note: "Markdown links/headings" },
+  dockerfile: { label: "dockerfile-language-server (bundled)", bin: "dockerfile-language-server-nodejs/bin/docker-langserver", args: ["--stdio"], note: "Dockerfile" },
+  bash: { label: "bash-language-server (bundled)", bin: "bash-language-server/out/cli.js", args: ["start"], note: "Bash/shell; shellcheck only if present" },
+  prisma: { label: "@prisma/language-server (bundled)", bin: "@prisma/language-server/dist/bin.js", args: ["--stdio"], note: "Prisma schema" },
+  tailwind: { label: "@tailwindcss/language-server (bundled)", bin: "@tailwindcss/language-server/bin/tailwindcss-language-server", args: ["--stdio"], note: "Tailwind; needs project Tailwind config/install" },
+};
+export function resolveBundledNpm(kind, bundled) {
+  const spec = bundledNpmServers[kind];
+  const bin = path.join(bundled, spec.bin);
+  if (!existsSync(bin)) {
+    return { unavailable: `${spec.label.split(" (")[0]} not in the agent image; rebuild it with docker compose --profile agent up --build` };
+  }
+  return {
+    argv: [process.execPath, bin, ...spec.args], source: "bundled",
+    serverLabel: spec.label, note: spec.note, tsdk: "", tsserverPath: "",
+  };
+}
+
+// Reliable open servers Codecelot does not bundle (toolchain size or
+// version matching). Fixed command names only, looked up in the
+// container PATH folders and project bin folders; missing is named.
+export const externalServers = {
+  java: { label: "Eclipse JDT Language Server", commands: ["jdtls"], args: [], install: "install jdtls + a JDK in the agent container" },
+  kotlin: { label: "kotlin-language-server", commands: ["kotlin-language-server"], args: [], install: "install kotlin-language-server + a JDK in the agent container" },
+  csharp: { label: "OmniSharp", commands: ["omnisharp", "OmniSharp"], args: ["-lsp"], install: "install OmniSharp/Roslyn + .NET SDK in the agent container" },
+  fsharp: { label: "FsAutoComplete", commands: ["fsautocomplete"], args: [], install: "install fsautocomplete + .NET SDK in the agent container" },
+  php: { label: "Phpactor", commands: ["phpactor"], args: ["language-server"], install: "install phpactor + PHP in the agent container" },
+  ruby: { label: "Ruby LSP", commands: ["ruby-lsp"], args: [], install: "install ruby-lsp + Ruby/Bundler in the agent container" },
+  swift: { label: "SourceKit-LSP", commands: ["sourcekit-lsp"], args: [], install: "install the Swift toolchain in the agent container" },
+  dart: { label: "Dart analysis server", commands: ["dart"], args: ["language-server", "--protocol=lsp"], install: "install the Dart/Flutter SDK in the agent container" },
+  elixir: { label: "ElixirLS", commands: ["elixir-ls", "language_server.sh"], args: [], install: "install ElixirLS + Elixir/Erlang in the agent container" },
+  erlang: { label: "erlang_ls", commands: ["erlang_ls", "elp"], args: ["server"], install: "install erlang_ls/ELP + Erlang in the agent container" },
+  haskell: { label: "Haskell Language Server", commands: ["haskell-language-server-wrapper"], args: ["--lsp"], install: "install HLS matching the project GHC in the agent container" },
+  scala: { label: "Metals", commands: ["metals"], args: [], install: "install Metals + JDK/Scala in the agent container" },
+  ocaml: { label: "ocaml-lsp-server", commands: ["ocamllsp"], args: [], install: "install ocamllsp + opam switch in the agent container" },
+  lua: { label: "lua-language-server", commands: ["lua-language-server"], args: [], install: "install lua-language-server in the agent container" },
+  zig: { label: "ZLS", commands: ["zls"], args: [], install: "install zls matching the project Zig in the agent container" },
+  julia: { label: "LanguageServer.jl", commands: ["julia"], args: ["--startup-file=no", "--history-file=no", "-e", "using LanguageServer; runserver()"], install: "install Julia + LanguageServer.jl in the agent container" },
+  r: { label: "R languageserver", commands: ["R"], args: ["--slave", "-e", "languageserver::run()"], install: "install R + the languageserver package in the agent container" },
+  perl: { label: "PerlNavigator", commands: ["perlnavigator"], args: ["--stdio"], install: "install PerlNavigator + Perl in the agent container" },
+  clojure: { label: "clojure-lsp", commands: ["clojure-lsp"], args: ["listen"], install: "install clojure-lsp + JDK/Clojure in the agent container" },
+  powershell: { label: "PowerShell Editor Services", commands: ["pwsh"], args: ["-NoLogo", "-NoProfile", "-Command", "Start-EditorServices -Stdio"], install: "install PowerShell + Editor Services in the agent container" },
+  solidity: { label: "Solidity language server", commands: ["solidity-language-server", "nomicfoundation-solidity-language-server"], args: ["--stdio"], install: "install a Solidity LSP in the agent container" },
+};
+export function resolveExternal(kind, projectDir, filePath, env = process.env) {
+  const spec = externalServers[kind];
+  const folders = ["/usr/local/bin", "/usr/bin",
+    ...ancestorDirs(projectDir, filePath).flatMap((dir) => [
+      path.join(dir, "node_modules", ".bin"), path.join(dir, ".venv", "bin"),
+      path.join(dir, "vendor", "bin"),
+    ])];
+  for (const command of spec.commands) {
+    for (const folder of folders) {
+      const candidate = path.join(folder, command);
+      if (existsSync(candidate)) {
+        return {
+          argv: [candidate, ...spec.args], source: "external",
+          serverLabel: `${spec.label} (installed in container)`,
+          note: "external server, not bundled; toolchain version is the container's",
+          tsdk: "", tsserverPath: "",
+        };
+      }
+    }
+  }
+  return { unavailable: `${spec.label} is not bundled and was not found in the agent container; ${spec.install}, then reopen the file` };
+}
+
+// resolveBundledBinary finds Python/Go/Rust servers in the agent
+// image (basedpyright via npm, gopls/rust-analyzer via apk). Missing
+// binary is named plainly: rebuild, never a fake pass.
+export function resolveBundledBinary(kind, bundled, env = process.env) {
+  const specs = {
+    python: {
+      label: "basedpyright-langserver (bundled)",
+      envName: "CODECELOT_PYTHON_LSP",
+      candidates: [
+        path.join(bundled, "basedpyright", "langserver.index.js"),
+        "/usr/local/bin/basedpyright-langserver",
+      ],
+      argvFor: (binary) => binary.endsWith(".js")
+        ? [process.execPath, binary, "--stdio"] : [binary, "--stdio"],
+      note: "basedpyright type checking; project venv/stubs are read from the project",
+    },
+    go: {
+      label: "gopls (bundled)", envName: "CODECELOT_GOPLS",
+      candidates: ["/usr/bin/gopls", "/usr/local/bin/gopls"],
+      argvFor: (binary) => [binary, "serve"],
+      note: "gopls with the container Go toolchain",
+    },
+    rust: {
+      label: "rust-analyzer (bundled)", envName: "CODECELOT_RUST_ANALYZER",
+      candidates: ["/usr/bin/rust-analyzer", "/usr/local/bin/rust-analyzer"],
+      argvFor: (binary) => [binary],
+      note: "rust-analyzer with container Cargo; first index can be slow",
+    },
+  };
+  const spec = specs[kind];
+  const candidates = [env[spec.envName], ...spec.candidates].filter(Boolean);
+  const binary = candidates.find((candidate) => existsSync(candidate));
+  if (!binary) {
+    return { unavailable: `${spec.label.split(" ")[0]} not in the agent image; rebuild it with docker compose --profile agent up --build` };
+  }
+  return {
+    argv: spec.argvFor(binary), source: "bundled", serverLabel: spec.label,
+    note: spec.note, tsdk: "", tsserverPath: "",
+  };
+}
 
 // majorOf reads the major number of a version string, 0 when unknown.
 function majorOf(version) {
@@ -764,14 +977,21 @@ class LspSession {
 
   // syncDocument opens the file in the server or sends its full new
   // text. Full sync keeps this simple; editor files are capped at 2 MiB.
-  async syncDocument(filePath, text) {
+  async syncDocument(filePath, text, manualId = "") {
     await this.start();
     const uri = fileUri(path.join(this.projectDir, filePath));
-    const existing = this.documents.get(uri);
+    let existing = this.documents.get(uri);
+    const wantedLanguageId = languageIdForPath(filePath, manualId);
+    if (existing && existing.languageId && existing.languageId !== wantedLanguageId) {
+      this.notify("textDocument/didClose", { textDocument: { uri } });
+      this.documents.delete(uri);
+      this.diagnostics.delete(uri);
+      existing = null;
+    }
     if (!existing) {
-      this.documents.set(uri, { version: 1, text });
+      this.documents.set(uri, { version: 1, text, languageId: wantedLanguageId });
       this.notify("textDocument/didOpen", {
-        textDocument: { uri, languageId: languageIdForPath(filePath), version: 1, text },
+        textDocument: { uri, languageId: languageIdForPath(filePath, manualId), version: 1, text },
       });
     } else if (existing.text !== text) {
       const oldLines = existing.text.split("\n");
@@ -850,10 +1070,10 @@ export class LspManager {
     this.sessions = new Map(); // project::kind -> LspSession
   }
 
-  sessionFor(project, filePath) {
+  sessionFor(project, filePath, manualId = "") {
     const projectDir = this.projectDirFor(project);
-    const kind = serverKindForPath(filePath);
-    const resolved = resolveServer(projectDir, filePath, this.env);
+    const kind = serverKindForPath(filePath, manualId);
+    const resolved = resolveServer(projectDir, filePath, this.env, manualId);
     if (resolved.unavailable) return { unavailable: resolved.unavailable, kind, projectDir };
     const key = `${project}::${kind}`;
     let session = this.sessions.get(key);
@@ -902,8 +1122,8 @@ export class LspManager {
     return { rows, counts };
   }
 
-  statusOf(project, filePath, extra = {}) {
-    const found = this.sessionFor(project, filePath);
+  statusOf(project, filePath, extra = {}, manualId = "") {
+    const found = this.sessionFor(project, filePath, manualId);
     const projectWide = this.projectDiagnostics(project);
     const shared = {
       projectDiagnostics: projectWide.rows,
@@ -942,7 +1162,7 @@ export class LspManager {
       const text = typeof document?.text === "string" ? document.text : null;
       if (!filePath || text === null || filePath.startsWith("/")
         || filePath.split("/").includes("..") || seen.has(filePath)) continue;
-      const kind = serverKindForPath(filePath);
+      const kind = serverKindForPath(filePath, document?.language);
       if (!kind || isSecretPath(filePath)) continue;
       const bytes = Buffer.byteLength(text);
       if (seen.size >= maxDocuments || bytes > maxDocumentBytes
@@ -953,14 +1173,14 @@ export class LspManager {
       seen.add(filePath);
       totalBytes += bytes;
       const list = byKind.get(kind) ?? [];
-      list.push({ path: filePath, text });
+      list.push({ path: filePath, text, language: String(document?.language ?? "") });
       byKind.set(kind, list);
     }
     for (const [kind, list] of byKind) {
-      const found = this.sessionFor(project, list[0].path);
+      const found = this.sessionFor(project, list[0].path, list[0].language);
       if (found.unavailable || found.kind !== kind) continue;
       for (const document of list) {
-        await found.session.syncDocument(document.path, document.text);
+        await found.session.syncDocument(document.path, document.text, document.language);
       }
       if (complete && !trimmed) {
         found.session.closeMissing(new Set(list.map((document) => document.path)));
@@ -988,8 +1208,9 @@ export class LspManager {
       throw new Error("project and a project-relative path are required");
     }
     const action = String(body.action ?? "status");
-    if (action === "status") return this.statusOf(project, filePath);
-    const found = this.sessionFor(project, filePath);
+    const manualId = manualLanguage(body.language) ? String(body.language) : "";
+    if (action === "status") return this.statusOf(project, filePath, {}, manualId);
+    const found = this.sessionFor(project, filePath, manualId);
     if (found.unavailable) {
       return {
         available: false, kind: found.kind, note: found.unavailable,
@@ -1018,9 +1239,9 @@ export class LspManager {
     const withNote = (extra = {}) => this.statusOf(project, filePath, {
       ...(documentsNote ? { documentsNote } : {}),
       ...extra,
-    });
+    }, manualId);
     if (action === "document" || action === "documents") {
-      if (text !== null) await session.syncDocument(filePath, text);
+      if (text !== null) await session.syncDocument(filePath, text, manualId);
       else if (action === "document" && !Array.isArray(body.documents)) {
         throw new Error("document action needs the file text");
       }
@@ -1030,7 +1251,7 @@ export class LspManager {
       return withNote();
     }
     if (action === "diagnostics") {
-      if (text !== null) await session.syncDocument(filePath, text);
+      if (text !== null) await session.syncDocument(filePath, text, manualId);
       return withNote();
     }
     const position = {
@@ -1038,7 +1259,7 @@ export class LspManager {
       character: Math.max(0, Number(body.character ?? 0)),
     };
     const uri = text !== null
-      ? await session.syncDocument(filePath, text)
+      ? await session.syncDocument(filePath, text, manualId)
       : fileUri(path.join(found.projectDir, filePath));
     if (action === "completion") {
       const result = await session.request("textDocument/completion", {
