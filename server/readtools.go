@@ -52,6 +52,11 @@ type readToolResult struct {
 	Diff       string     `json:"diff,omitempty"`
 	Proposal   *proposal  `json:"proposal,omitempty"`
 	EventID    int64      `json:"eventId,omitempty"`
+	// Plan/Verified ride write and check results: what remains, and
+	// whether a passing check ran after the last edit.
+	Status   string `json:"status,omitempty"` // passed, failed, or unchecked for check tools
+	Plan     string `json:"plan,omitempty"`
+	Verified *bool  `json:"verified,omitempty"`
 }
 
 func toolSchema(properties map[string]any, required ...string) map[string]any {
@@ -96,9 +101,9 @@ func readToolDefinitions() []readToolDef {
 			InputSchema: toolSchema(map[string]any{"name": stringArg("Optional block name"), "file": stringArg("Optional file scope")})},
 		{Name: "relationships", Description: "File relationships: imports between project files and the blocks each file exports.",
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional file scope")})},
-		{Name: "list_tests", Description: "Unit tests in the project (spec cards and test() calls), optionally for one file or block. Also returns nativeSuites: the project's own test runner detected from package.json/project files (Vitest, Jest, pytest, go test, cargo test) with exact commands, and chosenSuite: the suite the user picked in the Unit tests panel. Use that suite and command; never guess a runner. testPlacement names where tests belong (matching .test.ts beside the source, suite expect assertions, no in-source tests unless already used, no assertTrue in native files).",
+		{Name: "list_tests", Description: "Unit tests in the project (spec cards and test() calls), optionally for one file or block. Also returns nativeSuites: the project's own test runner detected from package.json/project files (Vitest, Jest, pytest, go test, cargo test) with exact commands, and chosenSuite: the suite the user picked in the Unit tests panel. Use that suite and command; never guess a runner. testPlacement names where tests belong.",
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional source or test file"), "block": stringArg("Optional block name")})},
-		{Name: "list_native_tests", Description: "The project's native test suite: runners detected from package.json/project files (Vitest, Jest, pytest, go test, cargo test) with dir, exact command, and evidence, plus chosenSuite, the suite the user chose in the Unit tests panel (or the detected default). Run it with run_native_tests; never guess a runner or invent a command. testPlacement names where tests belong (matching .test.ts beside the source, suite expect assertions, no in-source tests unless already used, no assertTrue in native files).",
+		{Name: "list_native_tests", Description: "The project's native test suite: runners detected from package.json/project files (Vitest, Jest, pytest, go test, cargo test) with dir, exact command, and evidence, plus chosenSuite, the suite the user chose in the Unit tests panel (or the detected default). Run it with run_native_tests; never guess a runner or invent a command. testPlacement names where tests belong.",
 			InputSchema: toolSchema(map[string]any{})},
 		{Name: "list_rules", Description: "Rules blocks must obey, with honest check labels, contract clauses (pre/post/invariant/domain/model), template id, saved counterexamples replayed first, and validationIssues for poorly defined rules (empty domain, identifiers outside the domain, model mismatch) with plain fixes. Project rules plus per-block rules.",
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional file scope"), "block": stringArg("Optional block name")})},

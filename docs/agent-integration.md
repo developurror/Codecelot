@@ -55,6 +55,18 @@ taught us: free tiers are small, models differ a lot in strength and
 limit, and the agent should be able to use Codecelot's own tools the
 same way the user can.
 
+Completion gate (2026-12-20, after a weak fallback model claimed a
+todo app done after one file): `set_plan`/`update_plan` keep the
+request's parts as server state, edits and checks are sequenced, and
+a final answer with open items, unverified edits, a failing check, or
+a done claim with no work is sent back with the gaps named (3 bounces,
+then the turn ends labelled incomplete). Tool budget is 20 rounds /
+50 calls; capacity fallback after tool work stops incomplete instead
+of restarting a weaker model from the original request. Token diet:
+compact direct tool descriptions, relevance-loaded bundled skills
+(RULE/TDD only on matching turns), capped context/history, valid-JSON
+tool-result trimming.
+
 The short version: Codecelot keeps a list of providers (places a model
 can be reached) and the models each key can actually use. Every agent
 task is sorted into a size — light, standard, or heavy — and each size

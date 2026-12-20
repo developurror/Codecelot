@@ -67,7 +67,7 @@ func TestAgentSkillsDiscoveryAndToggles(t *testing.T) {
 	if !strings.Contains(recorder.Body.String(), `"path":"AGENTS.md","label":"Agents","kind":"agents","enabled":false`) {
 		t.Fatalf("toggle not persisted: %s", recorder.Body.String())
 	}
-	chat := `{"providerId":"fake","project":"demo","loadSkills":true,"messages":[{"role":"user","content":"hi"}]}`
+	chat := `{"providerId":"fake","project":"demo","loadSkills":true,"messages":[{"role":"user","content":"hi, build it with rules and tests"}]}`
 	providerRequest, _ := chatWithSkills(t, handler, chat)
 	if strings.Contains(providerRequest, "AGENTS-MARKER") {
 		t.Fatal("disabled skill still loaded into chat")
@@ -217,7 +217,7 @@ func TestBundledSkillCopyAndLoadAll(t *testing.T) {
 		!strings.Contains(recorder.Body.String(), `"bundled":true`) {
 		t.Fatalf("bundled skill not viewable: %d %s", recorder.Code, recorder.Body.String())
 	}
-	chat := `{"providerId":"fake","project":"demo","loadSkills":true,"messages":[{"role":"user","content":"hi"}]}`
+	chat := `{"providerId":"fake","project":"demo","loadSkills":true,"messages":[{"role":"user","content":"hi, build it with rules and tests"}]}`
 	providerRequest, responseBody := chatWithSkills(t, handler, chat)
 	if !strings.Contains(providerRequest, "Working in Codecelot") ||
 		!strings.Contains(responseBody, `"skillFiles":["CODECELOT.md (bundled)","RULE.md (bundled)","TDD.md (bundled)","AGENTS.md"]`) {
@@ -364,7 +364,7 @@ func TestLegacyExactSkillsCopyDoesNotDoubleLoad(t *testing.T) {
 	if skillByID(t, skills, bundledSkillID).Enabled {
 		t.Fatalf("bundled and legacy copy both enabled: %+v", skills)
 	}
-	chat := `{"providerId":"fake","project":"demo","loadSkills":true,"messages":[{"role":"user","content":"hi"}]}`
+	chat := `{"providerId":"fake","project":"demo","loadSkills":true,"messages":[{"role":"user","content":"hi, build it with rules and tests"}]}`
 	providerRequest, responseBody := chatWithSkills(t, handler, chat)
 	if strings.Count(providerRequest, "Working in Codecelot") != 1 ||
 		!strings.Contains(responseBody, `"skillFiles":["RULE.md (bundled)","TDD.md (bundled)","SKILLS.md"]`) {

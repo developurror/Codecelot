@@ -608,7 +608,7 @@ skill keeps each file about one job.
 ### Pros and cons
 
 Pros: on by default, visible, switchable, customizable. Cons: it
-spends prompt space on every turn (the 32 KiB skill cap still
+spends prompt space on every turn (the 36 KiB skill cap still
 applies), and advice is not enforcement — the checker is.
 
 ### When another way would make more sense

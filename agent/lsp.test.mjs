@@ -134,6 +134,11 @@ test("language ids and server kinds", () => {
   assert.equal(languageIdForPath("client/src/views/Feed.vue"), "vue");
   assert.equal(languageIdForPath("a/b.tsx"), "typescriptreact");
   assert.equal(languageIdForPath("a/b.mjs"), "javascript");
+  // A TypeScript/JavaScript pick must not open plain JS as typescript
+  // (Node server.js false positives: http/fs/process/implicit-any).
+  assert.equal(languageIdForPath("server.js", "typescript"), "javascript");
+  assert.equal(languageIdForPath("server.ts", "typescript"), "typescript");
+  assert.equal(languageIdForPath("app.jsx", "react"), "javascriptreact");
   assert.equal(languageIdForPath("README.md"), "markdown");
   assert.equal(serverKindForPath("Feed.vue"), "vue");
   assert.equal(serverKindForPath("main.ts"), "typescript");

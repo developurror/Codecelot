@@ -1,0 +1,118 @@
+package main
+
+// Completion gate helpers for the direct agent loop: a final answer is
+// checked against recorded plan/edit/verification state before the
+// turn ends. Weak models claim done early; the gate sends them back
+// with the open items named, and an honest incomplete note replaces
+// the claim when they still cannot finish.
+
+import (
+	"encoding/json"
+	"regexp"
+	"strings"
+)
+
+var doneClaimPattern = regexp.MustCompile(`(?i)\b(done|complete|completed|finished|fixed|implemented|all set|ready to use|works now)\b`)
+var taskVerbPattern = regexp.MustCompile(`(?i)\b(build|fix|add|implement|create|make|update|change|remove|delete|edit|write|turn|convert|refactor|wire|connect|repair|finish|complete)\b`)
+
+// claimsDone reports a completion claim, ignoring negated forms.
+func claimsDone(reply string) bool {
+	lower := strings.ToLower(reply)
+	for _, match := range doneClaimPattern.FindAllStringIndex(lower, -1) {
+		before := lower[max(0, match[0]-24):match[0]]
+		if strings.Contains(before, "not ") || strings.Contains(before, "n't ") ||
+			strings.Contains(before, "never ") || strings.Contains(before, "isn't") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// taskLikeRequest reports whether the last user message asks for work
+// to be done, as opposed to a question.
+func taskLikeRequest(messages []chatMessage) bool {
+	for index := len(messages) - 1; index >= 0; index-- {
+		if messages[index].Role == "user" {
+			return taskVerbPattern.MatchString(messages[index].Content)
+		}
+	}
+	return false
+}
+
+// replyCutOff reports a provider reply ended by output limits
+// (finish_reason length, or a Responses incomplete status), which is
+// not a finished answer.
+func replyCutOff(data []byte) bool {
+	var parsed struct {
+		Status  string `json:"status"`
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(data, &parsed) != nil {
+		return false
+	}
+	if parsed.Status == "incomplete" {
+		return true
+	}
+	for _, choice := range parsed.Choices {
+		if choice.FinishReason == "length" {
+			return true
+		}
+	}
+	return false
+}
+
+// gateProblems lists why a final answer may not end the turn yet.
+func gateProblems(project, reply string, proposals int, taskLike, lastToolFailed bool) []string {
+	report := agentWorkReport(project)
+	problems := []string{}
+	if report.Edits > 0 || len(report.Plan) > 0 {
+		problems = append(problems, report.Problems...)
+	}
+	if lastToolFailed && claimsDone(reply) {
+		problems = append(problems,
+			"the last tool call failed and nothing succeeded after it; fix that failure or report it plainly instead of claiming done")
+	}
+	if taskLike && claimsDone(reply) && report.Edits == 0 && proposals == 0 {
+		problems = append(problems,
+			"you claimed done but made no edits and no proposals this turn; do the work with tools (set_plan first), or say plainly what blocks you")
+	}
+	if claimsDone(reply) && proposals > 0 && report.Edits == 0 {
+		problems = append(problems,
+			"proposals are not applied until the user accepts them; do not claim the work is done or applied")
+	}
+	return problems
+}
+
+// gateMessage is the bounce sent back to the model, naming exactly
+// what remains and the order to do it in.
+func gateMessage(problems []string) string {
+	return "Codecelot completion check: this turn is not finished yet.\n- " +
+		strings.Join(problems, "\n- ") +
+		"\nContinue now with tools. Re-read the original request, finish every part, " +
+		"run a check that proves it (run_tests, run_native_tests, check_rules, or run the app/command), " +
+		"update_plan each item done with evidence, and only then give the final answer. " +
+		"If you are truly blocked, say exactly what blocks you and mark the item blocked with that evidence."
+}
+
+// toolResultContent marshals a tool result for the model, trimming
+// oversized results into still-valid JSON with the summary, plan, and
+// verified flag kept whole. Cutting raw JSON mid-string handed weak
+// models unparseable results.
+func toolResultContent(result readToolResult) string {
+	encoded, _ := json.Marshal(result)
+	if len(encoded) <= 16000 {
+		return string(encoded)
+	}
+	trimmed, _ := json.Marshal(map[string]any{
+		"tool": result.Tool, "summary": result.Summary,
+		"plan": result.Plan, "verified": result.Verified,
+		"files": result.Files, "edited": result.Edited,
+		"truncated": true,
+		"note":      "result trimmed; re-read the specific file/block you need instead of guessing from the preview",
+		"preview":   string(encoded[:12000]),
+	})
+	return string(trimmed)
+}

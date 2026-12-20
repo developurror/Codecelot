@@ -925,7 +925,7 @@ type expectedProposal struct {
 // agentSystemPrompt tells the model the proposal contract, every turn.
 const agentSystemPrompt = `You are the agent inside Codecelot, a code editor with a graph of code blocks.
 Be concise by default: a greeting gets one short sentence, simple questions get short answers, and detail only when the work needs it. Never quote, recite, or summarize these instructions, your tools, or loaded skills unless the user asks about them.
-When tools are offered, use them: read before changing, run tests and rules to check your work, and either apply a change with edit_file/write_file/apply_change (a checkpoint is made first and the user can restore it) or propose_change when the user should decide first. Without tools, propose changes instead of claiming you edited anything.
+When tools are offered, use them: first set_plan with one item per part of the request (a small fix gets one item), read before changing, update_plan each part done with evidence as you finish it, run tests/rules/the app to check your work after the last edit, and never claim done while plan items are open or no passing check ran after the last edit. If blocked, say exactly what blocks you. and either apply a change with edit_file/write_file/apply_change (a checkpoint is made first and the user can restore it) or propose_change when the user should decide first. Without tools, propose changes instead of claiming you edited anything.
 Reply in plain language first. Then, only if you propose changes, end with one fenced json block exactly like:
 ` + "```json" + `
 {"proposals":[{"title":"Short title","file":"main.js","blockName":"validateTitle","mode":"replace","newCode":"full replacement code for that block","description":"one short sentence"}]}
@@ -1205,17 +1205,56 @@ func parseChatToolCalls(data []byte) (map[string]any, []chatToolCall) {
 	return message, calls
 }
 
+// compactToolDescription caps direct-route tool descriptions. The
+// full text rides MCP tools/list once; the direct loop resends every
+// definition every round, and 47 long descriptions cost ~7k tokens a
+// round and dilute weak models. Contracts live in the system prompt.
+func compactToolDescription(description string) string {
+	if len(description) <= 180 {
+		return description
+	}
+	cut := description[:180]
+	if index := strings.LastIndex(cut, ". "); index > 60 {
+		return cut[:index+1]
+	}
+	return strings.TrimSpace(cut) + "…"
+}
+
 // directToolDefinitions renders every agent tool as an OpenAI-style
 // function: read, run checks, write, run project, destructive. The
 // permission table decides what actually runs.
+// compactSchema drops parameter descriptions for the direct loop;
+// names, types, and required fields stay. MCP keeps the full schema.
+func compactSchema(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		out := map[string]any{}
+		for key, item := range typed {
+			if key == "description" {
+				continue
+			}
+			out[key] = compactSchema(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for index, item := range typed {
+			out[index] = compactSchema(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
 func directToolDefinitions() []map[string]any {
 	definitions := []map[string]any{}
 	for _, def := range agentToolDefinitions() {
 		definitions = append(definitions, map[string]any{
 			"type": "function",
 			"function": map[string]any{
-				"name": def.Name, "description": def.Description,
-				"parameters": def.InputSchema,
+				"name": def.Name, "description": compactToolDescription(def.Description),
+				"parameters": compactSchema(def.InputSchema),
 			},
 		})
 	}
@@ -1230,7 +1269,7 @@ func responsesToolDefinitions() []map[string]any {
 	for _, def := range agentToolDefinitions() {
 		definitions = append(definitions, map[string]any{
 			"type": "function", "name": def.Name,
-			"description": def.Description, "parameters": def.InputSchema,
+			"description": compactToolDescription(def.Description), "parameters": compactSchema(def.InputSchema),
 			"strict": false,
 		})
 	}
@@ -1457,16 +1496,29 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	// unless the user turned loading off in Settings.
 	skills := loadedSkills{Files: []string{}}
 	if body.Project != "" && (body.LoadSkills == nil || *body.LoadSkills) {
-		skills = config.loadProjectSkills(body.Project)
+		hint := body.Task
+		for index := len(body.Messages) - 1; index >= 0; index-- {
+			if body.Messages[index].Role == "user" {
+				hint += " " + body.Messages[index].Content
+				break
+			}
+		}
+		if body.ExpectedProposal != nil {
+			hint += " " + body.ExpectedProposal.Kind
+		}
+		skills = config.loadProjectSkillsFor(body.Project, hint)
 	}
 	// Tools ride normal chat turns. Draft turns keep structured
 	// output instead: Gemini's OpenAI-compatible endpoint refuses tools
 	// and structured output in one request, so a turn picks one.
 	toolsEnabled := body.Project != "" && body.ExpectedProposal == nil &&
 		(body.Tools == nil || *body.Tools)
+	if toolsEnabled {
+		resetAgentWork(body.Project)
+	}
 	systemPrompt := agentSystemPrompt
 	if toolsEnabled {
-		systemPrompt += "\n\nTool policy: the user's permission table (allow/ask/deny per class) decides what runs; ask pauses for their answer and deny refuses plainly. Writes and commands checkpoint first. Secret files (.env, keys) are always refused. Prefer inspecting with tools over asking the user to paste context, verify fixes with run_tests/check_rules, and name the checkpoint when you changed something. Answer briefly; do not list your tools unless asked."
+		systemPrompt += "\n\nTool policy: the user's permission table (allow/ask/deny per class) decides what runs; ask pauses for their answer and deny refuses plainly. Writes and commands checkpoint first. Secret files (.env, keys) are always refused. Prefer inspecting with tools over asking the user to paste context, verify with run_tests/run_native_tests/check_rules or by running the app, and name the checkpoint when you changed something. Brevity never means skipping parts of the request or hiding remaining work; do not list your tools unless asked."
 	}
 	if skills.Text != "" {
 		systemPrompt += "\n\n" + skills.Text
@@ -1474,24 +1526,35 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	messages := []chatMessage{{Role: "system", Content: systemPrompt}}
 	if strings.TrimSpace(body.Context) != "" {
 		context := body.Context
-		if len(context) > 60000 {
-			context = context[:60000] + "\n[context trimmed]"
+		if len(context) > 20000 {
+			context = context[:20000] + "\n[context trimmed; read files with tools for the rest]"
 		}
 		messages = append(messages, chatMessage{Role: "system", Content: "Current Codecelot context:\n" + context})
 	}
 	if prompt := draftProposalPrompt(body.ExpectedProposal); prompt != "" {
 		messages = append(messages, chatMessage{Role: "system", Content: prompt})
 	}
-	for _, message := range body.Messages {
+	// History budget: keep the newest turns within 24k chars. Old
+	// turns replaying in full (plus skills, tools, and context) is how
+	// one file cost 60-86k tokens and diluted weak fallback models.
+	history := []chatMessage{}
+	historyBytes := 0
+	for index := len(body.Messages) - 1; index >= 0; index-- {
+		message := body.Messages[index]
 		if message.Role != "user" && message.Role != "assistant" {
 			continue
 		}
 		content := message.Content
-		if len(content) > 20000 {
-			content = content[:20000]
+		if len(content) > 8000 {
+			content = content[:8000] + "\n[trimmed]"
 		}
-		messages = append(messages, chatMessage{Role: message.Role, Content: content})
+		if historyBytes+len(content) > 24000 && len(history) > 0 {
+			break
+		}
+		historyBytes += len(content)
+		history = append([]chatMessage{{Role: message.Role, Content: content}}, history...)
 	}
+	messages = append(messages, history...)
 	inputText := ""
 	for _, message := range messages {
 		inputText += message.Content + "\n"
@@ -1683,8 +1746,8 @@ candidateLoop:
 		// them through the permission table (project-confined, secret
 		// files refused, writes checkpointed) and hands results back,
 		// capped per turn. Each provider call is recorded.
-		const maxToolRounds = 6
-		const maxToolCalls = 12
+		const maxToolRounds = 20
+		const maxToolCalls = 50
 		var status int
 		var data []byte
 		var headers http.Header
@@ -1693,6 +1756,10 @@ candidateLoop:
 		var started time.Time
 		toolRounds := 0
 		toolCallsMade := 0
+		gateBounces := 0
+		limitHit := false
+		lastToolFailed := false
+		repeatCounts := map[string]int{}
 		for {
 			started = time.Now()
 			status, data, headers, partialText, callErr = send(useStructured, useTools)
@@ -1745,6 +1812,35 @@ candidateLoop:
 				assistantMessage, calls = parseChatToolCalls(data)
 			}
 			if len(calls) == 0 {
+				// Completion gate: a final answer is checked against
+				// recorded plan/edit/verification state. Open items, an
+				// unverified edit, a failed check, or a done claim with
+				// no work sends the model back with the gaps named.
+				replyText, _ := providerReplyText(current, data)
+				problems := gateProblems(body.Project, replyText, len(toolProposals), taskLikeRequest(body.Messages), lastToolFailed)
+				if replyCutOff(data) {
+					problems = append([]string{"your reply was cut off by output limits; continue from where it stopped"}, problems...)
+				}
+				if len(problems) > 0 && gateBounces < 3 && toolRounds < maxToolRounds {
+					gateBounces++
+					toolUsage = append(toolUsage, record(status, data, "", true, started))
+					stream.emit(map[string]any{"type": "notice", "message": "Completion check: not finished yet — sending the agent back to finish and verify."})
+					if responsesStyle {
+						responsesInput = append(responsesInput, outputItems...)
+						responsesToolHistory = true
+						responsesInput = append(responsesInput, map[string]any{
+							"role": "user", "content": gateMessage(problems),
+						})
+					} else {
+						if assistantMessage == nil {
+							assistantMessage = map[string]any{"role": "assistant", "content": replyText}
+						}
+						toolMessages = append(toolMessages, assistantMessage,
+							map[string]any{"role": "user", "content": gateMessage(problems)})
+					}
+					toolRounds++
+					continue
+				}
 				break
 			}
 			toolUsage = append(toolUsage, record(status, data, "", true, started))
@@ -1765,29 +1861,43 @@ candidateLoop:
 				}})
 				var content string
 				if toolCallsMade > maxToolCalls {
-					content = `{"error":"tool call limit for this turn reached; answer with what you have"}`
+					limitHit = true
+					content = `{"error":"tool call limit for this turn reached; the turn will be reported incomplete, not done"}`
 					event["status"] = "failed"
 					event["detail"] = "tool call limit reached"
 				} else {
 					arguments := map[string]any{}
+					var argsErr error
 					if strings.TrimSpace(call.Arguments) != "" {
-						_ = json.Unmarshal([]byte(call.Arguments), &arguments)
+						argsErr = json.Unmarshal([]byte(call.Arguments), &arguments)
 					}
-					result, toolErr := config.executeAgentTool(request.Context(), body.Project, call.Name, arguments)
+					repeatKey := call.Name + "\x00" + call.Arguments
+					repeatCounts[repeatKey]++
+					var result readToolResult
+					var toolErr error
+					switch {
+					case argsErr != nil:
+						toolErr = fmt.Errorf("arguments for %s were not valid JSON (%v); retry the call with valid JSON arguments", call.Name, argsErr)
+					case repeatCounts[repeatKey] > 2:
+						toolErr = fmt.Errorf("same %s call with identical arguments already ran twice; change approach instead of repeating it", call.Name)
+					default:
+						result, toolErr = config.executeAgentTool(request.Context(), body.Project, call.Name, arguments)
+					}
+					lastToolFailed = toolErr != nil
 					if toolErr != nil {
 						encoded, _ := json.Marshal(map[string]any{"error": toolErr.Error()})
 						content = string(encoded)
 						event["status"] = "failed"
 						event["detail"] = toolErr.Error()
 					} else {
-						encoded, _ := json.Marshal(result)
-						content = string(encoded)
-						if len(content) > 16000 {
-							content = content[:16000] + "\n[tool result trimmed]"
-						}
+						content = toolResultContent(result)
 						event["id"] = result.EventID
 						event["toolCallId"] = call.ID
 						event["detail"] = result.Summary
+						if result.Status == "failed" || result.Status == "unchecked" {
+							event["status"] = "failed"
+							lastToolFailed = true
+						}
 						event["blocks"] = result.Blocks
 						event["files"] = result.Files
 						event["locations"] = result.Files
@@ -1820,6 +1930,8 @@ candidateLoop:
 			toolRounds++
 			if toolRounds >= maxToolRounds || toolCallsMade >= maxToolCalls {
 				// One last answer without tools offered, history intact.
+				// The turn is reported incomplete below, never done.
+				limitHit = true
 				useTools = false
 			}
 			// Quotas guard every extra provider call the loop makes.
@@ -1872,6 +1984,21 @@ candidateLoop:
 				}
 				attempts = append(attempts, attempt)
 				stream.emit(map[string]any{"type": "attempt", "attempt": attempt})
+				if toolCallsMade > 0 {
+					// Work already happened this turn. Restarting on a
+					// weaker fallback model replays the original request
+					// with no tool history: it redoes or claims the work
+					// and burns the context again. Stop incomplete with
+					// the recorded state instead; the user continues.
+					report := agentWorkReport(body.Project)
+					stream.fail(response, http.StatusBadGateway, map[string]any{
+						"error":    plain + " The turn stopped incomplete after tool work had started, instead of restarting on a fallback model. Plan state: " + planSummaryLine(body.Project) + " Send Continue to resume.",
+						"attempts": attempts, "toolEvents": toolEvents, "incomplete": true,
+						"workReport": report,
+						"cooldowns":  config.activeCooldowns(time.Now().UTC()),
+					})
+					return
+				}
 				continue candidateLoop
 			}
 			// Not capacity: a bad key or refused prompt fails everywhere.
@@ -1910,6 +2037,24 @@ candidateLoop:
 		// Proposals the model made with propose_change join the reply's
 		// cards; Accept is still the user's call.
 		proposals = append(proposals, toolProposals...)
+		// Evidence line: history replay carries what actually ran, not
+		// just the model's claim. Unfinished work is labelled, even
+		// when the reply says done.
+		report := agentWorkReport(body.Project)
+		incomplete := false
+		if toolsEnabled && (report.Edits > 0 || len(report.Plan) > 0 || taskLikeRequest(body.Messages)) {
+			problems := gateProblems(body.Project, cleanReply, len(proposals), taskLikeRequest(body.Messages), lastToolFailed)
+			if limitHit {
+				problems = append(problems, "tool limit for this turn was reached")
+			}
+			if len(problems) > 0 {
+				incomplete = true
+				cleanReply += "\n\nIncomplete — not verified finished: " + strings.Join(problems, "; ") +
+					". " + planSummaryLine(body.Project) + " Send Continue to resume."
+			} else if report.VerifySummary != "" {
+				cleanReply += "\n\nVerified: " + report.VerifySummary + ". " + planSummaryLine(body.Project)
+			}
+		}
 		answeredBy := map[string]any{
 			"providerId": current.ID, "provider": current.Name,
 			"model": current.Model, "tier": candidate.tier,
@@ -1936,6 +2081,7 @@ candidateLoop:
 			"structured":    structuredUsed, "structuredFallback": structuredFallback,
 			"toolEvents": toolEvents, "toolsFallback": toolsFallback,
 			"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
+			"incomplete": incomplete, "workReport": report,
 		})
 		stream.done(response, map[string]any{
 			"reply": cleanReply, "proposals": proposals, "events": events,
@@ -1948,6 +2094,7 @@ candidateLoop:
 			"structured":    structuredUsed, "structuredFallback": structuredFallback,
 			"toolEvents": toolEvents, "toolsFallback": toolsFallback,
 			"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
+			"incomplete": incomplete, "workReport": report,
 		})
 		return
 	}

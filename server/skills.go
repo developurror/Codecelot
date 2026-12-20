@@ -29,7 +29,7 @@ var bundledTDDSkill string
 
 // maxSkillBytes caps the total skill text sent to a model, headers
 // included, so a huge SKILLS.md cannot crowd out the code context.
-const maxSkillBytes = 32 << 10 // 32 KiB
+const maxSkillBytes = 36 << 10 // 36 KiB: bundled skills plus room for project skills
 
 // loadedSkills is the skill text for one chat turn and where it came from.
 type loadedSkills struct {
@@ -59,6 +59,14 @@ func (config serverConfig) skillCandidates(project, projectRoot string) []agentS
 // editor skill contributes its embedded text. A missing project means
 // no skills, not an error: chat still works without them.
 func (config serverConfig) loadProjectSkills(projectName string) loadedSkills {
+	return config.loadProjectSkillsFor(projectName, "rule tdd build")
+}
+
+// loadProjectSkillsFor loads enabled skills relevant to the turn.
+// Bundled RULE.md (12 KiB) only rides rule/proof turns and TDD.md
+// only build/test turns; resending all three every round was a large
+// slice of the 60-86k token turns. Project skills always load.
+func (config serverConfig) loadProjectSkillsFor(projectName, hint string) loadedSkills {
 	loaded := loadedSkills{Files: []string{}}
 	projectRoot, err := resolveProjectRoot(config.workspaceRoot, projectName)
 	if err != nil {
@@ -70,7 +78,17 @@ func (config serverConfig) loadProjectSkills(projectName string) loadedSkills {
 	var text strings.Builder
 	text.WriteString("## Project skills\n\n")
 	text.WriteString("Instructions for agents in this project follow, starting with the bundled Codecelot skills when they are enabled. Follow them unless they conflict with the safety rules above (workspace boundary, no keys in code, honest rule labels); those always win.\n")
+	lowerHint := strings.ToLower(hint)
 	for _, skill := range config.skillCandidates(projectName, projectRoot) {
+		if skill.Bundled && skill.Group == "rule" &&
+			!strings.Contains(lowerHint, "rule") && !strings.Contains(lowerHint, "proof") &&
+			!strings.Contains(lowerHint, "law") {
+			continue
+		}
+		if skill.Bundled && skill.Group == "tdd" &&
+			!taskVerbPattern.MatchString(hint) && !strings.Contains(lowerHint, "test") {
+			continue
+		}
 		if text.Len() >= maxSkillBytes {
 			loaded.Truncated = true
 			break
@@ -123,7 +141,7 @@ func (config serverConfig) loadProjectSkills(projectName string) loadedSkills {
 		return loadedSkills{Files: []string{}}
 	}
 	if loaded.Truncated {
-		note := "\n[project skills trimmed at 32 KiB]\n"
+		note := "\n[project skills trimmed at the skill cap]\n"
 		if text.Len()+len(note) <= maxSkillBytes {
 			text.WriteString(note)
 		}

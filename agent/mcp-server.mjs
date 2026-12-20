@@ -117,10 +117,10 @@ const builtInTools = [
     description: "Show file relationships: imports between project files and the blocks each file exports. Read-only.",
     inputSchema: objectSchema({ file: fileProperty }) },
   { name: "list_tests", annotations: readOnlyAnnotations,
-    description: "List the project's unit tests, plus nativeSuites (the project's own runner detected from package.json/project files, with exact commands) and chosenSuite (the suite the user picked). Use that suite and command; never guess a runner. testPlacement: matching .test.ts beside the source, suite expect assertions, no in-source tests unless already used, no assertTrue in native files. Read-only.",
+    description: "List the project's unit tests, plus nativeSuites (the project's own runner detected from package.json/project files, with exact commands) and chosenSuite (the suite the user picked). Use that suite and command; never guess a runner. testPlacement names where tests belong. Read-only.",
     inputSchema: objectSchema({ file: fileProperty, block: blockNameProperty }) },
   { name: "list_native_tests", annotations: readOnlyAnnotations,
-    description: "The project's native test suite: runners detected from package.json/project files (Vitest, Jest, pytest, go test, cargo test) with dir, exact command, and evidence, plus chosenSuite, the suite the user chose in the Unit tests panel (or detected default). Run it with run_native_tests; never guess a runner or invent a command. testPlacement: matching .test.ts beside the source, suite expect assertions, no in-source tests unless already used, no assertTrue in native files. Read-only.",
+    description: "The project's native test suite: runners detected from package.json/project files (Vitest, Jest, pytest, go test, cargo test) with dir, exact command, and evidence, plus chosenSuite, the suite the user chose in the Unit tests panel (or detected default). Run it with run_native_tests; never guess a runner or invent a command. testPlacement names where tests belong. Read-only.",
     inputSchema: objectSchema({}) },
   { name: "list_rules", annotations: readOnlyAnnotations,
     description: "List the project's rules with honest check labels, contract clauses, saved counterexamples, and validationIssues for poorly defined rules. Read-only.",
@@ -146,8 +146,20 @@ const builtInTools = [
   { name: "network_performance", annotations: readOnlyAnnotations,
     description: "Report per-route request timing from live capture: average, p95, max, calls, errors. Read-only.",
     inputSchema: objectSchema({}) },
+  { name: "set_plan", annotations: checkAnnotations,
+    description: "Record the plan before changing anything: one item per part of the request. Write/check results report what remains; do not claim done with open items.",
+    inputSchema: objectSchema({
+      items: ["array", "Plan items, strings or {id, text}.", { items: {} }],
+    }, ["items"]) },
+  { name: "update_plan", annotations: checkAnnotations,
+    description: "Move one plan item to todo, doing, done, or blocked. Done requires evidence; blocked requires the exact blocker.",
+    inputSchema: objectSchema({
+      id: ["string", "Plan item id."],
+      status: ["string", "todo, doing, done, or blocked."],
+      evidence: ["string", "Required for done/blocked."],
+    }, ["id", "status"]) },
   { name: "edit_file", annotations: writeAnnotations,
-    description: "Replace exact text in one project file. A checkpoint is made before writing; the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source (PostCard.vue -> PostCard.test.ts) with the suite's expect assertions, never inside the component/source or as import.meta.vitest in-source tests unless the project already uses them; assertTrue/assertEqual/assertThrows exist only in Codecelot's .test.js harness and are refused in native test files.",
+    description: "Replace exact text in one project file. A checkpoint is made before writing; the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
     inputSchema: objectSchema({
       path: fileProperty,
       oldText: ["string", "Exact existing text."],
@@ -155,17 +167,17 @@ const builtInTools = [
       expectedOccurrences: ["integer", "How many times oldText must occur, default 1."],
     }, ["path", "oldText", "newText"]) },
   { name: "write_file", annotations: destructiveAnnotations,
-    description: "Write a whole project file, creating folders as needed. A checkpoint is made before writing; the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source (PostCard.vue -> PostCard.test.ts) with the suite's expect assertions, never inside the component/source or as import.meta.vitest in-source tests unless the project already uses them; assertTrue/assertEqual/assertThrows exist only in Codecelot's .test.js harness and are refused in native test files.",
+    description: "Write a whole project file, creating folders as needed. A checkpoint is made before writing; the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
     inputSchema: objectSchema({
       path: fileProperty,
       content: ["string", "Complete file content."],
       createOnly: ["boolean", "Refuse when the file already exists."],
     }, ["path", "content"]) },
   { name: "propose_change", annotations: writeAnnotations,
-    description: "Propose a change for the user to Accept or Reject in chat, with a diff. Nothing is written until they accept. Use file+mode+newCode, path+content, or path+oldText+newText. For a rule, file is .codecelot/rules with a structured rule object; Accept stores and checks it. Poorly defined rules are refused with plain fixes to redraft. Tests go in the matching test file beside the source (PostCard.vue -> PostCard.test.ts) with the suite's expect assertions, never inside the component/source or as import.meta.vitest in-source tests unless the project already uses them; assertTrue/assertEqual/assertThrows exist only in Codecelot's .test.js harness and are refused in native test files.",
+    description: "Propose a change for the user to Accept or Reject in chat, with a diff. Nothing is written until they accept. Use file+mode+newCode, path+content, or path+oldText+newText. For a rule, file is .codecelot/rules with a structured rule object; Accept stores and checks it. Poorly defined rules are refused with plain fixes to redraft. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
     inputSchema: objectSchema(proposalProperties) },
   { name: "apply_change", annotations: writeAnnotations,
-    description: "Apply a change now: file+mode+newCode, path+content, or path+oldText+newText. A checkpoint is made before writing; the result carries the diff. Rules go through propose_change instead. Tests go in the matching test file beside the source (PostCard.vue -> PostCard.test.ts) with the suite's expect assertions, never inside the component/source or as import.meta.vitest in-source tests unless the project already uses them; assertTrue/assertEqual/assertThrows exist only in Codecelot's .test.js harness and are refused in native test files.",
+    description: "Apply a change now: file+mode+newCode, path+content, or path+oldText+newText. A checkpoint is made before writing; the result carries the diff. Rules go through propose_change instead. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
     inputSchema: objectSchema(proposalProperties) },
   { name: "delete_file", annotations: destructiveAnnotations,
     description: "Delete one project file. A checkpoint is made first. Secret files are refused.",
@@ -404,10 +416,18 @@ async function callTool(params) {
   const result = reply.body;
   let text = JSON.stringify(result);
   if (text.length > maxResultTextChars) {
-    const note = `\n[truncated: result was ${text.length} characters, showing the first part. Narrow the request to see the rest.]`;
-    text = text.slice(0, maxResultTextChars - note.length) + note;
+    // Keep the envelope valid JSON with status/summary/plan whole;
+    // blind slicing ate exactly the evidence at the tail.
+    text = JSON.stringify({
+      tool: result.tool, status: result.status, summary: result.summary,
+      plan: result.plan, verified: result.verified, files: result.files,
+      edited: result.edited, truncated: true,
+      note: "result trimmed; narrow the request to see the rest",
+      preview: text.slice(0, 12000),
+    });
   }
-  return { content: [{ type: "text", text }], structuredContent: result };
+  const failed = result.status === "failed" || result.status === "unchecked";
+  return { content: [{ type: "text", text }], structuredContent: result, ...(failed ? { isError: true } : {}) };
 }
 
 // initializeResult negotiates the protocol version: echo the client's

@@ -484,7 +484,7 @@ enable/disable lives in the config folder (`agent-skills.json`),
 never in the project. Load all skills is a bulk flip of the
 individual switches (group-aware: it keeps the version in use),
 not a separate gate; a skill that is on is loaded. Enabled skills
-are what direct chat loads (32 KiB cap, root instruction files
+are what direct chat loads (36 KiB cap, root instruction files
 first, bundled text included when the bundled entry is on); harness
 chat reads the enabled written files and carries the bundled text
 in its prompt. The skill list and editor-skill copy button live

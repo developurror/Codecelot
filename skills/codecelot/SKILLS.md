@@ -20,6 +20,20 @@ Standalone install/update is host-side (`./install.sh`, `./update.sh`;
 Docker required, prompt-first fast-forward over a clean checkout). The
 editor/container cannot update itself; point the user to those scripts.
 
+## Finishing a task (enforced)
+
+1. `set_plan` first: one item per part of the request. A todo app is
+   add + edit + delete + toggle + rendering + persistence + tests,
+   not one "build app" item.
+2. Work item by item; `update_plan` done with evidence as each part
+   finishes, not all at the end.
+3. After the last edit, run a check that proves the whole request:
+   tests, rules, or the running app exercised end to end. A failing
+   check means keep fixing, never report done.
+4. Re-read the original request and the plan before finishing. The
+   turn is gated: open items, unverified edits, or a done claim with
+   no work sends you back. Blocked means naming the exact blocker.
+
 ## Project, blocks, and metadata
 
 - A project is one folder. The Project tree root is the project folder.
@@ -225,57 +239,13 @@ Rules for tests:
 
 ## Proposal format in plain chat replies
 
-When tools are not offered, or a draft turn asks for a proposal, end
-your reply with exactly one fenced json block in exactly this shape:
-
-```json
-{"proposals":[{"title":"Short title","file":"main.js","blockName":"validateTitle","mode":"replace","description":"what it does","newCode":"full replacement code for that block"}]}
-```
-
-- No bare array, no single object, no `"kind"` field.
-- `file` is a project-relative path. Always send `mode`. With
-  `"mode":"replace"`, `blockName` names the existing block `newCode`
-  replaces. With `"mode":"append"`, `newCode` is new code added at the
-  end of the file (or creates it) and never replaces anything;
-  `blockName` is the name of the new block declared in `newCode` (for a
-  unit test, the block under test).
-- `newCode` is complete code, never a diff, never placeholders like
-  `// rest unchanged`. Inside `newCode`, use real newlines escaped as
-  JSON requires (`\n` in the JSON text), never double-escaped.
-- At most 5 proposals. If no change is needed, send no json block.
-- Keep the reply text plain and short. Put code only inside proposals.
-
-Draft turns ask for exactly one proposal for a known target:
-
-- Draft a component: component is universal—a function, data,
-  class, UI component, API client/handler, whole-file module, or
-  abstract system representation. `file` is the open file,
-  `"mode":"append"`, `blockName` names the new component declared in
-  `newCode`, and `newCode` is only it plus supporting declarations.
-  The selected block is context/example only; never replace it.
-- Draft a unit test: `file` is the matching test file beside the
-  source (`PostCard.test.ts` for `PostCard.vue`), `"mode":"append"`,
-  `blockName` is the block under test, `newCode` is the test code
-  with that file's assertions (suite `expect` in `.test.ts`).
-- Draft a rule: `file` is `.codecelot/rules`, `"mode":"append"`,
-  `blockName` is the block the rule scopes to (omit it for a
-  project-wide rule), `newCode` is the plain-language rule text, and
-  `rule` is the structured check: `{"text":"...","kind":"...","pattern":"...","pre":"...","post":"result >= 1","invariant":"...","domain":{"page":{"min":0,"max":200}},"model":"result == min(100, max(0, score))","language":"optional scope","cases":100,"seed":1}`.
-  Fill every field the request implies; never send only plain
-  language when a checkable kind fits. Omit `blockName` only for
-  project-wide promises; result/domain/model rules belong on their
-  block. Accepting stores, lists, and checks it; verify with
-  `list_rules`/`check_rules` and report the verdict. Same shape with
-  `propose_change`. Kinds, examples, and required fields: bundled
-  `RULE.md`, "Sending a rule to Codecelot". Invalid definitions
-  block checking/Accept; `validationIssues` names plain fixes.
-
-Structured output: on draft and fix turns, Codecelot may force your
-reply into the shape `{"reply":"...","proposals":[...]}` with the same
-proposal fields. When that happens, fill that shape and nothing else:
-one short sentence in `reply`, the proposals in `proposals`. Tools and
-structured output may not ride in the same request; follow whichever
-shape the current turn gives you.
+The system prompt carries the exact proposal shape every turn
+(`{"proposals":[...]}`); follow it. Rule kinds, examples, and
+required fields: bundled `RULE.md`, "Sending a rule to Codecelot". Draft turns: one append proposal for the named target; a drafted
+component is universal (function, data, class, UI, API, file, system),
+a drafted test goes in the matching test file, a drafted rule is
+`.codecelot/rules` plus the structured `rule` object (RULE.md has
+kinds/examples). Structured-output turns fill `{reply, proposals}`.
 
 ## Direct chat and harness chat
 
