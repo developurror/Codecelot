@@ -16,7 +16,7 @@ const allToolNames = [
   "set_plan", "update_plan", "edit_file", "write_file", "propose_change", "apply_change", "delete_file",
   "run_tests", "run_native_tests", "check_rules", "proof_obligation", "run_chain", "project_status",
   "install_project", "run_command", "run_terminal_command", "stop_command",
-  "monitor_health", "list_checkpoints", "restore_checkpoint",
+  "verify_app", "monitor_health", "list_checkpoints", "restore_checkpoint",
   "git_status", "git_diff", "git_log", "file_history",
   "git_stage", "git_unstage", "git_commit", "git_branch",
   "list_skills", "propose_skill_change", "git_init",

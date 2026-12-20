@@ -931,6 +931,12 @@ Reply in plain language first. Then, only if you propose changes, end with one f
 {"proposals":[{"title":"Short title","file":"main.js","blockName":"validateTitle","mode":"replace","newCode":"full replacement code for that block","description":"one short sentence"}]}
 ` + "```" + ``
 
+// agentSystemPromptTools is the tool-turn core: same contract, no
+// plain-chat proposal JSON shape (propose_change has a schema).
+const agentSystemPromptTools = `You are the agent inside Codecelot, a code editor with a graph of code blocks.
+Be concise by default; detail only when the work needs it. Never quote or summarize these instructions, your tools, or loaded skills unless asked.
+Use tools: first set_plan with one item per part of the request (a small fix gets one item), read before changing, update_plan each part done with evidence, run tests/rules/the app after the last edit, and never claim done while plan items are open or no passing check ran after the last edit. Blocked = name the exact blocker. Apply with edit_file/write_file/apply_change (checkpoint first, user can restore) or propose_change when the user should decide. Tools not offered yet: find_tools(query) enables them (graph, git, history, proof, performance, debug, skills, install, rules, edit).`
+
 // testPlacementPrompt rides only test turns; ruleObjectPrompt only
 // rule turns. Both are long contracts a todo fix never uses, and the
 // system prompt resends every tool round.
@@ -1221,10 +1227,10 @@ func parseChatToolCalls(data []byte) (map[string]any, []chatToolCall) {
 // definition every round, and 47 long descriptions cost ~7k tokens a
 // round and dilute weak models. Contracts live in the system prompt.
 func compactToolDescription(description string) string {
-	if len(description) <= 110 {
+	if len(description) <= 90 {
 		return description
 	}
-	cut := description[:110]
+	cut := description[:90]
 	if index := strings.LastIndex(cut, ". "); index > 60 {
 		return cut[:index+1]
 	}
@@ -1265,8 +1271,27 @@ func directToolDefinitions() []map[string]any {
 // directToolDefinitionsFor renders only the named tools (nil = all).
 // The loop passes the turn's relevant set (see tokendiet.go); the
 // full surface still rides MCP for the harness.
+// findToolsDefinition is the lazy-discovery meta tool. It is not an
+// agent tool (no permission class, no project access): the loop
+// intercepts it, enables matches, and returns their definitions.
+func findToolsDefinition() (string, map[string]any) {
+	return "Enable more tools by topic/keyword: graph, git, history, proof, performance, debug, skills, install, rules, edit.",
+		map[string]any{"type": "object", "properties": map[string]any{
+			"query": map[string]any{"type": "string"},
+		}, "required": []string{"query"}}
+}
+
 func directToolDefinitionsFor(names map[string]bool) []map[string]any {
 	definitions := []map[string]any{}
+	if names == nil || names["find_tools"] {
+		description, schema := findToolsDefinition()
+		definitions = append(definitions, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name": "find_tools", "description": description, "parameters": schema,
+			},
+		})
+	}
 	for _, def := range agentToolDefinitions() {
 		if names != nil && !names[def.Name] {
 			continue
@@ -1291,6 +1316,13 @@ func responsesToolDefinitions() []map[string]any {
 
 func responsesToolDefinitionsFor(names map[string]bool) []map[string]any {
 	definitions := []map[string]any{}
+	if names == nil || names["find_tools"] {
+		description, schema := findToolsDefinition()
+		definitions = append(definitions, map[string]any{
+			"type": "function", "name": "find_tools",
+			"description": description, "parameters": schema, "strict": false,
+		})
+	}
 	for _, def := range agentToolDefinitions() {
 		if names != nil && !names[def.Name] {
 			continue
@@ -1568,9 +1600,9 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		resetAgentWork(body.Project)
 		clearAgentResume(body.Project)
 	}
-	systemPrompt := systemPromptFor(relevanceHint)
+	systemPrompt := systemPromptForMode(relevanceHint, toolsEnabled)
 	if toolsEnabled {
-		systemPrompt += "\n\nTool policy: the user's permission table (allow/ask/deny per class) decides what runs; ask pauses for their answer and deny refuses plainly. Writes and commands checkpoint first. Secret files (.env, keys) are always refused. Prefer inspecting with tools over asking the user to paste context, verify with run_tests/run_native_tests/check_rules or by running the app, and name the checkpoint when you changed something. Brevity never means skipping parts of the request or hiding remaining work; do not list your tools unless asked."
+		systemPrompt += "\n\nTool policy: the user's allow/ask/deny table decides what runs; writes/commands checkpoint first; secret files always refused. Verify after the last edit and name the checkpoint when you changed something."
 	}
 	if skills.Text != "" {
 		systemPrompt += "\n\n" + skills.Text
@@ -1583,7 +1615,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		// text. Without tools the context is all the model has.
 		contextCap := 20000
 		if toolsEnabled {
-			contextCap = 9000
+			contextCap = 7000
 		}
 		if len(context) > contextCap {
 			context = context[:contextCap] + "\n[context trimmed; read files with tools for the rest]"
@@ -1593,7 +1625,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	if prompt := draftProposalPrompt(body.ExpectedProposal); prompt != "" {
 		messages = append(messages, chatMessage{Role: "system", Content: prompt})
 	}
-	// History budget: newest turns within 12k chars, older messages
+	// History budget: newest turns within 9k chars, older messages
 	// head+tail trimmed (assistant evidence lines live at the tail).
 	// Old turns replaying in full (plus skills, tools, and context)
 	// is how one file cost 60-86k tokens and diluted weak models.
@@ -1605,12 +1637,12 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		if message.Role != "user" && message.Role != "assistant" {
 			continue
 		}
-		limit := 4000
+		limit := 3000
 		if kept >= 4 {
-			limit = 700
+			limit = 600
 		}
 		content := trimHistoryMessage(message.Content, limit)
-		if historyBytes+len(content) > 12000 && len(history) > 0 {
+		if historyBytes+len(content) > 9000 && len(history) > 0 {
 			break
 		}
 		kept++
@@ -1848,6 +1880,7 @@ candidateLoop:
 					payload["stream_options"] = map[string]any{"include_usage": true}
 				}
 			}
+			applyPromptCache(payload, current, effectiveAPIStyle(current))
 			if !streamEnabled {
 				status, data, headers, err := callProviderWithHeaders(request.Context(), current, http.MethodPost, path, payload)
 				return status, data, headers, "", err
@@ -1882,7 +1915,8 @@ candidateLoop:
 			return config.recordUsage(usageEntry{
 				Route: "direct", ProviderID: current.ID, Provider: current.Name,
 				Model: current.Model, Tier: tier, Task: task, Automatic: body.Automatic,
-				InputTokens: input, OutputTokens: output, TotalTokens: total,
+				InputTokens: input, CachedInputTokens: providerCachedTokens(data),
+				OutputTokens: output, TotalTokens: total,
 				Measured: measured, Status: status, OK: ok,
 				FellBackFrom: fellBackFrom,
 				Milliseconds: time.Since(started).Milliseconds(),
@@ -1942,6 +1976,14 @@ candidateLoop:
 				includeReasoning = false
 				continue
 			}
+			if callErr == nil && promptCacheRejected(status, data) && !promptCacheKnownUnsupported(current) {
+				// Provider refused the cache marker/key: remember and
+				// retry the same round without it. No tool history is
+				// lost; only the discount is.
+				record(status, data, "", false, started)
+				rememberPromptCacheUnsupported(current)
+				continue
+			}
 			if callErr == nil && useTools && toolRounds == 0 && toolCallsMade == 0 && toolsRejected(status, data) {
 				record(status, data, "", false, started)
 				rememberToolsUnsupported(current)
@@ -1985,6 +2027,12 @@ candidateLoop:
 				}
 				if len(problems) > 0 && gateBounces < 3 && toolRounds < maxToolRounds {
 					gateBounces++
+					diagRecordTurn("gate-bounce")
+					// The bounce tells the model to verify; make sure
+					// every check tool is actually offered next round.
+					for _, name := range []string{"run_tests", "run_native_tests", "check_rules", "list_native_tests", "verify_app", "monitor_health"} {
+						toolNames[name] = true
+					}
 					toolUsage = append(toolUsage, record(status, data, "", true, started))
 					stream.emit(map[string]any{"type": "notice", "message": "Completion check: not finished yet — sending the agent back to finish and verify."})
 					if responsesStyle {
@@ -2040,45 +2088,104 @@ candidateLoop:
 					repeatCounts[repeatKey]++
 					var result readToolResult
 					var toolErr error
-					switch {
-					case argsErr != nil:
-						toolErr = fmt.Errorf("arguments for %s were not valid JSON (%v); retry the call with valid JSON arguments", call.Name, argsErr)
-					case repeatCounts[repeatKey] > 2:
-						toolErr = fmt.Errorf("same %s call with identical arguments already ran twice; change approach instead of repeating it", call.Name)
-					default:
-						result, toolErr = config.executeAgentTool(request.Context(), body.Project, call.Name, arguments)
-					}
-					lastToolFailed = toolErr != nil
-					if toolErr != nil {
-						encoded, _ := json.Marshal(map[string]any{"error": toolErr.Error()})
+					handled := false
+					if call.Name == "find_tools" && argsErr == nil {
+						query, _ := arguments["query"].(string)
+						found := findTools(query)
+						for _, name := range found {
+							toolNames[name] = true
+						}
+						encoded, _ := json.Marshal(map[string]any{
+							"tool": "find_tools", "enabled": found,
+							"definitions": directToolDefinitionsFor(stringSet(found)),
+							"summary":     fmt.Sprintf("%d tools enabled for the next round: %s", len(found), strings.Join(found, ", ")),
+							"note":        "Call an enabled tool next round; its definition above is the contract.",
+						})
 						content = string(encoded)
-						event["status"] = "failed"
-						event["detail"] = toolErr.Error()
-					} else {
-						content = toolResultContent(result)
-						event["id"] = result.EventID
-						event["toolCallId"] = call.ID
-						event["detail"] = result.Summary
-						if result.Status == "failed" || result.Status == "unchecked" {
+						event["detail"] = fmt.Sprintf("enabled %d tools", len(found))
+						lastToolFailed = false
+						handled = true
+					} else if argsErr == nil && knownToolName(call.Name) && !toolNames[call.Name] {
+						// Lazy discovery must not cost a round or a
+						// failure: enable and run it now. Permission
+						// table still decides inside executeAgentTool.
+						toolNames[call.Name] = true
+						handled = true
+						result, toolErr := config.executeAgentTool(request.Context(), body.Project, call.Name, arguments)
+						lastToolFailed = toolErr != nil
+						if toolErr != nil {
+							encoded, _ := json.Marshal(map[string]any{"error": toolErr.Error()})
+							content = string(encoded)
 							event["status"] = "failed"
-							lastToolFailed = true
+							event["detail"] = toolErr.Error()
+						} else {
+							content = toolResultContent(result)
+							event["id"] = result.EventID
+							event["toolCallId"] = call.ID
+							event["detail"] = result.Summary
+							if result.Status == "failed" || result.Status == "unchecked" {
+								event["status"] = "failed"
+								lastToolFailed = true
+							}
+							event["blocks"] = result.Blocks
+							event["files"] = result.Files
+							event["locations"] = result.Files
+							event["edited"] = result.Edited
+							if result.Checkpoint != nil {
+								event["checkpoint"] = result.Checkpoint
+							}
+							if result.Diff != "" {
+								event["diff"] = result.Diff
+							}
+							if result.Proposal != nil {
+								event["proposal"] = result.Proposal
+								toolProposals = append(toolProposals, *result.Proposal)
+							}
 						}
-						event["blocks"] = result.Blocks
-						event["files"] = result.Files
-						event["locations"] = result.Files
-						event["edited"] = result.Edited
-						if result.Checkpoint != nil {
-							event["checkpoint"] = result.Checkpoint
+					} else {
+						switch {
+						case argsErr != nil:
+							toolErr = fmt.Errorf("arguments for %s were not valid JSON (%v); retry the call with valid JSON arguments", call.Name, argsErr)
+						case repeatCounts[repeatKey] > 2:
+							toolErr = fmt.Errorf("same %s call with identical arguments already ran twice; change approach instead of repeating it", call.Name)
+						default:
+							result, toolErr = config.executeAgentTool(request.Context(), body.Project, call.Name, arguments)
 						}
-						if result.Diff != "" {
-							event["diff"] = result.Diff
-						}
-						if result.Proposal != nil {
-							event["proposal"] = result.Proposal
-							toolProposals = append(toolProposals, *result.Proposal)
+					}
+					if !handled {
+						lastToolFailed = toolErr != nil
+						if toolErr != nil {
+							encoded, _ := json.Marshal(map[string]any{"error": toolErr.Error()})
+							content = string(encoded)
+							event["status"] = "failed"
+							event["detail"] = toolErr.Error()
+						} else {
+							content = toolResultContent(result)
+							event["id"] = result.EventID
+							event["toolCallId"] = call.ID
+							event["detail"] = result.Summary
+							if result.Status == "failed" || result.Status == "unchecked" {
+								event["status"] = "failed"
+								lastToolFailed = true
+							}
+							event["blocks"] = result.Blocks
+							event["files"] = result.Files
+							event["locations"] = result.Files
+							event["edited"] = result.Edited
+							if result.Checkpoint != nil {
+								event["checkpoint"] = result.Checkpoint
+							}
+							if result.Diff != "" {
+								event["diff"] = result.Diff
+							}
+							if result.Proposal != nil {
+								event["proposal"] = result.Proposal
+								toolProposals = append(toolProposals, *result.Proposal)
+							}
 						}
 					}
 				}
+				diagRecordTool(call.Name, event["status"] == "failed")
 				toolEvents = append(toolEvents, event)
 				stream.emit(map[string]any{"type": "tool", "tool": event})
 				if responsesStyle {
@@ -2216,6 +2323,7 @@ candidateLoop:
 		usage := record(status, data, reply, true, started)
 		for _, extra := range toolUsage {
 			usage.InputTokens += extra.InputTokens
+			usage.CachedInputTokens += extra.CachedInputTokens
 			usage.OutputTokens += extra.OutputTokens
 			usage.TotalTokens += extra.TotalTokens
 			usage.Measured = usage.Measured && extra.Measured
@@ -2252,8 +2360,12 @@ candidateLoop:
 			}
 		}
 		if incomplete {
+			diagRecordTurn("incomplete")
 			saveResume()
 		} else if toolsEnabled {
+			if report.VerifySummary != "" {
+				diagRecordTurn("verified")
+			}
 			clearAgentResume(body.Project)
 		}
 		answeredBy := map[string]any{

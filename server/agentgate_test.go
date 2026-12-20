@@ -160,7 +160,7 @@ func TestVerifyGuidancePicksFittingCheck(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(root, "package.json"),
 		[]byte(`{"name":"todo","scripts":{"start":"node server.js"}}`), 0o644)
 	guidance := verifyGuidance(root, "run_tests")
-	if !strings.Contains(guidance, "monitor_health") || !strings.Contains(guidance, "wrong check") {
+	if !strings.Contains(guidance, "verify_app") || !strings.Contains(guidance, "wrong check") {
 		t.Fatalf("start-script guidance wrong: %s", guidance)
 	}
 	_ = os.WriteFile(filepath.Join(root, "vitest.config.ts"), []byte("export default {}"), 0o644)

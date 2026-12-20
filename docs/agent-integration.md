@@ -948,3 +948,52 @@ surprises. Done when: Semy stops thinking about which model answers.
   accounts to dodge limits, or bundling anyone's key.
 - Training-data decisions for the user: Codecelot labels and warns;
   what code is safe to send stays the user's call.
+
+## Token prefix and diagnostic mode (built 2026-12-20)
+
+### What is it?
+
+The direct loop resends a prefix every round: system contract,
+skills, tool definitions, context, history. Three cuts shrink it
+without weakening the completion gate: a 15-tool core set with lazy
+discovery (`find_tools(query)` enables graph/git/history/proof/
+performance/debug/skills/install/rules/edit tools for the next
+round; a known tool called while unoffered auto-enables and still
+runs under the same permission table), a distilled bundled-skill
+core on tool turns (written copies are never distilled), and a
+tool-turn system prompt without the plain-chat proposal JSON shape.
+Explicit prompt-cache markers ride only documented providers:
+OpenAI `prompt_cache_key`, Anthropic `cache_control` via
+OpenRouter/Anthropic; Gemini/DeepSeek get implicit caching from the
+stable prefix order and no extra fields. A cache rejection is
+remembered and the round retries without markers. Cached input
+tokens are recorded in the usage ledger when reported.
+
+Diagnostic mode (`CODECELOT_AGENT_DIAGNOSTICS=1`, then
+`GET /api/agent/diagnostics?hint=...&rounds=10`) reports
+per-component prefix tokens and share, ledger error rate and cache
+hit rate, tool/turn error rates since server start, prefix cost
+with and without an 80%-cached scenario, and an ablation table:
+each variant's live-computed prefix tokens, delta vs current,
+reliability note, risk, and evidence. Ablation reliability is
+anchored in the A/B simulation (`server/agentab_test.go`), not
+presented as live-model measurement.
+
+### Why this way and not another?
+
+Offering all 47 tools every round cost ~9.7k chars of tool JSON on
+a todo-fix turn and dilutes weak models; removing tools outright
+would strand tasks that need them. Lazy discovery plus
+auto-enable keeps every tool reachable at core-set prices. The
+measured A/B (scripted weak model, same todo prompt): loop input
+59.6k -> 46.8k tokens (-21%) with the same 1-turn verified finish
+and 0 false-done accepted; plain chat stays cheaper (~8.1k) with
+2 false-done claims. The loop buys reliability; this work cuts its
+price, it does not make it free.
+Stuck-after-success is handled deterministically: `verify_app`
+health-checks the running app and runs a self-cleaning CRUD smoke
+(create/list/toggle/rename/delete a marked item, confirm gone)
+against its API; a pass is verification evidence and auto-closes
+matching plan items. When edits are verified but plan items remain
+open, the gate reports already-done bookkeeping only — close items,
+do not re-check — and diagnostics (`?project=`) names that state.

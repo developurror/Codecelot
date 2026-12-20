@@ -456,7 +456,7 @@ func (config serverConfig) handleAgentSkillRead(response http.ResponseWriter, re
 			} else if def.Group == "tdd" && !tddRelevant(hint) {
 				content = ""
 			} else {
-				content = relevantSkillText(def.Group, content, hint, true)
+				content = relevantSkillTextBundled(def.Group, content, hint, true, true)
 			}
 		}
 		writeJSON(response, http.StatusOK, map[string]any{

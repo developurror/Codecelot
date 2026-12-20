@@ -18,22 +18,23 @@ import (
 
 // usageEntry is one provider or harness call Codecelot made.
 type usageEntry struct {
-	At            string `json:"at"`
-	Route         string `json:"route"` // direct or harness
-	ProviderID    string `json:"providerId"`
-	Provider      string `json:"provider"`
-	Model         string `json:"model"`
-	Tier          string `json:"tier"`
-	Task          string `json:"task"`
-	Automatic     bool   `json:"automatic,omitempty"`
-	InputTokens   int    `json:"inputTokens"`
-	OutputTokens  int    `json:"outputTokens"`
-	TotalTokens   int    `json:"totalTokens"`
-	Measured      bool   `json:"measured"`
-	Status        int    `json:"status,omitempty"`
-	OK            bool   `json:"ok"`
-	FellBackFrom  string `json:"fellBackFrom,omitempty"`
-	Milliseconds  int64  `json:"milliseconds,omitempty"`
+	At                string `json:"at"`
+	Route             string `json:"route"` // direct or harness
+	ProviderID        string `json:"providerId"`
+	Provider          string `json:"provider"`
+	Model             string `json:"model"`
+	Tier              string `json:"tier"`
+	Task              string `json:"task"`
+	Automatic         bool   `json:"automatic,omitempty"`
+	InputTokens       int    `json:"inputTokens"`
+	CachedInputTokens int    `json:"cachedInputTokens,omitempty"`
+	OutputTokens      int    `json:"outputTokens"`
+	TotalTokens       int    `json:"totalTokens"`
+	Measured          bool   `json:"measured"`
+	Status            int    `json:"status,omitempty"`
+	OK                bool   `json:"ok"`
+	FellBackFrom      string `json:"fellBackFrom,omitempty"`
+	Milliseconds      int64  `json:"milliseconds,omitempty"`
 }
 
 // modelCooldown remembers a capacity failure so the next turn goes
@@ -59,6 +60,7 @@ type usageGroup struct {
 	Failures          int    `json:"failures"`
 	Fallbacks         int    `json:"fallbacks"`
 	InputTokens       int    `json:"inputTokens"`
+	CachedInputTokens int    `json:"cachedInputTokens,omitempty"`
 	OutputTokens      int    `json:"outputTokens"`
 	TotalTokens       int    `json:"totalTokens"`
 	MeasuredRequests  int    `json:"measuredRequests"`
@@ -374,6 +376,7 @@ func summarizeUsage(entries []usageEntry, date string, tzOffsetMinutes int) map[
 				row.Fallbacks++
 			}
 			row.InputTokens += entry.InputTokens
+			row.CachedInputTokens += entry.CachedInputTokens
 			row.OutputTokens += entry.OutputTokens
 			row.TotalTokens += entry.TotalTokens
 			if entry.Measured {
@@ -404,6 +407,7 @@ func summarizeUsage(entries []usageEntry, date string, tzOffsetMinutes int) map[
 			totals.Fallbacks++
 		}
 		totals.InputTokens += entry.InputTokens
+		totals.CachedInputTokens += entry.CachedInputTokens
 		totals.OutputTokens += entry.OutputTokens
 		totals.TotalTokens += entry.TotalTokens
 		if entry.Measured {
@@ -413,8 +417,8 @@ func summarizeUsage(entries []usageEntry, date string, tzOffsetMinutes int) map[
 		}
 	}
 	return map[string]any{
-		"date":   date,
-		"today":  totals,
+		"date":  date,
+		"today": totals,
 		"byProvider": group(func(entry usageEntry) (string, usageGroup) {
 			return entry.ProviderID, usageGroup{ProviderID: entry.ProviderID, Provider: entry.Provider}
 		}),
@@ -480,16 +484,47 @@ func (config serverConfig) handleRecordUsage(response http.ResponseWriter, reque
 		return value
 	}
 	entry := config.recordUsage(usageEntry{
-		Route: "harness",
-		ProviderID: sanitizeUsageLabel(body.ProviderID, "harness"),
-		Provider:   sanitizeUsageLabel(body.Provider, "OpenCode harness"),
-		Model:      sanitizeUsageLabel(body.Model, "harness model"),
-		Tier:       sanitizeTier(body.Tier),
-		Task:       sanitizeUsageLabel(body.Task, "chat"),
-		Automatic:  body.Automatic,
+		Route:       "harness",
+		ProviderID:  sanitizeUsageLabel(body.ProviderID, "harness"),
+		Provider:    sanitizeUsageLabel(body.Provider, "OpenCode harness"),
+		Model:       sanitizeUsageLabel(body.Model, "harness model"),
+		Tier:        sanitizeTier(body.Tier),
+		Task:        sanitizeUsageLabel(body.Task, "chat"),
+		Automatic:   body.Automatic,
 		InputTokens: clamp(body.InputTokens), OutputTokens: clamp(body.OutputTokens),
 		Measured: false, OK: body.OK, Milliseconds: body.Milliseconds,
 	})
 	writeJSON(response, http.StatusOK, map[string]any{"ok": true, "usage": entry})
 }
 
+// providerCachedTokens reads cached-prefix input tokens from either
+// API style (OpenAI prompt/input_tokens_details, Anthropic
+// cache_read_input_tokens, Gemini cachedContentTokenCount via the
+// OpenAI-compatible usage block). Zero when unreported: cached is a
+// discount subset of input, never added to totals.
+func providerCachedTokens(data []byte) int {
+	var parsed struct {
+		Usage *struct {
+			CacheReadInputTokens *int `json:"cache_read_input_tokens"`
+			PromptDetails        *struct {
+				CachedTokens *int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+			InputDetails *struct {
+				CachedTokens *int `json:"cached_tokens"`
+			} `json:"input_tokens_details"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(data, &parsed) != nil || parsed.Usage == nil {
+		return 0
+	}
+	if parsed.Usage.CacheReadInputTokens != nil {
+		return *parsed.Usage.CacheReadInputTokens
+	}
+	if parsed.Usage.PromptDetails != nil && parsed.Usage.PromptDetails.CachedTokens != nil {
+		return *parsed.Usage.PromptDetails.CachedTokens
+	}
+	if parsed.Usage.InputDetails != nil && parsed.Usage.InputDetails.CachedTokens != nil {
+		return *parsed.Usage.InputDetails.CachedTokens
+	}
+	return 0
+}

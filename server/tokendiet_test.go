@@ -3,6 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -77,8 +80,8 @@ func TestRuleAndTddGating(t *testing.T) {
 
 func TestRelevantToolNamesCoreAlwaysSituationalGated(t *testing.T) {
 	names := relevantToolNames(todoFixHint)
-	for _, core := range []string{"set_plan", "update_plan", "read_file",
-		"edit_file", "run_tests", "run_native_tests", "check_rules",
+	for _, core := range []string{"set_plan", "update_plan", "find_tools", "read_file",
+		"edit_file", "run_tests", "run_native_tests",
 		"run_command", "stop_command"} {
 		if !names[core] {
 			t.Fatalf("core tool %s missing", core)
@@ -90,9 +93,9 @@ func TestRelevantToolNamesCoreAlwaysSituationalGated(t *testing.T) {
 			t.Fatalf("situational tool %s rode a todo fix turn", gated)
 		}
 	}
-	// Fix turns keep error/debug tools.
-	if !names["runtime_errors"] || !names["run_chain"] {
-		t.Fatal("fix turn lost error/debug tools")
+	// Error turns keep debug tools; a plain fix discovers them.
+	if errNames := relevantToolNames("fix the runtime error"); !errNames["runtime_errors"] || !errNames["run_chain"] {
+		t.Fatal("error turn lost debug tools")
 	}
 	gitNames := relevantToolNames("commit this to git and push the branch")
 	if !gitNames["git_commit"] || !gitNames["git_branch"] {
@@ -167,7 +170,7 @@ func TestTokenDietSimulation(t *testing.T) {
 	fullTools, _ := json.Marshal(directToolDefinitions())
 	dietTools, _ := json.Marshal(directToolDefinitionsFor(relevantToolNames(todoFixHint)))
 	fullSkills := bundledCodecelotSkill + bundledTDDSkill // fix verb used to drag TDD in
-	dietSkills := relevantSkillText("codecelot", bundledCodecelotSkill, todoFixHint, true)
+	dietSkills := relevantSkillTextBundled("codecelot", bundledCodecelotSkill, todoFixHint, true, true)
 	if tddRelevant(todoFixHint) {
 		dietSkills += bundledTDDSkill
 	}
@@ -185,7 +188,7 @@ func TestTokenDietSimulation(t *testing.T) {
 	// After: filtered prefix, capped context/history, compacted results.
 	after := 0
 	for round := 0; round < rounds; round++ {
-		after += len(systemPromptFor(todoFixHint)) + len(dietSkills) + len(dietTools) + 6500 + 6000
+		after += len(systemPromptForMode(todoFixHint, true)) + len(dietSkills) + len(dietTools) + 6500 + 6000
 		partial := mkResults()[:2+round+1]
 		for _, message := range compactToolMessages(partial) {
 			if message["role"] == "tool" {
@@ -232,5 +235,119 @@ func TestCompactStubsOldWriteArgumentsKeepsSignature(t *testing.T) {
 	newestCall := compacted[len(compacted)-2]["tool_calls"].([]any)[0].(map[string]any)
 	if got := newestCall["function"].(map[string]any)["arguments"].(string); got != string(args) {
 		t.Fatal("newest call arguments must stay verbatim")
+	}
+}
+
+// Lazy discovery: every agent tool is in a group, find_tools lands
+// group and keyword queries, and the always-offered core stays small.
+func TestFindToolsAndGroupCoverage(t *testing.T) {
+	grouped := map[string]bool{}
+	for _, names := range toolGroups {
+		for _, name := range names {
+			grouped[name] = true
+		}
+	}
+	for _, def := range agentToolDefinitions() {
+		if !grouped[def.Name] {
+			t.Fatalf("tool %s in no discovery group; unreachable when unoffered", def.Name)
+		}
+		if !knownToolName(def.Name) {
+			t.Fatalf("knownToolName misses %s", def.Name)
+		}
+	}
+	for query, want := range map[string]string{
+		"git": "git_commit", "graph blocks": "list_blocks",
+		"runtime errors": "runtime_errors", "check_rules": "check_rules",
+		"performance": "performance_report",
+	} {
+		found := findTools(query)
+		ok := false
+		for _, name := range found {
+			if name == want {
+				ok = true
+			}
+		}
+		if !ok {
+			t.Fatalf("findTools(%q) = %v, want %s", query, found, want)
+		}
+		if len(found) > 12 {
+			t.Fatalf("findTools(%q) uncapped: %d", query, len(found))
+		}
+	}
+	if len(coreToolNames) > 15 {
+		t.Fatalf("core tool set grew to %d", len(coreToolNames))
+	}
+	coreJSON, _ := json.Marshal(directToolDefinitionsFor(relevantToolNames(todoFixHint)))
+	if len(coreJSON) > 6500 {
+		t.Fatalf("todo-fix tool JSON %d chars, want <= 6500 (was 9738)", len(coreJSON))
+	}
+}
+
+// Bundled skill distills on tool turns; a written copy never does.
+func TestDistilledBundledSkill(t *testing.T) {
+	distilled := relevantSkillTextBundled("codecelot", bundledCodecelotSkill, todoFixHint, true, true)
+	for _, want := range []string{"Finishing a task", "Inspect first", "Change code", "The boundary", "find_tools"} {
+		if !strings.Contains(distilled, want) {
+			t.Fatalf("distilled core missing %q", want)
+		}
+	}
+	if len(distilled) > 3200 {
+		t.Fatalf("distilled skill %d chars, want <= 3200 (filtered was 5523)", len(distilled))
+	}
+	copyText := relevantSkillTextBundled("codecelot", bundledCodecelotSkill, todoFixHint, true, false)
+	if len(copyText) <= len(distilled) {
+		t.Fatal("written copy must not be distilled")
+	}
+	plain := relevantSkillTextBundled("codecelot", bundledCodecelotSkill, "hello", false, true)
+	if !strings.Contains(plain, "## Proposal format") {
+		t.Fatal("plain chat lost proposal format")
+	}
+	if strings.Contains(systemPromptForMode(todoFixHint, true), "fenced json") {
+		t.Fatal("tool-turn system prompt still carries proposal JSON contract")
+	}
+}
+
+// Lazy discovery in the loop: find_tools enables git tools for the
+// next round, and a known unoffered tool auto-enables and runs
+// instead of failing. Neither may break the completion gate.
+func TestLazyToolDiscoveryInLoop(t *testing.T) {
+	_, handler, _, _ := agentToolFixture(t)
+	bodies := []string{}
+	toolCall := func(id, name, args string) string {
+		return `{"id":"` + id + `","type":"function","function":{"name":"` + name +
+			`","arguments":` + quoteJSON(args) + `}}`
+	}
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		bodies = append(bodies, string(body))
+		response.Header().Set("Content-Type", "application/json")
+		switch len(bodies) {
+		case 1: // git tools are not in the core set for this hint
+			_, _ = response.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[` +
+				toolCall("c1", "find_tools", `{"query":"git"}`) + `]}}]}`))
+		case 2: // now offered; also call an unoffered known tool
+			_, _ = response.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[` +
+				toolCall("c2", "git_status", `{}`) + `,` +
+				toolCall("c3", "list_blocks", `{}`) + `]}}]}`))
+		default:
+			_, _ = response.Write([]byte(`{"choices":[{"message":{"content":"Checked the project state."}}]}`))
+		}
+	}))
+	defer fake.Close()
+	save := `{"providers":[{"id":"fake","name":"Fake","kind":"direct-api","baseUrl":"` + fake.URL + `/v1","model":"weak","apiKey":"k","local":true}]}`
+	_ = doProviderRequest(handler, http.MethodPut, "/api/providers", save)
+	chat := `{"providerId":"fake","model":"weak","project":"demo","messages":[{"role":"user","content":"what state is this project in?"}]}`
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("chat: %d %s", recorder.Code, recorder.Body.String())
+	}
+	if strings.Contains(bodies[0], `"git_status"`) && !strings.Contains(bodies[0], "find_tools") {
+		t.Fatal("first round should offer find_tools, not every tool")
+	}
+	if !strings.Contains(bodies[1], `"name":"git_status"`) {
+		t.Fatal("find_tools did not enable git_status for the next round")
+	}
+	if !strings.Contains(bodies[2], "git_status") || strings.Contains(bodies[2], "not a Codecelot") {
+		t.Fatalf("unoffered list_blocks should auto-enable and run: %s", bodies[2][:min(600, len(bodies[2]))])
 	}
 }

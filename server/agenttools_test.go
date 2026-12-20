@@ -99,8 +99,8 @@ func agentToolFixture(t *testing.T) (serverConfig, http.Handler, *fakeSidecar, s
 
 func TestAgentToolDefinitionsAndClasses(t *testing.T) {
 	defs := agentToolDefinitions()
-	if len(defs) != 47 {
-		t.Fatalf("tool count %d, want 47", len(defs))
+	if len(defs) != 48 {
+		t.Fatalf("tool count %d, want 48", len(defs))
 	}
 	byName := map[string]readToolDef{}
 	for _, def := range defs {
@@ -122,8 +122,9 @@ func TestAgentToolDefinitionsAndClasses(t *testing.T) {
 		}
 	}
 	direct := directToolDefinitions()
-	if len(direct) != len(defs) {
-		t.Fatalf("direct definitions %d, want %d", len(direct), len(defs))
+	// +1: find_tools, the lazy-discovery meta tool (not an agent tool).
+	if len(direct) != len(defs)+1 {
+		t.Fatalf("direct definitions %d, want %d", len(direct), len(defs)+1)
 	}
 }
 
