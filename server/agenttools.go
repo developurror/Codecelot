@@ -427,7 +427,10 @@ type approvalRequest struct {
 	Detail    string `json:"detail,omitempty"`
 	Diff      string `json:"diff,omitempty"`
 	CreatedAt string `json:"createdAt"`
-	decision  chan string
+	done      chan struct{}
+	decision  string
+	key       string
+	waiters   int
 }
 
 type browserJob struct {
@@ -462,6 +465,7 @@ type agentToolsState struct {
 	mu            sync.Mutex
 	nextID        int64
 	approvals     map[int64]*approvalRequest
+	approvalByKey map[string]*approvalRequest
 	jobs          map[int64]*browserJob
 	events        []toolEvent
 	sessionGrants map[string]bool
@@ -469,6 +473,7 @@ type agentToolsState struct {
 
 var agentToolState = &agentToolsState{
 	approvals:     map[int64]*approvalRequest{},
+	approvalByKey: map[string]*approvalRequest{},
 	jobs:          map[int64]*browserJob{},
 	sessionGrants: map[string]bool{},
 }
@@ -484,6 +489,7 @@ func resetAgentToolState() {
 	agentToolState.mu.Lock()
 	defer agentToolState.mu.Unlock()
 	agentToolState.approvals = map[int64]*approvalRequest{}
+	agentToolState.approvalByKey = map[string]*approvalRequest{}
 	agentToolState.jobs = map[int64]*browserJob{}
 	agentToolState.events = nil
 	agentToolState.sessionGrants = map[string]bool{}
@@ -501,41 +507,57 @@ func (config serverConfig) checkPermission(ctx context.Context, project, tool, c
 		return fmt.Errorf("refused: %s tools are set to deny in Settings ▸ Agent ▸ Tool permissions, so %s did not run", class, tool)
 	}
 	grantKey := project + "|" + class
+	// Identical pending requests share one prompt. A model asking
+	// four times to stop the same process must not make the user
+	// answer four identical approvals.
+	key := strings.Join([]string{project, tool, class, summary, detail, capText(diff, 20000)}, "\x00")
 	agentToolState.mu.Lock()
 	if agentToolState.sessionGrants[grantKey] {
 		agentToolState.mu.Unlock()
 		return nil
 	}
-	agentToolState.nextID++
-	request := &approvalRequest{
-		ID: agentToolState.nextID, Project: project, Tool: tool, Class: class,
-		Summary: summary, Detail: detail, Diff: capText(diff, 20000),
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
-		decision:  make(chan string, 1),
+	if agentToolState.approvalByKey == nil {
+		agentToolState.approvalByKey = map[string]*approvalRequest{}
 	}
-	agentToolState.approvals[request.ID] = request
+	request := agentToolState.approvalByKey[key]
+	if request == nil {
+		agentToolState.nextID++
+		request = &approvalRequest{
+			ID: agentToolState.nextID, Project: project, Tool: tool, Class: class,
+			Summary: summary, Detail: detail, Diff: capText(diff, 20000),
+			CreatedAt: time.Now().UTC().Format(time.RFC3339),
+			done:      make(chan struct{}), key: key,
+		}
+		agentToolState.approvals[request.ID] = request
+		agentToolState.approvalByKey[key] = request
+	}
+	request.waiters++
 	agentToolState.mu.Unlock()
-	defer func() {
+	leave := func() {
 		agentToolState.mu.Lock()
-		delete(agentToolState.approvals, request.ID)
+		request.waiters--
+		if request.waiters <= 0 && request.decision == "" {
+			delete(agentToolState.approvals, request.ID)
+			delete(agentToolState.approvalByKey, request.key)
+		}
 		agentToolState.mu.Unlock()
-	}()
+	}
 	select {
-	case decision := <-request.decision:
+	case <-request.done:
+		agentToolState.mu.Lock()
+		decision := request.decision
+		agentToolState.mu.Unlock()
 		switch decision {
-		case "allow_once":
-			return nil
-		case "allow_session":
-			agentToolState.mu.Lock()
-			agentToolState.sessionGrants[grantKey] = true
-			agentToolState.mu.Unlock()
+		case "allow_once", "allow_session":
 			return nil
 		default:
 			return fmt.Errorf("refused: the user denied %s (%s)", tool, summary)
 		}
 	case <-ctx.Done():
+		leave()
 		return fmt.Errorf("%s was cancelled while waiting for permission", tool)
 	case <-time.After(approvalTimeout):
+		leave()
 		return fmt.Errorf("refused: nobody answered the permission prompt for %s in time, so it did not run", tool)
 	}
 }
@@ -580,14 +602,19 @@ func (config serverConfig) handleApprovalDecision(response http.ResponseWriter, 
 	}
 	agentToolState.mu.Lock()
 	item, ok := agentToolState.approvals[id]
+	if ok && item.decision == "" {
+		item.decision = body.Decision
+		if body.Decision == "allow_session" {
+			agentToolState.sessionGrants[item.Project+"|"+item.Class] = true
+		}
+		delete(agentToolState.approvals, item.ID)
+		delete(agentToolState.approvalByKey, item.key)
+		close(item.done)
+	}
 	agentToolState.mu.Unlock()
 	if !ok {
 		writeError(response, http.StatusNotFound, errors.New("that approval is no longer waiting"))
 		return
-	}
-	select {
-	case item.decision <- body.Decision:
-	default:
 	}
 	writeJSON(response, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1537,10 +1564,11 @@ func findPackageDir(projectRoot, dir string) (string, error) {
 // --- tool execution ---------------------------------------------------------
 
 type preparedTool struct {
-	summary string
-	detail  string
-	diff    string
-	run     func() (readToolResult, error)
+	summary        string
+	detail         string
+	diff           string
+	skipPermission bool // already-done idempotent work needs no prompt
+	run            func() (readToolResult, error)
 }
 
 // prepareAgentTool validates one non-read call and describes it for the
@@ -1840,20 +1868,66 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 	case "stop_command":
 		id := argInt(args, "id", 0, 1, 1000000)
 		if id == 0 {
-			return preparedTool{}, errors.New("stop_command needs the process id")
+			return preparedTool{}, errors.New("stop_command needs the process id from project_status")
+		}
+		// Preflight before asking permission: an unknown or already
+		// stopped process needs no approval prompt, and the prompt
+		// for a real one names the command being stopped.
+		listed, err := config.sidecarCall(ctx, http.MethodGet,
+			"/process?project="+project, nil, 10*time.Second)
+		if err != nil {
+			return preparedTool{}, err
+		}
+		var found map[string]any
+		if processes, ok := listed["processes"].([]any); ok {
+			for _, raw := range processes {
+				if entry, ok := raw.(map[string]any); ok && entry["id"] == float64(id) {
+					found = entry
+				}
+			}
+		}
+		if found == nil {
+			return preparedTool{}, fmt.Errorf("process %d is not running in the agent container for %s, so there is nothing for stop_command to stop. Call project_status for current ids; a server started on the host (Run tab copy-paste command or your own terminal) can only be stopped there. Do not retry stop_command with the same id", id, project)
+		}
+		label, _ := found["command"].(string)
+		if script, _ := found["script"].(string); script != "" {
+			label = "npm run " + script
+		}
+		if label == "" {
+			label = fmt.Sprintf("process %d", id)
+		}
+		status, _ := found["status"].(string)
+		if status != "running" {
+			return preparedTool{
+				summary:        fmt.Sprintf("Process %d already %s", id, status),
+				skipPermission: true,
+				run: func() (readToolResult, error) {
+					return readToolResult{
+						Tool:    name,
+						Summary: fmt.Sprintf("Process %d (%s) was already %s; nothing to stop.", id, label, status),
+						Data:    map[string]any{"process": found, "stopped": true, "alreadyStopped": true},
+					}, nil
+				},
+			}, nil
 		}
 		return preparedTool{
-			summary: fmt.Sprintf("Stop process %d", id),
+			summary: fmt.Sprintf("Stop process %d: %s", id, label),
+			detail:  "Stops the whole process group in the agent container (SIGTERM, then SIGKILL if it ignores it) and verifies it exited.",
 			run: func() (readToolResult, error) {
 				reply, err := config.sidecarCall(ctx, http.MethodPost, "/process/stop",
-					map[string]any{"id": id}, 15*time.Second)
+					map[string]any{"id": id}, 20*time.Second)
 				if err != nil {
 					return readToolResult{}, err
 				}
+				process, _ := reply["process"].(map[string]any)
+				stoppedStatus, _ := process["status"].(string)
+				if stoppedStatus == "running" || stoppedStatus == "stopping" {
+					return readToolResult{}, fmt.Errorf("process %d (%s) is still %s after SIGTERM and SIGKILL; check project_status logs before retrying", id, label, stoppedStatus)
+				}
 				return readToolResult{
 					Tool:    name,
-					Summary: fmt.Sprintf("Stopped process %d", id),
-					Data:    map[string]any{"process": reply["process"]},
+					Summary: fmt.Sprintf("Stopped process %d (%s) and verified it exited.", id, label),
+					Data:    map[string]any{"process": reply["process"], "stopped": true},
 				}, nil
 			},
 		}, nil
@@ -2336,8 +2410,10 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 	if err != nil {
 		return finish(readToolResult{}, err)
 	}
-	if err := config.checkPermission(ctx, project, name, class, prepared.summary, prepared.detail, prepared.diff); err != nil {
-		return finish(readToolResult{}, err)
+	if !prepared.skipPermission {
+		if err := config.checkPermission(ctx, project, name, class, prepared.summary, prepared.detail, prepared.diff); err != nil {
+			return finish(readToolResult{}, err)
+		}
 	}
 	result, err := prepared.run()
 	return finish(result, err)

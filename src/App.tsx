@@ -318,6 +318,7 @@ interface ChatEntry {
   proposals?: Proposal[];
   retryDraft?: { prompt: string; displayText?: string; expectedProposal: ExpectedProposal };
   incomplete?: boolean;
+  retryAt?: string;
   structured?: boolean;
   structuredFallback?: boolean;
   toolsFallback?: boolean;
@@ -346,6 +347,7 @@ interface DirectChatResult {
   usage?: ChatUsage;
   quotaWarnings?: string[];
   incomplete?: boolean;
+  retryAt?: string;
 }
 
 // Presets are named by company. Cloud and local are separate sections:
@@ -6957,7 +6959,7 @@ export function App() {
     expectedProposal?: ExpectedProposal,
     structured = false,
     tier: TaskTier = expectedProposal && expectedProposal.kind !== "node" ? "light" : "standard",
-    options: { task?: string; automatic?: boolean; displayText?: string } = {},
+    options: { task?: string; automatic?: boolean; displayText?: string; resume?: boolean } = {},
   ): Promise<Proposal[]> {
     const trimmed = text.trim();
     if (!trimmed || chatBusy) return [];
@@ -6992,6 +6994,7 @@ export function App() {
     // final event then adds proposals and the answered-by badge.
     let liveParts: ChatPart[] = [];
     let liveProposalRaws: unknown[] = [];
+    let streamError: { incomplete?: boolean; retryAt?: string; toolEvents?: ToolCall[] } | null = null;
     let placeholderAdded = false;
     const updateLiveParts = (change: (parts: ChatPart[]) => ChatPart[]) => {
       liveParts = change(liveParts);
@@ -7075,6 +7078,7 @@ export function App() {
           // (Gemini refuses tools + structured in one request).
           tools: !expectedProposal,
           stream: true,
+          resume: options.resume === true,
         }),
       });
       let result: DirectChatResult | null = null;
@@ -7116,6 +7120,9 @@ export function App() {
           } else if (event.type === "done") {
             result = event.result as DirectChatResult;
           } else if (event.type === "error") {
+            // Keep incomplete/retry state: a rate limit after tool
+            // work must still offer Continue with plan + history.
+            streamError = event as { incomplete?: boolean; retryAt?: string; toolEvents?: ToolCall[] };
             throw new Error(event.error ?? "agent request failed");
           }
         };
@@ -7131,7 +7138,10 @@ export function App() {
         if (!result) throw new Error("The agent stream ended before the final answer. Try again.");
       } else {
         const body = (await response.json().catch(() => ({}))) as DirectChatResult & { error?: string };
-        if (!response.ok) throw new Error(body.error ?? `agent request failed (${response.status})`);
+        if (!response.ok) {
+          streamError = body;
+          throw new Error(body.error ?? `agent request failed (${response.status})`);
+        }
         result = body;
       }
       // Proposals arrive as draft cards and/or propose_change tool
@@ -7192,6 +7202,7 @@ export function App() {
           usage: result.usage,
           quotaWarnings: result.quotaWarnings,
           incomplete: result.incomplete,
+          retryAt: result.retryAt,
           retryDraft:
             expectedProposal && proposals.length === 0
               ? { prompt: trimmed, displayText: displayText || undefined, expectedProposal }
@@ -7225,6 +7236,9 @@ export function App() {
       // Partial text, finished tools, and any proposal already made
       // stay in the chat; only the missing final badge is lost.
       const proposals: Proposal[] = [];
+      for (const call of streamError?.toolEvents ?? []) {
+        if (call.proposal) liveProposalRaws = [...liveProposalRaws, call.proposal];
+      }
       for (const raw of liveProposalRaws) {
         const proposal = normalizeProposal(raw);
         if (proposal && !proposals.some((entry) => entry.file === proposal.file && entry.newCode === proposal.newCode)) {
@@ -7239,7 +7253,11 @@ export function App() {
         : undefined;
       chatEntriesRef.current = [
         ...history,
-        { role: "assistant", text: parts ? partsToText(parts) : message, parts, proposals },
+        {
+          role: "assistant", text: parts ? partsToText(parts) : message, parts, proposals,
+          incomplete: streamError?.incomplete === true,
+          retryAt: streamError?.retryAt,
+        },
       ];
       void refreshUsageSummary();
       void refreshQuotas();
@@ -11259,9 +11277,9 @@ export function App() {
                           ) : null}
                           {entry.incomplete ? (
                             <div className="draftWarning">
-                              <span>Incomplete — the completion check found open or unverified work.</span>
+                              <span>Incomplete — plan and tool history are saved.{entry.retryAt ? ` Rate limit clears around ${new Date(entry.retryAt).toLocaleTimeString()}; Continue waits for it if needed.` : ""}</span>
                               <button type="button" disabled={chatBusy}
-                                onClick={() => void sendChat("Continue: finish every open plan item from the original request, run a passing check after the last edit, and update_plan each item done with evidence. Do not claim done until verified.")}>
+                                onClick={() => void sendChat("Continue: finish every open plan item from the original request, run a passing check after the last edit, and update_plan each item done with evidence. Do not claim done until verified.", undefined, false, "standard", { resume: true })}>
                                 {chatBusy ? <span className="spinner" /> : null} Continue
                               </button>
                             </div>

@@ -145,9 +145,11 @@ Codecelot works fully without an agent. To add one:
    Test connection, then Save providers.
 2. Open Settings ▸ Agent. Pick Direct API, a saved provider, and a
    model. Light, Standard, and Heavy jobs can each use a different
-   provider/model; if a model is rate-limited or busy, Codecelot falls
-   back to the next smaller tier and the answer says which model
-   answered. The same tab shows today's token use, models cooling
+   provider/model; if a model is rate-limited or busy, Codecelot waits
+   out short limits or falls back to the next smaller tier with the
+   same plan and tool history, and the answer says which model
+   answered. An interrupted turn offers Continue, which resumes from
+   the saved plan and tool results instead of starting over. The same tab shows today's token use, models cooling
    down, and quotas (requests, tokens, or estimated cost, daily or
    monthly) that pause automatic tasks at the limit.
 3. Set what the agent may do without asking — allow, ask, or deny per

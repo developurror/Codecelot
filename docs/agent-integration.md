@@ -453,11 +453,15 @@ path walks it:
 
 ```text
 for model in [tier.model, ...tier.fallbacks]:
-  if model is cooling down: skip, note why
-  answer = call(model)
+  if model is cooling down and another model is available: skip
+  if every model is cooling down briefly: wait, then resume
+  answer = call(model, plan + exact tool history)
   if answer ok: record usage, badge it, done
-  if 429: read Retry-After if sent, mark model cooling down
-          until then (or a default minute), try next
+  if 429 after tool work and Retry-After is short (<= 75 s):
+          wait in place, retry the same model, same history
+  if 429 with a long wait: fall back carrying the same plan and
+          tool history; with no fallback left, end incomplete
+          with plan/history saved for Continue
   if 5xx or timeout or model-not-found: try next, note it
   if 401/403 (bad key) or content refusal: stop, show the error
 ```

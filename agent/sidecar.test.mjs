@@ -351,6 +351,29 @@ test("package script process starts, logs, and stops", async () => {
     assert.match(manualLogs, /manual up/);
     const manualStopped = await call("POST", "/process/stop", { id: manual.body.process.id });
     assert.equal(manualStopped.body.process.status, "stopped");
+    // A server that ignores SIGTERM must still stop (SIGKILL
+    // escalation) and the stop call must wait for the real exit
+    // instead of claiming stopped while it keeps serving.
+    const stubborn = await call("POST", "/process/start", {
+      project: "demo",
+      command: "node -e \"process.on('SIGTERM', () => {}); console.log('stubborn up'); setInterval(() => {}, 1000)\"",
+    });
+    assert.equal(stubborn.body.process.status, "running");
+    let stubbornLogs = "";
+    for (let attempt = 0; attempt < 50 && !stubbornLogs.includes("stubborn up"); attempt++) {
+      const listed = await call("GET", "/process?project=demo");
+      stubbornLogs = listed.body.processes.find((entry) => entry.id === stubborn.body.process.id)?.logs ?? "";
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.match(stubbornLogs, /stubborn up/);
+    const stubbornStopped = await call("POST", "/process/stop", { id: stubborn.body.process.id });
+    assert.equal(stubbornStopped.body.process.status, "stopped");
+    assert.ok(["SIGTERM", "SIGKILL"].includes(stubbornStopped.body.process.exitSignal));
+    const afterStop = await call("GET", "/process?project=demo");
+    assert.equal(afterStop.body.processes.find((entry) => entry.id === stubborn.body.process.id)?.status, "stopped");
+    // Stopping again is idempotent, not an error.
+    const stoppedAgain = await call("POST", "/process/stop", { id: stubborn.body.process.id });
+    assert.equal(stoppedAgain.body.process.status, "stopped");
   } finally {
     sidecar.kill("SIGKILL");
   }

@@ -1434,6 +1434,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		Structured         bool              `json:"structured,omitempty"`
 		Tools              *bool             `json:"tools,omitempty"`  // absent means tools on
 		Stream             bool              `json:"stream,omitempty"` // NDJSON events as they arrive
+		Resume             bool              `json:"resume,omitempty"` // Continue: keep plan + exact tool history
 	}
 	if err := decodeJSONBody(request, &body); err != nil {
 		writeError(response, http.StatusBadRequest, err)
@@ -1513,8 +1514,13 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	// and structured output in one request, so a turn picks one.
 	toolsEnabled := body.Project != "" && body.ExpectedProposal == nil &&
 		(body.Tools == nil || *body.Tools)
-	if toolsEnabled {
+	var resumeState *agentResumeState
+	if toolsEnabled && body.Resume {
+		resumeState = loadAgentResume(body.Project)
+	}
+	if toolsEnabled && !body.Resume {
 		resetAgentWork(body.Project)
+		clearAgentResume(body.Project)
 	}
 	systemPrompt := agentSystemPrompt
 	if toolsEnabled {
@@ -1572,12 +1578,77 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	attempts := []chatAttempt{}
 	quotaWarnings := []string{}
 	var lastPlainError string
+	// Tool history is shared across fallback candidates and, on
+	// Continue, restored from the interrupted turn. Restarting a
+	// fallback model from the original request with no tool results
+	// is how finished work got redone or falsely claimed.
+	toolEvents := []map[string]any{}
+	toolProposals := []proposal{}
+	toolUsage := []usageEntry{}
+	toolMessages := []map[string]any{}
+	for _, message := range messages {
+		toolMessages = append(toolMessages, map[string]any{
+			"role": message.Role, "content": message.Content,
+		})
+	}
+	responsesInput := responsesInputItems(messages)
+	responsesToolHistory := false
+	toolRounds := 0
+	toolCallsMade := 0
+	gateBounces := 0
+	limitHit := false
+	lastToolFailed := false
+	repeatCounts := map[string]int{}
+	capacityWaits := 0
+	if resumeState != nil {
+		toolEvents = resumeState.toolEvents
+		toolProposals = resumeState.toolProposals
+		toolMessages = resumeState.toolMessages
+		responsesInput = resumeState.responsesInput
+		responsesToolHistory = resumeState.responsesToolHistory
+		toolRounds = resumeState.toolRounds
+		toolCallsMade = resumeState.toolCallsMade
+		gateBounces = resumeState.gateBounces
+		limitHit = resumeState.limitHit
+		lastToolFailed = resumeState.lastToolFailed
+		if resumeState.repeatCounts != nil {
+			repeatCounts = resumeState.repeatCounts
+		}
+	}
+	if body.Resume && toolsEnabled {
+		resumeNote := "Continue the interrupted task from the recorded state. " +
+			planSummaryLine(body.Project) +
+			" Tool results above already happened: do not redo completed edits or checks unless the files changed since. Finish every open item, run a passing check after the last edit, and update_plan each item done with evidence."
+		toolMessages = append(toolMessages, map[string]any{"role": "user", "content": resumeNote})
+		responsesInput = append(responsesInput, map[string]any{"role": "user", "content": resumeNote})
+		if resumeState == nil {
+			// No exact snapshot (server restarted): the plan and
+			// chat history still carry over; say so plainly.
+			note := "No exact tool-history snapshot survived, so re-inspect the current files before editing; the plan state above is still recorded."
+			toolMessages = append(toolMessages, map[string]any{"role": "system", "content": note})
+			responsesInput = append(responsesInput, map[string]any{"role": "user", "content": note})
+		}
+	}
+	saveResume := func() {
+		if !toolsEnabled {
+			return
+		}
+		saveAgentResume(body.Project, &agentResumeState{
+			toolMessages: toolMessages, responsesInput: responsesInput,
+			responsesToolHistory: responsesToolHistory,
+			toolEvents:           toolEvents, toolProposals: toolProposals,
+			toolRounds: toolRounds, toolCallsMade: toolCallsMade,
+			gateBounces: gateBounces, limitHit: limitHit,
+			lastToolFailed: lastToolFailed, repeatCounts: repeatCounts,
+		})
+	}
 	tzOffset := body.TzOffsetMinutes
 	if tzOffset < -14*60 || tzOffset > 14*60 {
 		tzOffset = 0
 	}
 candidateLoop:
-	for index, candidate := range chain {
+	for index := 0; index < len(chain); index++ {
+		candidate := chain[index]
 		current := candidate.provider
 		fellBackFrom := ""
 		if index > 0 {
@@ -1612,15 +1683,38 @@ candidateLoop:
 			continue
 		}
 		if cooldown, cooling := config.cooldownFor(current.ID, current.Model, time.Now().UTC()); cooling {
-			attempt := chatAttempt{
-				ProviderID: current.ID, Provider: current.Name, Model: current.Model,
-				Tier: candidate.tier, Status: cooldown.Status,
-				Reason: cooldown.Reason + " (cooling down)", RetryAt: cooldown.Until, Skipped: true,
+			// When every remaining model is cooling down (or this is
+			// a resumed task), waiting out a short per-minute limit
+			// beats bouncing between rate-limited fallbacks.
+			until, _ := time.Parse(time.RFC3339, cooldown.Until)
+			wait := time.Until(until)
+			if (body.Resume || toolCallsMade > 0) &&
+				wait > 0 && wait <= maxCapacityWait && capacityWaits < 2 {
+				capacityWaits++
+				stream.emit(map[string]any{"type": "notice", "message": fmt.Sprintf(
+					"%s is %s; waiting %d seconds for the limit to clear, then resuming with the same plan and tool history. Stop cancels the wait.",
+					current.Model, cooldown.Reason, int(wait.Seconds())+1)})
+				if !waitForCapacity(request.Context(), wait) {
+					saveResume()
+					stream.fail(response, http.StatusBadGateway, map[string]any{
+						"error":    "Stopped while waiting for the rate limit. " + planSummaryLine(body.Project) + " Send Continue to resume.",
+						"attempts": attempts, "toolEvents": toolEvents, "incomplete": true,
+						"workReport": agentWorkReport(body.Project), "retryAt": cooldown.Until,
+						"cooldowns": config.activeCooldowns(time.Now().UTC()),
+					})
+					return
+				}
+			} else {
+				attempt := chatAttempt{
+					ProviderID: current.ID, Provider: current.Name, Model: current.Model,
+					Tier: candidate.tier, Status: cooldown.Status,
+					Reason: cooldown.Reason + " (cooling down)", RetryAt: cooldown.Until, Skipped: true,
+				}
+				attempts = append(attempts, attempt)
+				stream.emit(map[string]any{"type": "attempt", "attempt": attempt})
+				lastPlainError = fmt.Sprintf("%s model %s is %s and cooling down until %s.", current.Name, current.Model, cooldown.Reason, cooldown.Until)
+				continue
 			}
-			attempts = append(attempts, attempt)
-			stream.emit(map[string]any{"type": "attempt", "attempt": attempt})
-			lastPlainError = fmt.Sprintf("%s model %s is %s and cooling down until %s.", current.Name, current.Model, cooldown.Reason, cooldown.Until)
-			continue
 		}
 		// Structured output per provider setting. Auto tries it, retries
 		// plain once on a schema rejection, remembers the rejection.
@@ -1637,22 +1731,6 @@ candidateLoop:
 		toolsFallback := false
 		streamEnabled := body.Stream && !streamKnownUnsupported(current)
 		streamFallback := false
-		toolEvents := []map[string]any{}
-		toolProposals := []proposal{}
-		toolUsage := []usageEntry{}
-		toolMessages := []map[string]any{}
-		for _, message := range messages {
-			toolMessages = append(toolMessages, map[string]any{
-				"role": message.Role, "content": message.Content,
-			})
-		}
-		// Responses tool history: input items grow with the model's
-		// output items (reasoning included, verbatim) and one
-		// function_call_output per call. Once history exists the final
-		// no-tools answer still sends it, or the model never sees the
-		// tool results.
-		responsesInput := responsesInputItems(messages)
-		responsesToolHistory := false
 		includeReasoning := true
 		// send makes one provider call. Streaming calls forward text
 		// deltas to the browser as they land and fold back into the
@@ -1754,12 +1832,6 @@ candidateLoop:
 		var partialText string
 		var callErr error
 		var started time.Time
-		toolRounds := 0
-		toolCallsMade := 0
-		gateBounces := 0
-		limitHit := false
-		lastToolFailed := false
-		repeatCounts := map[string]int{}
 		for {
 			started = time.Now()
 			status, data, headers, partialText, callErr = send(useStructured, useTools)
@@ -1780,7 +1852,7 @@ candidateLoop:
 				includeReasoning = false
 				continue
 			}
-			if callErr == nil && useTools && toolRounds == 0 && toolsRejected(status, data) {
+			if callErr == nil && useTools && toolRounds == 0 && toolCallsMade == 0 && toolsRejected(status, data) {
 				record(status, data, "", false, started)
 				rememberToolsUnsupported(current)
 				toolsFallback = true
@@ -1839,6 +1911,7 @@ candidateLoop:
 							map[string]any{"role": "user", "content": gateMessage(problems)})
 					}
 					toolRounds++
+					saveResume()
 					continue
 				}
 				break
@@ -1934,6 +2007,7 @@ candidateLoop:
 				limitHit = true
 				useTools = false
 			}
+			saveResume()
 			// Quotas guard every extra provider call the loop makes.
 			decision := config.checkQuotaCandidate(quotaCandidate{
 				ProviderID: current.ID, Provider: current.Name, Model: current.Model,
@@ -1941,11 +2015,13 @@ candidateLoop:
 				EstimatedTokens: estimatedInput,
 			}, time.Now().UTC(), tzOffset)
 			if !decision.Allowed && !body.QuotaOverride {
+				saveResume()
 				stream.fail(response, http.StatusTooManyRequests, map[string]any{
 					"error": "Quota reached during tool calls: " + strings.Join(decision.BlockedBy, "; ") +
-						". Raise the quota in Settings ▸ Agent, or send anyway for one turn.",
-					"attempts": attempts, "toolEvents": toolEvents,
-					"cooldowns": config.activeCooldowns(time.Now().UTC()),
+						". Raise the quota in Settings ▸ Agent, or send anyway for one turn. " + planSummaryLine(body.Project) + " Send Continue to resume.",
+					"attempts": attempts, "toolEvents": toolEvents, "incomplete": true,
+					"workReport": agentWorkReport(body.Project),
+					"cooldowns":  config.activeCooldowns(time.Now().UTC()),
 				})
 				return
 			}
@@ -1961,9 +2037,13 @@ candidateLoop:
 			if request.Context().Err() != nil {
 				message = "Stopped."
 			}
+			saveResume()
 			stream.fail(response, http.StatusBadGateway, map[string]any{
 				"error":    message,
-				"attempts": attempts, "cooldowns": config.activeCooldowns(time.Now().UTC()),
+				"attempts": attempts, "toolEvents": toolEvents,
+				"incomplete": toolCallsMade > 0 || body.Resume,
+				"workReport": agentWorkReport(body.Project),
+				"cooldowns":  config.activeCooldowns(time.Now().UTC()),
 			})
 			return
 		}
@@ -1972,39 +2052,61 @@ candidateLoop:
 			plain := providerErrorMessage(current, status, data)
 			lastPlainError = plain
 			if capacityFailure(status) {
-				retryAt := time.Now().UTC().Add(retryAfterDelay(headers.Get("Retry-After"), status, time.Now().UTC()))
+				retryAt := time.Now().UTC().Add(capacityWaitDelay(headers.Get("Retry-After"), status, time.Now().UTC()))
 				config.setCooldown(modelCooldown{
 					ProviderID: current.ID, Provider: current.Name, Model: current.Model,
-					Until: retryAt.Format(time.RFC3339), Reason: capacityReason(status), Status: status,
+					Until: retryAt.Format(time.RFC3339Nano), Reason: capacityReason(status), Status: status,
 				})
 				attempt := chatAttempt{
 					ProviderID: current.ID, Provider: current.Name, Model: current.Model,
 					Tier: candidate.tier, Status: status, Reason: capacityReason(status),
-					RetryAt: retryAt.Format(time.RFC3339),
+					RetryAt: retryAt.Format(time.RFC3339Nano),
 				}
 				attempts = append(attempts, attempt)
 				stream.emit(map[string]any{"type": "attempt", "attempt": attempt})
-				if toolCallsMade > 0 {
-					// Work already happened this turn. Restarting on a
-					// weaker fallback model replays the original request
-					// with no tool history: it redoes or claims the work
-					// and burns the context again. Stop incomplete with
-					// the recorded state instead; the user continues.
-					report := agentWorkReport(body.Project)
-					stream.fail(response, http.StatusBadGateway, map[string]any{
-						"error":    plain + " The turn stopped incomplete after tool work had started, instead of restarting on a fallback model. Plan state: " + planSummaryLine(body.Project) + " Send Continue to resume.",
-						"attempts": attempts, "toolEvents": toolEvents, "incomplete": true,
-						"workReport": report,
-						"cooldowns":  config.activeCooldowns(time.Now().UTC()),
-					})
-					return
+				wait := capacityWaitDelay(headers.Get("Retry-After"), status, time.Now().UTC())
+				// Short per-minute limits are waited out in place when
+				// tool work or a resumed plan is at stake. The
+				// cooldown check at the top of
+				// the candidate loop does the waiting and re-enters
+				// with the exact same tool history.
+				if capacityWaits < 2 && wait <= maxCapacityWait &&
+					(toolCallsMade > 0 || body.Resume) {
+					saveResume()
+					index--
+					continue candidateLoop
 				}
-				continue candidateLoop
+				if index < len(chain)-1 {
+					// Fallback is safe now: the next model receives the
+					// same plan and exact tool history, not a restart
+					// from the original request.
+					if toolCallsMade > 0 {
+						stream.emit(map[string]any{"type": "notice", "message": "Falling back with the same plan and tool history; completed tool work will not be redone."})
+					}
+					saveResume()
+					continue candidateLoop
+				}
+				if toolCallsMade == 0 && !body.Resume {
+					// Nothing at stake yet: the all-candidates-failed
+					// message below is the plain one.
+					continue candidateLoop
+				}
+				saveResume()
+				stream.fail(response, http.StatusBadGateway, map[string]any{
+					"error":    plain + " The turn stopped incomplete; plan and tool history are saved. Plan state: " + planSummaryLine(body.Project) + " Send Continue to resume after " + retryAt.Format(time.RFC3339Nano) + ".",
+					"attempts": attempts, "toolEvents": toolEvents, "incomplete": true,
+					"workReport": agentWorkReport(body.Project), "retryAt": retryAt.Format(time.RFC3339Nano),
+					"cooldowns": config.activeCooldowns(time.Now().UTC()),
+				})
+				return
 			}
 			// Not capacity: a bad key or refused prompt fails everywhere.
+			saveResume()
 			stream.fail(response, http.StatusBadGateway, map[string]any{
-				"error": plain, "attempts": attempts,
-				"cooldowns": config.activeCooldowns(time.Now().UTC()),
+				"error": plain, "attempts": attempts, "toolEvents": toolEvents,
+				"incomplete": toolCallsMade > 0 || body.Resume,
+				"workReport": agentWorkReport(body.Project),
+				"cooldowns":  config.activeCooldowns(time.Now().UTC()),
 			})
 			return
 		}
@@ -2054,6 +2156,11 @@ candidateLoop:
 			} else if report.VerifySummary != "" {
 				cleanReply += "\n\nVerified: " + report.VerifySummary + ". " + planSummaryLine(body.Project)
 			}
+		}
+		if incomplete {
+			saveResume()
+		} else if toolsEnabled {
+			clearAgentResume(body.Project)
 		}
 		answeredBy := map[string]any{
 			"providerId": current.ID, "provider": current.Name,
@@ -2116,8 +2223,20 @@ candidateLoop:
 	if message == "" {
 		message = "No model could answer right now. Try again shortly."
 	}
+	saveResume()
+	retryAt := ""
+	for _, attempt := range attempts {
+		if attempt.RetryAt != "" && (retryAt == "" || attempt.RetryAt < retryAt) {
+			retryAt = attempt.RetryAt
+		}
+	}
+	if toolCallsMade > 0 || body.Resume {
+		message += " Plan and tool history are saved. " + planSummaryLine(body.Project) + " Send Continue to resume."
+	}
 	stream.fail(response, http.StatusBadGateway, map[string]any{
 		"error": message, "attempts": attempts, "quotaWarnings": quotaWarnings,
+		"toolEvents": toolEvents, "incomplete": toolCallsMade > 0 || body.Resume,
+		"workReport": agentWorkReport(body.Project), "retryAt": retryAt,
 		"cooldowns": config.activeCooldowns(time.Now().UTC()),
 	})
 }

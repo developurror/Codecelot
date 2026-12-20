@@ -188,7 +188,10 @@ Rules for tests:
 - `run_command` runs a package script, manual command, or argv in
   the agent container; scripts/manual commands can keep running.
   `project_status` shows them; `stop_command` only when asked or
-  for a process you started that must not keep running.
+  for a process you started that must not keep running. It stops
+  agent-container processes only and verifies the exit; an unknown
+  or already-stopped id needs no retry — a host-started server is
+  stopped in the Run tab or its own terminal.
 - `run_terminal_command` runs one argv command without a shell,
   confined to the project — use for test/type-check/ESLint. The
   user's interactive terminal is not an agent tool.

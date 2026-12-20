@@ -334,6 +334,14 @@ test("agent write/run tools are wired in the UI", () => {
   assert.match(app, /Allow for this session/);
   assert.match(app, /decideApproval\(approvals\[0\], "deny"\)/);
   assert.match(app, /<DiffView diff=\{approvals\[0\]\.diff\} \/>/);
+  // Rate-limit resume: streamed errors keep incomplete/retry state
+  // so Continue appears, and Continue sends resume so the server
+  // keeps the plan and exact tool history.
+  assert.match(app, /streamError = event as/);
+  assert.match(app, /incomplete: streamError\?\.incomplete === true/);
+  assert.match(app, /resume: options\.resume === true/);
+  assert.match(app, /\{ resume: true \}/);
+  assert.match(app, /plan and tool history are saved/);
   // Browser-run jobs: poll, one at a time, handled ids, result post.
   assert.match(app, /\/api\/agent\/tool-jobs\?project=/);
   assert.match(app, /handledJobIdsRef\.current\.add\(job\.id\)/);

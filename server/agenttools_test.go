@@ -460,8 +460,9 @@ func TestProjectCommandsAndStatus(t *testing.T) {
 	if err != nil || !strings.Contains(result.Summary, "checkpoints") {
 		t.Fatalf("status: %+v %v", result, err)
 	}
+	fake.processStatus = "running"
 	result, err = config.executeAgentTool(ctx, "demo", "stop_command", map[string]any{"id": float64(7)})
-	if err != nil || !strings.Contains(result.Summary, "Stopped process 7") {
+	if err != nil || !strings.Contains(result.Summary, "Stopped process 7") || !strings.Contains(result.Summary, "verified") {
 		t.Fatalf("stop: %+v %v", result, err)
 	}
 	result, err = config.executeAgentTool(ctx, "demo", "list_checkpoints", map[string]any{})
