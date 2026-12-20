@@ -498,6 +498,10 @@ test("language support wiring: detection, effective lint, connections", () => {
   assert.match(languageSection, /Auto-detect language by file type/);
   assert.match(languageSection, /Project language/);
   assert.match(languageSection, /languagePreviewCode/);
+  assert.match(languageSection, /Preview example/);
+  assert.match(languageSection, /languagePreviewGroups/);
+  assert.match(languageSection, /<optgroup key=\{group\.category\}/);
+  assert.doesNotMatch(languageSection, /languagePreviewRow|click a language\/framework below/);
   assert.doesNotMatch(languageSection, /Project ESLint|Imports first/);
   assert.match(lintingSection, /Project ESLint/);
   assert.match(lintingSection, /Imports first/);

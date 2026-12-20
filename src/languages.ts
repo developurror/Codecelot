@@ -1,7 +1,7 @@
 // Language registry: one table naming every language Codecelot knows,
 // which server speaks it, and what it needs. The agent container mirrors
-// the routing in agent/lsp.mjs; this table drives the screen (status
-// list, highlighting choice, which files get language help).
+// the routing in agent/lsp.mjs; this table drives the screen
+// (grouped preview dropdown, highlighting, language help).
 // No VS Code extensions: open LSP servers only, licences recorded here.
 
 export interface LanguageSupport {
@@ -360,6 +360,60 @@ export function languageGroups(): { category: string; entries: LanguageSupport[]
       || a.label.localeCompare(b.label)),
     frameworks: frameworkCatalog.filter((framework) => framework.category === category),
   }));
+}
+
+// LanguagePreviewOption is one compact Settings preview choice. Value
+// distinguishes registry entries from frameworks sharing a server.
+export interface LanguagePreviewOption {
+  value: string;
+  label: string;
+  languageId: string;
+  exampleKind: "language" | "framework";
+  exampleKey: string;
+  detail: string;
+  title: string;
+}
+
+// languagePreviewGroups builds grouped dropdown options, marking the
+// open/detected entries and avoiding duplicate framework names.
+export function languagePreviewGroups(
+  projectPaths: string[] = [], currentLanguageId = "",
+): { category: string; options: LanguagePreviewOption[] }[] {
+  return languageGroups().map((group) => {
+    const options: LanguagePreviewOption[] = group.entries.map((language) => {
+      const name = language.framework
+        ? `↳ ${language.framework}${language.label.startsWith(language.framework) ? "" : ` (${language.label})`}`
+        : language.label;
+      const suffix = language.id === currentLanguageId
+        ? " · open file"
+        : languageDetected(language, projectPaths) ? " · detected" : "";
+      return {
+        value: `language:${language.id}`,
+        label: `${name}${suffix}`,
+        languageId: language.id,
+        exampleKind: "language",
+        exampleKey: language.id,
+        detail: `${language.status} · ${language.server} · ${language.licence}${suffix}`,
+        title: `${language.needs} DAP: ${language.dap}.`,
+      };
+    });
+    for (const framework of group.frameworks) {
+      if (group.entries.some((language) => language.framework === framework.label)) continue;
+      const detected = framework.detect.some((marker) =>
+        projectPaths.some((entry) => entry.split("/").pop() === marker || entry.endsWith(marker)));
+      const suffix = detected ? " · detected" : "";
+      options.push({
+        value: `framework:${framework.label}`,
+        label: `↳ ${framework.label}${suffix}`,
+        languageId: framework.label === "Nuxt" ? "vue" : group.entries[0]?.id ?? "typescript",
+        exampleKind: "framework",
+        exampleKey: framework.label,
+        detail: `${framework.note}${suffix}`,
+        title: framework.note,
+      });
+    }
+    return { category: group.category, options };
+  });
 }
 
 // languageForPath names the registry entry for one file, null when the

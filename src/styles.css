@@ -1714,6 +1714,11 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .snapshotDetail .runPanelLabel { margin-left: 0; }
 
 .languagePreview { margin: 10px 0 4px; }
+.settingsSection .languagePreviewPicker { grid-template-columns: 140px minmax(0, 1fr); }
+.languagePreviewStatus {
+  margin: 6px 0 0; color: var(--muted); font-size: 12px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .languagePreviewCode {
   margin: 4px 0 0; padding: 10px 12px; overflow: auto;
   background: rgba(0,0,0,0.28); border: 1px solid var(--border);
@@ -1721,9 +1726,3 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   white-space: pre;
 }
 .languagePreviewCode .codeLine { display: block; min-height: 1.55em; }
-button.languagePreviewRow {
-  width: 100%; background: none; border: 0; color: inherit;
-  font: inherit; text-align: left; cursor: pointer; padding: 2px 4px;
-  border-radius: 4px;
-}
-button.languagePreviewRow:hover { background: rgba(139,124,246,0.12); }

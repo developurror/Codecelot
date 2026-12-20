@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  frameworkCatalog, languageGroups, languages, languageForPath,
+  frameworkCatalog, languageGroups, languagePreviewGroups, languages, languageForPath,
   languageDetected, resolveLanguage, sanitizeLanguageSettings,
   withFileLanguage, withProjectLanguage,
 } from "./languages.ts";
@@ -103,4 +103,17 @@ test("languageDetected matches marker basenames", () => {
   const angular = languages.find((language) => language.id === "angular");
   assert.equal(languageDetected(angular, ["angular.json", "src/main.ts"]), true);
   assert.equal(languageDetected(angular, ["src/main.ts"]), false);
+});
+
+test("preview dropdown groups frameworks without a tall duplicate list", () => {
+  const groups = languagePreviewGroups(["angular.json", "next.config.ts", "project.godot"], "angular");
+  const js = groups.find((group) => group.category === "TypeScript / JavaScript");
+  assert.equal(js.options[0].label, "TypeScript / JavaScript");
+  assert.ok(js.options.some((option) =>
+    option.value === "language:angular" && option.label.includes("open file")));
+  assert.ok(js.options.some((option) =>
+    option.value === "framework:Next.js" && option.label.includes("detected")));
+  const gdscript = groups.find((group) => group.category === "GDScript");
+  assert.equal(gdscript.options.filter((option) => option.label.includes("Godot")).length, 1);
+  assert.match(gdscript.options[0].detail, /connect.*Godot editor LSP.*detected/);
 });
