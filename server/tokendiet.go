@@ -11,9 +11,12 @@ package main
 //     sections (Git, language support, harness, ...) only when the
 //     request touches them. Project skills always load in full:
 //     they are the user's own instructions.
-//   - Tool definitions send the core work set always and situational
-//     groups (git_*, proof, performance, ...) only on matching
-//     requests. The harness MCP surface keeps every tool.
+//   - Tool definitions send a small core work set always, situational
+//     groups only on matching requests, and everything else through
+//     lazy discovery: find_tools(query) enables matching tools for the
+//     next round, and a known tool called while unoffered auto-enables
+//     and still runs (permission table unchanged). The harness MCP
+//     surface keeps every tool.
 //   - Old tool results compact to a stub keeping tool, summary,
 //     status, plan, verified, files, and error — the evidence the
 //     gate reads is server-side anyway — while the newest results
@@ -22,7 +25,9 @@ package main
 //
 // The prefix (system, skills, tools, context, history) is built once
 // per turn in a fixed order, so providers with implicit prompt
-// caching (Gemini, OpenAI) can cache it across rounds.
+// caching (Gemini, OpenAI, DeepSeek) can cache it across rounds;
+// promptcache.go adds explicit markers where a provider supports
+// them (OpenAI prompt_cache_key, Anthropic cache_control).
 
 import (
 	"encoding/json"
@@ -132,11 +137,51 @@ func ruleSectionRelevant(heading, lowerHint string) bool {
 	return false
 }
 
+func codecelotCoreSection(heading string) bool {
+	return strings.HasPrefix(heading, "Finishing") ||
+		strings.HasPrefix(heading, "Inspect first") ||
+		strings.HasPrefix(heading, "Change code") ||
+		strings.HasPrefix(heading, "The boundary")
+}
+
 // relevantSkillText filters one bundled-group skill (bundled entry or
 // written copy) to the sections this turn needs, naming the omitted
 // headings in one line so the model knows they exist. TDD.md is
 // small and already gated by turn type, so it rides whole.
+// distilledCodecelotCore replaces the bundled skill's preamble and
+// core sections on tool turns: the same contract in ~1/4 the bytes.
+// Situational sections still ride whole when relevant. A written
+// copy never gets distilled — user edits are never silently dropped.
+const distilledCodecelotCore = "# Working in Codecelot\n" +
+	"Text file is truth; the graph is the same code as boxes (function, data, class, component, import) with call/import wires. Only claim a feature when its tool is offered this turn; find_tools(query) discovers and enables more tools (graph, git, history, proof, performance, debug, skills, install). Secret files are always refused; never work around a refusal. Paths are project-relative, never absolute or ..; do not hand-edit .codecelot/project.json unless asked.\n\n" +
+	"## Finishing a task (enforced)\n" +
+	"set_plan first, one item per part of the request; update_plan done with evidence as each part finishes. After the last edit run a check proving the whole request (tests, rules, or the running app end to end); a failing check means keep fixing. Re-read request + plan before finishing; open items or unverified edits send you back. Blocked = name the exact blocker.\n\n" +
+	"## Inspect first: read tools\n" +
+	"list_files, read_file, search_code before asking the user to paste context. list_native_tests names the real test runner and placement; never guess one.\n\n" +
+	"## Change code: proposals and writes\n" +
+	"edit_file/write_file apply with a checkpoint first; propose_change when the user should decide. edit_file oldText must occur the expected number of times; use contextBefore/contextAfter anchors to pin a repeat, and fix from the nearest-snippet error instead of blind retries.\n\n" +
+	"## The boundary\n" +
+	"Work only inside the project folder. The agent container sees only the workspace; host install/update is ./install.sh and ./update.sh, never from inside.\n"
+
 func relevantSkillText(group, content, hint string, toolsEnabled bool) string {
+	return relevantSkillTextBundled(group, content, hint, toolsEnabled, false)
+}
+
+func relevantSkillTextBundled(group, content, hint string, toolsEnabled, bundled bool) string {
+	if group == "tdd" && bundled {
+		// The worked example is the first thing a weak model copies
+		// and the least load-bearing; contract sections ride whole.
+		_, sections := splitSkillSections(content)
+		kept := strings.Builder{}
+		preamble, _ := splitSkillSections(content)
+		kept.WriteString(preamble)
+		for _, section := range sections {
+			if !strings.HasPrefix(section.heading, "Example") {
+				kept.WriteString(section.body)
+			}
+		}
+		return kept.String()
+	}
 	if group != "codecelot" && group != "rule" {
 		return content
 	}
@@ -145,10 +190,18 @@ func relevantSkillText(group, content, hint string, toolsEnabled bool) string {
 	if len(sections) == 0 {
 		return content
 	}
+	distilled := bundled && group == "codecelot" && toolsEnabled
 	kept := strings.Builder{}
-	kept.WriteString(preamble)
+	if distilled {
+		kept.WriteString(distilledCodecelotCore)
+	} else {
+		kept.WriteString(preamble)
+	}
 	omitted := []string{}
 	for _, section := range sections {
+		if distilled && codecelotCoreSection(section.heading) {
+			continue // already in the distilled core above
+		}
 		relevant := false
 		if group == "codecelot" {
 			relevant = codecelotSectionRelevant(section.heading, lowerHint, toolsEnabled)
@@ -161,7 +214,7 @@ func relevantSkillText(group, content, hint string, toolsEnabled bool) string {
 			omitted = append(omitted, section.heading)
 		}
 	}
-	if len(omitted) == 0 {
+	if len(omitted) == 0 && !distilled {
 		return content
 	}
 	kept.WriteString("\n[Sections omitted this turn to save tokens: " +
@@ -180,57 +233,141 @@ func tddRelevant(hint string) bool {
 }
 
 // coreToolNames is the always-offered direct-loop work set: plan,
-// inspect, edit, check, run. Everything else is situational.
+// inspect, edit, check, run, discover. Graph/rule/proposal tools
+// moved out: hint groups below re-add them when the request touches
+// them, and find_tools enables anything else on demand. Measured:
+// todo-fix tool JSON 9738 -> ~5.5k chars with hint groups, ~4.3k core.
 var coreToolNames = map[string]bool{
-	"set_plan": true, "update_plan": true,
+	"set_plan": true, "update_plan": true, "find_tools": true,
 	"list_files": true, "read_file": true, "search_code": true,
-	"list_blocks": true, "read_block": true, "block_wires": true,
-	"relationships": true,
-	"list_tests":    true, "list_native_tests": true, "list_rules": true,
-	"run_tests": true, "run_native_tests": true, "check_rules": true,
-	"edit_file": true, "write_file": true, "propose_change": true,
-	"apply_change": true, "delete_file": true,
-	"run_command": true, "stop_command": true, "monitor_health": true,
+	"list_native_tests": true,
+	"edit_file":         true, "write_file": true,
+	"run_tests": true, "run_native_tests": true,
+	"run_command": true, "stop_command": true, "verify_app": true,
 	"project_status": true,
 }
 
+// toolGroups is the lazy-discovery catalogue find_tools searches.
+// Every agent tool belongs to exactly one group (a test asserts it),
+// so nothing becomes unreachable when it leaves the core set.
+var toolGroups = map[string][]string{
+	"graph":       {"list_blocks", "read_block", "block_wires", "relationships"},
+	"tests":       {"list_tests", "list_native_tests", "run_tests", "run_native_tests", "verify_app"},
+	"rules":       {"list_rules", "check_rules", "proof_obligation", "rule_templates"},
+	"edit":        {"edit_file", "write_file", "propose_change", "apply_change", "delete_file"},
+	"git":         {"git_status", "git_diff", "git_log", "git_stage", "git_unstage", "git_commit", "git_branch", "git_init"},
+	"history":     {"file_history", "list_checkpoints", "restore_checkpoint"},
+	"performance": {"performance_report", "network_performance"},
+	"debug":       {"network_errors", "runtime_errors", "live_events", "run_chain"},
+	"install":     {"install_project", "run_terminal_command"},
+	"skills":      {"list_skills", "propose_skill_change"},
+	"run":         {"run_command", "stop_command", "monitor_health", "verify_app", "project_status"},
+	"plan":        {"set_plan", "update_plan"},
+	"inspect":     {"list_files", "read_file", "search_code"},
+}
+
+// findTools matches a discovery query against group names, tool
+// names, and descriptions. Returns tool names to enable (capped);
+// an empty query returns the group catalogue names only via summary
+// at the call site. Matching is substring over word pieces so
+// "runtime errors" and "git commit" both land.
+func findTools(query string) []string {
+	lower := strings.ToLower(strings.TrimSpace(query))
+	if lower == "" {
+		return nil
+	}
+	matched := map[string]bool{}
+	for group, names := range toolGroups {
+		if strings.Contains(lower, group) {
+			for _, name := range names {
+				matched[name] = true
+			}
+		}
+	}
+	for _, def := range agentToolDefinitions() {
+		haystack := strings.ToLower(def.Name + " " + def.Description)
+		for _, piece := range strings.FieldsFunc(lower, func(r rune) bool {
+			return r == ' ' || r == '_' || r == '-' || r == ','
+		}) {
+			if len(piece) >= 3 && strings.Contains(haystack, piece) {
+				matched[def.Name] = true
+			}
+		}
+		if strings.Contains(lower, def.Name) {
+			matched[def.Name] = true
+		}
+	}
+	out := []string{}
+	// Definition order, not map order: stable prefix for caching.
+	for _, def := range agentToolDefinitions() {
+		if matched[def.Name] && len(out) < 12 {
+			out = append(out, def.Name)
+		}
+	}
+	return out
+}
+
+// knownToolName reports whether name is a real agent tool (offered
+// or not). The loop auto-enables a known unoffered tool instead of
+// failing the call: lazy discovery must never cost reliability.
+func knownToolName(name string) bool {
+	if name == "find_tools" {
+		return true
+	}
+	for _, def := range agentToolDefinitions() {
+		if def.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // relevantToolNames picks the direct-loop tool set for one turn.
-// Situational groups join on matching request words; an unmatched
-// group is never needed to finish the asked work, and the gate only
-// relies on core check tools.
+// Situational groups join on matching request words; anything else
+// is one find_tools call away, and the gate only relies on core
+// check tools (run_tests/run_native_tests always ride; check_rules
+// joins on rule turns and at a gate bounce).
 func relevantToolNames(hint string) map[string]bool {
 	lowerHint := strings.ToLower(hint)
 	names := map[string]bool{}
 	for name := range coreToolNames {
 		names[name] = true
 	}
-	add := func(group ...string) {
-		for _, name := range group {
+	add := func(group string) {
+		for _, name := range toolGroups[group] {
 			names[name] = true
 		}
 	}
-	if hintHas(lowerHint, "git", "commit", "branch", "stage", "unstage") {
-		add("git_status", "git_diff", "git_log", "git_stage",
-			"git_unstage", "git_commit", "git_branch", "git_init")
+	if hintHas(lowerHint, "block", "graph", "node", "component", "wire", "import", "export", "call", "function", "class") {
+		add("graph")
 	}
-	if hintHas(lowerHint, "history", "checkpoint", "restore", "undo", "revert") {
-		add("file_history", "list_checkpoints", "restore_checkpoint")
+	if hintHas(lowerHint, "test") {
+		add("tests")
 	}
 	if hintHas(lowerHint, "rule", "proof", "law", "invariant", "contract") {
-		add("proof_obligation", "rule_templates")
+		add("rules")
+	}
+	if hintHas(lowerHint, "propose", "proposal", "draft", "delete", "remove file") {
+		add("edit")
+	}
+	if hintHas(lowerHint, "git", "commit", "branch", "stage", "unstage") {
+		add("git")
+	}
+	if hintHas(lowerHint, "history", "checkpoint", "restore", "undo", "revert") {
+		add("history")
 	}
 	if hintHas(lowerHint, "performance", "slow", "speed", "latency", "network") {
-		add("performance_report", "network_performance")
+		add("performance")
 	}
 	if hintHas(lowerHint, "error", "bug", "fail", "broken", "crash", "debug",
-		"preview", "runtime", "network", "fix") {
-		add("network_errors", "runtime_errors", "live_events", "run_chain")
+		"preview", "runtime", "network") {
+		add("debug")
 	}
 	if hintHas(lowerHint, "install", "dependencies", "terminal", "setup", "npm", "build") {
-		add("install_project", "run_terminal_command")
+		add("install")
 	}
 	if hintHas(lowerHint, "skill") {
-		add("list_skills", "propose_skill_change")
+		add("skills")
 	}
 	return names
 }
@@ -342,7 +479,6 @@ func stubCallArguments(arguments string) string {
 	}
 	return string(encoded)
 }
-
 
 // compactToolMessages stubs old tool results in chat-style history.
 // Assistant tool-call arguments stub too (see stubCallArguments);
@@ -495,12 +631,24 @@ func trimHistoryMessage(content string, limit int) string {
 // plus proposal rules always, test-placement only on test turns,
 // the structured-rule object only on rule turns.
 func systemPromptFor(hint string) string {
+	return systemPromptForMode(hint, false)
+}
+
+// systemPromptForMode: tool turns drop the plain-chat proposal JSON
+// contract (propose_change carries its own schema) — it was ~750
+// chars resent every round for a shape tool turns never emit.
+func systemPromptForMode(hint string, toolsEnabled bool) string {
 	lowerHint := strings.ToLower(hint)
 	prompt := agentSystemPromptCore
+	if toolsEnabled {
+		prompt = agentSystemPromptTools
+	}
 	if hintHas(lowerHint, "test") {
 		prompt += testPlacementPrompt + "\n"
 	}
-	prompt += proposalRulesPrompt
+	if !toolsEnabled {
+		prompt += proposalRulesPrompt
+	}
 	if hintHas(lowerHint, "rule", "proof", "law", "invariant") {
 		prompt += " " + ruleObjectPrompt
 	}

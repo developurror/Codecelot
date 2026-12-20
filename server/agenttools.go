@@ -52,7 +52,7 @@ var toolClass = map[string]string{
 	"project_status": "read", "list_checkpoints": "read", "monitor_health": "read",
 	"git_status": "read", "git_diff": "read", "git_log": "read",
 	"file_history": "read", "list_skills": "read",
-	"run_tests": "runChecks", "run_native_tests": "runChecks", "check_rules": "runChecks", "run_chain": "runChecks",
+	"run_tests": "runChecks", "run_native_tests": "runChecks", "check_rules": "runChecks", "run_chain": "runChecks", "verify_app": "runChecks",
 	"list_native_tests": "read", "set_plan": "read", "update_plan": "read",
 	"proof_obligation": "read",
 	"edit_file":        "write", "write_file": "write", "propose_change": "write",
@@ -219,6 +219,13 @@ func agentToolDefinitions() []readToolDef {
 		readToolDef{Name: "stop_command", Annotations: destructiveAnnotations,
 			Description: "Stop one running project process by the id project_status or run_command returned.",
 			InputSchema: toolSchema(map[string]any{"id": intArg("Process id")}, "id")},
+		readToolDef{Name: "verify_app", Annotations: checkAnnotations,
+			Description: "Deterministically verify the running app: health check plus a self-cleaning CRUD smoke cycle (create, list, toggle done, rename, delete a uniquely-marked item, confirm gone) against its API. Use after starting the app instead of cycling test runners; a pass is verification evidence and closes matching plan items. Localhost URLs only.",
+			InputSchema: toolSchema(map[string]any{
+				"url":            stringArg("Localhost app URL, for example http://localhost:3000"),
+				"collectionPath": stringArg("Optional API collection path, default discover /api/todos, /api/items, /api/tasks"),
+				"crud":           boolArgSchema("Run the CRUD cycle, default true; false is health only"),
+			}, "url")},
 		readToolDef{Name: "monitor_health", Annotations: checkAnnotations,
 			Description: "Check whether the user's app answers on a localhost URL (Monitor). Only localhost-style hosts are polled.",
 			InputSchema: toolSchema(map[string]any{"url": stringArg("Localhost URL, for example http://localhost:5173")}, "url")},
@@ -1763,6 +1770,38 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 						"checkpoints": checkpoints["checkpoints"],
 					},
 				}, nil
+			},
+		}, nil
+
+	case "verify_app":
+		url := argString(args, "url")
+		parsed, err := validateMonitorURL(url)
+		if err != nil {
+			return preparedTool{}, err
+		}
+		collection := argString(args, "collectionPath")
+		crud := true
+		if value, ok := args["crud"].(bool); ok {
+			crud = value
+		}
+		return preparedTool{
+			summary: "Verify app at " + url,
+			run: func() (readToolResult, error) {
+				data := runVerifyApp(ctx, parsed, collection, crud)
+				summary := url + " is not answering"
+				if up, _ := data["up"].(bool); up {
+					summary = url + " answers"
+					if passed, _ := data["crudPassed"].(bool); passed {
+						summary += "; CRUD smoke passed (create/list/toggle/rename/delete)"
+						if closed := autoClosePlanFromSmoke(project, summary); len(closed) > 0 {
+							data["closedPlanItems"] = closed
+							summary += "; closed plan items " + strings.Join(closed, ", ")
+						}
+					} else if checked, _ := data["crudChecked"].(bool); checked {
+						summary += "; CRUD smoke did not pass (see steps)"
+					}
+				}
+				return readToolResult{Tool: name, Summary: summary, Data: data}, nil
 			},
 		}, nil
 

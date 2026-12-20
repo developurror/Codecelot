@@ -261,6 +261,13 @@ const builtInTools = [
   { name: "stop_command", annotations: destructiveAnnotations,
     description: "Stop one running project process by id.",
     inputSchema: objectSchema({ id: ["integer", "Process id."] }, ["id"]) },
+  { name: "verify_app", annotations: checkAnnotations,
+    description: "Deterministically verify the running app: health plus self-cleaning CRUD smoke (create/list/toggle/rename/delete a marked item). Localhost URLs only; a pass closes matching plan items.",
+    inputSchema: objectSchema({
+      url: ["string", "Localhost app URL, for example http://localhost:3000."],
+      collectionPath: ["string", "Optional API collection path; default discovers /api/todos, /api/items, /api/tasks."],
+      crud: ["boolean", "Run the CRUD cycle, default true."],
+    }, ["url"]) },
   { name: "monitor_health", annotations: checkAnnotations,
     description: "Check whether the user's app answers on a localhost URL.",
     inputSchema: objectSchema({

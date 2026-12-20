@@ -68,10 +68,17 @@ func replyCutOff(data []byte) bool {
 func gateProblems(project, reply string, proposals int, taskLike, lastToolFailed bool) []string {
 	report := agentWorkReport(project)
 	problems := []string{}
-	if report.Edits > 0 || len(report.Plan) > 0 {
+	if report.AlreadyDone && len(report.OpenItems) > 0 {
+		// Stuck after success: the work is verified, only plan
+		// bookkeeping remains. Say exactly that so the model closes
+		// items instead of re-running checks or editing again.
+		problems = append(problems,
+			"already done: "+report.AlreadyDoneWhy+
+				". Do not edit or re-run checks; update_plan each open item done with the verification evidence, then finish")
+	} else if report.Edits > 0 || len(report.Plan) > 0 {
 		problems = append(problems, report.Problems...)
 	}
-	if lastToolFailed && claimsDone(reply) {
+	if lastToolFailed && claimsDone(reply) && !report.AlreadyDone {
 		problems = append(problems,
 			"the last tool call failed and nothing succeeded after it; fix that failure or report it plainly instead of claiming done")
 	}
@@ -92,7 +99,7 @@ func gateMessage(problems []string) string {
 	return "Codecelot completion check: this turn is not finished yet.\n- " +
 		strings.Join(problems, "\n- ") +
 		"\nContinue now with tools. Re-read the original request, finish every part, " +
-		"run a check that proves it (run_tests, run_native_tests, check_rules, or run the app/command), " +
+		"run a check that proves it (run_tests, run_native_tests, check_rules, verify_app for a running app, or run the app/command), " +
 		"update_plan each item done with evidence, and only then give the final answer. " +
 		"If you are truly blocked, say exactly what blocks you and mark the item blocked with that evidence."
 }

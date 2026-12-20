@@ -175,7 +175,7 @@ func recordAgentEdit(project string) {
 var verificationTools = map[string]bool{
 	"run_tests": true, "run_native_tests": true, "check_rules": true,
 	"run_chain": true, "run_command": true, "run_terminal_command": true,
-	"monitor_health": true,
+	"monitor_health": true, "verify_app": true,
 }
 
 // checkPassed reads a check result honestly: any failed/unchecked
@@ -203,9 +203,16 @@ func checkPassed(name string, result readToolResult) (bool, string) {
 	if okValue, present := data["ok"].(bool); present && !okValue {
 		return false, "reported not ok"
 	}
-	if name == "monitor_health" {
+	if name == "monitor_health" || name == "verify_app" {
 		if up, _ := data["up"].(bool); !up {
 			return false, "app not answering"
+		}
+	}
+	if name == "verify_app" {
+		if checked, _ := data["crudChecked"].(bool); checked {
+			if passed, _ := data["crudPassed"].(bool); !passed {
+				return false, "CRUD smoke did not pass (see steps)"
+			}
 		}
 	}
 	if process, ok := data["process"].(map[string]any); ok {
@@ -274,13 +281,15 @@ func checkThrashBlocked(project, name string) bool {
 // workReport is the completion evidence for one project: plan, edits,
 // and whether a passing check ran after the last edit.
 type workReport struct {
-	Plan          []planItem `json:"plan,omitempty"`
-	OpenItems     []planItem `json:"openItems,omitempty"`
-	Edits         int        `json:"edits"`
-	Verified      bool       `json:"verified"`
-	VerifySummary string     `json:"verifySummary,omitempty"`
-	VerifyFailed  string     `json:"verifyFailed,omitempty"`
-	Problems      []string   `json:"problems,omitempty"`
+	Plan           []planItem `json:"plan,omitempty"`
+	OpenItems      []planItem `json:"openItems,omitempty"`
+	Edits          int        `json:"edits"`
+	Verified       bool       `json:"verified"`
+	VerifySummary  string     `json:"verifySummary,omitempty"`
+	VerifyFailed   string     `json:"verifyFailed,omitempty"`
+	AlreadyDone    bool       `json:"alreadyDone,omitempty"`
+	AlreadyDoneWhy string     `json:"alreadyDoneWhy,omitempty"`
+	Problems       []string   `json:"problems,omitempty"`
 }
 
 func agentWorkReport(project string) workReport {
@@ -313,6 +322,9 @@ func agentWorkReport(project string) workReport {
 	if report.VerifyFailed != "" {
 		report.Problems = append(report.Problems,
 			"the last check did not pass: "+report.VerifyFailed)
+	}
+	if done, why := alreadyDoneState(report); done {
+		report.AlreadyDone, report.AlreadyDoneWhy = true, why
 	}
 	return report
 }
@@ -355,8 +367,8 @@ func verifyGuidance(projectRoot, failedTool string) string {
 				return "use run_command with script \"test\" (the project's own test script)"
 			}
 			if pkg.Scripts["start"] != "" {
-				return "start the app with run_command script \"start\", then monitor_health, " +
-					"and exercise the changed routes; a server file failing inside run_tests " +
+				return "start the app with run_command script \"start\", then verify_app on its localhost URL " +
+					"(deterministic health + CRUD smoke); a server file failing inside run_tests " +
 					"(import.meta/module errors) means run_tests is the wrong check for it, not that the app is broken"
 			}
 		}

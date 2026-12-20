@@ -85,7 +85,7 @@ func (config serverConfig) loadProjectSkillsMode(projectName, hint string, tools
 	}
 	var text strings.Builder
 	text.WriteString("## Project skills\n\n")
-	text.WriteString("Instructions for agents in this project follow, starting with the bundled Codecelot skills when they are enabled. Follow them unless they conflict with the safety rules above (workspace boundary, no keys in code, honest rule labels); those always win.\n")
+	text.WriteString("Follow these unless they conflict with the safety rules above; those always win.\n")
 	lowerHint := strings.ToLower(hint)
 	for _, skill := range config.skillCandidates(projectName, projectRoot) {
 		if skill.Bundled && skill.Group == "rule" &&
@@ -123,7 +123,7 @@ func (config serverConfig) loadProjectSkillsMode(projectName, hint string, tools
 			content, truncated = read, readTruncated
 		}
 		if skill.Group != "" {
-			content = relevantSkillText(skill.Group, content, hint, toolsEnabled)
+			content = relevantSkillTextBundled(skill.Group, content, hint, toolsEnabled, skill.Bundled)
 		}
 		if strings.TrimSpace(content) == "" {
 			continue
