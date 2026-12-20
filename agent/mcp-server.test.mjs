@@ -10,11 +10,11 @@ import { fileURLToPath } from "node:url";
 const mcpServerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "mcp-server.mjs");
 const allToolNames = [
   "list_files", "read_file", "search_code", "list_blocks", "read_block",
-  "block_wires", "relationships", "list_tests", "list_rules", "rule_templates",
+  "block_wires", "relationships", "list_tests", "list_native_tests", "list_rules", "rule_templates",
   "network_errors", "runtime_errors", "live_events",
   "performance_report", "network_performance",
   "edit_file", "write_file", "propose_change", "apply_change", "delete_file",
-  "run_tests", "check_rules", "proof_obligation", "run_chain", "project_status",
+  "run_tests", "run_native_tests", "check_rules", "proof_obligation", "run_chain", "project_status",
   "install_project", "run_command", "run_terminal_command", "stop_command",
   "monitor_health", "list_checkpoints", "restore_checkpoint",
   "git_status", "git_diff", "git_log", "file_history",

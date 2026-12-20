@@ -1,0 +1,478 @@
+// Native test suites: the project's own test runner (Vitest, Jest,
+// pytest, go test, cargo test, or a custom command), detected from
+// project files, chosen by the user, run in the agent container, and
+// parsed into one concise result. Pure parsing here; App.tsx fetches
+// config texts and posts the command to the agent container.
+
+export type NativeRunnerId = "vitest" | "jest" | "pytest" | "go" | "cargo" | "custom";
+
+export interface NativeSuite {
+  id: string; // runner + dir, stable for the saved choice
+  runner: NativeRunnerId;
+  label: string;
+  dir: string; // project-relative folder, "" for project root
+  command: string[]; // argv, run without a shell
+  evidence: string; // why this suite was detected, plain words
+}
+
+export interface NativeFailure {
+  name: string;
+  detail: string;
+}
+
+export interface NativeResult {
+  status: "passed" | "failed" | "error";
+  runner: NativeRunnerId;
+  label: string;
+  dir: string;
+  command: string[];
+  exitCode: number;
+  passed: number | null;
+  failed: number | null;
+  skipped: number | null;
+  total: number | null;
+  durationMs: number | null;
+  failures: NativeFailure[];
+  summary: string;
+  outputTail: string;
+}
+
+export const nativeRunnerLabels: Record<NativeRunnerId, string> = {
+  vitest: "Vitest",
+  jest: "Jest",
+  pytest: "pytest",
+  go: "go test",
+  cargo: "cargo test",
+  custom: "Custom command",
+};
+
+// nativeCommand is the argv for one runner. Vitest/Jest use the
+// project's own install only (--no-install never downloads). go test
+// emits JSON events so per-test results parse exactly.
+export function nativeCommand(runner: NativeRunnerId): string[] {
+  switch (runner) {
+    case "vitest": return ["npx", "--no-install", "vitest", "run"];
+    case "jest": return ["npx", "--no-install", "jest", "--ci"];
+    case "pytest": return ["python3", "-m", "pytest", "-q"];
+    case "go": return ["go", "test", "-json", "./..."];
+    case "cargo": return ["cargo", "test"];
+    default: return [];
+  }
+}
+
+function dirOf(path: string): string {
+  const at = path.lastIndexOf("/");
+  return at < 0 ? "" : path.slice(0, at);
+}
+
+function baseOf(path: string): string {
+  const at = path.lastIndexOf("/");
+  return at < 0 ? path : path.slice(at + 1);
+}
+
+// isNativeConfigPath names files whose text detection needs.
+export function isNativeConfigPath(path: string): boolean {
+  const base = baseOf(path);
+  return base === "package.json" || base === "pyproject.toml" || base === "pytest.ini"
+    || base === "setup.cfg" || base === "requirements.txt" || base === "go.mod"
+    || base === "Cargo.toml" || /^vitest\.(config|workspace)\./.test(base)
+    || /^jest\.config\./.test(base);
+}
+
+interface PackageInfo {
+  dir: string;
+  deps: Set<string>;
+  testScript: string;
+  hasJestKey: boolean;
+}
+
+function readPackage(path: string, text: string): PackageInfo | null {
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    const deps = new Set<string>();
+    for (const field of ["dependencies", "devDependencies", "peerDependencies"]) {
+      const group = parsed[field];
+      if (group && typeof group === "object") {
+        for (const name of Object.keys(group as Record<string, unknown>)) deps.add(name);
+      }
+    }
+    const scripts = parsed.scripts && typeof parsed.scripts === "object"
+      ? parsed.scripts as Record<string, unknown> : {};
+    return {
+      dir: dirOf(path),
+      deps,
+      testScript: typeof scripts.test === "string" ? scripts.test : "",
+      hasJestKey: "jest" in parsed,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// detectNativeSuites finds suites from file paths plus config texts
+// (path -> text for isNativeConfigPath files). One suite per runner
+// per folder; root folders sort first.
+export function detectNativeSuites(
+  paths: string[],
+  texts: Record<string, string>,
+): NativeSuite[] {
+  const suites = new Map<string, NativeSuite>();
+  const add = (runner: NativeRunnerId, dir: string, evidence: string) => {
+    const id = `${runner}:${dir}`;
+    if (!suites.has(id)) {
+      suites.set(id, {
+        id, runner, dir, evidence,
+        label: `${nativeRunnerLabels[runner]}${dir ? ` · ${dir}` : ""}`,
+        command: nativeCommand(runner),
+      });
+    }
+  };
+
+  for (const path of paths) {
+    const base = baseOf(path);
+    const dir = dirOf(path);
+    if (/^vitest\.(config|workspace)\./.test(base)) add("vitest", dir, base);
+    if (/^jest\.config\./.test(base)) add("jest", dir, base);
+    if (base === "pytest.ini") add("pytest", dir, base);
+    if (base === "go.mod") add("go", dir, base);
+    if (base === "Cargo.toml") add("cargo", dir, base);
+    if (base === "package.json" && texts[path] !== undefined) {
+      const info = readPackage(path, texts[path]);
+      if (info) {
+        if (info.deps.has("vitest") || /\bvitest\b/.test(info.testScript)) {
+          add("vitest", dir, info.deps.has("vitest") ? "vitest in package.json" : "test script runs vitest");
+        }
+        if (info.deps.has("jest") || info.hasJestKey || /\bjest\b/.test(info.testScript)) {
+          add("jest", dir, info.deps.has("jest") ? "jest in package.json" : "jest config in package.json");
+        }
+      }
+    }
+    if (base === "pyproject.toml" && texts[path] !== undefined) {
+      if (/\[tool\.pytest/.test(texts[path]) || /\bpytest\b/.test(texts[path])) {
+        add("pytest", dir, "pytest in pyproject.toml");
+      }
+    }
+    if (base === "setup.cfg" && texts[path] !== undefined && /\[tool:pytest\]/.test(texts[path])) {
+      add("pytest", dir, "pytest in setup.cfg");
+    }
+    if (base === "requirements.txt" && texts[path] !== undefined
+      && /^\s*pytest\b/m.test(texts[path])) {
+      add("pytest", dir, "pytest in requirements.txt");
+    }
+  }
+
+  // Test files alone still name a suite when no config did: pytest
+  // test modules, Go _test.go beside no go.mod (GOPATH-style), Rust
+  // tests/ folders beside no Cargo.toml in the listing.
+  const has = (runner: NativeRunnerId) => [...suites.values()].some((suite) => suite.runner === runner);
+  if (!has("pytest") && paths.some((path) => /(^|\/)(test_[^/]+|[^/]+_test)\.py$/.test(path))) {
+    add("pytest", "", "Python test files");
+  }
+  if (!has("go")) {
+    const goTest = paths.find((path) => path.endsWith("_test.go"));
+    if (goTest) add("go", dirOf(goTest), "Go test files");
+  }
+
+  return [...suites.values()].sort((left, right) =>
+    left.dir.localeCompare(right.dir) || left.runner.localeCompare(right.runner));
+}
+
+// splitCustomCommand splits a typed command into argv words, honouring
+// single/double quotes. No shell: pipes and redirects stay literal
+// words, which the panel tooltip says plainly.
+export function splitCustomCommand(text: string): { argv: string[] } | { error: string } {
+  const argv: string[] = [];
+  let word = "";
+  let quote = "";
+  let started = false;
+  for (let at = 0; at < text.length; at += 1) {
+    const char = text[at];
+    if (quote) {
+      if (char === quote) quote = "";
+      else if (char === "\\" && quote === '"' && at + 1 < text.length) { word += text[at + 1]; at += 1; }
+      else word += char;
+      continue;
+    }
+    if (char === '"' || char === "'") { quote = char; started = true; continue; }
+    if (/\s/.test(char)) {
+      if (started || word) { argv.push(word); word = ""; started = false; }
+      continue;
+    }
+    word += char;
+    started = true;
+  }
+  if (quote) return { error: "Unclosed quote in the custom command." };
+  if (started || word) argv.push(word);
+  if (argv.length === 0) return { error: "Type a command first, like npm test." };
+  if (argv.length > 32) return { error: "Custom command has too many words (max 32)." };
+  return { argv };
+}
+
+const ansiPattern = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+
+function cleanOutput(text: string): string {
+  return String(text ?? "").replace(ansiPattern, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+function outputTail(stdout: string, stderr: string): string {
+  const joined = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n");
+  const lines = joined.split("\n");
+  return lines.slice(-80).join("\n").slice(-8000);
+}
+
+interface Counts {
+  passed: number | null;
+  failed: number | null;
+  skipped: number | null;
+  total: number | null;
+  durationMs: number | null;
+  failures: NativeFailure[];
+}
+
+const emptyCounts = (): Counts => ({
+  passed: null, failed: null, skipped: null, total: null, durationMs: null, failures: [],
+});
+
+function parseVitest(text: string): Counts {
+  const counts = emptyCounts();
+  const tests = text.match(/Tests\s+(?:(\d+) failed\s*(?:\|\s*)?)?(?:(\d+) passed\s*(?:\|\s*)?)?(?:(\d+) skipped\s*(?:\|\s*)?)?\((\d+)\)/);
+  if (tests) {
+    counts.failed = Number(tests[1] ?? 0);
+    counts.passed = Number(tests[2] ?? 0);
+    counts.skipped = Number(tests[3] ?? 0);
+    counts.total = Number(tests[4]);
+  }
+  const duration = text.match(/Duration\s+([\d.]+)s/);
+  if (duration) counts.durationMs = Math.round(Number(duration[1]) * 1000);
+  for (const line of text.split("\n")) {
+    const fail = line.match(/^\s*(?:FAIL|×|✕|❯.*failed)\s+(.+?)\s*$/);
+    if (fail && !/Test Files|Tests\s/.test(line)) {
+      counts.failures.push({ name: fail[1].trim(), detail: "" });
+    }
+  }
+  return counts;
+}
+
+function parseJest(text: string): Counts {
+  const counts = emptyCounts();
+  const tests = text.match(/Tests:\s+(?:(\d+) failed,\s*)?(?:(\d+) skipped,\s*)?(?:(\d+) passed,\s*)?(\d+) total/);
+  if (tests) {
+    counts.failed = Number(tests[1] ?? 0);
+    counts.skipped = Number(tests[2] ?? 0);
+    counts.passed = Number(tests[3] ?? 0);
+    counts.total = Number(tests[4]);
+  }
+  const duration = text.match(/Time:\s+([\d.]+)\s*s/);
+  if (duration) counts.durationMs = Math.round(Number(duration[1]) * 1000);
+  let currentFile = "";
+  for (const line of text.split("\n")) {
+    const file = line.match(/^FAIL\s+(.+?)\s*$/);
+    if (file) { currentFile = file[1].trim(); continue; }
+    const name = line.match(/^\s*●\s+(.+?)\s*$/);
+    if (name && !/Console/.test(name[1])) {
+      counts.failures.push({ name: currentFile ? `${currentFile} › ${name[1]}` : name[1], detail: "" });
+    }
+  }
+  if (counts.failures.length === 0 && (counts.failed ?? 0) > 0) {
+    for (const line of text.split("\n")) {
+      const file = line.match(/^FAIL\s+(.+?)\s*$/);
+      if (file) counts.failures.push({ name: file[1].trim(), detail: "" });
+    }
+  }
+  return counts;
+}
+
+function parsePytest(text: string): Counts {
+  const counts = emptyCounts();
+  const summary = text.match(/((?:\d+ (?:passed|failed|skipped|errors?|xfailed|xpassed|deselected|warnings?)(?:, )?)+) in ([\d.]+)s/);
+  if (summary) {
+    counts.passed = 0; counts.failed = 0; counts.skipped = 0;
+    for (const part of summary[1].matchAll(/(\d+) (passed|failed|skipped|errors?|xfailed|xpassed)/g)) {
+      const amount = Number(part[1]);
+      if (part[2] === "passed" || part[2] === "xpassed") counts.passed += amount;
+      else if (part[2] === "failed" || part[2].startsWith("error")) counts.failed += amount;
+      else counts.skipped += amount;
+    }
+    counts.total = counts.passed + counts.failed + counts.skipped;
+    counts.durationMs = Math.round(Number(summary[2]) * 1000);
+  }
+  for (const line of text.split("\n")) {
+    const fail = line.match(/^(FAILED|ERROR)\s+(\S+)(?:\s+-\s+(.*))?$/);
+    if (fail) counts.failures.push({ name: fail[2], detail: (fail[3] ?? "").trim() });
+  }
+  return counts;
+}
+
+function parseGo(stdout: string): Counts & { plain: string } {
+  const counts = emptyCounts();
+  counts.passed = 0; counts.failed = 0; counts.skipped = 0;
+  const outputByTest = new Map<string, string[]>();
+  const plainLines: string[] = [];
+  let sawEvent = false;
+  let elapsed = 0;
+  for (const line of stdout.split("\n")) {
+    if (!line.trim()) continue;
+    let event: Record<string, unknown>;
+    try {
+      event = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      plainLines.push(line);
+      continue;
+    }
+    sawEvent = true;
+    const action = String(event.Action ?? "");
+    const test = typeof event.Test === "string" ? event.Test : "";
+    const pkg = typeof event.Package === "string" ? event.Package : "";
+    if (typeof event.Output === "string") {
+      plainLines.push(event.Output.replace(/\n$/, ""));
+      if (test) {
+        const key = `${pkg} ${test}`;
+        outputByTest.set(key, [...(outputByTest.get(key) ?? []), event.Output]);
+      }
+    }
+    if (!test) {
+      if (typeof event.Elapsed === "number") elapsed += event.Elapsed;
+      continue;
+    }
+    if (action === "pass") counts.passed += 1;
+    else if (action === "skip") counts.skipped += 1;
+    else if (action === "fail") {
+      counts.failed += 1;
+      const detail = (outputByTest.get(`${pkg} ${test}`) ?? [])
+        .join("").split("\n").map((entry) => entry.trim())
+        .filter((entry) => entry && !/^=== (RUN|PAUSE|CONT)/.test(entry) && !/^--- FAIL/.test(entry))
+        .slice(0, 3).join(" ");
+      counts.failures.push({ name: pkg ? `${pkg} ${test}` : test, detail });
+    }
+  }
+  if (!sawEvent) {
+    // Not JSON (build error before tests ran): fall back to plain lines.
+    counts.passed = null; counts.failed = null; counts.skipped = null;
+    for (const line of plainLines) {
+      const fail = line.match(/^--- FAIL:\s+(\S+)/);
+      if (fail) counts.failures.push({ name: fail[1], detail: "" });
+    }
+    return { ...counts, plain: plainLines.join("\n") };
+  }
+  counts.total = (counts.passed ?? 0) + (counts.failed ?? 0) + (counts.skipped ?? 0);
+  if (elapsed > 0) counts.durationMs = Math.round(elapsed * 1000);
+  return { ...counts, plain: plainLines.join("\n") };
+}
+
+function parseCargo(text: string): Counts {
+  const counts = emptyCounts();
+  counts.passed = 0; counts.failed = 0; counts.skipped = 0;
+  let sawResult = false;
+  for (const line of text.split("\n")) {
+    const result = line.match(/test result:\s+\w+\.\s+(\d+) passed;\s+(\d+) failed;\s+(\d+) ignored/);
+    if (result) {
+      sawResult = true;
+      counts.passed += Number(result[1]);
+      counts.failed += Number(result[2]);
+      counts.skipped += Number(result[3]);
+      const finished = line.match(/finished in ([\d.]+)s/);
+      if (finished) counts.durationMs = (counts.durationMs ?? 0) + Math.round(Number(finished[1]) * 1000);
+      continue;
+    }
+    const fail = line.match(/^test\s+(.+?)\s+\.\.\.\s+FAILED\s*$/);
+    if (fail) counts.failures.push({ name: fail[1].trim(), detail: "" });
+  }
+  if (!sawResult) {
+    counts.passed = null; counts.failed = null; counts.skipped = null;
+  } else {
+    counts.total = counts.passed + counts.failed + counts.skipped;
+  }
+  return counts;
+}
+
+// parseNativeResult turns one finished command into the concise
+// result. Exit code decides pass/fail; parsed counts only describe
+// it, so a runner that printed "all passed" but exited nonzero (or
+// the reverse) is never reported as passed.
+export function parseNativeResult(
+  suite: Pick<NativeSuite, "runner" | "label" | "dir" | "command">,
+  exitCode: number,
+  rawStdout: string,
+  rawStderr: string,
+): NativeResult {
+  const stdout = cleanOutput(rawStdout);
+  const stderr = cleanOutput(rawStderr);
+  let counts: Counts;
+  let tailSource = stdout;
+  switch (suite.runner) {
+    case "vitest": counts = parseVitest(`${stdout}\n${stderr}`); break;
+    case "jest": counts = parseJest(`${stdout}\n${stderr}`); break;
+    case "pytest": counts = parsePytest(`${stdout}\n${stderr}`); break;
+    case "cargo": counts = parseCargo(`${stdout}\n${stderr}`); break;
+    case "go": {
+      const parsed = parseGo(stdout);
+      counts = parsed;
+      tailSource = parsed.plain;
+      break;
+    }
+    default: counts = emptyCounts();
+  }
+
+  const combined = `${stdout}\n${stderr}`;
+  const missingTool = exitCode < 0
+    || /command not found|No module named pytest|not installed|Cannot find module '?(vitest|jest)|npx: .*not found/i.test(combined);
+  const noTests = /no tests? (found|ran|collected)|No test files found|collected 0 items|no test files/i.test(combined)
+    && (counts.total === null || counts.total === 0);
+
+  let status: NativeResult["status"];
+  let summary: string;
+  const countText = counts.total !== null
+    ? `${counts.passed ?? 0} passed, ${counts.failed ?? 0} failed${counts.skipped ? `, ${counts.skipped} skipped` : ""} (${counts.total} total)`
+    : "";
+  if (missingTool) {
+    status = "error";
+    summary = `${suite.label}: runner not available in the agent container. Install the project dependencies (Build tab) or rebuild the agent container.`;
+  } else if (noTests && exitCode !== 0) {
+    status = "error";
+    summary = `${suite.label}: no tests found.`;
+  } else if (exitCode === 0) {
+    status = "passed";
+    summary = countText ? `${suite.label}: ${countText}.` : `${suite.label}: passed (exit 0).`;
+  } else if ((counts.failed ?? 0) > 0) {
+    status = "failed";
+    summary = `${suite.label}: ${countText}.`;
+  } else {
+    status = "error";
+    summary = countText
+      ? `${suite.label}: ${countText}, exit ${exitCode}.`
+      : `${suite.label}: exited ${exitCode} without a test summary.`;
+  }
+
+  return {
+    status,
+    runner: suite.runner,
+    label: suite.label,
+    dir: suite.dir,
+    command: suite.command,
+    exitCode,
+    passed: counts.passed,
+    failed: counts.failed,
+    skipped: counts.skipped,
+    total: counts.total,
+    durationMs: counts.durationMs,
+    failures: counts.failures.slice(0, 50),
+    summary,
+    outputTail: outputTail(tailSource, stderr),
+  };
+}
+
+// NativeChoice is the user's saved pick for one project.
+export interface NativeChoice {
+  suiteId: string; // detected suite id, or "custom"
+  customCommand: string;
+  customDir: string;
+}
+
+export function sanitizeNativeChoice(value: unknown): NativeChoice {
+  const record = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  return {
+    suiteId: typeof record.suiteId === "string" ? record.suiteId.slice(0, 200) : "",
+    customCommand: typeof record.customCommand === "string" ? record.customCommand.slice(0, 500) : "",
+    customDir: typeof record.customDir === "string" ? record.customDir.slice(0, 200) : "",
+  };
+}

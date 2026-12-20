@@ -316,6 +316,10 @@ test("agent write/run tools are wired in the UI", () => {
   assert.match(app, /\/api\/agent\/tool-jobs\?project=/);
   assert.match(app, /handledJobIdsRef\.current\.add\(job\.id\)/);
   assert.match(app, /job\.tool === "run_tests" \? await runAgentTestJob\(args\)/);
+  assert.match(app, /job\.tool === "run_native_tests" \? await runAgentNativeJob\(args\)/);
+  assert.match(app, /Native test suite/);
+  assert.match(app, /detectNativeSuites\(paths, texts\)/);
+  assert.match(app, /nativeTestSuite: choice/);
   assert.match(app, /job\.tool === "check_rules" \? await runAgentRuleJob\(args\)/);
   assert.match(app, /job\.tool === "run_chain" \? await runAgentChainJob\(args\)/);
   assert.match(app, /job\.tool === "proof_obligation" \? await runAgentProofJob\(args\)/);

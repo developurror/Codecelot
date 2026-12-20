@@ -652,7 +652,7 @@ Tool list, grouped by what the user sees:
 | Project | `list_files`, `read_file`, `search_code` | read |
 | Graph | `list_blocks`, `read_block`, `block_wires`, `relationships` | read |
 | Editor | `propose_change` (proposal, user accepts), `apply_change` (checkpoint first) | write |
-| Tests | `list_tests`, `run_tests` (selected/file/all), `draft_test` | read/run |
+| Tests | `list_tests`, `list_native_tests`, `run_tests` (selected/file/all), `run_native_tests` (chosen native suite), `draft_test` | read/run |
 | Rules | `list_rules` (contract clauses, template, saved counterexamples), `rule_templates` (one-click contract shapes; editable starting points), `check_rules` (saved counterexamples replay first, new ones saved; evidence: cases, seed, shrunk counterexample, drift guard, codeProof translation, obligation; language-scoped rules only check matching files), `proof_obligation` (export SMT-LIB for a translated simple pure JS/TS/Vue body or the stated model; exporting is not proving, drift means the model is stale) | read/run |
 | Debugger | `run_chain` (with `breakpoints`/`watches`/`evaluate`/`pauseOnError`: recorded hits, logpoints, snapshots, watch values, evaluations, lit call path; agent runs continue past hits, only the editor UI holds a between-block pause), `network_errors`, `runtime_errors`, `live_events` | run/read |
 | Performance | `performance_report`, `network_performance`, `monitor_health` | read |

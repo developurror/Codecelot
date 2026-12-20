@@ -57,7 +57,10 @@ Early. This repo has:
   values land; Reset starts stepping over.
   Errors point at the exact line in the editor. Saving checks simple
   type mistakes, like giving a true/false value a piece of text
-- unit tests in `.test.js` files, run from the Unit tests panel
+- unit tests in `.test.js` files, run from the Unit tests panel,
+  plus the project's native test suite (Vitest, Jest, pytest,
+  go test, cargo test, or a custom command) detected from its
+  files, chosen in the same panel, run in the agent container
 - rules per block and for the whole project, labelled by how they
   were checked: static, runtime, generated cases (with shrunk
   counterexamples, saved on the rule and replayed first), bounded

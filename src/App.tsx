@@ -103,6 +103,10 @@ import {
 } from "./runner.ts";
 import { createPureBlockExecutor } from "./pureBlocks.ts";
 import {
+  detectNativeSuites, isNativeConfigPath, parseNativeResult, sanitizeNativeChoice,
+  splitCustomCommand, type NativeChoice, type NativeResult, type NativeSuite,
+} from "./nativeTests.ts";
+import {
   PerformanceCollector, baselineFromRows, emptyPerformance, formatBytes,
   normalizePerformance, summarizePerformance,
   type PerfBudget, type PerformanceData,
@@ -256,6 +260,8 @@ interface ProjectMeta {
   projectRules: Rule[];
   performance: PerformanceData;
   groups: VisualGroup[];
+  // User-chosen native test suite; MCP reads it from here too.
+  nativeTestSuite?: NativeChoice;
 }
 const emptyMeta = (): ProjectMeta => ({
   blocks: {},
@@ -748,6 +754,12 @@ export function App() {
   const [blockResults, setBlockResults] = useState<Record<string, RunResult>>({});
   const [failedBlockId, setFailedBlockId] = useState("");
   const [testResults, setTestResults] = useState<TestResult[]>([]);
+  // Native test suite: detected runners, the user's saved choice
+  // (in project metadata, so MCP reads the same pick), last result.
+  const [nativeSuites, setNativeSuites] = useState<NativeSuite[]>([]);
+  const [nativeChoice, setNativeChoice] = useState<NativeChoice>({ suiteId: "", customCommand: "", customDir: "" });
+  const [nativeResult, setNativeResult] = useState<NativeResult | null>(null);
+  const [nativeError, setNativeError] = useState("");
   const [ruleResults, setRuleResults] = useState<RuleResult[]>([]);
   const [ruleDraft, setRuleDraft] = useState<Rule[]>([]);
   // Saved rules list as title-only cards; expanding one shows its
@@ -1541,6 +1553,7 @@ export function App() {
         projectRules: parsed.projectRules ?? [],
         performance: normalizePerformance(parsed.performance),
         groups: parsed.groups ?? [],
+        nativeTestSuite: parsed.nativeTestSuite ? sanitizeNativeChoice(parsed.nativeTestSuite) : undefined,
       };
       metadataRef.current = loaded;
       setMetadata(loaded);
@@ -3867,6 +3880,66 @@ export function App() {
     await runTestsAction(testsToRun, scope === "selected" ? scopeName : scope === "file" ? currentFile : "all", files);
   }
 
+  // chosenNativeSuite resolves the saved choice against detected
+  // suites; custom carries the typed command. Null = nothing chosen
+  // and nothing detected.
+  function chosenNativeSuite(choice: NativeChoice = nativeChoice, suites: NativeSuite[] = nativeSuites): NativeSuite | { error: string } | null {
+    if (choice.suiteId === "custom") {
+      const split = splitCustomCommand(choice.customCommand);
+      if ("error" in split) return split;
+      return {
+        id: "custom", runner: "custom", label: "Custom command",
+        dir: choice.customDir.trim().replace(/^\/+|\/+$/g, ""),
+        command: split.argv, evidence: "typed by you",
+      };
+    }
+    return suites.find((suite) => suite.id === choice.suiteId) ?? suites[0] ?? null;
+  }
+
+  async function saveNativeChoice(choice: NativeChoice) {
+    setNativeChoice(choice);
+    await saveMetadata({ ...metadataRef.current, nativeTestSuite: choice });
+  }
+
+  // runNativeSuite runs the chosen suite in the agent container
+  // (checkpoint first, argv without a shell) and parses the result.
+  async function runNativeSuite(
+    choice: NativeChoice = nativeChoice,
+    suites: NativeSuite[] = nativeSuites,
+  ): Promise<NativeResult> {
+    const suite = chosenNativeSuite(choice, suites);
+    if (!suite) throw new Error("No native test suite detected. Pick Custom command and type one.");
+    if ("error" in suite) throw new Error(suite.error);
+    setBusy("Running native tests");
+    setNativeError("");
+    try {
+      const body = await apiJson<{ code: number; stdout: string; stderr: string }>(
+        "/api/agent/run",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            project, dir: suite.dir, command: suite.command, timeoutMs: 300000,
+          }),
+        },
+      );
+      const result = parseNativeResult(suite, body.code, body.stdout ?? "", body.stderr ?? "");
+      setNativeResult(result);
+      log(result.summary);
+      for (const failure of result.failures.slice(0, 10)) {
+        log(`  ✕ ${failure.name}${failure.detail ? ` — ${failure.detail}` : ""}`);
+      }
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "native tests failed to run";
+      setNativeError(message);
+      log(message);
+      throw error;
+    } finally {
+      setBusy("");
+    }
+  }
+
   // matchingTestFile names the test file for the open source file.
   const matchingTestFile = currentFile.includes(".test.")
     ? currentFile
@@ -5036,6 +5109,28 @@ export function App() {
     );
   }
 
+
+  // Detect native test suites whenever the file list changes: config
+  // texts (package.json, pyproject.toml, go.mod…) name the runner.
+  useEffect(() => {
+    if (!project) { setNativeSuites([]); return; }
+    let cancelled = false;
+    void (async () => {
+      const paths = entries.filter((entry) => entry.kind === "file").map((entry) => entry.path);
+      const texts: Record<string, string> = {};
+      for (const path of paths.filter(isNativeConfigPath).slice(0, 40)) {
+        const response = await fetch(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}`);
+        if (response.ok) texts[path] = await response.text();
+      }
+      if (!cancelled) setNativeSuites(detectNativeSuites(paths, texts));
+    })();
+    return () => { cancelled = true; };
+  }, [project, entries]);
+
+  // The saved native-suite choice lives in project metadata.
+  useEffect(() => {
+    if (metadata.nativeTestSuite) setNativeChoice(metadata.nativeTestSuite);
+  }, [metadata.nativeTestSuite]);
 
   // Load run configs and install targets whenever the file list changes.
   useEffect(() => {
@@ -7609,6 +7704,57 @@ export function App() {
     return result;
   }
 
+  // runAgentNativeJob runs the native suite for the agent: the user's
+  // chosen suite by default, or an explicit runner/dir/command
+  // override. Detection is fresh from disk so the command is correct
+  // even when the panel has not been opened.
+  async function runAgentNativeJob(args: Record<string, unknown>): Promise<JobResult> {
+    const { entries: freshEntries } = await freshProjectFiles();
+    const paths = freshEntries.filter((entry) => entry.kind === "file").map((entry) => entry.path);
+    const texts: Record<string, string> = {};
+    for (const path of paths.filter(isNativeConfigPath).slice(0, 40)) {
+      const response = await fetch(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}`);
+      if (response.ok) texts[path] = await response.text();
+    }
+    const suites = detectNativeSuites(paths, texts);
+    setNativeSuites(suites);
+    const runner = stringArg(args, "runner");
+    const dir = stringArg(args, "dir") ?? "";
+    const command = stringArg(args, "command");
+    let choice: NativeChoice = metadataRef.current.nativeTestSuite ?? nativeChoice;
+    if (runner === "custom") {
+      choice = {
+        suiteId: "custom",
+        customCommand: command ?? choice.customCommand,
+        customDir: dir || choice.customDir,
+      };
+    } else if (runner) {
+      const match = suites.find((suite) => suite.runner === runner && suite.dir === dir)
+        ?? suites.find((suite) => suite.runner === runner);
+      if (!match) {
+        throw new Error(`run_native_tests: no ${runner} suite detected in this project. Detected: ${suites.map((suite) => suite.id).join(", ") || "none"}. Call list_native_tests and use the chosen suite.`);
+      }
+      choice = { ...choice, suiteId: match.id };
+    }
+    const result = await runNativeSuite(choice, suites);
+    return {
+      summary: result.summary,
+      data: {
+        status: result.status, runner: result.runner, label: result.label,
+        dir: result.dir, command: result.command, exitCode: result.exitCode,
+        passed: result.passed, failed: result.failed, skipped: result.skipped,
+        total: result.total, durationMs: result.durationMs,
+        failures: result.failures, outputTail: result.outputTail,
+        detectedSuites: suites.map((suite) => ({
+          id: suite.id, runner: suite.runner, dir: suite.dir,
+          command: suite.command, evidence: suite.evidence,
+        })),
+      },
+      blocks: [],
+      files: [],
+    };
+  }
+
   async function runAgentRuleJob(args: Record<string, unknown>): Promise<JobResult> {
     const file = stringArg(args, "file");
     const block = stringArg(args, "block");
@@ -7632,6 +7778,7 @@ export function App() {
           projectRules: parsed.projectRules ?? [],
           performance: normalizePerformance(parsed.performance),
           groups: parsed.groups ?? [],
+          nativeTestSuite: parsed.nativeTestSuite ? sanitizeNativeChoice(parsed.nativeTestSuite) : undefined,
         };
         metadataRef.current = meta;
         setMetadata(meta);
@@ -7940,6 +8087,7 @@ export function App() {
     const args = job.arguments ?? {};
     try {
       const result = job.tool === "run_tests" ? await runAgentTestJob(args)
+        : job.tool === "run_native_tests" ? await runAgentNativeJob(args)
         : job.tool === "check_rules" ? await runAgentRuleJob(args)
           : job.tool === "proof_obligation" ? await runAgentProofJob(args)
           : job.tool === "run_chain" ? await runAgentChainJob(args)
@@ -10008,6 +10156,79 @@ export function App() {
                     </ul>
                   </div>
                 ))}
+                <div className="nativeSuiteSection">
+                  <div className="panelHeading">
+                    <span>Native test suite</span>
+                    <span className="lightbulb" title="Your project's own test runner, detected from its files. Runs in the agent container; the choice is saved in the project and shared with the agent. Custom commands run as words, no shell pipes."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                  </div>
+                  <div className="panelActions">
+                    <select
+                      aria-label="Native test suite"
+                      value={nativeChoice.suiteId === "custom" ? "custom"
+                        : (nativeSuites.find((suite) => suite.id === nativeChoice.suiteId)?.id ?? nativeSuites[0]?.id ?? "custom")}
+                      onChange={(event) => void saveNativeChoice({ ...nativeChoice, suiteId: event.target.value })}
+                    >
+                      {nativeSuites.map((suite) => (
+                        <option key={suite.id} value={suite.id} title={suite.evidence}>
+                          {suite.label} — {suite.command.join(" ")}
+                        </option>
+                      ))}
+                      <option value="custom">Custom command</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="magentaButton"
+                      disabled={Boolean(busy) || !project}
+                      onClick={() => void runNativeSuite().catch(() => {})}
+                    >
+                      {busy === "Running native tests" ? <span className="spinner" /> : <i className="fa-solid fa-play" aria-hidden="true" />} Run suite
+                    </button>
+                  </div>
+                  {nativeChoice.suiteId === "custom" || nativeSuites.length === 0 ? (
+                    <div className="nativeCustomRow">
+                      <input
+                        value={nativeChoice.customCommand}
+                        placeholder="npm test"
+                        aria-label="Custom test command"
+                        spellCheck={false}
+                        onChange={(event) => setNativeChoice({ ...nativeChoice, suiteId: "custom", customCommand: event.target.value })}
+                        onBlur={() => void saveNativeChoice({ ...nativeChoice, suiteId: "custom" })}
+                      />
+                      <input
+                        value={nativeChoice.customDir}
+                        placeholder="folder (root)"
+                        aria-label="Custom test folder"
+                        spellCheck={false}
+                        onChange={(event) => setNativeChoice({ ...nativeChoice, suiteId: "custom", customDir: event.target.value })}
+                        onBlur={() => void saveNativeChoice({ ...nativeChoice, suiteId: "custom" })}
+                      />
+                    </div>
+                  ) : null}
+                  {nativeError ? <p className="errorText">{nativeError}</p> : null}
+                  {nativeResult ? (
+                    <div className={nativeResult.status === "passed" ? "nativeResultOk" : "nativeResultBad"}>
+                      <p className="panelText">
+                        <i className={`fa-solid ${nativeResult.status === "passed" ? "fa-circle-check" : "fa-circle-xmark"}`} aria-hidden="true" />{" "}
+                        {nativeResult.summary}
+                        {nativeResult.durationMs !== null ? ` · ${(nativeResult.durationMs / 1000).toFixed(1)}s` : ""}
+                      </p>
+                      {nativeResult.failures.length ? (
+                        <ul className="resultList">
+                          {nativeResult.failures.slice(0, 20).map((failure, index) => (
+                            <li key={index} className="resultBad">
+                              <span><i className="fa-solid fa-circle-xmark" aria-hidden="true" /> {failure.name}</span>
+                              {failure.detail ? <p className="errorText">{failure.detail}</p> : null}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : null}
+                      <details>
+                        <summary>Output</summary>
+                        <pre className="stackTrace">{nativeResult.outputTail}</pre>
+                      </details>
+                    </div>
+                  ) : null}
+                </div>
                 {draftBox("test", "Draft a new unit test", "Describe what the test should check")}
               </div>
             ) : activeTab === "Rules" ? (
