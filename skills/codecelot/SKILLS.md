@@ -1,6 +1,6 @@
 ---
 name: codecelot
-description: How to work inside Codecelot, the code editor with a graph of code blocks. Read this before proposing or editing code in a Codecelot project.
+description: How to work inside Codecelot. Read before proposing or editing code in a Codecelot project.
 ---
 
 # Working in Codecelot
@@ -31,10 +31,8 @@ say so plainly.
   meaning. A class is real code: it has a constructor, properties, and
   methods, and other blocks can import it. A class method port carries
   a method reference; it is not yet callable by other graph blocks.
-- Exporting a block shares it with other files. Importing brings another
-  file's exported block into the open file as a normal import line.
-  `relationships` reports imports and exports between files, including
-  TypeScript and Vue files and tsconfig path aliases when they resolve.
+- Export/import shares blocks between files as normal import lines.
+  `relationships` reports imports/exports, incl. TS/Vue and tsconfig aliases.
 - The block parser is a heuristic reader, not a full compiler. Verify
   unusual syntax against the file text and the project's own checks.
 
@@ -46,7 +44,7 @@ Use these instead of asking the user to paste context:
 - Graph: `list_blocks`, `read_block`, `block_wires`, `relationships`.
   `read_block` includes code, inputs, outputs, calls, description,
   tests, and rules when Codecelot has them.
-- Tests and rules: `list_tests`, `list_rules`, `rule_templates`.
+- Tests and rules: `list_tests`, `list_native_tests`, `list_rules`, `rule_templates`.
 - Running app evidence: `network_errors`, `runtime_errors`,
   `live_events`, `network_performance`, `monitor_health`.
   Network tools return method, path, status, and timing evidence, not
@@ -66,6 +64,9 @@ dependency, build, `.git`, and `.codecelot` folders.
 
 - `run_tests` runs the same runner as the Unit tests tab, for the whole
   project or one file or block. Results light the graph.
+- Native suite: `list_native_tests` names the detected runner, the
+  user's chosen suite, and its exact command. Run it with
+  `run_native_tests` (no arguments); never guess a runner.
 - `check_rules` runs the same checker as the Rules tab, for the whole
   project or one file or block, and returns evidence per rule. Broken
   results carry `locations` (file, line, column, snippet); fix from

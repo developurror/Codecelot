@@ -96,8 +96,10 @@ func readToolDefinitions() []readToolDef {
 			InputSchema: toolSchema(map[string]any{"name": stringArg("Optional block name"), "file": stringArg("Optional file scope")})},
 		{Name: "relationships", Description: "File relationships: imports between project files and the blocks each file exports.",
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional file scope")})},
-		{Name: "list_tests", Description: "Unit tests in the project (spec cards and test() calls), optionally for one file or block.",
+		{Name: "list_tests", Description: "Unit tests in the project (spec cards and test() calls), optionally for one file or block. Also returns nativeSuites: the project's own test runner detected from package.json/project files (Vitest, Jest, pytest, go test, cargo test) with exact commands, and chosenSuite: the suite the user picked in the Unit tests panel. Use that suite and command; never guess a runner.",
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional source or test file"), "block": stringArg("Optional block name")})},
+		{Name: "list_native_tests", Description: "The project's native test suite: runners detected from package.json/project files (Vitest, Jest, pytest, go test, cargo test) with dir, exact command, and evidence, plus chosenSuite, the suite the user chose in the Unit tests panel (or the detected default). Run it with run_native_tests; never guess a runner or invent a command.",
+			InputSchema: toolSchema(map[string]any{})},
 		{Name: "list_rules", Description: "Rules blocks must obey, with honest check labels, contract clauses (pre/post/invariant/domain/model), template id, saved counterexamples replayed first, and validationIssues for poorly defined rules (empty domain, identifiers outside the domain, model mismatch) with plain fixes. Project rules plus per-block rules.",
 			InputSchema: toolSchema(map[string]any{"file": stringArg("Optional file scope"), "block": stringArg("Optional block name")})},
 		{Name: "rule_templates", Description: "List one-click contract rule templates (range, conservation, idempotence, sorted, no-duplicates, never-deletes, sequence-state, string-boundary). With template and optional input name, returns one editable rule object for that block input; templates are starting points, not claims, and adding/saving a rule stays a user/editor action.",
@@ -802,7 +804,23 @@ func (config serverConfig) executeReadTool(ctx context.Context, project, name st
 				result.Blocks = append(result.Blocks, blockRef{File: test["file"].(string), Name: block})
 			}
 		}
-		result.Data = map[string]any{"tests": tests}
+		nativeData, nativeSummary := nativeSuitesData(projectRoot)
+		result.Summary += "; " + nativeSummary
+		listData := map[string]any{
+			"tests":        tests,
+			"nativeSuites": nativeData["nativeSuites"],
+			"chosenSuite":  nativeData["chosenSuite"],
+			"choice":       nativeData["choice"],
+		}
+		if note, ok := nativeData["note"]; ok {
+			listData["nativeNote"] = note
+		}
+		result.Data = listData
+
+	case "list_native_tests":
+		data, summary := nativeSuitesData(projectRoot)
+		result.Summary = summary
+		result.Data = data
 
 	case "list_rules":
 		rules := collectToolRules(projectMetadata(projectRoot), argString(args, "file"), argString(args, "block"))

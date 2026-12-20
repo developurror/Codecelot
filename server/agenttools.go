@@ -52,9 +52,10 @@ var toolClass = map[string]string{
 	"project_status": "read", "list_checkpoints": "read", "monitor_health": "read",
 	"git_status": "read", "git_diff": "read", "git_log": "read",
 	"file_history": "read", "list_skills": "read",
-	"run_tests": "runChecks", "check_rules": "runChecks", "run_chain": "runChecks",
-	"proof_obligation": "read",
-	"edit_file":        "write", "write_file": "write", "propose_change": "write",
+	"run_tests": "runChecks", "run_native_tests": "runChecks", "check_rules": "runChecks", "run_chain": "runChecks",
+	"list_native_tests": "read",
+	"proof_obligation":  "read",
+	"edit_file":         "write", "write_file": "write", "propose_change": "write",
 	"apply_change": "write", "propose_skill_change": "write",
 	"git_stage": "write", "git_unstage": "write", "git_commit": "write",
 	"git_branch": "write", "git_init": "write",
@@ -136,6 +137,13 @@ func agentToolDefinitions() []readToolDef {
 		readToolDef{Name: "run_tests", Annotations: checkAnnotations,
 			Description: "Run the project's unit tests in the editor (same runner as the Unit tests tab), optionally for one file or block. Results light the graph.",
 			InputSchema: toolSchema(map[string]any{"file": fileArg, "block": blockArg})},
+		readToolDef{Name: "run_native_tests", Annotations: checkAnnotations,
+			Description: "Run the project's native test suite in the agent container (same runner and choice as the Unit tests panel): Vitest, Jest, pytest, go test, cargo test, or the user's custom command. With no arguments it runs the chosen suite from list_native_tests; never guess a runner. Optional runner (vitest/jest/pytest/go/cargo/custom) plus dir, or command for a custom argv line. Returns passed/failed/skipped counts and failure names; exit code decides pass/fail.",
+			InputSchema: toolSchema(map[string]any{
+				"runner":  stringArg("Optional runner override: vitest, jest, pytest, go, cargo, or custom"),
+				"dir":     stringArg("Optional project-relative folder for the override"),
+				"command": stringArg("Custom command line when runner is custom, run as words without a shell"),
+			})},
 		readToolDef{Name: "check_rules", Annotations: checkAnnotations,
 			Description: "Check the project's rules in the editor (same checker as the Rules tab), optionally for one file or block. Saved counterexamples replay first and new ones are saved on the rule. Broken results carry structured locations (file, line, column, snippet) to fix from. Poorly defined rules do not run; they return validationIssues with plain fixes and count as unchecked. Contract rules return evidence: cases run, seed, shrunk counterexample, drift guard, or the SMT obligation. Generated cases are never a proof; only a Z3 unsat earns a proof label: proof checked (code subset) when a simple pure JavaScript/TypeScript/Vue body was translated, proof checked (model) for a stated model, and a model that disagrees with the block is a stale-model failure. Rules may carry a language scope (javascript/typescript/vue/python/go/rust); promises a language cannot express are definition errors.",
 			InputSchema: toolSchema(map[string]any{"file": fileArg, "block": blockArg})},
@@ -621,12 +629,17 @@ func (config serverConfig) runBrowserJob(ctx context.Context, project, tool stri
 		delete(agentToolState.jobs, job.ID)
 		agentToolState.mu.Unlock()
 	}()
+	timeout := browserJobTimeout
+	if tool == "run_native_tests" {
+		// Native suites get the full command window plus pickup time.
+		timeout = browserJobTimeout + 4*time.Minute
+	}
 	select {
 	case outcome := <-job.outcome:
 		return outcome.result, outcome.err
 	case <-ctx.Done():
 		return readToolResult{}, fmt.Errorf("%s was cancelled while waiting for the editor", tool)
-	case <-time.After(browserJobTimeout):
+	case <-time.After(timeout):
 		return readToolResult{}, fmt.Errorf("%s did not run: the editor did not pick it up. Open the %s project in Codecelot and try again", tool, project)
 	}
 }
@@ -1585,9 +1598,9 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 			},
 		}, nil
 
-	case "run_tests", "check_rules", "run_chain", "proof_obligation":
+	case "run_tests", "run_native_tests", "check_rules", "run_chain", "proof_obligation":
 		summary := map[string]string{
-			"run_tests": "Run unit tests", "check_rules": "Check rules", "proof_obligation": "Export proof obligations",
+			"run_tests": "Run unit tests", "run_native_tests": "Run native test suite", "check_rules": "Check rules", "proof_obligation": "Export proof obligations",
 			"run_chain": "Run graph chain",
 		}[name]
 		if file := argString(args, "file"); file != "" {
@@ -1595,6 +1608,27 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 		}
 		if block := argString(args, "block"); block != "" {
 			summary += " for " + block
+		}
+		if name == "run_native_tests" {
+			runner := argString(args, "runner")
+			dir := argString(args, "dir")
+			command := argString(args, "command")
+			if runner != "" {
+				if _, known := nativeRunnerLabels[runner]; !known {
+					return preparedTool{}, fmt.Errorf("run_native_tests: runner must be vitest, jest, pytest, go, cargo, or custom; call list_native_tests for the detected and chosen suite")
+				}
+				summary += ": " + nativeRunnerLabels[runner]
+			}
+			if dir != "" && (strings.HasPrefix(dir, "/") || strings.Contains(dir, "..")) {
+				return preparedTool{}, fmt.Errorf("run_native_tests: dir must stay inside the project")
+			}
+			if command != "" && runner != "custom" {
+				return preparedTool{}, fmt.Errorf("run_native_tests: command is only for runner custom; omit both to run the chosen suite")
+			}
+			if runner == "custom" && command == "" {
+				// The editor falls back to the user's saved custom command.
+				summary += " (saved custom command)"
+			}
 		}
 		if name == "run_chain" {
 			blocks, err := chainBlockArgs(args)
