@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -140,5 +142,80 @@ func TestAlreadyDoneDetection(t *testing.T) {
 	}
 	if open := openPlanItems("demo"); len(open) != 1 || open[0].Text != "write docs" {
 		t.Fatalf("unrelated item must stay open: %+v", open)
+	}
+}
+
+// Live thrash regression: plan 3/4, only verify open, model calls
+// run_native_tests with no suite and repeats update_plan. The
+// server must auto-run verify_app, dedupe plan updates, and close
+// the plan without extra model rounds.
+func TestAutoVerifyAndPlanDedupe(t *testing.T) {
+	config, _, _, project := agentToolFixture(t)
+	app := fakeTodoAPI(t)
+	defer app.Close()
+	port := strings.TrimPrefix(app.URL, "http://127.0.0.1:")
+	write := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(project, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("package.json", `{"name":"todo-crud","type":"module","scripts":{"start":"node server.js"}}`)
+	write("server.js", "import http from 'node:http';\nhttp.createServer((req,res)=>res.end('ok')).listen("+port+");\n")
+	if target, ok := discoverAppTarget(project); !ok || target.url != "http://localhost:"+port || target.script != "start" {
+		t.Fatalf("app target: %+v %v", target, ok)
+	}
+	if segmentTokenBudget != 80000 {
+		t.Fatalf("segment budget %d, want lowered 80000", segmentTokenBudget)
+	}
+	ctx := context.Background()
+	call := func(name string, args map[string]any) readToolResult {
+		result, err := config.executeAgentTool(ctx, "demo", name, args)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return result
+	}
+	call("set_plan", map[string]any{"items": []any{
+		"Create server.js API", "Create frontend", "Update package.json start", "Verify app functionality and test suite"}})
+	recordAgentEdit("demo")
+	call("update_plan", map[string]any{"id": "1", "status": "done", "evidence": "server.js written"})
+	// Duplicate update: idempotent, first evidence kept.
+	dup := call("update_plan", map[string]any{"id": "1", "status": "done", "evidence": "again"})
+	if !strings.Contains(dup.Summary, "Duplicate update_plan ignored") {
+		t.Fatalf("duplicate update not deduped: %s", dup.Summary)
+	}
+	if agentPlan("demo")[0].Evidence != "server.js written" {
+		t.Fatalf("duplicate overwrote evidence: %+v", agentPlan("demo")[0])
+	}
+	// Duplicate set_plan keeps progress.
+	call("set_plan", map[string]any{"items": []any{
+		"Create server.js API", "Create frontend", "Update package.json start", "Verify app functionality and test suite"}})
+	if agentPlan("demo")[0].Status != "done" {
+		t.Fatalf("duplicate set_plan reset progress: %+v", agentPlan("demo"))
+	}
+	call("update_plan", map[string]any{"id": "2", "status": "done", "evidence": "index.html written"})
+	// Closing item 3 leaves only verify open: server auto-verifies.
+	result := call("update_plan", map[string]any{"id": "3", "status": "done", "evidence": "package.json updated"})
+	if !strings.Contains(result.Summary, "server auto-ran verify_app") ||
+		!strings.Contains(result.Summary, "CRUD smoke passed") ||
+		!strings.Contains(result.Summary, "Plan: 4/4 done") {
+		t.Fatalf("auto-verify on verify-only failed: %s", result.Summary)
+	}
+	if report := agentWorkReport("demo"); !report.Verified || len(report.OpenItems) != 0 {
+		t.Fatalf("plan should be closed and verified: %+v", report)
+	}
+
+	// Wrong-check substitution: run_native_tests, no suite, verify
+	// open -> server runs verify_app instead of failing the round.
+	resetAgentWork("demo")
+	call("set_plan", map[string]any{"items": []any{"Verify app functionality"}})
+	recordAgentEdit("demo")
+	result = call("run_native_tests", map[string]any{"command": "node --test"})
+	if result.Tool != "verify_app" || result.Status != "passed" ||
+		!strings.Contains(result.Summary, "server ran verify_app instead") {
+		t.Fatalf("native substitution failed: %+v", result)
+	}
+	if open := openPlanItems("demo"); len(open) != 0 {
+		t.Fatalf("verify item should auto-close: %+v", open)
 	}
 }
