@@ -1,10 +1,14 @@
 // Language servers (LSP) inside the agent container. One session per
-// project and language kind: TypeScript/JavaScript through
-// typescript-language-server (Apache-2.0) and Vue through Volar
-// (@vue/language-server, MIT). Project dependencies win when they can
+// project and language kind: TypeScript/JavaScript/React through
+// typescript-language-server (Apache-2.0), Vue through Volar
+// (@vue/language-server, MIT), Angular templates through ngserver
+// (@angular/language-server, MIT), C/C++ through clangd
+// (Apache-2.0 WITH LLVM-exception), and GDScript through the Godot
+// editor's own LSP over TCP. Project dependencies win when they can
 // run standalone; otherwise the servers bundled in the agent image are
-// used, with the project's own TypeScript and Vue types. No VS Code
-// extensions, proprietary or otherwise: LSP is the open standard.
+// used, with the project's own types. No VS Code extensions,
+// proprietary or otherwise: LSP is the open standard. See
+// docs/language-support-research.md for the plan and licences.
 //
 // Vue note: @vue/language-server 3.x only works in hybrid mode, where
 // it asks the client to forward tsserver requests to a TypeScript
@@ -15,6 +19,7 @@
 // named in the status note and the bundled server runs instead, still
 // against the project's TypeScript SDK and Vue types.
 import { spawn } from "node:child_process";
+import { connect } from "node:net";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -27,7 +32,7 @@ const maxDocumentsBytes = 8 * 1024 * 1024;
 const maxWorkspaceEditFiles = 100;
 const maxWorkspaceEdits = 2000;
 const requestTimeoutMs = 20000;
-const maxSessions = 4;
+const maxSessions = 6;
 
 // languageIdForPath names the LSP language for one file, "" when no
 // server here speaks it.
@@ -37,14 +42,23 @@ export function languageIdForPath(filePath) {
   if (/\.ts$/i.test(filePath)) return "typescript";
   if (/\.jsx$/i.test(filePath)) return "javascriptreact";
   if (/\.(js|mjs|cjs)$/i.test(filePath)) return "javascript";
+  if (/\.html$/i.test(filePath)) return "html";
+  if (/\.(cpp|cc|cxx|hpp|hh|hxx)$/i.test(filePath)) return "cpp";
+  if (/\.c$/i.test(filePath)) return "c";
+  if (/\.h$/i.test(filePath)) return "cpp";
+  if (/\.gd$/i.test(filePath)) return "gdscript";
   return "";
 }
 
-// serverKindForPath picks which server owns one file: "vue" or
-// "typescript", "" when neither does.
+// serverKindForPath picks which server owns one file: "vue",
+// "typescript" (also React), "angular" (templates), "cpp" (clangd),
+// or "gdscript" (Godot over TCP); "" when none does.
 export function serverKindForPath(filePath) {
   const languageId = languageIdForPath(filePath);
   if (languageId === "vue") return "vue";
+  if (languageId === "html") return "angular";
+  if (languageId === "cpp" || languageId === "c") return "cpp";
+  if (languageId === "gdscript") return "gdscript";
   return languageId ? "typescript" : "";
 }
 
@@ -105,7 +119,7 @@ export function bundledDir(env = process.env) {
 // { unavailable: "plain reason" } when nothing can run.
 export function resolveServer(projectDir, filePath, env = process.env) {
   const kind = serverKindForPath(filePath);
-  if (!kind) return { unavailable: `no language server for ${path.basename(filePath)} yet (TypeScript, JavaScript, and Vue only)` };
+  if (!kind) return { unavailable: `no language server for ${path.basename(filePath)} yet (TypeScript, JavaScript, React, Vue, Angular templates, C/C++, and GDScript)` };
   if (isSecretPath(filePath)) return { unavailable: "language server stays off secret files" };
   // Test hook: a fake server command as JSON, e.g.
   // {"typescript":["node","/tmp/fake-lsp.mjs"]}. Internal only.
@@ -118,6 +132,9 @@ export function resolveServer(projectDir, filePath, env = process.env) {
     } catch { /* fall through to real resolution */ }
   }
   const bundled = bundledDir(env);
+  if (kind === "gdscript") return resolveGodot(env);
+  if (kind === "cpp") return resolveClangd(projectDir, filePath, env);
+  if (kind === "angular") return resolveAngular(projectDir, filePath, bundled);
   const projectTypescript = findPackage(projectDir, filePath, "typescript");
   const bundledTypescript = path.join(bundled, "typescript");
   const tsdk = projectTypescript
@@ -175,6 +192,101 @@ export function resolveServer(projectDir, filePath, env = process.env) {
     serverLabel: `typescript-language-server ${packageVersion(path.join(bundled, "typescript-language-server"))} (bundled)`,
     note: projectTypescript ? "bundled server, project TypeScript" : "bundled server and TypeScript",
     tsdk, tsserverPath,
+  };
+}
+
+
+// majorOf reads the major number of a version string, 0 when unknown.
+function majorOf(version) {
+  return Number(String(version).split(".")[0]) || 0;
+}
+
+// resolveAngular decides the ngserver command for one template file.
+// Project copy wins; the bundled server runs only when its major
+// matches the project's @angular/core, because ngserver refuses or
+// misreads templates across majors. Anything else is named plainly.
+export function resolveAngular(projectDir, filePath, bundled) {
+  const core = findPackage(projectDir, filePath, "@angular/core");
+  const hasAngularJson = ancestorDirs(projectDir, filePath)
+    .some((dir) => existsSync(path.join(dir, "angular.json")));
+  if (!core && !hasAngularJson) {
+    return { unavailable: "no Angular project detected for this template (no angular.json or @angular/core); plain HTML has no language server here" };
+  }
+  if (!core) {
+    return { unavailable: "Angular project detected but dependencies are not installed (@angular/core missing); run the project install in the Build tab" };
+  }
+  const coreVersion = packageVersion(core);
+  const nodeModules = path.dirname(path.dirname(core));
+  const projectServer = findPackage(projectDir, filePath, "@angular/language-server");
+  const bundledServer = path.join(bundled, "@angular", "language-server");
+  const bundledVersion = packageVersion(bundledServer);
+  const useProject = Boolean(projectServer
+    && existsSync(path.join(projectServer, "bin", "ngserver")));
+  if (!useProject && majorOf(bundledVersion) !== majorOf(coreVersion)) {
+    return { unavailable: `Angular ${coreVersion} project needs @angular/language-server ${majorOf(coreVersion)}.x; bundled is ${bundledVersion || "missing"}. Install it in the project: npm install -D @angular/language-server@${majorOf(coreVersion)}` };
+  }
+  const serverDir = useProject ? projectServer : bundledServer;
+  const version = useProject ? packageVersion(projectServer) : bundledVersion;
+  // ngserver probes for typescript and @angular/language-service in
+  // these folders: project node_modules first, then the server's own
+  // nested copies, then the bundled ones.
+  const probes = [nodeModules, path.join(serverDir, "node_modules"), bundled]
+    .filter((dir, index, list) => list.indexOf(dir) === index).join(",");
+  return {
+    argv: [process.execPath, path.join(serverDir, "bin", "ngserver"), "--stdio",
+      "--tsProbeLocations", probes, "--ngProbeLocations", probes],
+    source: useProject ? "project" : "bundled",
+    serverLabel: `@angular/language-server ${version} (${useProject ? "project" : "bundled"})`,
+    note: "Angular templates; inline templates in .ts files use the TypeScript server",
+    tsdk: "", tsserverPath: "",
+  };
+}
+
+// resolveClangd finds clangd in the agent image. A compile database
+// (compile_commands.json) is what makes it understand a real project;
+// without one it still answers, with a note naming what is missing.
+export function resolveClangd(projectDir, filePath, env = process.env) {
+  const candidates = [env.CODECELOT_CLANGD, "/usr/bin/clangd", "/usr/local/bin/clangd"]
+    .filter(Boolean);
+  const binary = candidates.find((candidate) => existsSync(candidate));
+  if (!binary) {
+    return { unavailable: "clangd not in the agent image; rebuild it with docker compose --profile agent up --build" };
+  }
+  const databaseDir = ancestorDirs(projectDir, filePath)
+    .find((dir) => existsSync(path.join(dir, "compile_commands.json"))
+      || existsSync(path.join(dir, "build", "compile_commands.json")));
+  const argv = [binary, "--background-index=false"];
+  if (databaseDir) {
+    const inBuild = !existsSync(path.join(databaseDir, "compile_commands.json"));
+    argv.push(`--compile-commands-dir=${inBuild ? path.join(databaseDir, "build") : databaseDir}`);
+  }
+  return {
+    argv,
+    source: "bundled",
+    serverLabel: "clangd (bundled)",
+    note: databaseDir
+      ? "using compile_commands.json"
+      : "no compile_commands.json found: single-file answers only, project includes/macros (Unreal UCLASS and friends) need a generated database",
+    tsdk: "", tsserverPath: "",
+  };
+}
+
+// resolveGodot names the Godot editor LSP endpoint. Godot is the
+// server and must be running the project on the host; the agent
+// container reaches it through host.docker.internal (compose
+// extra_hosts), never by pretending container localhost is the host.
+export function resolveGodot(env = process.env) {
+  const host = env.CODECELOT_GODOT_LSP_HOST || "host.docker.internal";
+  const port = Number(env.CODECELOT_GODOT_LSP_PORT || 6005);
+  if (!/^[\w.-]+$/.test(host) || !(port > 0 && port < 65536)) {
+    return { unavailable: "Godot LSP host/port setting is not valid" };
+  }
+  return {
+    tcp: { host, port },
+    source: "host",
+    serverLabel: `Godot LSP (${host}:${port})`,
+    note: "connects to the Godot editor; open this project in Godot first",
+    tsdk: "", tsserverPath: "",
   };
 }
 
@@ -503,6 +615,31 @@ class LspSession {
     // Edits a command asked the client to apply, captured for the
     // editor to apply explicitly instead of the server writing files.
     this.capturedApplyEdits = [];
+    if (resolved.tcp) {
+      // Godot: the editor is the server, reached over TCP. Writes
+      // queue until the socket connects; a refused connection is the
+      // honest "Godot is not running this project" state.
+      this.socket = connect(resolved.tcp.port, resolved.tcp.host);
+      this.writeQueue = [];
+      this.socket.on("connect", () => {
+        for (const text of this.writeQueue) this.socket.write(text);
+        this.writeQueue = [];
+      });
+      this.socket.on("data", (chunk) => this.onData(chunk));
+      this.socket.on("error", (error) => {
+        this.dead = `Godot LSP not reachable at ${resolved.tcp.host}:${resolved.tcp.port} (${error.code || error.message}); open this project in Godot, then try again`;
+        for (const { reject } of this.pending.values()) reject(new Error(this.dead));
+        this.pending.clear();
+      });
+      this.socket.on("close", () => {
+        if (!this.dead) this.dead = "Godot LSP connection closed; is Godot still running this project?";
+        for (const { reject } of this.pending.values()) reject(new Error(this.dead));
+        this.pending.clear();
+      });
+      this.child = null;
+      return;
+    }
+    this.socket = null;
     this.child = spawn(resolved.argv[0], resolved.argv.slice(1), {
       cwd: projectDir,
       env: manager.childEnv(),
@@ -520,7 +657,13 @@ class LspSession {
 
   send(message) {
     const text = JSON.stringify(message);
-    this.child.stdin.write(`Content-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`);
+    const framed = `Content-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`;
+    if (this.socket) {
+      if (this.socket.readyState === "open") this.socket.write(framed);
+      else this.writeQueue.push(framed);
+    } else {
+      this.child.stdin.write(framed);
+    }
   }
 
   onData(chunk) {
@@ -602,7 +745,9 @@ class LspSession {
       this.ready = (async () => {
         const initializationOptions = this.kind === "vue"
           ? { vue: { hybridMode: false }, typescript: { tsdk: this.resolved.tsdk } }
-          : { tsserver: { fallbackPath: this.resolved.tsserverPath } };
+          : this.kind === "typescript"
+            ? { tsserver: { fallbackPath: this.resolved.tsserverPath } }
+            : {};
         await this.request("initialize", {
           processId: null,
           rootUri: fileUri(this.projectDir),
@@ -629,11 +774,18 @@ class LspSession {
         textDocument: { uri, languageId: languageIdForPath(filePath), version: 1, text },
       });
     } else if (existing.text !== text) {
+      const oldLines = existing.text.split("\n");
       existing.version += 1;
       existing.text = text;
       this.notify("textDocument/didChange", {
         textDocument: { uri, version: existing.version },
-        contentChanges: [{ text }],
+        contentChanges: [{
+          range: {
+            start: { line: 0, character: 0 },
+            end: { line: oldLines.length - 1, character: oldLines[oldLines.length - 1].length },
+          },
+          text,
+        }],
       });
     }
     this.lastUsed = Date.now();
@@ -682,7 +834,8 @@ class LspSession {
   }
 
   stop() {
-    try { this.child.kill("SIGKILL"); } catch { /* already gone */ }
+    try { this.socket?.destroy(); } catch { /* already gone */ }
+    try { this.child?.kill("SIGKILL"); } catch { /* already gone */ }
   }
 }
 

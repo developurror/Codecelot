@@ -457,3 +457,19 @@ test("lint leaves alignment, template literals, and <pre> whitespace alone", asy
   ].join("\n");
   assert.equal(lintCode(source, spaces), source);
 });
+
+test("highlighting follows the file: C++ and GDScript rules", async () => {
+  const { highlightCode, highlightKind } = await import("./editor.ts");
+  assert.equal(highlightKind("Player.cpp"), "cpp");
+  assert.equal(highlightKind("player.gd"), "gdscript");
+  assert.equal(highlightKind("App.tsx"), "script");
+  const cpp = highlightCode("#include <vector>\nclass Player { public: int hp; };\n", "Player.cpp");
+  assert.ok(cpp.some((t) => t.text.includes("#include") && t.className === "tok-keyword"));
+  assert.ok(cpp.some((t) => t.text === "class" && t.className === "tok-keyword"));
+  assert.ok(cpp.some((t) => t.text === "int" && t.className === "tok-keyword"));
+  const gd = highlightCode("# comment\n@export var speed := 10\nfunc _ready():\n\t$Sprite2D.show()\n", "player.gd");
+  assert.ok(gd.some((t) => t.text === "# comment" && t.className === "tok-comment"));
+  assert.ok(gd.some((t) => t.text === "@export" && t.className === "tok-keyword"));
+  assert.ok(gd.some((t) => t.text === "func" && t.className === "tok-keyword"));
+  assert.ok(gd.some((t) => t.text === "$Sprite2D" && t.className === "tok-property"));
+});

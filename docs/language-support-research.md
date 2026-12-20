@@ -1,6 +1,17 @@
 # Language support research
 
-Research date: 2026-12-20. This is a plan, not a claim that the new servers below already work in Codecelot.
+Research date: 2026-12-20.
+
+First draft built the same day: language registry (`src/languages.ts`,
+status list in Settings ▸ Linting), C++/GDScript highlighting, Angular
+ngserver routing (project copy wins; bundled 22.3.4 only on @angular/core
+major match, otherwise a plain install message), clangd in the agent
+image with compile-database detection, and GDScript over TCP to a
+running Godot (host.docker.internal:6005, honest unreachable state).
+Verified: ngserver template diagnostics/completion against a minimal
+Angular 22 project, fake-Godot TCP session, routing/version tests.
+Not yet: TextMate/tree-sitter grammars, Vue tsserver bridge, React
+graph polish, Unreal database/host decision, DAP.
 
 ## Short answer
 

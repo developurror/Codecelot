@@ -338,3 +338,161 @@ test("multi-file diagnostics, references, rename, and code actions", async () =>
   assert.deepEqual(shrunk.projectDiagnostics, []);
   for (const session of manager.sessions.values()) session.stop();
 });
+
+test("routing covers Angular templates, C++, GDScript, React", () => {
+  assert.equal(serverKindForPath("src/app/app.component.html"), "angular");
+  assert.equal(languageIdForPath("src/app/app.component.html"), "html");
+  assert.equal(serverKindForPath("Source/Player.cpp"), "cpp");
+  assert.equal(serverKindForPath("Source/Player.h"), "cpp");
+  assert.equal(languageIdForPath("Source/Player.c"), "c");
+  assert.equal(serverKindForPath("scripts/player.gd"), "gdscript");
+  assert.equal(serverKindForPath("src/App.tsx"), "typescript");
+});
+
+async function angularFixture(coreVersion, { projectServer = false, bundledVersion = "22.3.4" } = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), "codecelot-ng-"));
+  const bundled = await mkdtemp(path.join(tmpdir(), "codecelot-bundled-"));
+  await mkdir(path.join(root, "src/app"), { recursive: true });
+  await writeFile(path.join(root, "angular.json"), "{}");
+  const core = path.join(root, "node_modules/@angular/core");
+  await mkdir(core, { recursive: true });
+  await writeFile(path.join(core, "package.json"), JSON.stringify({ version: coreVersion }));
+  if (projectServer) {
+    const server = path.join(root, "node_modules/@angular/language-server");
+    await mkdir(path.join(server, "bin"), { recursive: true });
+    await writeFile(path.join(server, "package.json"), JSON.stringify({ version: coreVersion }));
+    await writeFile(path.join(server, "bin/ngserver"), "");
+  }
+  const bundledServer = path.join(bundled, "@angular/language-server");
+  await mkdir(path.join(bundledServer, "bin"), { recursive: true });
+  await writeFile(path.join(bundledServer, "package.json"), JSON.stringify({ version: bundledVersion }));
+  await writeFile(path.join(bundledServer, "bin/ngserver"), "");
+  return { root, bundled };
+}
+
+test("angular: bundled ngserver only on major match, project copy wins", async () => {
+  const match = await angularFixture("22.1.0");
+  const resolved = resolveServer(match.root, "src/app/app.component.html",
+    { CODECELOT_LSP_DIR: match.bundled });
+  assert.equal(resolved.source, "bundled");
+  assert.ok(resolved.argv.includes("--tsProbeLocations"));
+  assert.ok(resolved.argv.some((arg) => arg.endsWith("bin/ngserver")));
+
+  const mismatch = await angularFixture("19.2.0");
+  const refused = resolveServer(mismatch.root, "src/app/app.component.html",
+    { CODECELOT_LSP_DIR: mismatch.bundled });
+  assert.match(refused.unavailable, /needs @angular\/language-server 19\.x/);
+
+  const own = await angularFixture("19.2.0", { projectServer: true });
+  const project = resolveServer(own.root, "src/app/app.component.html",
+    { CODECELOT_LSP_DIR: own.bundled });
+  assert.equal(project.source, "project");
+});
+
+test("angular: plain HTML and uninstalled Angular are named, not faked", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "codecelot-html-"));
+  await mkdir(path.join(root, "src"), { recursive: true });
+  const plain = resolveServer(root, "src/index.html", {});
+  assert.match(plain.unavailable, /no Angular project detected/);
+  await writeFile(path.join(root, "angular.json"), "{}");
+  const uninstalled = resolveServer(root, "src/index.html", {});
+  assert.match(uninstalled.unavailable, /dependencies are not installed/);
+});
+
+test("cpp: clangd resolution names a missing compile database", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "codecelot-cpp-"));
+  await mkdir(path.join(root, "src"), { recursive: true });
+  const fakeClangd = path.join(root, "clangd");
+  await writeFile(fakeClangd, "");
+  const noDb = resolveServer(root, "src/main.cpp", { CODECELOT_CLANGD: fakeClangd });
+  assert.equal(noDb.argv[0], fakeClangd);
+  assert.match(noDb.note, /no compile_commands\.json/);
+  await writeFile(path.join(root, "compile_commands.json"), "[]");
+  const withDb = resolveServer(root, "src/main.cpp", { CODECELOT_CLANGD: fakeClangd });
+  assert.ok(withDb.argv.some((arg) => arg.startsWith("--compile-commands-dir=")));
+  const missing = resolveServer(root, "src/main.cpp", { CODECELOT_CLANGD: "/nope/clangd" });
+  // /usr/bin/clangd may exist on the test machine; either way it is
+  // a real binary or a plain rebuild message, never a fake server.
+  assert.ok(missing.unavailable ? /rebuild/.test(missing.unavailable) : missing.argv[0].endsWith("clangd"));
+});
+
+test("gdscript: Godot endpoint defaults and validation", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "codecelot-gd-"));
+  const resolved = resolveServer(root, "player.gd", {});
+  assert.deepEqual(resolved.tcp, { host: "host.docker.internal", port: 6005 });
+  const bad = resolveServer(root, "player.gd", { CODECELOT_GODOT_LSP_PORT: "99999" });
+  assert.match(bad.unavailable, /not valid/);
+});
+
+test("gdscript: unreachable Godot is an honest unavailable state", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "codecelot-gd-"));
+  const manager = new LspManager({
+    workspaceRoot: root,
+    projectDirFor: () => root,
+    childEnv: () => process.env,
+    env: { CODECELOT_GODOT_LSP_HOST: "127.0.0.1", CODECELOT_GODOT_LSP_PORT: "1" },
+  });
+  await assert.rejects(
+    manager.handle({ action: "document", project: "demo", path: "player.gd", text: "extends Node\n" }),
+    /Godot LSP not reachable/,
+  );
+  for (const session of manager.sessions.values()) session.stop();
+});
+
+test("gdscript: fake Godot LSP over TCP answers diagnostics and completion", async () => {
+  const { createServer } = await import("node:net");
+  const server = createServer((socket) => {
+    let buffer = Buffer.alloc(0);
+    const send = (message) => {
+      const text = JSON.stringify(message);
+      socket.write(`Content-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`);
+    };
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (true) {
+        const headerEnd = buffer.indexOf("\r\n\r\n");
+        if (headerEnd < 0) break;
+        const length = Number(buffer.slice(0, headerEnd).toString().match(/Content-Length: (\d+)/i)[1]);
+        if (buffer.length < headerEnd + 4 + length) break;
+        const message = JSON.parse(buffer.slice(headerEnd + 4, headerEnd + 4 + length).toString());
+        buffer = buffer.slice(headerEnd + 4 + length);
+        if (message.method === "initialize") {
+          send({ jsonrpc: "2.0", id: message.id, result: { capabilities: {} } });
+        } else if (message.method === "textDocument/didOpen") {
+          assert.equal(message.params.textDocument.languageId, "gdscript");
+          send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: {
+            uri: message.params.textDocument.uri,
+            diagnostics: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 7 } },
+              severity: 2, source: "gdscript", message: "unused" }],
+          } });
+        } else if (message.method === "textDocument/completion") {
+          send({ jsonrpc: "2.0", id: message.id, result: [{ label: "queue_free", kind: 2 }] });
+        }
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const root = await mkdtemp(path.join(tmpdir(), "codecelot-gd-"));
+  const manager = new LspManager({
+    workspaceRoot: root,
+    projectDirFor: () => root,
+    childEnv: () => process.env,
+    env: { CODECELOT_GODOT_LSP_HOST: "127.0.0.1", CODECELOT_GODOT_LSP_PORT: String(server.address().port) },
+  });
+  try {
+    const status = await manager.handle({
+      action: "document", project: "demo", path: "player.gd", text: "extends Node\n",
+    });
+    assert.equal(status.available, true);
+    assert.match(status.server, /Godot LSP/);
+    assert.equal(status.diagnostics[0].message, "unused");
+    const completion = await manager.handle({
+      action: "completion", project: "demo", path: "player.gd",
+      text: "extends Node\n", line: 0, character: 0,
+    });
+    assert.equal(completion.items[0].label, "queue_free");
+  } finally {
+    for (const session of manager.sessions.values()) session.stop();
+    server.close();
+  }
+});

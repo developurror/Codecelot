@@ -19,8 +19,42 @@ const keywords = new Set([
   "try", "typeof", "undefined", "var", "void", "while", "yield",
 ]);
 
-// highlightCode tokenizes JS/TS-ish source for the editor overlay.
-export function highlightCode(source: string): Token[] {
+const cppKeywords = new Set([
+  "alignas", "alignof", "auto", "bool", "break", "case", "catch", "char",
+  "class", "concept", "const", "constexpr", "consteval", "continue",
+  "decltype", "default", "delete", "do", "double", "else", "enum",
+  "explicit", "export", "extern", "false", "float", "for", "friend",
+  "goto", "if", "inline", "int", "long", "mutable", "namespace", "new",
+  "noexcept", "nullptr", "operator", "private", "protected", "public",
+  "requires", "return", "short", "signed", "sizeof", "static",
+  "static_assert", "static_cast", "dynamic_cast", "reinterpret_cast",
+  "const_cast", "struct", "switch", "template", "this", "throw", "true",
+  "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
+  "virtual", "void", "volatile", "while",
+]);
+
+const gdscriptKeywords = new Set([
+  "and", "as", "assert", "await", "break", "breakpoint", "class",
+  "class_name", "const", "continue", "elif", "else", "enum", "extends",
+  "false", "for", "func", "if", "in", "is", "match", "not", "null",
+  "or", "pass", "return", "self", "signal", "static", "super", "true",
+  "var", "void", "while", "yield",
+]);
+
+// highlightKind picks the keyword/comment rules for one file path.
+export function highlightKind(filePath = ""): "cpp" | "gdscript" | "script" {
+  if (/\.(cpp|cc|cxx|c|hpp|hh|hxx|h)$/i.test(filePath)) return "cpp";
+  if (/\.gd$/i.test(filePath)) return "gdscript";
+  return "script";
+}
+
+// highlightCode tokenizes source for the editor overlay. Keyword and
+// comment rules follow the file: C++ preprocessor lines, GDScript
+// # comments, @annotations and $NodePaths; JS/TS/Vue/React/Angular
+// templates keep the script rules.
+export function highlightCode(source: string, filePath = ""): Token[] {
+  const kind = highlightKind(filePath);
+  const words = kind === "cpp" ? cppKeywords : kind === "gdscript" ? gdscriptKeywords : keywords;
   const tokens: Token[] = [];
   let index = 0;
   const push = (text: string, className: string) => {
@@ -29,7 +63,16 @@ export function highlightCode(source: string): Token[] {
   while (index < source.length) {
     const rest = source.slice(index);
     let match: RegExpMatchArray | null;
-    if ((match = rest.match(/^\/\/[^\n]*/)) || (match = rest.match(/^\/\*[\s\S]*?\*\//))) {
+    if (kind === "cpp" && index === source.lastIndexOf("\n", index - 1) + 1
+      && (match = rest.match(/^\s*#[^\n]*/))) {
+      push(match[0], "tok-keyword");
+    } else if (kind === "gdscript" && (match = rest.match(/^#[^\n]*/))) {
+      push(match[0], "tok-comment");
+    } else if (kind === "gdscript" && (match = rest.match(/^@[A-Za-z_]\w*/))) {
+      push(match[0], "tok-keyword");
+    } else if (kind === "gdscript" && (match = rest.match(/^\$[A-Za-z_][\w/]*/))) {
+      push(match[0], "tok-property");
+    } else if ((match = rest.match(/^\/\/[^\n]*/)) || (match = rest.match(/^\/\*[\s\S]*?\*\//))) {
       push(match[0], "tok-comment");
     } else if ((match = rest.match(/^"(?:\\.|[^"\\\n])*"|^'(?:\\.|[^'\\\n])*'|^`(?:\\.|[^`\\])*`/))) {
       push(match[0], "tok-string");
@@ -39,7 +82,7 @@ export function highlightCode(source: string): Token[] {
       const word = match[0];
       const after = rest.slice(word.length);
       const before = source.slice(0, index).trimEnd();
-      if (keywords.has(word)) push(word, "tok-keyword");
+      if (words.has(word)) push(word, "tok-keyword");
       else if (before.endsWith(".")) push(word, /^\s*\(/.test(after) ? "tok-function" : "tok-property");
       else if (/^\s*\(/.test(after)) push(word, "tok-function");
       else if (/^[A-Z]/.test(word)) push(word, "tok-class");
@@ -55,8 +98,8 @@ export function highlightCode(source: string): Token[] {
 }
 
 // tokensByLine splits tokens into per-line token lists for the overlay.
-export function tokensByLine(source: string): Token[][] {
-  return tokensByLineWithMatches(source, [], -1);
+export function tokensByLine(source: string, filePath = ""): Token[][] {
+  return tokensByLineWithMatches(source, [], -1, null, filePath);
 }
 
 // tokensByLineWithMatches is tokensByLine plus find-match flags: tokens
@@ -69,10 +112,11 @@ export function tokensByLineWithMatches(
   matches: { start: number; end: number }[],
   currentIndex: number,
   peekHoverRange: { start: number; end: number } | null = null,
+  filePath = "",
 ): Token[][] {
   const lines: Token[][] = [[]];
   let offset = 0;
-  for (const token of highlightCode(source)) {
+  for (const token of highlightCode(source, filePath)) {
     const tokenStart = offset;
     offset += token.text.length;
     // Cut points inside this token: match starts/ends and newlines.
