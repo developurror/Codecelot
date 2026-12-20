@@ -1,148 +1,67 @@
 # Codecelot
 
-A code editor with a graph view of your code.
-Each block of code is a box. Boxes show what goes in and what comes out.
-Each box also holds its description, tests, rules, and speed numbers.
-AI help is optional. You can write everything by hand.
+Codecelot is a user-friendly code editor with visual tools that make
+programming easy and seamless. Your code is shown as boxes on a graph:
+each box is a component — a function, a piece of data, a class, a file,
+an API — with wires showing what goes in, what comes out, and what calls
+what. Every box also holds its description, its tests, its rules, and
+its speed numbers, so the logic stays easy to follow even in code you
+did not write.
 
-Runs on your computer. Your projects live in one workspace folder.
+You can write everything by hand. AI help is optional, and when you use
+it, the agent works in the same editor, with the same tools, under
+permissions you set.
 
-## Status
+Codecelot runs on your computer. Your projects live in one workspace
+folder, and only that folder is shared with the editor.
 
-Early. This repo has:
+<!-- Screenshots: the three screenshots added by hand belong here. -->
 
-- a workspace folder holding your projects, one folder per project
-- Project menu: new project, open project, Settings
-- a graph of the open file's code blocks, with wires for calls
-- a Project tree; the tree root is the project folder
-- an editor for the whole file, or one block at a time, with syntax
-  colours, find and replace, line tools, and remappable shortcuts
-  (Settings). Linting applies on save: tabs by default, imports first.
-  Nothing is rewritten while you type unless you opt in. Project
-  configs are read, never rewritten: Settings ▸ Linting lists the
-  EditorConfig, tsconfig, VS Code, ESLint, Prettier, Biome/Stylelint,
-  and Vite configs a project has (agent instruction files live in the Skills
-  tab), shows where each editor
-  rule came from, and applies EditorConfig/tsconfig basics (indent,
-  line endings, trim, final newline) on save. With the agent
-  container running, language servers (TypeScript, JavaScript, Vue)
-  add diagnostics in the editor, on graph blocks, and across the
-  project (Project chip in the editor strip), code completion
-  (Ctrl+Space, or type a dot), hover, go to definition (F12), peek
-  definition (Ctrl-hover a called function, Ctrl-click to preview it
-  sandwiched under the call line; Jump in the preview opens it),
-  rename (F2), references (Shift+F12), and code actions (Alt+Enter).
-  Rename and
-  code-action edits land unsaved, other files as drafts. The tools
-  button (Shift+Alt+F) runs the project's own Prettier, Biome, or
-  Stylelint in the agent container, only when clicked; results stay
-  unsaved. tsconfig `extends` chains and Vite aliases (read, never
-  run) feed import wires.
-  Diagnostics refresh only after typing pauses (or on save, in
-  Settings ▸ Linting), and completion waits a short pause too;
-  project servers and TypeScript win over the bundled ones, and
-  Settings ▸ Linting says which server is running or why not
-- visual groups, classes you can open, and export/import between files
-  from the Project panel: file badges count imports and exports, and
-  angular wires in the tree connect each importing file to its source
-  file (TypeScript and Vue files included, tsconfig aliases followed;
-  wires hide when the panel is slim, badges stay)
-- pop-out windows for the graph, editor, and side panel, kept in sync.
-  Unsaved drafts and chat history are kept in this browser
-- block descriptions and ports, saved in `.codecelot/project.json`
-  inside the project
-- side panel on the right, or the left if you prefer (Settings)
-- Run graph (Debugger panel): boxes show latest input, output or
-  error, and time. Step runs one block at a time so you can watch
-  values land; Reset starts stepping over.
-  Errors point at the exact line in the editor. Saving checks simple
-  type mistakes, like giving a true/false value a piece of text
-- unit tests in the matching test file beside the source
-  (`PostCard.vue` -> `PostCard.test.ts` with the suite's `expect`
-  assertions; Codecelot spec cards in `.test.js`), never inside the
-  component unless the project already uses in-source Vitest tests,
-  plus the project's native test suite (Vitest, Jest, pytest,
-  go test, cargo test, or a custom command) detected from its
-  files, chosen in the same panel, run in the agent container
-- rules per block and for the whole project, labelled by how they
-  were checked: static, runtime, generated cases (with shrunk
-  counterexamples, saved on the rule and replayed first), bounded
-  exhaustive over a small domain, proof checked (code subset) when
-  Z3 proves a translated simple pure JS/TS/Vue body, or proof
-  checked (model) when Z3 proves the stated result model — plus a
-  drift guard comparing the model with the actual block, so a stale
-  model fails loudly. Rules can be scoped to one language
-  (JavaScript/TypeScript/Vue/Python/Go/Rust); promises a language
-  cannot express, like uint in JavaScript, are flagged instead of
-  checked.
-  Contract rules state preconditions, postconditions, and
-  invariants over number, text, list, object, and operation-sequence
-  domains, with one-click templates (range, conservation,
-  idempotence, sorted, no duplicates, never deletes, and more);
-  generated cases are never called a proof. Pure TypeScript/Vue
-  functions run for contract rules in the agent container; blocks
-  using imports or side effects report not checked, with the reason
-- performance from runs: call counts, self time, graph heat view, budgets, baseline regressions, heap delta where measurable;
-  network response times per route (average, p95, max, error rate)
-- Debugger: run a graph chain (one selected block, or Shift-click
-  connected blocks to add steps), watch inputs and outputs per step,
-  use guessed mocks or captured real inputs, and see network errors
-  for the open file or selected chain from the running app.
-  Breakpoints (click a gutter line number or a block dot; optional
-  condition or logpoint message) pause between blocks with Continue /
-  Step / Stop — a line breakpoint pauses before its containing block
-  runs and points at the line, since a running function cannot freeze
-  mid-line. Watch pins and an evaluate box use safe read-only
-  expressions, every block records a plain-data snapshot you can scrub
-  without re-running, the call path lights numbered boxes and wires,
-  and Pause on error holds the error snapshot
-- Build: install dependencies in the agent container
-- Run: start a package or manual command in the agent container, or
-  copy the host command for compose/Dockerfile projects
-- Performance Monitor: agent preview embedded or in a separate
-  window, host-app localhost health/latency, and the full network
-  request list (click a request to inspect it, click again to close)
-- a Console panel with output from runs, tests, rules, and Debugger,
-  plus a real terminal: interactive bash sessions (prompt, colours,
-  Ctrl-C, arrow-key history, resize, several sessions) on a PTY in
-  the agent container, starting in the project folder
-- History panel: timeline snapshots of the open file (automatic on
-  edit pauses, save, and around agent writes; diff or restore any of
-  them) and Git (branch, stage, ignore untracked files, discard,
-  commit, push, pull, log, diff). No credentials are stored; commit
-  hooks are not run. Editor undo (Ctrl+Z) and redo are kept across
-  save and reload. The bottom status bar shows the branch (switch
-  there; long names shorten), sync and changed-file counts, and
-  language errors and warnings
-- Chat with your agent: direct model APIs (Google AI Studio,
-  OpenRouter, Groq, Meta, local Ollama, or any OpenAI-compatible
-  address). The agent uses the same tools you do: read files and
-  blocks, run tests, rules, and graph chains, edit files, and run the
-  project. Settings ▸ Agent sets what it may do without asking
-  (allow, ask, or deny per kind of tool); a checkpoint is saved before
-  every write or command, proposals show a diff for you to accept or
-  reject, and secret files like `.env` are always refused
-- optional auto-fix for errors, off by default
-- project ESLint diagnostics in the editor and on the graph (the
-  project's own ESLint and config, run in the agent container), with
-  a Fix with ESLint button and opt-in fix on save
-- Skills tab: three bundled skills (`CODECELOT.md` for working in
-  the editor, `RULE.md` for clean, safe, fast code and effective
-  rules, `TDD.md` for agreeing minimum specs/limits and writing
-  tests and rules first; always listed, on by default, load as-is)
-  plus every agent instruction file (`SKILLS.md`, `AGENTS.md`,
-  `CLAUDE.md`, Cursor rules, Copilot instructions, `skills/*.md`) in
-  one place — view, edit, add, Load all skills, or switch each one
-- optional agent container with the OpenCode harness: it edits inside
-  its container after a checkpoint you can restore; the terminal
-  shell also lives only in that container (no host, no Docker socket)
-- a small server, and a Docker setup that shares only the workspace folder
-- a small example project in `examples/todo-crud`
+## Tools
 
-Not here yet: other harnesses (Claude Code, Codex), language servers
-beyond TypeScript/JavaScript/Vue.
+- **Project** — your files as a tree, with import/export wires between
+  files. Draft a new component with the agent, or write it yourself.
+- **Editor** — whole file or one block at a time, syntax colours, find
+  and replace, remappable shortcuts. Linting applies on save, never
+  while you type. Language servers add diagnostics, completion, hover,
+  go-to-definition, peek definition, rename, references, and code
+  actions for TypeScript, JavaScript, and Vue.
+- **Graph** — boxes and wires for the open file. Click a box to edit it,
+  Shift-click connected boxes to build a chain, pop any view out into
+  its own window. Views can move between centre, left, right, top, and
+  bottom, and side views collapse.
+- **Unit tests** — test cards per block, kept in the matching test file
+  beside the source (`PostCard.vue` → `PostCard.test.ts`), plus your
+  project's own native suite (Vitest, Jest, pytest, go test, cargo
+  test, or a custom command), detected from its files and run for you.
+- **Rules** — promises your code must keep, per block or project-wide,
+  each labelled by how it was checked: static, runtime, generated
+  cases, bounded exhaustive, or proof checked with Z3. A poorly defined
+  rule is flagged, never silently passed.
+- **Performance** — call counts, self time, a graph heat view, budgets,
+  and baseline regressions from real runs, plus a Monitor for your
+  running app: preview, health, and network requests with timings.
+- **Debugger** — run a graph chain step by step, watch inputs and
+  outputs, pin values to track, set breakpoints and logpoints, scrub
+  snapshots, and see the call path light up on the graph.
+- **Build** — install your project's dependencies in the agent
+  container.
+- **Run** — start your project's dev commands and watch their logs.
+- **History** — automatic timeline snapshots of the open file (diff or
+  restore any of them) and Git: branch, stage, commit, push, pull, log.
+  Undo survives save and reload.
+- **Skills** — every agent instruction file in one place, plus three
+  bundled skills: `CODECELOT.md` (the editor itself), `RULE.md` (clean,
+  safe, fast code and checkable rules), and `TDD.md` (agree minimum
+  specs and limits, write tests and rules first). Switch each on or off.
+- **Chat** — talk to your agent. It can read, check, edit, and run the
+  project with the same tools you use; proposals show a diff for you to
+  accept or reject, and a checkpoint is saved before every write.
+- **Console** — output from runs, tests, rules, and the debugger, plus a
+  real interactive terminal in the agent container.
+- **About** — version, update instructions, and links.
 
-## Install and run
+## Install
 
 Docker must already be installed and running. Codecelot does not carry
 its own Docker; [docs/install-update.md](docs/install-update.md) explains
@@ -197,41 +116,39 @@ CODECELOT_UID=$(id -u) CODECELOT_GID=$(id -g) docker compose up --build
 Try the example: copy `examples/todo-crud` into your workspace folder,
 then pick it in the project picker.
 
-## Add an agent (optional)
+## Agent management (optional)
 
-1. Open Settings ▸ Providers.
-2. Add a cloud provider (Google AI Studio, OpenRouter, Groq, Meta, or
-   Custom cloud) or a local one (Ollama, llama.cpp, LM Studio). Add more
-   than one to compare models.
-3. Paste the API key once, or name an environment variable that holds it.
-   Local providers need no key.
-4. Test connection, then Save providers.
-5. Open Settings ▸ Agent. Pick Direct API, a saved provider, and a model.
-   Light, Standard, and Heavy jobs can each use a different provider/model.
-   If a model is rate-limited or busy, Codecelot falls back to the next
-   smaller tier and the answer says which model answered. Settings ▸
-   Agent shows today's token use and any models cooling down. The same
-   tab sets quotas (requests, tokens, or estimated cost, daily or
-   monthly): automatic tasks pause at the limit, manual turns ask first,
-   and fallback skips a model that would break a budget.
-6. Open Chat with your agent and ask. On normal turns the agent can call
-   tools itself: inspect files, blocks, tests, rules, errors, and
-   performance, run checks, edit files, and run the project. Replies
-   stream in as they are written, tool calls show as one collapsed
-   group and light the graph, and Stop ends a turn while keeping what
-   already arrived. Writes need the
-   agent container (below) for their checkpoint; without it the agent
-   can still read and propose changes. Draft turns use structured
-   output instead (some providers refuse tools and structured output
-   in one request).
-   Most providers use API style "Chat completions"; pick "Responses"
-   only when a provider asks for the newer OpenAI style. Muse Spark is
-   reached through the agent container below, not as a direct provider.
+Codecelot works fully without an agent. To add one:
+
+1. Open Settings ▸ Providers. Add a cloud provider (Google AI Studio,
+   OpenRouter, Groq, Meta, or Custom cloud) or a local one (Ollama,
+   llama.cpp, LM Studio). Paste the API key once, or name an
+   environment variable that holds it. Local providers need no key.
+   Test connection, then Save providers.
+2. Open Settings ▸ Agent. Pick Direct API, a saved provider, and a
+   model. Light, Standard, and Heavy jobs can each use a different
+   provider/model; if a model is rate-limited or busy, Codecelot falls
+   back to the next smaller tier and the answer says which model
+   answered. The same tab shows today's token use, models cooling
+   down, and quotas (requests, tokens, or estimated cost, daily or
+   monthly) that pause automatic tasks at the limit.
+3. Set what the agent may do without asking — allow, ask, or deny per
+   kind of tool. Secret files like `.env` are always refused, a
+   checkpoint is saved before every write or command, and proposals
+   show a diff for you to accept or reject.
+4. Open Chat and ask. Replies stream in, tool calls show as one
+   collapsed group and light the graph, and Stop ends a turn while
+   keeping what already arrived.
 
 Keys are stored outside the workspace, in a Docker volume named
-`codecelot-config`. They are never put in a project and never shown again.
+`codecelot-config`. They are never put in a project and never shown
+again. Free tiers may train on what you send; use throwaway code there.
 
-## Add the agent container (optional)
+### Agent container (optional, for harness agents and writes)
+
+Direct-API writes and the terminal need the agent container for their
+checkpoint; without it the agent can still read and propose changes.
+The container also runs the OpenCode harness:
 
 ```sh
 docker compose --profile agent up --build
@@ -239,42 +156,30 @@ docker compose exec agent opencode auth login
 ```
 
 Then open Settings ▸ Agent, set Route to Harness (OpenCode), and pick a
-harness model (default
-`opencode/muse-ember-1.1-free`, a free model). Muse Spark 1.3
-(`opencode/muse-spark-1.3`) is billed from your OpenCode balance or
-needs a Go subscription; with an empty balance it refuses. Free models
-end in `-free`. Check your login and models with
+harness model (default `opencode/muse-ember-1.1-free`, a free model).
+Muse Spark 1.3 (`opencode/muse-spark-1.3`) is billed from your
+OpenCode balance or needs a Go subscription; with an empty balance it
+refuses. Free models end in `-free`. Check your login and models with
 `docker compose exec agent opencode auth list` and
 `docker compose exec agent opencode models opencode`.
-The harness agent also gets Codecelot's tools over MCP, so it can
-inspect, check, edit, and run the same way the direct route does,
-under the same permission settings. The agent container sees only the workspace folder. It cannot see your
-home folder, SSH keys, or Docker. A checkpoint is saved before each
-harness turn, terminal command, and terminal session; restore it
-from the Chat panel.
-Harness logins live in a Docker volume named `agent-home`.
-Free tiers may train on what you send; use throwaway code there.
-A local provider can reach a model server on your computer
-(`host.docker.internal`); other providers cannot reach your home network.
 
-## Teach your agent (optional)
+The harness agent gets Codecelot's tools over MCP, under the same
+permission settings. The agent container sees only the workspace
+folder — not your home folder, SSH keys, or Docker. Harness logins live
+in a Docker volume named `agent-home`. A local provider can reach a
+model server on your computer (`host.docker.internal`); other providers
+cannot reach your home network.
+
+### Teach your agent
 
 A project can carry instructions for agents: `SKILLS.md`, `AGENTS.md`,
 `CLAUDE.md`, `.cursor/rules/*.md`, `.github/muse-instructions.md`,
-and any `skills/*.md` files. The **Skills** tab lists them all: view,
-edit, add new ones from the Add skill button, and switch which ones
-load with chat — Load all skills flips every switch, and a skill that
-is on is loaded (direct chat adds the enabled skills to the system
-prompt, capped at 32 KiB; harness chat is told to read exactly the
-enabled written files). Three bundled skills are always listed with a bundled badge and
-enabled by default, loading directly with no project file needed:
-`CODECELOT.md` explains Codecelot itself, `RULE.md` teaches
-clean, safe, fast code and checkable rules, and `TDD.md` teaches
-agreeing minimum specs (tests) and limits (rules) before coding,
-then writing both first. To customize one, Write a copy creates an editable file
-beside its bundled entry and loads the copy instead — only one
-version of each ever loads. The wand button asks your
-agent to improve a written skill; it proposes a change in chat and
+and any `skills/*.md` files. The **Skills** tab lists them all with the
+three bundled skills: view, edit, add, and switch which ones load with
+chat — a skill that is on is loaded. To customize a bundled skill,
+Write a copy creates an editable file beside it and loads the copy
+instead; only one version of each ever loads. The wand button asks
+your agent to improve a written skill; it proposes a change in chat and
 nothing is written until you accept it.
 
 ## Run without Docker
