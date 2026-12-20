@@ -1222,6 +1222,74 @@ function capturedProxyBody(text, contentType) {
   };
 }
 
+
+// probePreviewPath GETs one path on the previewed server, bounded.
+// Returns { status, contentType, text } or null when unreachable.
+async function probePreviewPath(port, appPath) {
+  let socket;
+  try { socket = await connectPreview(port); } catch { return null; }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => { socket.destroy(); resolve(null); }, 1500);
+    const done = (value) => { clearTimeout(timer); resolve(value); };
+    const upstream = httpRequest({
+      host: "localhost", port, method: "GET", path: appPath,
+      headers: { host: `localhost:${port}`, accept: "application/json" },
+      createConnection: () => socket,
+    }, (reply) => {
+      const chunks = [];
+      let total = 0;
+      reply.on("data", (chunk) => { if (total < 65536) chunks.push(chunk); total += chunk.length; });
+      reply.on("end", () => done({
+        status: reply.statusCode || 0,
+        contentType: String(reply.headers["content-type"] || ""),
+        text: Buffer.concat(chunks).toString("utf8"),
+      }));
+      reply.on("error", () => done(null));
+    });
+    upstream.on("error", () => done(null));
+    upstream.end();
+  });
+}
+
+// previewRootFallback answers a bare "Cannot GET /" (or empty 404) at
+// the preview root: a server-rendered/API-only app has no page there.
+// Probe the usual JSON spots; list endpoints when found, else say so
+// plainly instead of a blank frame. Custom 404 pages pass through.
+async function previewRootFallback(port) {
+  for (const appPath of ["/openapi.json", "/api/docs", "/api", "/api/health"]) {
+    const probe = await probePreviewPath(port, appPath);
+    if (!probe || probe.status >= 400) continue;
+    let parsed;
+    try { parsed = JSON.parse(probe.text); } catch { continue; }
+    const endpoints = parsed && typeof parsed === "object" && parsed.paths
+      ? Object.entries(parsed.paths).flatMap(([path, methods]) =>
+          Object.keys(methods || {}).map((method) => `${method.toUpperCase()} ${path}`))
+      : Array.isArray(parsed?.endpoints) ? parsed.endpoints : undefined;
+    return {
+      status: 200,
+      contentType: "application/json; charset=utf-8",
+      body: JSON.stringify({
+        codecelotPreview: "This server has no page at /, but its API answered.",
+        api: appPath,
+        ...(endpoints ? { endpoints } : { response: parsed }),
+      }, null, 2) + "\n",
+    };
+  }
+  return {
+    status: 404,
+    contentType: "text/plain; charset=utf-8",
+    body: `Cannot GET /\n\nThe server on port ${port} is running, but it has no page at / ` +
+      "and no JSON API answered at /api, /api/docs, /api/health, or /openapi.json. " +
+      "Open a path it does serve (for example /api/todos) in the preview address.\n",
+  };
+}
+
+function isBareRoot404(status, appPath, method, accept, bodyText) {
+  return status === 404 && appPath === "/" && method === "GET"
+    && String(accept || "").includes("text/html")
+    && (/Cannot GET \//.test(bodyText) || bodyText.trim() === "");
+}
+
 // proxyPreviewHttp forwards one HTTP request to the dev server and
 // records it as a live event for graph lighting.
 async function proxyPreviewHttp(request, response, target, search) {
@@ -1302,6 +1370,29 @@ async function proxyPreviewHttp(request, response, target, search) {
         } : null);
     };
     if (!wantsBody) record();
+    if (!isHtml && status === 404 && target.appPath === "/" && request.method === "GET"
+      && String(headers.accept || "").includes("text/html") && !reply.headers["content-encoding"]) {
+      const chunks = [];
+      let total = 0;
+      reply.on("data", (chunk) => { if (total < 65536) chunks.push(chunk); total += chunk.length; });
+      reply.on("end", () => {
+        const bodyText = Buffer.concat(chunks).toString("utf8");
+        if (wantsBody) record({ ...capturedProxyBody(bodyText, contentType), responseSize: total });
+        if (isBareRoot404(status, target.appPath, request.method, headers.accept, bodyText)) {
+          void previewRootFallback(target.port).then((fallback) => {
+            response.writeHead(fallback.status, { "Content-Type": fallback.contentType });
+            response.end(fallback.body);
+          });
+          return;
+        }
+        const replyHeaders = { ...reply.headers };
+        delete replyHeaders["content-length"];
+        response.writeHead(status, replyHeaders);
+        response.end(bodyText);
+      });
+      reply.on("error", () => response.destroy());
+      return;
+    }
     if (!isHtml) {
       response.writeHead(status, reply.headers);
       if (!wantsBody) {
@@ -1368,6 +1459,14 @@ async function proxyPreviewHttp(request, response, target, search) {
     reply.on("end", () => {
       if (streaming) { response.end(); return; }
       const originalHtml = Buffer.concat(chunks).toString("utf8");
+      if (isBareRoot404(status, target.appPath, request.method, headers.accept, originalHtml)) {
+        if (wantsBody) record({ ...capturedProxyBody(originalHtml, contentType), responseSize: total });
+        void previewRootFallback(target.port).then((fallback) => {
+          response.writeHead(fallback.status, { "Content-Type": fallback.contentType });
+          response.end(fallback.body);
+        });
+        return;
+      }
       if (wantsBody) {
         record({
           ...capturedProxyBody(originalHtml, contentType),

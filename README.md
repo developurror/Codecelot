@@ -55,6 +55,10 @@ folder, and only that folder is shared with the editor.
 - **Build** — install your project's dependencies in the agent
   container.
 - **Run** — start your project's dev commands and watch their logs.
+  Server-rendered and API-only Node servers preview too: the port is
+  read from the entry file or the server's own log line, and a bare
+  `Cannot GET /` root answers with the API's endpoints as JSON when
+  it has one, plain text when it does not.
 - **History** — automatic timeline snapshots of the open file (diff or
   restore any of them) and Git: branch, stage, commit, push, pull, log.
   Undo survives save and reload.

@@ -115,7 +115,7 @@ import {
 } from "./performance.ts";
 import type { PureBlockBatchResult } from "./runner.ts";
 import type { StepRun } from "./runner.ts";
-import { agentPreviewUrl, detectInstallTargets, detectRunConfigs, filterRunConfigs, installStatusOf, isRunConfigPath, portFromUrl, runStatusOf, type InstallTarget, type ManualRunCommand, type RunConfig, type RunStatus } from "./projectRun.ts";
+import { agentPreviewUrl, detectInstallTargets, detectRunConfigs, filterRunConfigs, installStatusOf, isRunConfigPath, portFromLogs, portFromUrl, runStatusOf, type InstallTarget, type ManualRunCommand, type RunConfig, type RunStatus } from "./projectRun.ts";
 import {
   allowedSlots,
   cancelPending,
@@ -5184,8 +5184,18 @@ export function App() {
         const response = await fetch(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}`);
         if (response.ok) files.push({ path, text: await response.text() });
       }
+      // Plain Node servers (node server.js) name no port in the script;
+      // fetch likely entry files so their listen port can be read.
+      const sourcePaths = entries
+        .filter((entry) => entry.kind === "file" && /(^|\/)(server|index|app|main)\.(mjs|cjs|js|mts|cts|ts)$/.test(entry.path) && !entry.path.includes("node_modules/"))
+        .map((entry) => entry.path).slice(0, 40);
+      const sourceFiles = [];
+      for (const path of sourcePaths) {
+        const response = await fetch(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(path)}`);
+        if (response.ok) sourceFiles.push({ path, text: (await response.text()).slice(0, 200000) });
+      }
       if (cancelled) return;
-      const configs = detectRunConfigs(project, files);
+      const configs = detectRunConfigs(project, files, sourceFiles);
       setRunConfigs(configs);
       setInstallTargets(detectInstallTargets(
         entries.filter((entry) => entry.kind === "file").map((entry) => entry.path),
@@ -5437,8 +5447,13 @@ export function App() {
     // Agent preview buttons appear while a command with a known port is
     // running: embed here, or a separate browser window like a pop-out.
     const agentPreviewButtons = (url: string, label: string, running: AgentProcess | undefined) => {
-      const port = portFromUrl(url);
-      if (!running || !port) return null;
+      // Known monitor URL first; otherwise the address the running
+      // server printed (SSR/API servers often only announce it there).
+      const port = portFromUrl(url) ?? (running ? portFromLogs(running.logs) : undefined);
+      if (!running) return null;
+      if (!port) {
+        return <span className="panelText">Preview appears once the server prints its localhost address, or add a monitor URL.</span>;
+      }
       const previewUrl = agentPreviewUrl(port, window.location, settings.captureLiveBodies);
       return (
         <>
