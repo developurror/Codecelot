@@ -1299,6 +1299,15 @@ func (config serverConfig) applyFileChange(ctx context.Context, project, project
 		_ = os.Remove(tempPath)
 		return readToolResult{}, err
 	}
+	// Read back before reporting applied: a write that cannot be
+	// verified in the file must not be claimed as done.
+	verified, err := os.ReadFile(absolute)
+	if err != nil || string(verified) != change.newText {
+		if err != nil {
+			return readToolResult{}, fmt.Errorf("wrote %s but could not verify it afterwards: %w", change.path, err)
+		}
+		return readToolResult{}, fmt.Errorf("wrote %s but the file does not contain the applied change; not reporting it as applied", change.path)
+	}
 	// Timeline snapshots bracket the agent write, same as a user save:
 	// the state before and the state after both stay restorable.
 	if change.exists {
@@ -1310,11 +1319,11 @@ func (config serverConfig) applyFileChange(ctx context.Context, project, project
 		verb = "Created"
 	}
 	return readToolResult{
-		Summary: fmt.Sprintf("%s %s (%d bytes). Checkpoint %s made first; Restore undoes it.",
+		Summary: fmt.Sprintf("%s %s (%d bytes) and verified it there. Checkpoint %s made first; Restore undoes it.",
 			verb, change.path, len(change.newText), checkpointID(checkpoint)),
 		Data: map[string]any{
 			"path": change.path, "created": !change.exists,
-			"bytes": len(change.newText), "checkpoint": checkpoint, "diff": change.diff,
+			"bytes": len(change.newText), "verified": true, "checkpoint": checkpoint, "diff": change.diff,
 		},
 		Blocks: touchedBlocks(change.path, change.newText),
 		Files:  []string{change.path}, Edited: true,

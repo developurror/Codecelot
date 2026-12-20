@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyProposalToText, normalizeProposal, proposalActionLabel, proposalSummary, ruleFromProposal, stripEchoedInstructions, testPlacementIssues } from "./proposals.ts";
+import { applyProposalToText, normalizeProposal, proposalActionLabel, proposalCodePresent, proposalSummary, ruleFromProposal, stripEchoedInstructions, testPlacementIssues } from "./proposals.ts";
 
 const catFile = `class Cat {
 \tconstructor(color) {
@@ -318,4 +318,33 @@ test("test placement: assertTrue is not defined in a native .test.ts", () => {
     { file: "src/math.test.js", mode: "append", newCode: 'test("adds", () => { assertTrue(true); });' },
     { nativeRunner: "vitest" },
   ).length, 1);
+});
+
+test("append to existing native test file is present and retry does not duplicate", () => {
+  const existing = "import { expect, it } from \"vitest\";\n\nit('old', () => { expect(true).toBe(true); });\n";
+  const proposal = {
+    file: "client/src/components/PostCard.test.ts",
+    mode: "append",
+    newCode: "it('renders a post with title', () => { expect('Title').toContain('Title'); });",
+  };
+  const next = applyProposalToText(existing, proposal);
+  assert.ok(next.startsWith(existing));
+  assert.equal(proposalCodePresent(next, proposal), true);
+  assert.equal(proposalCodePresent(existing, proposal), false);
+  assert.equal(applyProposalToText(next, proposal), next);
+  assert.equal(next.match(/renders a post with title/g).length, 1);
+});
+
+test("node append and replace verify; missing replace target refuses", () => {
+  const base = "function oldNode() { return 1; }\n";
+  const append = { file: "main.js", mode: "append", newCode: "function newNode() { return 2; }" };
+  const appended = applyProposalToText(base, append);
+  assert.equal(proposalCodePresent(appended, append), true);
+  assert.equal(applyProposalToText(appended, append), appended);
+  const replace = { file: "main.js", mode: "replace", blockName: "oldNode", newCode: "function oldNode() { return 3; }" };
+  assert.equal(proposalCodePresent(applyProposalToText(base, replace), replace), true);
+  assert.throws(
+    () => applyProposalToText(base, { ...replace, blockName: "missingNode" }),
+    /that block was not found.*Nothing was changed/,
+  );
 });

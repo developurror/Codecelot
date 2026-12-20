@@ -4,7 +4,7 @@ import { OcelotMark } from "./OcelotMark.tsx";
 // xterm.js is heavy; load the terminal panel only when Console opens.
 const TerminalPanel = lazy(() =>
   import("./TerminalPanel.tsx").then((module) => ({ default: module.TerminalPanel })));
-import { applyProposalToText, formatTestPlacementIssues, normalizeProposal, proposalActionLabel, proposalSummary, ruleFromProposal, stripEchoedInstructions, testPlacementIssues, type ProposalMode, type TestPlacementIssue } from "./proposals.ts";
+import { applyProposalToText, formatTestPlacementIssues, isAppendProposal, normalizeProposal, proposalActionLabel, proposalCodePresent, proposalSummary, ruleFromProposal, stripEchoedInstructions, testPlacementIssues, type ProposalMode, type TestPlacementIssue } from "./proposals.ts";
 import {
   chainJobResult, diffLines, firstChainValues, permissionRows, ruleJobResult,
   testJobResult, testMatchesJob, withPermission,
@@ -1570,19 +1570,30 @@ export function App() {
     }
   }, [log]);
 
+  // saveMetadata writes project.json and reads it back before the UI
+  // may call anything saved/applied. A failed write keeps old state.
   const saveMetadata = useCallback(
-    async (next: ProjectMeta) => {
-      metadataRef.current = next;
-      setMetadata(next);
-      if (!project) return;
+    async (next: ProjectMeta): Promise<boolean> => {
+      if (!project) return false;
+      const body = JSON.stringify(next, null, 2);
       try {
         await apiJson(
           `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(".codecelot/project.json")}`,
-          { method: "PUT", body: JSON.stringify(next, null, 2) },
+          { method: "PUT", body },
         );
+        const verify = await fetch(
+          `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(".codecelot/project.json")}`,
+        );
+        if (!verify.ok || await verify.text() !== body) {
+          throw new Error("metadata was not verified in .codecelot/project.json after writing");
+        }
       } catch (error) {
         log(error instanceof Error ? error.message : "could not save metadata");
+        return false;
       }
+      metadataRef.current = next;
+      setMetadata(next);
+      return true;
     },
     [project, log],
   );
@@ -4005,13 +4016,10 @@ export function App() {
   async function saveRulesAction() {
     setBusy("Saving rules");
     try {
-      if (scopeName) {
-        const key = metaKey(currentFile, scopeName);
-        await saveMetadata({ ...metadata, blockRules: { ...metadata.blockRules, [key]: ruleDraft } });
-      } else {
-        await saveMetadata({ ...metadata, projectRules: ruleDraft });
-      }
-      log(scopeName ? `Saved rules for ${scopeName}.` : "Saved project rules.");
+      const saved = scopeName
+        ? await saveMetadata({ ...metadata, blockRules: { ...metadata.blockRules, [metaKey(currentFile, scopeName)]: ruleDraft } })
+        : await saveMetadata({ ...metadata, projectRules: ruleDraft });
+      if (saved) log(scopeName ? `Saved rules for ${scopeName}.` : "Saved project rules.");
     } finally {
       setBusy("");
     }
@@ -4026,13 +4034,10 @@ export function App() {
       : metadata.projectRules;
   }
 
-  async function persistScopeRules(rules: Rule[]) {
-    if (scopeName) {
-      const key = metaKey(currentFile, scopeName);
-      await saveMetadata({ ...metadata, blockRules: { ...metadata.blockRules, [key]: rules } });
-    } else {
-      await saveMetadata({ ...metadata, projectRules: rules });
-    }
+  async function persistScopeRules(rules: Rule[]): Promise<boolean> {
+    return scopeName
+      ? saveMetadata({ ...metadata, blockRules: { ...metadata.blockRules, [metaKey(currentFile, scopeName)]: rules } })
+      : saveMetadata({ ...metadata, projectRules: rules });
   }
 
   // toggleRule flips one card's switch and persists it right away, so
@@ -4042,7 +4047,7 @@ export function App() {
     setRuleDraft(ruleDraft.map((entry, at) => (at === index ? { ...entry, enabled } : entry)));
     const saved = savedScopeRules();
     if (index >= saved.length) return;
-    await persistScopeRules(saved.map((entry, at) => (at === index ? { ...entry, enabled } : entry)));
+    if (!await persistScopeRules(saved.map((entry, at) => (at === index ? { ...entry, enabled } : entry)))) return;
     log(`Rule ${enabled ? "on" : "off"}: ${ruleDraft[index]?.text || "untitled rule"}${enabled ? "" : " (skipped when checking)"}.`);
   }
 
@@ -4055,9 +4060,7 @@ export function App() {
       .filter((at) => at !== index)
       .map((at) => (at > index ? at - 1 : at))));
     const saved = savedScopeRules();
-    if (index < saved.length) {
-      await persistScopeRules(saved.filter((_, at) => at !== index));
-    }
+    if (index < saved.length && !await persistScopeRules(saved.filter((_, at) => at !== index))) return;
     log(`Rule removed: ${removed?.text || "untitled rule"}.`);
   }
 
@@ -4068,11 +4071,9 @@ export function App() {
       at === index ? { ...entry, savedCounterexamples: [] } : entry
     )));
     const saved = savedScopeRules();
-    if (index < saved.length) {
-      await persistScopeRules(saved.map((entry, at) => (
-        at === index ? { ...entry, savedCounterexamples: [] } : entry
-      )));
-    }
+    if (index < saved.length && !await persistScopeRules(saved.map((entry, at) => (
+      at === index ? { ...entry, savedCounterexamples: [] } : entry
+    )))) return;
     log("Saved counterexamples cleared for this rule.");
   }
 
@@ -7539,7 +7540,8 @@ export function App() {
   async function reloadAfterAgentEdit(editedFiles: string[]) {
     const startProject = project;
     await loadEntries(startProject);
-    const loaded = await loadProjectFiles(startProject);
+    const { runnable, sources, liveSources } = await fetchProjectFiles(startProject);
+    const loaded = [...sources, ...liveSources, ...runnable];
     if (projectRef.current !== startProject) return;
     if (editedFiles.includes(".codecelot/project.json")) {
       const meta = await loadMetadata(startProject);
@@ -8487,14 +8489,41 @@ export function App() {
       }
       const currentMeta = metadataRef.current;
       const key = proposal.blockName ? metaKey(currentFile, proposal.blockName) : "project";
+      // Rules append to fresh disk metadata, not a stale in-memory copy:
+      // otherwise Accept could show a rule that reload then loses, or
+      // overwrite rules saved since this chat closure was created.
+      let diskRules: { blockRules: Record<string, Rule[]>; projectRules: Rule[] } =
+        { blockRules: {}, projectRules: [] };
+      const diskResponse = await fetch(
+        `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(".codecelot/project.json")}`,
+      );
+      if (diskResponse.ok) {
+        try {
+          const parsed = JSON.parse(await diskResponse.text()) as Partial<ProjectMeta>;
+          diskRules = {
+            blockRules: parsed.blockRules ?? {},
+            projectRules: parsed.projectRules ?? [],
+          };
+        } catch {
+          throw new Error(".codecelot/project.json is not valid JSON; the rule was not added. Fix that file first.");
+        }
+      } else if (diskResponse.status !== 404) {
+        throw new Error(`could not read .codecelot/project.json before adding the rule (${diskResponse.status}); nothing was added.`);
+      }
       const existing = proposal.blockName
-        ? (currentMeta.blockRules[key] ?? [])
-        : currentMeta.projectRules;
-      const rules = [...existing, rule];
+        ? (diskRules.blockRules[key] ?? [])
+        : diskRules.projectRules;
+      const duplicateIndex = existing.findIndex(
+        (entry) => JSON.stringify(entry) === JSON.stringify(rule),
+      );
+      const ruleIndex = duplicateIndex >= 0 ? duplicateIndex : existing.length;
+      const rules = duplicateIndex >= 0 ? existing : [...existing, rule];
       const nextMeta: ProjectMeta = proposal.blockName
-        ? { ...currentMeta, blockRules: { ...currentMeta.blockRules, [key]: rules } }
-        : { ...currentMeta, projectRules: rules };
-      await saveMetadata(nextMeta);
+        ? { ...currentMeta, blockRules: { ...diskRules.blockRules, [key]: rules }, projectRules: diskRules.projectRules }
+        : { ...currentMeta, blockRules: diskRules.blockRules, projectRules: rules };
+      if (!await saveMetadata(nextMeta)) {
+        throw new Error("Rule was not verified in .codecelot/project.json, so it is not marked applied.");
+      }
       // Show the accepted rule in the card list at once. A project
       // rule clears the block selection so Project rules is the list
       // on screen; a block rule selects that block when it is here.
@@ -8509,16 +8538,16 @@ export function App() {
         }
       }
       setRuleDraft(rules);
-      setExpandedRules(new Set([rules.length - 1]));
+      setExpandedRules(new Set([ruleIndex]));
       const results = await checkRulesAction({ meta: nextMeta, fromAgent: true });
-      const result = results.find((entry) => entry.ruleKey === key && entry.ruleIndex === rules.length - 1)
+      const result = results.find((entry) => entry.ruleKey === key && entry.ruleIndex === ruleIndex)
         ?? results.find((entry) => entry.rule.text === rule.text && entry.rule.kind === rule.kind);
       const verdict = !result ? "not checked"
         : result.ok === true ? "held"
           : result.ok === false ? "broken" : "not checked";
       const summary = result
-        ? `Rule added to .codecelot/project.json and checked: ${verdict} (${result.label}) — ${result.detail}`
-        : "Rule added to .codecelot/project.json; check produced no result for it.";
+        ? `Rule verified in .codecelot/project.json and checked: ${verdict} (${result.label}) — ${result.detail}`
+        : "Rule verified in .codecelot/project.json; check produced no result for it.";
       log(summary);
       return { ok: result?.ok === true, summary };
     }
@@ -8532,10 +8561,37 @@ export function App() {
       throw new Error(`Test placement needs fixing before it can be applied: ${formatTestPlacementIssues(liveTestIssues)} Nothing was changed.`);
     }
     const isTestFile = /\.(test|spec)\.(js|mjs|cjs|jsx|ts|mts|cts|tsx)$/.test(proposal.file);
-    const existing = projectFiles.find((file) => file.path === proposal.file);
-    let baseText = existing?.text ?? "";
-    let fileExisted = Boolean(existing);
-    if (!existing) {
+    const appendProposal = isAppendProposal(proposal);
+    // Unsaved text is the real base for an append. Writing from stale
+    // disk text, then leaving the dirty editor on screen, made an
+    // applied test invisible and let a later save overwrite it.
+    // Replace/file proposals refuse a dirty target instead of clobbering it.
+    const targetPrefix = `${project}::${proposal.file}::`;
+    const wholeDraft = draftsRef.current.get(`${targetPrefix}whole`);
+    const sliceDrafts = [...draftsRef.current.keys()].filter(
+      (key) => key.startsWith(targetPrefix) && !key.endsWith("::whole"),
+    );
+    const currentTargetDirty = proposal.file === currentFile && isDirty;
+    const targetDirty = currentTargetDirty || wholeDraft !== undefined || sliceDrafts.length > 0;
+    if (targetDirty && !appendProposal) {
+      throw new Error(`${proposal.file} has unsaved edits. Save or discard them before applying this proposal; nothing was changed.`);
+    }
+    const currentSliceKey = proposal.file === currentFile && editorMode === "member" && selectedMember
+      ? `${targetPrefix}${selectedMember.className}.${selectedMember.memberName}`
+      : proposal.file === currentFile && editorMode === "block" && selectedBlock
+        ? `${targetPrefix}${selectedBlock.id}` : "";
+    if (sliceDrafts.some((key) => key !== currentSliceKey)) {
+      throw new Error(`${proposal.file} has an unsaved block draft. Save or discard it before applying this proposal; nothing was changed.`);
+    }
+    let baseText = "";
+    let fileExisted = false;
+    if (currentTargetDirty) {
+      baseText = lspWholeText;
+      fileExisted = true;
+    } else if (wholeDraft !== undefined) {
+      baseText = wholeDraft;
+      fileExisted = true;
+    } else {
       const response = await fetch(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(proposal.file)}`);
       if (response.ok) {
         baseText = await response.text();
@@ -8545,6 +8601,7 @@ export function App() {
       }
     }
     if (isTestFile && !baseText.trim()) baseText = "// Unit tests.\n";
+    const alreadyPresent = appendProposal && proposalCodePresent(baseText, proposal);
     // Append mode never replaces an existing block, even when blockName
     // matches one; a duplicate declared name throws before any write.
     const nextText = applyProposalToText(baseText, { ...proposal, testIssues: undefined });
@@ -8552,25 +8609,49 @@ export function App() {
       method: "PUT",
       body: nextText,
     });
+    // Verify from disk before resolveProposal may mark this applied.
+    const verifyResponse = await fetch(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(proposal.file)}`);
+    const verifiedText = verifyResponse.ok ? await verifyResponse.text() : "";
+    if (!verifyResponse.ok || verifiedText !== nextText || !proposalCodePresent(verifiedText, proposal)) {
+      throw new Error(`Proposal was not verified in ${proposal.file} after writing, so it is not marked applied. Check the file before retrying.`);
+    }
+    for (const key of [...draftsRef.current.keys()]) {
+      if (key.startsWith(targetPrefix)) draftsRef.current.delete(key);
+    }
+    persistDrafts();
     // Reloading project files also reloads tree entries, so a newly created
     // test file appears in the tree and the Unit tests list right away.
-    const { runnable: loaded, sources } = await fetchProjectFiles(project);
+    // Native .test.ts files are in sources/liveSources, not runnable JS.
+    const { runnable: loaded, sources, liveSources } = await fetchProjectFiles(project);
     if (isTestFile) {
-      const updated = loaded.find((file) => file.path === proposal.file);
+      const updated = [...sources, ...liveSources, ...loaded].find((file) => file.path === proposal.file);
       if (updated) setTestEditor({ path: updated.path, text: updated.text, saved: updated.text });
-      log(fileExisted
-        ? `Added drafted test to ${proposal.file}.`
-        : `Created ${proposal.file} and added the drafted test.`);
+      log(alreadyPresent
+        ? `Drafted test was already in ${proposal.file}; verified it there.`
+        : fileExisted
+          ? `Added drafted test to ${proposal.file} and verified it there.`
+          : `Created ${proposal.file}, added the drafted test, and verified it there.`);
     }
     if (proposal.file === currentFile) {
       setFileText(nextText);
-      if (!isDirty) {
-        setEditorText(editorMode === "block" && selectedBlock
-          ? (parseBlocks(nextText, proposal.file).find((block) => block.name === selectedBlock.name)?.code ?? nextText)
-          : nextText);
-        setSavedEditorText(editorMode === "block" && selectedBlock
-          ? (parseBlocks(nextText, proposal.file).find((block) => block.name === selectedBlock.name)?.code ?? nextText)
-          : nextText);
+      if (currentTargetDirty || editorMode === "whole") {
+        // Show the merged, saved whole file: the appended code must be
+        // searchable immediately, not hidden behind the old draft.
+        setEditorMode("whole");
+        setSelectedBlockId("");
+        setSelectedMember(null);
+        setEditorText(nextText);
+        setSavedEditorText(nextText);
+      } else {
+        const parsed = parseBlocks(nextText, proposal.file);
+        const sliceText = editorMode === "member" && selectedBlock && selectedMember
+          ? (parsed.find((block) => block.name === selectedBlock.name)
+            ?.memberBlocks.find((member) => member.name === selectedMember.memberName)?.code ?? nextText)
+          : editorMode === "block" && selectedBlock
+            ? (parsed.find((block) => block.name === selectedBlock.name)?.code ?? nextText)
+            : nextText;
+        setEditorText(sliceText);
+        setSavedEditorText(sliceText);
       }
     }
     log(`Applied proposal: ${proposal.title}`);
@@ -8654,14 +8735,21 @@ export function App() {
         for (const proposal of proposals) {
           outcome = await applyProposal(proposal);
         }
+        // Mark only this auto-fix turn's proposals. Older pending
+        // proposals were not applied and must stay pending.
+        const appliedKeys = new Set(proposals.map((proposal) =>
+          `${proposal.file}\0${proposal.mode ?? ""}\0${proposal.blockName ?? ""}\0${proposal.newCode}`));
+        const lastEntryIndex = chatEntriesRef.current.length - 1;
         chatEntriesRef.current = [
-          ...chatEntriesRef.current.map((entry) => ({
+          ...chatEntriesRef.current.map((entry, entryIndex) => entryIndex !== lastEntryIndex ? entry : ({
             ...entry,
             proposals: entry.proposals?.map((proposal) =>
-              proposal.state === "pending" ? { ...proposal, state: "applied" as const } : proposal,
+              proposal.state === "pending" && appliedKeys.has(
+                `${proposal.file}\0${proposal.mode ?? ""}\0${proposal.blockName ?? ""}\0${proposal.newCode}`,
+              ) ? { ...proposal, state: "applied" as const } : proposal,
             ),
           })),
-          { role: "assistant", text: `Auto-fix applied ${proposals.length} proposal(s). ${outcome.summary}` },
+          { role: "assistant", text: `Auto-fix applied and verified ${proposals.length} proposal(s). ${outcome.summary}` },
         ];
         setChatEntries(chatEntriesRef.current);
         if (outcome.ok) {

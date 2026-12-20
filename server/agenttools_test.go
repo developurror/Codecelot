@@ -232,6 +232,9 @@ func TestEditWriteProposeApplyWithCheckpointAndDiff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if data, ok := result.Data.(map[string]any); !ok || data["verified"] != true || !strings.Contains(result.Summary, "verified it there") {
+		t.Fatalf("apply_change must verify persistence: %+v", result)
+	}
 	content, _ = os.ReadFile(filepath.Join(project, "main.js"))
 	if !strings.Contains(string(content), "total: 2") || !strings.Contains(string(content), "loadFeed") {
 		t.Fatalf("replace block: %s", content)

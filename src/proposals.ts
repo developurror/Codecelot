@@ -500,8 +500,18 @@ export function proposalActionLabel(proposal: ProposalChange): string {
   return `Append to ${proposal.file}`;
 }
 
+// proposalCodePresent verifies the exact proposed code is in file text.
+// Accept must not report applied when a stale draft or failed write hid it.
+export function proposalCodePresent(text: string, proposal: ProposalChange): boolean {
+  const code = proposalCode(proposal).trim();
+  return Boolean(code) && text.includes(code);
+}
+
 // appendCode adds code at the end, refusing names the file already has.
+// Exact code already present is a no-op, so retrying Accept cannot
+// duplicate a drafted test.
 function appendCode(baseText: string, proposal: ProposalChange): string {
+  if (proposalCodePresent(baseText, proposal)) return baseText;
   const existingNames = new Set(declaredNames(baseText));
   const duplicate = declaredNames(proposalCode(proposal)).find((name) => existingNames.has(name));
   if (duplicate) {
@@ -526,9 +536,12 @@ export function applyProposalToText(baseText: string, proposal: ProposalChange):
   if (proposal.mode === "file") return proposalCode(proposal);
   if (!isAppendProposal(proposal) && proposal.blockName) {
     const target = parseBlocks(baseText).find((block) => block.name === proposal.blockName);
-    if (target) {
-      return baseText.slice(0, target.startOffset) + proposalCode(proposal).trimEnd() + baseText.slice(target.endOffset);
+    if (!target) {
+      // A replace that cannot find its block must not silently append
+      // and then report applied.
+      throw new Error(`Cannot replace ${proposal.blockName} in ${proposal.file}: that block was not found. Nothing was changed.`);
     }
+    return baseText.slice(0, target.startOffset) + proposalCode(proposal).trimEnd() + baseText.slice(target.endOffset);
   }
   return appendCode(baseText, proposal);
 }
