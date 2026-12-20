@@ -645,3 +645,47 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
     app.close();
   }
 });
+
+test("preview root fallback lists API endpoints, else plain Cannot GET", async () => {
+  const { createServer } = await import("node:http");
+  const api = createServer((request, response) => {
+    if (request.url === "/openapi.json") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ paths: { "/api/todos": { get: {}, post: {} } } }));
+      return;
+    }
+    response.writeHead(404, { "Content-Type": "text/html" });
+    response.end("<pre>Cannot GET /</pre>");
+  });
+  const bare = createServer((request, response) => {
+    response.writeHead(404, { "Content-Type": "text/plain" });
+    response.end("");
+  });
+  await new Promise((resolve) => api.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => bare.listen(0, "127.0.0.1", resolve));
+  const root = await mkdtemp(path.join(tmpdir(), "codecelot-sidecar-"));
+  const workspace = path.join(root, "workspace");
+  await mkdir(path.join(workspace, "demo"), { recursive: true });
+  const sidecar = spawn(process.execPath, [sidecarPath], {
+    env: { ...process.env, CODECELOT_WORKSPACE_ROOT: workspace, AGENT_HOME: path.join(root, "agent-home"), AGENT_PORT: "18110" },
+    stdio: "ignore",
+  });
+  try {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try { if ((await fetch("http://127.0.0.1:18110/health")).ok) break; } catch { /* not up yet */ }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const listed = await fetch(`http://127.0.0.1:18110/preview/${api.address().port}/`, { headers: { Accept: "text/html" } });
+    assert.equal(listed.status, 200);
+    assert.match(listed.headers.get("content-type"), /application\/json/);
+    assert.deepEqual((await listed.json()).endpoints, ["GET /api/todos", "POST /api/todos"]);
+    const plain = await fetch(`http://127.0.0.1:18110/preview/${bare.address().port}/`, { headers: { Accept: "text/html" } });
+    assert.equal(plain.status, 404);
+    assert.match(plain.headers.get("content-type"), /text\/plain/);
+    assert.match(await plain.text(), /^Cannot GET \//);
+  } finally {
+    sidecar.kill("SIGKILL");
+    api.close();
+    bare.close();
+  }
+});

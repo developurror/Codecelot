@@ -83,6 +83,47 @@ export function portFromUrl(url: string): number | undefined {
   }
 }
 
+function validPort(raw: string | undefined): number | undefined {
+  const port = Number(raw);
+  return port >= 1024 && port <= 65535 ? port : undefined;
+}
+
+// portFromLogs reads the address a running server printed, e.g.
+// "listening on http://localhost:3000" or "Server running on port 3000".
+// Last match wins: a watcher restart prints the new address last.
+export function portFromLogs(logs: string): number | undefined {
+  let found: number | undefined;
+  for (const match of logs.matchAll(/(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]|\[::\]):(\d{2,5})\b/gi)) {
+    found = validPort(match[1]) ?? found;
+  }
+  if (found) return found;
+  for (const match of logs.matchAll(/\b(?:listening|running|started|ready)\b[^\n]*?\bport\s*[:=]?\s*(\d{2,5})\b/gi)) {
+    found = validPort(match[1]) ?? found;
+  }
+  return found;
+}
+
+// serverPortFromSource reads a plain Node server's own port choice:
+// listen(3000), listen(PORT) with PORT = process.env.PORT || 3000, or
+// const port = 3000. Only literal defaults; env-only ports stay unknown
+// until the running server prints its address (portFromLogs).
+export function serverPortFromSource(text: string): number | undefined {
+  const listenLiteral = text.match(/\.listen\(\s*(\d{2,5})\b/);
+  if (listenLiteral) return validPort(listenLiteral[1]);
+  const envDefault = text.match(/process\.env\.PORT\s*(?:\|\||\?\?)\s*(\d{2,5})\b/);
+  if (envDefault) return validPort(envDefault[1]);
+  const named = text.match(/\b(?:const|let|var)\s+(?:PORT|port)\s*=\s*(\d{2,5})\b/);
+  if (named) return validPort(named[1]);
+  return undefined;
+}
+
+// scriptEntryFile is the file a node-ish script runs ("node server.js",
+// "nodemon src/index.ts"), "" for framework CLIs (vite, next, ...).
+export function scriptEntryFile(command: string): string {
+  const match = command.match(/\b(?:node|nodemon|tsx|ts-node|bun|deno run)\b[^&|;]*?\s([\w./-]+\.(?:mjs|cjs|js|mts|cts|ts))\b/);
+  return match ? match[1].replace(/^\.\//, "") : "";
+}
+
 // agentPreviewUrl is where the browser opens an agent-run dev server.
 // The agent-preview-<port>.localhost host keeps the app path at the root,
 // so absolute asset URLs and HMR websockets work; *.localhost resolves to
@@ -215,7 +256,7 @@ export function scriptPort(script: string): number | undefined {
   return undefined;
 }
 
-function packageConfigs(project: string, file: RunConfigFile): RunConfig[] {
+function packageConfigs(project: string, file: RunConfigFile, sourceFiles: RunConfigFile[] = []): RunConfig[] {
   let parsed: { name?: string; scripts?: Record<string, string> };
   try {
     parsed = JSON.parse(file.text) as typeof parsed;
@@ -234,7 +275,12 @@ function packageConfigs(project: string, file: RunConfigFile): RunConfig[] {
   for (const name of names) {
     const command = scripts[name];
     if (!command) continue;
-    const port = scriptPort(command);
+    // A plain "node server.js" names no port; read it from the entry
+    // file (same folder) so SSR/API servers get preview + monitor too.
+    const entry = scriptEntryFile(command);
+    const entryPath = entry ? (dir ? `${dir}/${entry}` : entry) : "";
+    const entryText = sourceFiles.find((source) => source.path === entryPath)?.text;
+    const port = scriptPort(command) ?? (entryText ? serverPortFromSource(entryText) : undefined);
     configs.push({
       id: `package:${file.path}:${name}`,
       kind: "package",
@@ -338,12 +384,12 @@ function dockerfileConfig(project: string, file: RunConfigFile): RunConfig[] {
 // detectRunConfigs lists every way the project says it can run,
 // package scripts first (runnable in the agent container), then compose,
 // then Dockerfiles (host commands only, Codecelot has no Docker socket).
-export function detectRunConfigs(project: string, files: RunConfigFile[]): RunConfig[] {
+export function detectRunConfigs(project: string, files: RunConfigFile[], sourceFiles: RunConfigFile[] = []): RunConfig[] {
   const usable = files.filter((file) => isRunConfigPath(file.path) && !file.path.includes("node_modules/"));
   const byKind = (kind: RunConfig["kind"]) =>
     usable.flatMap((file) =>
       kind === "package" && file.path.endsWith("package.json")
-        ? packageConfigs(project, file)
+        ? packageConfigs(project, file, sourceFiles)
         : kind === "compose" && /(^|\/)([\w.-]*\.)?(docker-)?compose(\.[\w-]+)?\.ya?ml$/.test(file.path)
           ? composeConfigs(project, file)
           : kind === "dockerfile" && /(^|\/)Dockerfile/.test(file.path)

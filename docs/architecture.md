@@ -356,7 +356,16 @@ there. The monitor polls a localhost address through `GET /api/project-health`,
 which refuses every non-localhost host, and shows up/down, status, and
 latency, with open-in-new-window and an embedded frame (host apps
 sending X-Frame-Options will stay blank there; agent previews have that
-header stripped by the proxy).
+header stripped by the proxy). A plain Node server (`node server.js`)
+names no port in its script, so the port is read from the entry file
+(`listen(3000)`, `process.env.PORT || 3000`) or from the address the
+running server prints in its logs; that gives server-rendered and
+API-only projects the same preview buttons (embedded or new window)
+and monitor URL as framework dev servers. When the preview root is a
+bare `Cannot GET /`, the sidecar probes `/openapi.json`, `/api/docs`,
+`/api`, and `/api/health`: a JSON API is answered with its endpoints
+as JSON, otherwise a plain-text `Cannot GET /` explains the server is
+running with no page at `/`. Custom 404 pages pass through untouched.
 
 ## Language support
 

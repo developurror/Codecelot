@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { agentPreviewUrl, bootWindowMs, composeServices, detectInstallTargets, detectRunConfigs, filterRunConfigs, installCommand, installStatusOf, portFromUrl, runStatusOf, scriptPort } from "./projectRun.ts";
+import { agentPreviewUrl, bootWindowMs, composeServices, detectInstallTargets, detectRunConfigs, filterRunConfigs, installCommand, installStatusOf, portFromLogs, portFromUrl, runStatusOf, scriptEntryFile, scriptPort, serverPortFromSource } from "./projectRun.ts";
 
 test("package scripts detected with port guesses and host command", () => {
   const configs = detectRunConfigs("palette-app", [
@@ -203,4 +203,21 @@ test("agent preview URL uses localhost subdomain, path fallback elsewhere", () =
     agentPreviewUrl(5173, { protocol: "https:", hostname: "codecelot.example", port: "" }),
     "/api/agent-preview/5173/?__codecelot_capture=0",
   );
+});
+
+test("plain node server port read from entry source and logs", () => {
+  assert.equal(scriptEntryFile("node server.js"), "server.js");
+  assert.equal(scriptEntryFile("nodemon src/index.ts"), "src/index.ts");
+  assert.equal(scriptEntryFile("vite"), "");
+  assert.equal(serverPortFromSource("const PORT = process.env.PORT || 3000;\nserver.listen(PORT);"), 3000);
+  assert.equal(serverPortFromSource("app.listen(8080)"), 8080);
+  assert.equal(serverPortFromSource("server.listen(process.env.PORT)"), undefined);
+  const configs = detectRunConfigs("todo-crud",
+    [{ path: "package.json", text: JSON.stringify({ scripts: { start: "node server.js" } }) }],
+    [{ path: "server.js", text: "const PORT = process.env.PORT || 3000; server.listen(PORT);" }]);
+  assert.equal(configs[0].url, "http://localhost:3000");
+  assert.deepEqual(configs[0].ports, [3000]);
+  assert.equal(portFromLogs("Server running at http://localhost:3000/"), 3000);
+  assert.equal(portFromLogs("listening on port 4000\nrestarted http://127.0.0.1:4001"), 4001);
+  assert.equal(portFromLogs("no address yet"), undefined);
 });
