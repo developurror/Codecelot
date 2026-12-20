@@ -114,7 +114,7 @@ behind the existing diagnostics display.
 
 Slice 1 as built (2026-12-17): `GET /api/language` detects configs
 read-only (nested included, dependency folders skipped; code configs
-and agent markdown are named, not shipped or run). Settings ▸ Linting
+and agent markdown are named, not shipped or run). Settings ▸ Language support
 lists them grouped, with the effective indent/trim/line-ending/final-
 newline rules for the open file and the source of each. Precedence,
 weakest first: Codecelot settings, tsconfig `newLine`, VS Code

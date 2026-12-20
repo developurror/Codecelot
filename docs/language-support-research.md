@@ -3,7 +3,7 @@
 Research date: 2026-12-20.
 
 First draft built the same day: language registry (`src/languages.ts`,
-status list in Settings ▸ Linting), C++/GDScript highlighting, Angular
+status list in Settings ▸ Language support), C++/GDScript highlighting, Angular
 ngserver routing (project copy wins; bundled 22.3.4 only on @angular/core
 major match, otherwise a plain install message), clangd in the agent
 image with compile-database detection, and GDScript over TCP to a
@@ -13,7 +13,7 @@ Angular 22 project, fake-Godot TCP session, routing/version tests.
 Not yet: TextMate/tree-sitter grammars, Vue tsserver bridge, React
 graph polish, Unreal database/host decision, DAP.
 
-Update (same day): Settings ▸ Linting is now a hierarchy — language
+Update (same day): Settings ▸ Language support is now a hierarchy — language
 category, frameworks as subcategories — with auto-detect by file type,
 a manual project pick, a manual open-file pick (file wins; auto beats
 project so mixed projects stay correct; project fills unknown

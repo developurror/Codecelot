@@ -490,6 +490,18 @@ test("language support wiring: detection, effective lint, connections", () => {
   assert.match(app, /Language servers \(diagnostics, completion, hover, definition, rename, references, code actions/);
   assert.match(app, /Auto-detect language by file type/);
   assert.match(app, /languagePreviewCode/);
+  // Language support has its own Settings category; Linting stays
+  // limited to lint rules and ESLint.
+  assert.match(app, /"General", "Agent", "Providers", "Shortcuts", "Language support", "Linting"/);
+  const languageSection = app.slice(app.indexOf('{settingsTab === "Language support"'), app.indexOf('{settingsTab === "Linting"'));
+  const lintingSection = app.slice(app.indexOf('{settingsTab === "Linting"'), app.indexOf('{settingsTab === "Agent" ? (\n              <>\n            <h3>Auto-fix</h3>'));
+  assert.match(languageSection, /Auto-detect language by file type/);
+  assert.match(languageSection, /Project language/);
+  assert.match(languageSection, /languagePreviewCode/);
+  assert.doesNotMatch(languageSection, /Project ESLint|Imports first/);
+  assert.match(lintingSection, /Project ESLint/);
+  assert.match(lintingSection, /Imports first/);
+  assert.doesNotMatch(lintingSection, /Auto-detect language|languagePreviewCode|Project language/);
   assert.match(styles, /\.completionPopup \{/);
   assert.match(styles, /\.block\.hasDiagnostics \{/);
 });
