@@ -11722,6 +11722,7 @@ export function App() {
                   Block descriptions, ports, box positions, rules, and performance history live in .codecelot/project.json inside each
                   project (hidden from the tree). Settings and last session live in this browser for now.
                 </p>
+                <p className="panelText">Update from the install folder with ./update.sh (or ./install.sh on startup): it checks the repo, asks first, and only fast-forwards a clean checkout, so uncommitted changes are never overwritten. The editor cannot update itself from inside its container.</p>
                 <p className="panelText">Icons: Font Awesome Free solid, by Fonticons, Inc. (CC BY 4.0 icons, SIL OFL 1.1 font).</p>
                 <p className="panelText">Graph, editor, Project tree, unit tests, rules, performance, Debugger, Build, Run, and Console work. Agent chat uses direct model APIs (proposals) or the OpenCode harness in its own container (checkpoint first, then direct edits). Keys and harness logins live outside the workspace. Rules are labelled by check strength; generated cases are not a proof, and only a Z3-checked model earns the proof label.</p>
               </>

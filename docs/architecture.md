@@ -81,6 +81,14 @@ Even if the server had a safety bug, the rest of the disk is not there
 to reach. The agent runs inside this same boundary: free inside the
 container, never outside it.
 
+Install and update live on the host, in `install.sh` / `update.sh`:
+Docker must already be installed, startup fetches the tracked branch,
+and an update is offered only as a prompt-first fast-forward over a
+clean checkout, then a rebuild and restart. The container gets no repo
+folder and no Docker socket, so the editor cannot update itself; the
+About tab says where to run the script. Why Codecelot does not carry
+its own container runtime is researched in `docs/install-update.md`.
+
 ## Agent connection
 
 Chat talks to direct model APIs: any OpenAI-compatible address (Google

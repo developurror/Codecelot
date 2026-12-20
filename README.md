@@ -142,13 +142,31 @@ Early. This repo has:
 Not here yet: other harnesses (Claude Code, Codex), language servers
 beyond TypeScript/JavaScript/Vue.
 
-## Run with Docker
+## Install and run
+
+Docker must already be installed and running. Codecelot does not carry
+its own Docker; [docs/install-update.md](docs/install-update.md) explains
+why, and what a portable version would take.
+
+```sh
+./install.sh
+```
+
+Open http://localhost:8080
+
+`install.sh` checks Docker, clones Codecelot if you run it with
+`--dir PATH` outside a checkout, checks the repo for a newer version,
+then builds and starts. If an update is available it asks first; it only
+fast-forwards a clean checkout, so uncommitted changes are never
+overwritten. `./update.sh` runs the same check on demand and restarts
+after updating. Options: `./install.sh --help` (port, workspace folder,
+agent container, `--yes`, `--no-update-check`).
+
+Or run Compose by hand:
 
 ```sh
 docker compose up --build
 ```
-
-Open http://localhost:8080
 
 If port 8080 is already used by another program, pick another port:
 
@@ -296,7 +314,8 @@ cd server && go test ./... # check the folder safety rules
 
 ## More detail
 
-See [docs/architecture.md](docs/architecture.md).
+See [docs/architecture.md](docs/architecture.md) and
+[docs/install-update.md](docs/install-update.md).
 
 ## License
 

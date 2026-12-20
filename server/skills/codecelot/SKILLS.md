@@ -16,6 +16,10 @@ the same view the user sees. Only claim a feature when its tool/route is
 available this turn (names may carry a `codecelot` prefix); if missing,
 say so plainly.
 
+Standalone install/update is host-side (`./install.sh`, `./update.sh`;
+Docker required, prompt-first fast-forward over a clean checkout). The
+editor/container cannot update itself; point the user to those scripts.
+
 ## Project, blocks, and metadata
 
 - A project is one folder. The Project tree root is the project folder.
