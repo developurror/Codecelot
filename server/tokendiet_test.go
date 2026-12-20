@@ -199,3 +199,38 @@ func TestTokenDietSimulation(t *testing.T) {
 		t.Fatalf("diet cut too small: before %d after %d", before, after)
 	}
 }
+
+// Old write_file arguments stub down; signature and path survive,
+// newest calls stay verbatim.
+func TestCompactStubsOldWriteArgumentsKeepsSignature(t *testing.T) {
+	big := strings.Repeat("x", 9000)
+	args, _ := json.Marshal(map[string]string{"path": "public/index.html", "content": big})
+	messages := []map[string]any{{"role": "user", "content": "build"}}
+	for index := 0; index < 4; index++ {
+		messages = append(messages, map[string]any{
+			"role": "assistant",
+			"tool_calls": []any{map[string]any{
+				"id": "c" + fmt.Sprint(index), "type": "function",
+				"function":      map[string]any{"name": "write_file", "arguments": string(args)},
+				"extra_content": map[string]any{"google": map[string]any{"thought_signature": "sig"}},
+			}},
+		}, map[string]any{
+			"role": "tool", "tool_call_id": "c" + fmt.Sprint(index),
+			"name": "write_file", "content": toolResultJSON("write_file", "wrote", "ok"),
+		})
+	}
+	compacted := compactToolMessages(messages)
+	oldCall := compacted[1]["tool_calls"].([]any)[0].(map[string]any)
+	oldArgs := oldCall["function"].(map[string]any)["arguments"].(string)
+	if len(oldArgs) > 400 || !strings.Contains(oldArgs, "public/index.html") ||
+		!strings.Contains(oldArgs, "omitted 9000 chars") {
+		t.Fatalf("old arguments not stubbed: %s", oldArgs[:min(200, len(oldArgs))])
+	}
+	if oldCall["extra_content"] == nil {
+		t.Fatal("thought signature dropped")
+	}
+	newestCall := compacted[len(compacted)-2]["tool_calls"].([]any)[0].(map[string]any)
+	if got := newestCall["function"].(map[string]any)["arguments"].(string); got != string(args) {
+		t.Fatal("newest call arguments must stay verbatim")
+	}
+}

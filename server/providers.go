@@ -1540,9 +1540,16 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		relevanceHint += " " + body.ExpectedProposal.Kind
 	}
 	if len(body.Context) > 0 {
+		// First line only (project · open file). The full context
+		// head carries status text like "tests not run · rules not
+		// checked", which dragged RULE.md and test sections into
+		// every turn regardless of the request.
 		head := body.Context
-		if len(head) > 1000 {
-			head = head[:1000]
+		if index := strings.IndexByte(head, '\n'); index >= 0 {
+			head = head[:index]
+		}
+		if len(head) > 200 {
+			head = head[:200]
 		}
 		relevanceHint += " " + head
 	}
@@ -1645,6 +1652,13 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	responsesToolHistory := false
 	toolRounds := 0
 	toolCallsMade := 0
+	// Segment token budget: every round resends the whole prefix,
+	// so a long thrash turn measured 242k tokens. Past the budget
+	// the turn stops incomplete with plan/history saved; Continue
+	// starts a fresh segment on compacted history instead of
+	// silently burning the user's quota in one turn.
+	segmentTokens := 0
+	const segmentTokenBudget = 140000
 	gateBounces := 0
 	limitHit := false
 	lastToolFailed := false
@@ -1887,6 +1901,28 @@ candidateLoop:
 		var callErr error
 		var started time.Time
 		for {
+			if useTools && toolRounds > 0 && segmentTokens > segmentTokenBudget {
+				saveResume()
+				stream.fail(response, http.StatusTooManyRequests, map[string]any{
+					"error": fmt.Sprintf(
+						"Token budget for this segment reached (~%dk tokens resent over %d rounds). "+
+							"The turn stopped incomplete instead of burning more quota; plan and tool history are saved. %s "+
+							"Send Continue to resume on compacted history, or narrow the request.",
+						segmentTokens/1000, toolRounds, planSummaryLine(body.Project)),
+					"attempts": attempts, "toolEvents": toolEvents, "incomplete": true,
+					"workReport": agentWorkReport(body.Project),
+					"cooldowns":  config.activeCooldowns(time.Now().UTC()),
+				})
+				return
+			}
+			if useTools {
+				historyJSON, _ := json.Marshal(toolMessages)
+				if responsesJSON, _ := json.Marshal(responsesInput); len(responsesJSON) > len(historyJSON) {
+					historyJSON = responsesJSON
+				}
+				toolsJSON, _ := json.Marshal(directToolDefinitionsFor(toolNames))
+				segmentTokens += (len(historyJSON) + len(toolsJSON)) / 4
+			}
 			started = time.Now()
 			status, data, headers, partialText, callErr = send(useStructured, useTools)
 			if callErr == nil && streamEnabled && partialText == "" && streamRejected(status, data) {

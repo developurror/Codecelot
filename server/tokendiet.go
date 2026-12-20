@@ -27,6 +27,7 @@ package main
 import (
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -309,10 +310,45 @@ func trimToolResult(content string) string {
 	return string(encoded)
 }
 
+// stubCallArguments compacts one old tool call's arguments: large
+// payload fields (a written file's whole content, an edit's old/new
+// text) become a byte-count note. The file is on disk and the tool
+// result already proved the write; resending 18k of HTML every round
+// is how the rebuild turn hit 242k tokens. Path/name fields and the
+// call id stay, and extra_content (Gemini thought_signature) is
+// never touched — only function.arguments changes.
+func stubCallArguments(arguments string) string {
+	if len(arguments) <= 1200 {
+		return arguments
+	}
+	var parsed map[string]any
+	if json.Unmarshal([]byte(arguments), &parsed) != nil {
+		return arguments
+	}
+	changed := false
+	for _, key := range []string{"content", "newText", "oldText", "newCode", "text"} {
+		if value, ok := parsed[key].(string); ok && len(value) > 800 {
+			parsed[key] = "[omitted " + strconv.Itoa(len(value)) +
+				" chars already written to disk; re-read the file if you need exact text]"
+			changed = true
+		}
+	}
+	if !changed {
+		return arguments
+	}
+	encoded, err := json.Marshal(parsed)
+	if err != nil || len(encoded) >= len(arguments) {
+		return arguments
+	}
+	return string(encoded)
+}
+
+
 // compactToolMessages stubs old tool results in chat-style history.
-// Assistant messages replay verbatim (Gemini thought signatures ride
-// them); only tool-role contents compact. A read superseded by a
-// later read of the same file stubs even inside the working set.
+// Assistant tool-call arguments stub too (see stubCallArguments);
+// thought signatures in extra_content stay verbatim. A read
+// superseded by a later read of the same file stubs even inside
+// the working set.
 func compactToolMessages(messages []map[string]any) []map[string]any {
 	toolIndexes := []int{}
 	readPathByCall := map[string]string{}
@@ -338,6 +374,31 @@ func compactToolMessages(messages []map[string]any) []map[string]any {
 				if id != "" && path != "" {
 					readPathByCall[id] = path
 				}
+			}
+		}
+	}
+	// Stub large arguments on all but the newest two assistant
+	// tool-call messages, even in a short history: one write_file
+	// of an 18k page otherwise replays on every later round.
+	callIndexes := []int{}
+	for index, message := range messages {
+		if calls, _ := message["tool_calls"].([]any); len(calls) > 0 {
+			callIndexes = append(callIndexes, index)
+		}
+	}
+	for rank, index := range callIndexes {
+		if len(callIndexes)-1-rank < 2 {
+			continue
+		}
+		calls, _ := messages[index]["tool_calls"].([]any)
+		for _, raw := range calls {
+			call, _ := raw.(map[string]any)
+			function, _ := call["function"].(map[string]any)
+			if function == nil {
+				continue
+			}
+			if arguments, _ := function["arguments"].(string); arguments != "" {
+				function["arguments"] = stubCallArguments(arguments)
 			}
 		}
 	}
@@ -373,9 +434,25 @@ func compactToolMessages(messages []map[string]any) []map[string]any {
 	return messages
 }
 
-// compactResponsesInput is the Responses-style twin: function_call
-// and reasoning items replay verbatim, function_call_output stubs.
+// compactResponsesInput is the Responses-style twin: reasoning
+// items replay verbatim, old function_call arguments and
+// function_call_output stub.
 func compactResponsesInput(items []any) []any {
+	callIndexes := []int{}
+	for index, raw := range items {
+		if item, _ := raw.(map[string]any); item["type"] == "function_call" {
+			callIndexes = append(callIndexes, index)
+		}
+	}
+	for rank, index := range callIndexes {
+		if len(callIndexes)-1-rank < 2 {
+			continue
+		}
+		item, _ := items[index].(map[string]any)
+		if arguments, _ := item["arguments"].(string); arguments != "" {
+			item["arguments"] = stubCallArguments(arguments)
+		}
+	}
 	outputIndexes := []int{}
 	for index, raw := range items {
 		item, _ := raw.(map[string]any)
