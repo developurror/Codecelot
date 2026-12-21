@@ -26,12 +26,10 @@ import (
 // providerRequestTimeout caps one provider call so chat cannot hang forever.
 const providerRequestTimeout = 60 * time.Second
 
-// segmentTokenBudget caps estimated resent input tokens per tool
-// segment. The 140k cap let one todo segment burn ~148k over 18
-// rounds at 3/4 done; 80k stops thrash earlier and Continue
-// resumes on compacted history. A healthy todo loop measures
-// ~47k in the A/B simulation, so 80k leaves headroom.
-const segmentTokenBudget = 80000
+// defaultSegmentTokenBudget is only a preset suggestion for free-tier
+// providers. Each provider row may set its own segmentTokenBudget;
+// zero means no segment cap.
+const defaultSegmentTokenBudget = 80000
 
 // maxProviderBodyBytes caps provider responses and chat requests.
 const maxProviderBodyBytes = 1 << 20
@@ -54,6 +52,7 @@ type storedProvider struct {
 	APIStyle         string     `json:"apiStyle,omitempty"`         // chat or responses
 	DataUse          string     `json:"dataUse,omitempty"`
 	TierModels       tierModels `json:"tierModels,omitempty"`
+	SegmentTokenBudget int        `json:"segmentTokenBudget,omitempty"`
 }
 
 type tierModels struct {
@@ -80,6 +79,7 @@ type providerInput struct {
 	APIStyle         string     `json:"apiStyle,omitempty"`
 	DataUse          string     `json:"dataUse,omitempty"`
 	TierModels       tierModels `json:"tierModels,omitempty"`
+	SegmentTokenBudget int        `json:"segmentTokenBudget,omitempty"`
 }
 
 // publicProvider is what the browser may see: key presence, never the key.
@@ -99,6 +99,7 @@ type publicProvider struct {
 	APIStyle         string               `json:"apiStyle"`
 	DataUse          string               `json:"dataUse"`
 	TierModels       tierModels           `json:"tierModels"`
+	SegmentTokenBudget int        `json:"segmentTokenBudget,omitempty"`
 	Models           []string             `json:"models,omitempty"`
 	ModelEntries     []providerModelEntry `json:"modelEntries,omitempty"`
 	ModelCount       int                  `json:"modelCount,omitempty"`
@@ -331,6 +332,7 @@ func toPublicProvider(provider storedProvider) publicProvider {
 		APIStyle:         effectiveAPIStyle(provider),
 		DataUse:          normalizeDataUse(provider.DataUse, provider.Local),
 		TierModels:       provider.TierModels,
+		SegmentTokenBudget: provider.SegmentTokenBudget,
 	}
 }
 
@@ -362,6 +364,9 @@ func validateProviderInput(input providerInput) error {
 	case "free-training", "paid-no-training", "local-private", "unknown":
 	default:
 		return fmt.Errorf("dataUse is not a known label")
+	}
+	if input.SegmentTokenBudget < 0 {
+		return fmt.Errorf("segmentTokenBudget must be zero or more")
 	}
 	if input.APIKeyRef != "" && !envNamePattern.MatchString(input.APIKeyRef) {
 		return fmt.Errorf("apiKeyRef must be an environment variable name")
@@ -518,6 +523,7 @@ func (config serverConfig) handleSaveProviders(response http.ResponseWriter, req
 			APIStyle:         strings.ToLower(strings.TrimSpace(input.APIStyle)),
 			DataUse:          normalizeDataUse(input.DataUse, providerIsLocal(input.Category, input.Local)),
 			TierModels:       input.TierModels,
+			SegmentTokenBudget: input.SegmentTokenBudget,
 		}
 		switch {
 		case input.APIKey != "":
@@ -558,6 +564,7 @@ func (config serverConfig) resolveProviderInput(input providerInput) (storedProv
 		APIStyle:         strings.ToLower(strings.TrimSpace(input.APIStyle)),
 		DataUse:          normalizeDataUse(input.DataUse, providerIsLocal(input.Category, input.Local)),
 		TierModels:       input.TierModels,
+		SegmentTokenBudget: input.SegmentTokenBudget,
 	}
 	if stored.APIKey == "" && !input.ClearKey && input.ID != "" {
 		if existing, err := config.loadProviders(); err == nil {
@@ -1950,12 +1957,12 @@ candidateLoop:
 		var callErr error
 		var started time.Time
 		for {
-			if useTools && toolRounds > 0 && segmentTokens > segmentTokenBudget {
+			if useTools && toolRounds > 0 && current.SegmentTokenBudget > 0 && segmentTokens > current.SegmentTokenBudget {
 				saveResume()
 				stream.fail(response, http.StatusTooManyRequests, map[string]any{
 					"error": fmt.Sprintf(
 						"Token budget for this segment reached (~%dk tokens resent over %d rounds). "+
-							"The turn stopped incomplete instead of burning more quota; plan and tool history are saved. %s "+
+							"The turn stopped incomplete at your provider segment budget; plan and tool history are saved. %s "+
 							"Send Continue to resume on compacted history, or narrow the request.",
 						segmentTokens/1000, toolRounds, planSummaryLine(body.Project)),
 					"attempts": attempts, "toolEvents": toolEvents, "incomplete": true,
