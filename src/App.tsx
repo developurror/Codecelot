@@ -10603,10 +10603,10 @@ export function App() {
                   <button type="button" className="magentaButton" disabled={Boolean(busy) || selectedTests.length === 0} title={scopeName ? `Run tests for ${scopeName}` : "Select a block first"} onClick={() => void runTestsScope("selected")}>
                     {busy === "Running unit tests" ? <span className="spinner" /> : <i className="fa-solid fa-flask" aria-hidden="true" />} Run selected
                   </button>
-                  <button type="button" className="magentaButton" disabled={Boolean(busy) || fileTests.length === 0} onClick={() => void runTestsScope("file")}>
+                  <button type="button" className="magentaButton" disabled={Boolean(busy) || (fileTests.length === 0 && nativeSuites.length === 0)} onClick={() => void runTestsScope("file")}>
                     Run file
                   </button>
-                  <button type="button" className="magentaButton" disabled={Boolean(busy) || collectedTests.length === 0} onClick={() => void runTestsScope("all")}>
+                  <button type="button" className="magentaButton" disabled={Boolean(busy) || (collectedTests.length === 0 && nativeSuites.length === 0)} onClick={() => void runTestsScope("all")}>
                     Run all
                   </button>
                   <button type="button" disabled={Boolean(busy) || !currentFile} title={scopeName ? `Add a test card for ${scopeName}` : "Select a block first"} onClick={() => void addTestAction()}>
@@ -10614,7 +10614,7 @@ export function App() {
                   </button>
                 </div>
                 {testRunNote ? <p className="panelText" role="status">{testRunNote}</p> : null}
-                <div className="selectedSpecSection">
+                {nativeSuites.length === 0 ? <div className="selectedSpecSection">
                   {!scopeName ? (
                     <p className="panelText">Select a block in the graph to see its test cards here.</p>
                   ) : selectedSpecs.length === 0 ? (
@@ -10663,12 +10663,12 @@ export function App() {
                       </div>
                     );
                   })}
-                </div>
-                <p className="panelText testSummary">
+                </div> : null}
+                {nativeSuites.length === 0 ? <p className="panelText testSummary">
                   {visibleTests.length} shown · {fileTests.length} in file · {collectedTests.length} in project
                   {testResults.length ? ` · ${testResults.filter((result) => result.ok).length}/${testResults.length} passed` : " · not run yet"}
-                </p>
-                {visibleTests.length === 0 ? <p className="panelText">No tests yet. Add one, or write test(...) in {matchingTestPath}.</p> : null}
+                </p> : null}
+                {nativeSuites.length === 0 && visibleTests.length === 0 ? <p className="panelText">No tests yet. Add one, or write test(...) in {matchingTestPath}.</p> : null}
                 {groupedVisibleTests.map(([group, tests]) => (
                   <div key={group} className="testGroup">
                     <div className="testGroupHeading">
