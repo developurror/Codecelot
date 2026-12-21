@@ -291,6 +291,7 @@ interface Provider {
   apiStyle?: "chat" | "responses";
   dataUse?: DataUse;
   tierModels?: Partial<Record<TaskTier, string>>;
+  segmentTokenBudget?: number;
   models?: string[]; modelEntries?: FetchedModel[]; modelCount?: number;
   modelsFetchedAt?: string; lastTestAt?: string; lastTestOk?: boolean; lastTestMessage?: string;
 }
@@ -359,7 +360,7 @@ interface DirectChatResult {
 // local means the model runs on this computer or the home network, so
 // there is no local tick to set on a cloud card.
 const providerPresets: Omit<ProviderForm, "apiKey" | "hasKey" | "keySource">[] = [
-  { id: "gemini", name: "Google AI Studio", category: "cloud", kind: "direct-api", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.8-flash", dataUse: "free-training", tierModels: { light: "gemini-3.5-flash-lite", standard: "gemini-3.8-flash", heavy: "gemini-4-hydrogen" }, note: "Throwaway code only." },
+  { id: "gemini", name: "Google AI Studio", category: "cloud", kind: "direct-api", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.8-flash", dataUse: "free-training", tierModels: { light: "gemini-3.5-flash-lite", standard: "gemini-3.8-flash", heavy: "gemini-4-hydrogen" }, segmentTokenBudget: 80000, note: "Throwaway code only." },
   { id: "openrouter", name: "OpenRouter", category: "cloud", kind: "direct-api", baseUrl: "https://openrouter.ai/api/v1", model: "openrouter/free", dataUse: "unknown", note: "Free models: daily limit; roster changes." },
   { id: "groq", name: "Groq", category: "cloud", kind: "direct-api", baseUrl: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b", dataUse: "unknown", note: "Check limits on your account page." },
   { id: "meta-muse", name: "Meta", category: "cloud", kind: "direct-api", baseUrl: "https://api.meta.ai/v1", model: "", apiStyle: "responses", dataUse: "unknown", note: "Edit the address and model to match your Meta account. Responses style is a guess, not verified yet." },
@@ -9034,7 +9035,7 @@ export function App() {
             model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
             clearKey: Boolean(form.clearKey), category: providerCategoryOf(form), local: isLocalProvider(form), note: form.note ?? "",
             structuredOutput: form.structuredOutput ?? "auto", apiStyle: form.apiStyle ?? "chat",
-            dataUse: form.dataUse ?? "unknown", tierModels: form.tierModels ?? {},
+            dataUse: form.dataUse ?? "unknown", tierModels: form.tierModels ?? {}, segmentTokenBudget: form.segmentTokenBudget ?? 0,
           })),
         }),
       });
@@ -9078,7 +9079,7 @@ export function App() {
             model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
             clearKey: Boolean(form.clearKey), category: providerCategoryOf(form), local: isLocalProvider(form), note: form.note ?? "",
             structuredOutput: form.structuredOutput ?? "auto", apiStyle: form.apiStyle ?? "chat",
-            dataUse: form.dataUse ?? "unknown", tierModels: form.tierModels ?? {},
+            dataUse: form.dataUse ?? "unknown", tierModels: form.tierModels ?? {}, segmentTokenBudget: form.segmentTokenBudget ?? 0,
           },
         }),
       });
@@ -13995,6 +13996,11 @@ export function App() {
                   <select value={form.dataUse ?? "unknown"} onChange={(event) => updateProviderForm(form.id, { dataUse: event.target.value as DataUse })}>
                     {(Object.keys(dataUseLabels) as DataUse[]).map((value) => <option key={value} value={value}>{dataUseLabels[value]}</option>)}
                   </select>
+                </label>
+                <label>
+                  Segment token budget <span className="lightbulb" title="Estimated resent input tokens allowed in one tool segment before Codecelot stops Incomplete and offers Continue. Blank means no cap. Free tiers often want about 80000; paid providers can use more or no cap."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                  <input type="number" min="0" step="1000" value={form.segmentTokenBudget ?? ""} placeholder="no cap"
+                    onChange={(event) => updateProviderForm(form.id, { segmentTokenBudget: Number(event.target.value) || undefined })} />
                 </label>
                 <label>Note<input value={form.note ?? ""} placeholder="free tier — may train on prompts" onChange={(event) => updateProviderForm(form.id, { note: event.target.value })} /></label>
                 <details className="providerAdvanced">

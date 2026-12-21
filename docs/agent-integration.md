@@ -1005,9 +1005,9 @@ while verification is open is substituted the same way, and the
 completion gate tries it before bouncing. Duplicate `update_plan`
 / `set_plan` calls are idempotent (first evidence and recorded
 progress are kept, identical calls in one batch execute once).
-The segment token budget is 80k estimated resent tokens (was
-140k, which let one segment reach ~148k at 3/4 done); Continue
-resumes on compacted history. When edits are verified but plan
+The segment token budget is per provider in Settings: blank means
+no cap, and the Google free-tier preset suggests 80k estimated
+resent tokens. Continue resumes on compacted history. When edits are verified but plan
 items remain open, the gate reports already-done bookkeeping
 only — close items, do not re-check — and diagnostics
 (`?project=`) names that state.
