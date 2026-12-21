@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -1231,9 +1232,51 @@ func parseChatToolCalls(data []byte) (map[string]any, []chatToolCall) {
 		calls = append(calls, chatToolCall{ID: id, Name: name, Arguments: arguments})
 	}
 	if len(calls) == 0 {
-		return nil, nil
+		content, _ := message["content"].(string)
+		return parseDSMLToolCalls(content)
 	}
 	return message, calls
+}
+
+var dsmlInvokePattern = regexp.MustCompile(`(?s)<\s*[|｜]\s*DSML\s*[|｜]\s*invoke\s+name="([^"]+)"\s*>(.*?)<\s*/\s*[|｜]\s*DSML\s*[|｜]\s*invoke\s*>`)
+var dsmlParameterPattern = regexp.MustCompile(`(?s)<\s*[|｜]\s*DSML\s*[|｜]\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>(.*?)<\s*/\s*[|｜]\s*DSML\s*[|｜]\s*parameter\s*>`)
+
+// parseDSMLToolCalls handles DeepSeek-style tool markup leaked into
+// message content by some OpenAI-compatible gateways. It returns a
+// normal assistant tool_calls message so the existing loop, permission
+// table, checkpoints, and verification all apply unchanged.
+func parseDSMLToolCalls(content string) (map[string]any, []chatToolCall) {
+	matches := dsmlInvokePattern.FindAllStringSubmatch(content, -1)
+	if len(matches) == 0 {
+		return nil, nil
+	}
+	calls := []chatToolCall{}
+	rawCalls := []any{}
+	for index, match := range matches {
+		arguments := map[string]any{}
+		for _, parameter := range dsmlParameterPattern.FindAllStringSubmatch(match[2], -1) {
+			value := html.UnescapeString(parameter[3])
+			if parameter[2] == "true" {
+				arguments[parameter[1]] = value
+				continue
+			}
+			var decoded any
+			if json.Unmarshal([]byte(strings.TrimSpace(value)), &decoded) == nil {
+				arguments[parameter[1]] = decoded
+			} else {
+				arguments[parameter[1]] = value
+			}
+		}
+		encoded, _ := json.Marshal(arguments)
+		id := fmt.Sprintf("dsml-call-%d", index+1)
+		calls = append(calls, chatToolCall{ID: id, Name: match[1], Arguments: string(encoded)})
+		rawCalls = append(rawCalls, map[string]any{
+			"id": id, "type": "function",
+			"function": map[string]any{"name": match[1], "arguments": string(encoded)},
+		})
+	}
+	prefix := strings.TrimSpace(content[:strings.Index(content, matches[0][0])])
+	return map[string]any{"role": "assistant", "content": prefix, "tool_calls": rawCalls}, calls
 }
 
 // compactToolDescription caps direct-route tool descriptions. The

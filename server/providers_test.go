@@ -781,3 +781,14 @@ func TestGeneralReplyStripsEchoedInstructions(t *testing.T) {
 		t.Fatal("system prompt missing concise default")
 	}
 }
+
+func TestParseDSMLToolCalls(t *testing.T) {
+	content := "Reading first.\n<｜DSML｜calls><｜DSML｜invoke name=\"read_file\"><｜DSML｜parameter name=\"path\" string=\"true\">server.js</｜DSML｜parameter><｜DSML｜parameter name=\"startLine\" string=\"false\">21</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜calls>"
+	message, calls := parseDSMLToolCalls(content)
+	if len(calls) != 1 || calls[0].Name != "read_file" || calls[0].Arguments != `{"path":"server.js","startLine":21}` {
+		t.Fatalf("calls %+v", calls)
+	}
+	if message["content"] != "Reading first." {
+		t.Fatalf("message %+v", message)
+	}
+}
