@@ -499,7 +499,7 @@ function Switch({
   );
 }
 
-const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Build", "Run", "History", "Skills", "Chat with your agent", "Console", "About"] as const;
+const inspectorTabs = ["Project", "Unit tests", "Rules", "Performance", "Preview", "Build", "Run", "History", "Skills", "Chat with your agent", "Agent logs", "Console", "About"] as const;
 type InspectorTab = (typeof inspectorTabs)[number];
 
 // Saved sessions from before the Build/Run split name the old combined
@@ -522,6 +522,7 @@ const tabLabels: Record<InspectorTab, string> = {
   History: "History",
   Skills: "Skills",
   "Chat with your agent": "Chat with your agent",
+  "Agent logs": "Agent logs",
   Console: "Console",
   About: "About",
 };
@@ -537,6 +538,7 @@ const tabIcons: Record<InspectorTab, string> = {
   History: "fa-clock-rotate-left",
   Skills: "fa-book-open",
   "Chat with your agent": "fa-comments",
+  "Agent logs": "fa-list-check",
   Console: "fa-terminal",
   About: "fa-circle-question",
 };
@@ -554,6 +556,7 @@ const tabColors: Record<InspectorTab, string> = {
   History: "#8b7cf6",
   Skills: "#f2a65a",
   "Chat with your agent": "#c792ea",
+  "Agent logs": "#9ece6a",
   Console: "#7fd8a4",
   About: "#d8c27a",
 };
@@ -568,6 +571,7 @@ const tabHelp: Record<InspectorTab, string> = {
   Run: "Run package and manual commands in the agent container, or copy host commands for compose and Dockerfile projects. Monitor lives in Performance.",
   History: "Timeline snapshots of the open file (automatic on edit pauses, save, and around agent writes; restore or diff any of them) and Git: branch, stage, discard, commit, push, pull, log, diff. No credentials are stored; a remote that needs a login fails plainly.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API and Harness (OpenCode) share the same tools over MCP: read, write, and run checks, each allowed, asked, or denied in Settings ▸ Agent ▸ Tool permissions. Edits take a checkpoint first; proposals wait for your Accept.",
+  "Agent logs": "Agent activity only: tool calls, checkpoints, failures, and notices. Chat stays conversation.",
   Skills: "Four bundled skills, always listed and on by default, loading as-is with no file needed: CODECELOT.md (working in the editor), RULE.md (clean, safe, fast code and effective rules), TDD.md (agree minimum specs and limits, write tests and rules first), and TEACHER.md (teacher mode: teach while building, you try first; only loads on teacher/learn turns, so it costs nothing while off). Plus every agent skill file here: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. Load all skills switches every skill on or off; each skill also has its own switch. Writing a copy of a bundled skill creates an editable file you can use instead — only one version of each loads. Ask the agent to improve a written skill and it proposes a change for your Accept.",
   Console: "Output from runs, tests, rules, and Debugger, plus a real terminal shell in the agent container.",
   About: "What this version does, and where its settings and metadata live.",
@@ -11569,21 +11573,7 @@ export function App() {
                               part.kind === "text" ? (
                                 <p key={partIndex}>{entry.proposals?.some((proposal) => proposal.file === ".codecelot/rules") ? proposalSummary(part.text, "Proposal ready — not applied yet.") : stripEchoedInstructions(part.text)}</p>
                               ) : (
-                                <details key={partIndex} className="toolGroup">
-                                  <summary>{summarizeToolCalls(part.calls)}</summary>
-                                  <ul>
-                                    {part.calls.map((call, callIndex) => (
-                                      <li key={callIndex}>
-                                        {toolCallDetail(call)}
-                                        {checkpointIdOf(call) ? (
-                                          <span style={{ display: "block", color: "var(--muted)", fontSize: 11 }}>
-                                            Checkpoint {checkpointIdOf(call)} — Restore in Chat ▸ Checkpoints
-                                          </span>
-                                        ) : null}
-                                      </li>
-                                    ))}
-                                  </ul>
-                                </details>
+                                <button key={partIndex} type="button" className="toolGroupLink" onClick={() => setActiveTab("Agent logs")}>{summarizeToolCalls(part.calls)} — view in Agent logs</button>
                               ),
                             )
                           ) : (
@@ -11770,6 +11760,18 @@ export function App() {
                     </div>
                   </>
                 )}
+              </div>
+            ) : activeTab === "Agent logs" ? (
+              <div>
+                <div className="panelHeading stickyPanelHeader"><span>Agent logs</span><span className="lightbulb" title={tabHelp["Agent logs"]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></div>
+                {chatEntries.flatMap((entry) => (entry.parts ?? []).filter((part) => part.kind === "tools")).length === 0
+                  ? <p className="panelText">No agent activity yet. Tool calls and failures will appear here; chat stays conversation.</p>
+                  : chatEntries.map((entry, entryIndex) => (entry.parts ?? []).filter((part) => part.kind === "tools").map((part, partIndex) => (
+                    <details key={`${entryIndex}-${partIndex}`} className="toolGroup" open>
+                      <summary>{summarizeToolCalls(part.calls)}</summary>
+                      <ul>{part.calls.map((call, callIndex) => <li key={callIndex}>{toolCallDetail(call)}{checkpointIdOf(call) ? <span style={{ display: "block", color: "var(--muted)", fontSize: 11 }}>Checkpoint {checkpointIdOf(call)} — Restore in Chat ▸ Checkpoints</span> : null}</li>)}</ul>
+                    </details>
+                  )))}
               </div>
 ) : activeTab === "History" ? (
               <>
