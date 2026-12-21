@@ -64,8 +64,19 @@ func replyCutOff(data []byte) bool {
 	return false
 }
 
+// teacherHandsTurn reports a teacher-mode reply handing the next
+// step to the user ("Your turn: ...", as TEACHER.md instructs).
+func teacherHandsTurn(reply string) bool {
+	return strings.Contains(strings.ToLower(reply), "your turn")
+}
+
 // gateProblems lists why a final answer may not end the turn yet.
-func gateProblems(project, reply string, proposals int, taskLike, lastToolFailed bool) []string {
+// In teacher mode a reply that hands the next step to the user may
+// end the turn with plan items still open — that pause is the
+// lesson, not an unfinished claim — but only when nothing is
+// unverified: edits still need a passing check after them, and a
+// failed check still bounces.
+func gateProblems(project, reply string, proposals int, taskLike, lastToolFailed, teacher bool) []string {
 	report := agentWorkReport(project)
 	problems := []string{}
 	if report.AlreadyDone && len(report.OpenItems) > 0 {
@@ -76,7 +87,13 @@ func gateProblems(project, reply string, proposals int, taskLike, lastToolFailed
 			"already done: "+report.AlreadyDoneWhy+
 				". Do not edit or re-run checks; update_plan each open item done with the verification evidence, then finish")
 	} else if report.Edits > 0 || len(report.Plan) > 0 {
-		problems = append(problems, report.Problems...)
+		for _, problem := range report.Problems {
+			if teacher && teacherHandsTurn(reply) && report.Verified &&
+				strings.HasPrefix(problem, "plan item ") {
+				continue // the open item is the user's practice step
+			}
+			problems = append(problems, problem)
+		}
 	}
 	if lastToolFailed && claimsDone(reply) && !report.AlreadyDone {
 		problems = append(problems,

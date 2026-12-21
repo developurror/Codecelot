@@ -676,7 +676,7 @@ Tool list, grouped by what the user sees:
 | Console | `run_terminal_command` (argv, no shell, checkpoint first) | run |
 | History | `git_status`, `git_diff`, `git_log`, `file_history` (timeline snapshots, read-only for the agent) | read |
 | History | `git_stage`, `git_unstage`, `git_commit`, `git_branch`, `git_init` (agent Git is local only; push/pull are user actions in the History tab, no credentials stored, hooks not run) | write |
-| Skills | `list_skills` (agent skills with enabled-for-loading state; bundled `CODECELOT.md`, `RULE.md`, and `TDD.md` always listed as virtual entries, `written: false`; a written copy is `copy: true` in the same group and never loads with it) | read |
+| Skills | `list_skills` (agent skills with enabled-for-loading state; bundled `CODECELOT.md`, `RULE.md`, `TDD.md`, and `TEACHER.md` always listed as virtual entries; TEACHER.md loads only on teacher/learn turns, `written: false`; a written copy is `copy: true` in the same group and never loads with it) | read |
 | Skills | `propose_skill_change` (improve one skill file by proposal; skill paths only, nothing written until the user accepts, checkpoint first) | write |
 
 Every tool result returns the same shapes the UI shows — a test run

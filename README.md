@@ -64,13 +64,20 @@ folder, and only that folder is shared with the editor.
 - **History** — automatic timeline snapshots of the open file (diff or
   restore any of them) and Git: branch, stage, commit, push, pull, log.
   Undo survives save and reload.
-- **Skills** — every agent instruction file in one place, plus three
+- **Skills** — every agent instruction file in one place, plus four
   bundled skills: `CODECELOT.md` (the editor itself), `RULE.md` (clean,
-  safe, fast code and checkable rules), and `TDD.md` (agree minimum
-  specs and limits, write tests and rules first). Switch each on or off.
+  safe, fast code and checkable rules), `TDD.md` (agree minimum
+  specs and limits, write tests and rules first), and `TEACHER.md`
+  (teacher mode). Switch each on or off.
 - **Chat** — talk to your agent. It can read, check, edit, and run the
   project with the same tools you use; proposals show a diff for you to
   accept or reject, and a checkpoint is saved before every write.
+  **Teacher mode** (switch in Chat, or Settings ▸ Agent) makes the
+  agent teach while building: small steps simple to complex, you try
+  each step first, hints before answers, documentation summarised
+  honestly, and practice inside your project. It loads the bundled
+  `TEACHER.md` skill only while on (or when you ask to learn), so it
+  costs no tokens while off.
 - **Console** — output from runs, tests, rules, and the debugger, plus a
   real interactive terminal in the agent container.
 - **About** — version, update instructions, and links.
@@ -207,7 +214,7 @@ cannot reach your home network.
 A project can carry instructions for agents: `SKILLS.md`, `AGENTS.md`,
 `CLAUDE.md`, `.cursor/rules/*.md`, `.github/muse-instructions.md`,
 and any `skills/*.md` files. The **Skills** tab lists them all with the
-three bundled skills: view, edit, add, and switch which ones load with
+four bundled skills: view, edit, add, and switch which ones load with
 chat — a skill that is on is loaded. To customize a bundled skill,
 Write a copy creates an editable file beside it and loads the copy
 instead; only one version of each ever loads. The wand button asks

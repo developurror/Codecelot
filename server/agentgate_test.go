@@ -102,7 +102,7 @@ func TestFailingCheckIsNotVerification(t *testing.T) {
 	if report.Verified || report.VerifyFailed == "" {
 		t.Fatalf("failing check counted as verified: %+v", report)
 	}
-	problems := gateProblems("demo", "Done!", 0, true, false)
+	problems := gateProblems("demo", "Done!", 0, true, false, false)
 	joined := strings.Join(problems, "; ")
 	if !strings.Contains(joined, "did not pass") || !strings.Contains(joined, "not done") {
 		t.Fatalf("gate problems incomplete: %s", joined)
@@ -166,5 +166,40 @@ func TestVerifyGuidancePicksFittingCheck(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(root, "vitest.config.ts"), []byte("export default {}"), 0o644)
 	if guidance := verifyGuidance(root, "run_tests"); !strings.Contains(guidance, "run_native_tests") {
 		t.Fatalf("native suite guidance wrong: %s", guidance)
+	}
+}
+
+// Teacher mode: handing the practice step to the user ends the turn
+// with plan items open, but unverified edits and failed checks
+// still bounce, and the same reply without teacher mode bounces.
+func TestTeacherModeHandsTurnToUser(t *testing.T) {
+	resetAgentWork("demo")
+	if _, err := setAgentPlan("demo", []any{"explain routes", "user adds the delete route"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := updateAgentPlan("demo", "1", "done", "explained with the project router"); err != nil {
+		t.Fatal(err)
+	}
+	reply := "Routes map a URL to a handler. Your turn: add the delete route in server.js, then tell me what it returns."
+	if problems := gateProblems("demo", reply, 0, true, false, true); len(problems) != 0 {
+		t.Fatalf("teacher hand-off should end the turn: %v", problems)
+	}
+	if problems := gateProblems("demo", reply, 0, true, false, false); len(problems) == 0 {
+		t.Fatal("same open plan without teacher mode must bounce")
+	}
+	// An unverified edit still bounces even with the hand-off.
+	recordAgentEdit("demo")
+	problems := gateProblems("demo", reply, 0, true, false, true)
+	if !strings.Contains(strings.Join(problems, "; "), "no passing check") {
+		t.Fatalf("unverified edit must bounce in teacher mode: %v", problems)
+	}
+	// A failed check still bounces too.
+	recordAgentVerify("demo", "run_tests", readToolResult{
+		Summary: "0/1 tests passed",
+		Data:    map[string]any{"total": float64(1), "passed": float64(0), "failed": float64(1)},
+	})
+	problems = gateProblems("demo", reply, 0, true, false, true)
+	if !strings.Contains(strings.Join(problems, "; "), "did not pass") {
+		t.Fatalf("failed check must bounce in teacher mode: %v", problems)
 	}
 }

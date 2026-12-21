@@ -232,6 +232,15 @@ func tddRelevant(hint string) bool {
 	return tddHintPattern.MatchString(hint)
 }
 
+// teacherRelevant reports whether TEACHER.md rides this turn:
+// teacher mode on (the chat handler adds the marker to the hint)
+// or the user asking to learn/be taught in the message itself.
+var teacherHintPattern = regexp.MustCompile(`(?i)teacher mode|\b(teach|teacher|tutorial|learn|learning|explain like|walk me through|step by step)\b`)
+
+func teacherRelevant(hint string) bool {
+	return teacherHintPattern.MatchString(hint)
+}
+
 // coreToolNames is the always-offered direct-loop work set: plan,
 // inspect, edit, check, run, discover. Graph/rule/proposal tools
 // moved out: hint groups below re-add them when the request touches

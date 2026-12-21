@@ -1499,9 +1499,10 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		Context            string            `json:"context"`
 		ExpectedProposal   *expectedProposal `json:"expectedProposal,omitempty"`
 		Structured         bool              `json:"structured,omitempty"`
-		Tools              *bool             `json:"tools,omitempty"`  // absent means tools on
-		Stream             bool              `json:"stream,omitempty"` // NDJSON events as they arrive
-		Resume             bool              `json:"resume,omitempty"` // Continue: keep plan + exact tool history
+		Tools              *bool             `json:"tools,omitempty"`       // absent means tools on
+		Stream             bool              `json:"stream,omitempty"`      // NDJSON events as they arrive
+		Resume             bool              `json:"resume,omitempty"`      // Continue: keep plan + exact tool history
+		TeacherMode        bool              `json:"teacherMode,omitempty"` // teach while building; user tries first
 	}
 	if err := decodeJSONBody(request, &body); err != nil {
 		writeError(response, http.StatusBadRequest, err)
@@ -1592,6 +1593,11 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		}
 		relevanceHint += " " + head
 	}
+	if body.TeacherMode {
+		// Marker folds into the hint so TEACHER.md loads this turn
+		// (teacherRelevant) and skill/tool relevance sees it too.
+		relevanceHint += " teacher mode teach learn"
+	}
 	toolNames := relevantToolNames(relevanceHint)
 	// Project skills (SKILLS.md + skills/*.md) join the system prompt,
 	// unless the user turned loading off in Settings.
@@ -1608,6 +1614,9 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		clearAgentResume(body.Project)
 	}
 	systemPrompt := systemPromptForMode(relevanceHint, toolsEnabled)
+	if body.TeacherMode {
+		systemPrompt += "\n\nTeacher mode is on: teach while building. Small steps in this project, simple to complex; name the step and why in plain language, let the user try first, hint before answering, summarise docs honestly (never invent an API), check the step together, and end with one clear next action labelled \"Your turn:\". If the user says just do it, do it and explain briefly after. Reliability is unchanged: anything you write still gets verified."
+	}
 	if toolsEnabled {
 		systemPrompt += "\n\nTool policy: the user's allow/ask/deny table decides what runs; writes/commands checkpoint first; secret files always refused. Verify after the last edit and name the checkpoint when you changed something."
 	}
@@ -2027,7 +2036,7 @@ candidateLoop:
 				// unverified edit, a failed check, or a done claim with
 				// no work sends the model back with the gaps named.
 				replyText, _ := providerReplyText(current, data)
-				problems := gateProblems(body.Project, replyText, len(toolProposals), taskLikeRequest(body.Messages), lastToolFailed)
+				problems := gateProblems(body.Project, replyText, len(toolProposals), taskLikeRequest(body.Messages), lastToolFailed, body.TeacherMode)
 				if len(problems) > 0 && onlyVerifyOpen(body.Project) {
 					// Only proof remains: run verify_app server-side
 					// instead of bouncing the model into another
@@ -2042,7 +2051,7 @@ candidateLoop:
 								"status": map[bool]string{true: "failed", false: "completed"}[result.Status == "failed"],
 								"detail": result.Summary,
 							})
-							problems = gateProblems(body.Project, replyText, len(toolProposals), taskLikeRequest(body.Messages), false)
+							problems = gateProblems(body.Project, replyText, len(toolProposals), taskLikeRequest(body.Messages), false, body.TeacherMode)
 						}
 					}
 				}
@@ -2391,7 +2400,7 @@ candidateLoop:
 		report := agentWorkReport(body.Project)
 		incomplete := false
 		if toolsEnabled && (report.Edits > 0 || len(report.Plan) > 0 || taskLikeRequest(body.Messages)) {
-			problems := gateProblems(body.Project, cleanReply, len(proposals), taskLikeRequest(body.Messages), lastToolFailed)
+			problems := gateProblems(body.Project, cleanReply, len(proposals), taskLikeRequest(body.Messages), lastToolFailed, body.TeacherMode)
 			if limitHit {
 				problems = append(problems, "tool limit for this turn was reached")
 			}

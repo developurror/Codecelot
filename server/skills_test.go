@@ -166,3 +166,56 @@ func TestBundledEditorSkillServedAndInSync(t *testing.T) {
 		t.Fatal("skills/codecelot/SKILLS.md and server/skills/codecelot/SKILLS.md differ; keep them identical")
 	}
 }
+
+// The bundled TEACHER.md skill is listed beside the other bundled
+// skills, viewable, in sync, and gated: it loads only on
+// teacher/learn turns, never on an ordinary build turn.
+func TestBundledTeacherSkillListedGatedAndInSync(t *testing.T) {
+	handler, workspaceRoot := skillsTestHandler(t)
+	project := filepath.Join(workspaceRoot, "demo")
+	writeSkillFile(t, filepath.Join(project, "main.js"), "function main() {}")
+	recorder := doProviderRequest(handler, http.MethodGet, "/api/skills?project=demo", "")
+	skills := skillListFromBody(t, recorder.Body.String())
+	teacher := skillByID(t, skills, bundledTeacherID)
+	if teacher.Path != "TEACHER.md" || !teacher.Enabled || !teacher.Bundled || teacher.Written || teacher.Group != "teacher" {
+		t.Fatalf("bundled teacher skill wrong: %+v", teacher)
+	}
+	recorder = doProviderRequest(handler, http.MethodGet,
+		"/api/skills/file?project=demo&path=TEACHER.md&id="+bundledTeacherID, "")
+	if !strings.Contains(recorder.Body.String(), "Teacher mode: build it together") {
+		t.Fatalf("bundled teacher skill not viewable: %s", recorder.Body.String())
+	}
+	// Harness hint gating: no teacher marker, no text.
+	recorder = doProviderRequest(handler, http.MethodGet,
+		"/api/skills/file?project=demo&path=TEACHER.md&id="+bundledTeacherID+"&hint=fix+the+bug", "")
+	if strings.Contains(recorder.Body.String(), "Teacher mode: build it together") {
+		t.Fatalf("teacher skill rode a non-teacher harness turn: %s", recorder.Body.String())
+	}
+	for _, want := range []string{
+		"Let the user try first", "Hint ladder", "Simple to complex",
+		"Docs, summarised honestly", "Never invent an API",
+		"Practice, built into the project", "Your turn:",
+		"just do it", "Reliability still wins",
+	} {
+		if !strings.Contains(bundledTeacherSkill, want) {
+			t.Fatalf("bundled teacher skill missing %q", want)
+		}
+	}
+	repoCopy, err := os.ReadFile(filepath.Join("..", "skills", "teacher", "TEACHER.md"))
+	if err == nil && string(repoCopy) != bundledTeacherSkill {
+		t.Fatal("skills/teacher/TEACHER.md and server/skills/teacher/TEACHER.md differ; keep them identical")
+	}
+	config := serverConfig{workspaceRoot: workspaceRoot, configDir: t.TempDir()}
+	loaded := config.loadProjectSkillsFor("demo", "build a todo app with rules and tests")
+	if strings.Contains(loaded.Text, "Teacher mode: build it together") {
+		t.Fatalf("teacher skill loaded on an ordinary build turn: %+v", loaded.Files)
+	}
+	loaded = config.loadProjectSkillsFor("demo", "teacher mode teach learn build a todo app")
+	if !strings.Contains(loaded.Text, "Teacher mode: build it together") ||
+		len(loaded.Files) == 0 || loaded.Files[len(loaded.Files)-1] != "TEACHER.md (bundled)" {
+		t.Fatalf("teacher skill should load last on a teacher turn: %+v", loaded.Files)
+	}
+	if loaded.Truncated {
+		t.Fatal("bundled skills with teacher should fit the load cap together")
+	}
+}

@@ -27,6 +27,9 @@ var bundledRuleSkill string
 //go:embed skills/tdd/TDD.md
 var bundledTDDSkill string
 
+//go:embed skills/teacher/TEACHER.md
+var bundledTeacherSkill string
+
 // maxSkillBytes caps the total skill text sent to a model, headers
 // included, so a huge SKILLS.md cannot crowd out the code context.
 const maxSkillBytes = 36 << 10 // 36 KiB: bundled skills plus room for project skills
@@ -95,6 +98,13 @@ func (config serverConfig) loadProjectSkillsMode(projectName, hint string, tools
 			continue
 		}
 		if skill.Bundled && skill.Group == "tdd" && !tddRelevant(hint) {
+			continue
+		}
+		// Teacher mode is opt-in per turn (the Chat toggle sends
+		// teacherMode, which the chat handler folds into the hint;
+		// asking to learn/teach in the message also counts). Off,
+		// TEACHER.md never rides and costs no tokens.
+		if skill.Group == "teacher" && !teacherRelevant(hint) {
 			continue
 		}
 		if text.Len() >= maxSkillBytes {

@@ -57,6 +57,17 @@ func TestRelevantSkillTextKeepsCoreDropsSituational(t *testing.T) {
 	}
 }
 
+func TestTeacherGating(t *testing.T) {
+	if teacherRelevant("fix the delete bug") {
+		t.Fatal("plain bug fix should not drag TEACHER.md in")
+	}
+	for _, hint := range []string{"teacher mode teach learn build a todo app", "teach me how routes work", "I want to learn this codebase", "walk me through it step by step"} {
+		if !teacherRelevant(hint) {
+			t.Fatalf("TEACHER should ride %q", hint)
+		}
+	}
+}
+
 func TestRuleAndTddGating(t *testing.T) {
 	if tddRelevant("fix the delete bug") {
 		t.Fatal("plain bug fix should not drag TDD.md in")

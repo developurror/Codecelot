@@ -380,6 +380,7 @@ interface Settings {
   editorCollapsed: boolean;
   captureLiveBodies: boolean;
   chatMode: "direct" | "harness";
+  teacherMode: boolean;
   agentProviderId: string;
   agentModel: string;
   agentTiers: AgentTierChoices;
@@ -553,7 +554,7 @@ const tabHelp: Record<InspectorTab, string> = {
   Run: "Run package and manual commands in the agent container, or copy host commands for compose and Dockerfile projects. Monitor lives in Performance.",
   History: "Timeline snapshots of the open file (automatic on edit pauses, save, and around agent writes; restore or diff any of them) and Git: branch, stage, discard, commit, push, pull, log, diff. No credentials are stored; a remote that needs a login fails plainly.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API and Harness (OpenCode) share the same tools over MCP: read, write, and run checks, each allowed, asked, or denied in Settings ▸ Agent ▸ Tool permissions. Edits take a checkpoint first; proposals wait for your Accept.",
-  Skills: "Three bundled skills, always listed and on by default, loading as-is with no file needed: CODECELOT.md (working in the editor), RULE.md (clean, safe, fast code and effective rules), and TDD.md (agree minimum specs and limits, write tests and rules first). Plus every agent skill file here: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. Load all skills switches every skill on or off; each skill also has its own switch. Writing a copy of a bundled skill creates an editable file you can use instead — only one version of each loads. Ask the agent to improve a written skill and it proposes a change for your Accept.",
+  Skills: "Four bundled skills, always listed and on by default, loading as-is with no file needed: CODECELOT.md (working in the editor), RULE.md (clean, safe, fast code and effective rules), TDD.md (agree minimum specs and limits, write tests and rules first), and TEACHER.md (teacher mode: teach while building, you try first; only loads on teacher/learn turns, so it costs nothing while off). Plus every agent skill file here: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. Load all skills switches every skill on or off; each skill also has its own switch. Writing a copy of a bundled skill creates an editable file you can use instead — only one version of each loads. Ask the agent to improve a written skill and it proposes a change for your Accept.",
   Console: "Output from runs, tests, rules, and Debugger, plus a real terminal shell in the agent container.",
   About: "What this version does, and where its settings and metadata live.",
 };
@@ -569,6 +570,7 @@ const defaultSettings: Settings = {
   editorCollapsed: false,
   captureLiveBodies: false,
   chatMode: "direct",
+  teacherMode: false,
   agentProviderId: "",
   agentModel: "",
   agentTiers: {
@@ -672,6 +674,7 @@ export function App() {
       agentModel: typeof loaded.agentModel === "string" ? loaded.agentModel : "",
       agentTiers: sanitizeAgentTierChoices(loaded.agentTiers),
       harnessTierModels: sanitizeHarnessTierModels(loaded.harnessTierModels),
+      teacherMode: loaded.teacherMode === true,
       fallbackEnabled: loaded.fallbackEnabled !== false,
       fallbackCrossProvider: loaded.fallbackCrossProvider === true,
       honourProjectConfigs: loaded.honourProjectConfigs !== false,
@@ -7113,6 +7116,7 @@ export function App() {
           tools: !expectedProposal,
           stream: true,
           resume: options.resume === true,
+          teacherMode: settings.teacherMode,
         }),
       });
       let result: DirectChatResult | null = null;
@@ -8305,14 +8309,19 @@ export function App() {
     const appendLine = (line: string) => updateParts((parts) => appendLineToParts(parts, line));
     const startedAt = Date.now();
     const skillList = await refreshSkills();
-    const enabledSkills = enabledSkillPaths(skillList);
+    // TEACHER.md (written copy) only rides teacher/learn turns,
+    // matching the direct route's gating; bundled text below is
+    // gated server-side by the hint.
+    const teacherTurn = settings.teacherMode || /\b(teach|teacher|tutorial|learn|learning)\b/i.test(trimmed);
+    const enabledSkills = enabledSkillPaths(skillList)
+      .filter((path) => teacherTurn || path !== "TEACHER.md");
     // Bundled skills have no project file to read, so their text
     // rides in the prompt; written skills are read from disk.
     let bundledSkillText = "";
     for (const bundled of bundledSkillsToEmbed(skillList)) {
       try {
         const body = await apiJson<{ content: string }>(
-          `/api/skills/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(bundled.path)}&id=${encodeURIComponent(bundled.id)}&hint=${encodeURIComponent(trimmed.slice(0, 500))}`,
+          `/api/skills/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(bundled.path)}&id=${encodeURIComponent(bundled.id)}&hint=${encodeURIComponent((settings.teacherMode ? "teacher mode teach learn " : "") + trimmed.slice(0, 500))}`,
         );
         if (body.content.trim()) {
           bundledSkillText += `Bundled skill ${bundled.path} (enabled in the Skills tab; follow this text directly):\n\n${body.content}\n\n`;
@@ -8321,7 +8330,8 @@ export function App() {
         log(`Could not fetch bundled ${bundled.path} for this harness turn; it was not included.`);
       }
     }
-    const skillPrompt = `${bundledSkillText}${enabledSkills.length ? `Before starting, read these agent skill files and follow them: ${enabledSkills.join(", ")}.\n\n` : ""}`;
+    const teacherPrompt = settings.teacherMode ? "Teacher mode is on: teach while building. Small steps in this project, simple to complex; name the step and why in plain language, let the user try first, hint before answering, summarise docs honestly (never invent an API), check the step together, and end with one clear next action labelled \"Your turn:\". If the user says just do it, do it and explain briefly after. Reliability is unchanged: anything you write still gets verified.\n\n" : "";
+    const skillPrompt = `${teacherPrompt}${bundledSkillText}${enabledSkills.length ? `Before starting, read these agent skill files and follow them: ${enabledSkills.join(", ")}.\n\n` : ""}`;
     // Recent turns ride along (capped): a fresh ACP session with no
     // history re-claims or redoes earlier work.
     const recentHistory = history.slice(0, -1).slice(-6)
@@ -9987,7 +9997,7 @@ export function App() {
   };
 
   // addBundledSkillCopy writes an editable copy of one bundled
-  // skill (CODECELOT.md, RULE.md, or TDD.md) into the project. The bundled
+  // skill (CODECELOT.md, RULE.md, TDD.md, or TEACHER.md) into the project. The bundled
   // entry stays listed beside it; the copy takes over loading, so
   // only one version of that skill is ever sent to chat.
   const addBundledSkillCopy = async (path: string) => {
@@ -11330,7 +11340,7 @@ export function App() {
                     <div className="modal skillAddModal" role="dialog" aria-modal="true" aria-label="Add a skill" onClick={(event) => event.stopPropagation()}>
                       <h2>Add a skill</h2>
                       <p className="panelText skillModalText">
-                        Create a skill file by name or path. The bundled skills (CODECELOT.md, RULE.md, and TDD.md) already load as-is; write a copy only to customize one.
+                        Create a skill file by name or path. The bundled skills (CODECELOT.md, RULE.md, TDD.md, and TEACHER.md) already load as-is; write a copy only to customize one.
                       </p>
                       <label className="skillAddField">
                         Skill name or path
@@ -11348,7 +11358,7 @@ export function App() {
                       </label>
                       {skillsNote ? <p className="skillsNote skillModalNote">{skillsNote}</p> : null}
                       <div className="skillModalActions">
-                        {["CODECELOT.md", "RULE.md", "TDD.md"].map((path) => (
+                        {["CODECELOT.md", "RULE.md", "TDD.md", "TEACHER.md"].map((path) => (
                           <button
                             key={path}
                             type="button"
@@ -11394,6 +11404,13 @@ export function App() {
                     <option value="harness">Harness (OpenCode)</option>
                   </select>
                 </label>
+                <Switch
+                  checked={settings.teacherMode}
+                  ariaLabel="Teacher mode"
+                  title="Teacher mode: the agent teaches while building — small steps simple to complex, you try first, hints before answers, docs summarised, practice in this project. Loads the bundled TEACHER.md skill. Off costs nothing."
+                  label={<><i className="fa-solid fa-chalkboard-user" aria-hidden="true" /> Teacher mode</>}
+                  onChange={(checked) => setSettings((previous) => ({ ...previous, teacherMode: checked }))}
+                />
                 <div className="panelActions chatHeaderActions">
                   {settings.chatMode === "harness" ? (
                     <button type="button" title="Check the OpenCode harness in the agent container" onClick={() => { void checkAgentHealth(); void refreshCheckpoints(); }}>Check agent</button>
@@ -11434,7 +11451,7 @@ export function App() {
                       </div>
                     ) : null}
                     <div className="chatBody" ref={chatBodyRef}>
-                      {chatEntries.length === 0 ? <p className="panelText">Ask about the selected block, or ask for a change. The agent reads, edits, and runs checks within your tool permissions (Settings ▸ Agent).</p> : null}
+                      {chatEntries.length === 0 ? <p className="panelText">{settings.teacherMode ? "Teacher mode: ask to build or learn something. The agent gives you a small first step to try, hints before answers, and checks it with you." : "Ask about the selected block, or ask for a change. The agent reads, edits, and runs checks within your tool permissions (Settings ▸ Agent)."}</p> : null}
                       {chatEntries.map((entry, entryIndex) => (
                         <div key={entryIndex} className={`chatEntry ${entry.role}`}>
                           <span className="chatRole">{entry.role === "user" ? "You" : settings.chatMode === "harness" ? "OpenCode" : activeProvider?.name ?? "Agent"}</span>
@@ -13503,6 +13520,13 @@ export function App() {
                 <option value="harness">Harness (OpenCode)</option>
               </select>
             </label>
+            <Switch
+              checked={settings.teacherMode}
+              ariaLabel="Teacher mode"
+              title="Same switch as in Chat. Teacher mode loads the bundled TEACHER.md skill: the agent teaches while building, you try each step first, hints before answers, docs summarised honestly, practice steps simple to complex. Saying just do it still just does it."
+              label={<><i className="fa-solid fa-chalkboard-user" aria-hidden="true" /> Teacher mode (teach while building; you try first)</>}
+              onChange={(checked) => setSettings((previous) => ({ ...previous, teacherMode: checked }))}
+            />
             {settings.chatMode === "direct" ? (
               <>
                 {providers.length === 0 ? (
