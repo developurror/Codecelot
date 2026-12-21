@@ -76,6 +76,12 @@ folder, and only that folder is shared with the editor.
 - **Console** — output from runs, tests, rules, and the debugger, plus a
   real interactive terminal in the agent container.
 - **About** — version, update instructions, and links.
+- **Settings ▸ Automation** — everything that acts without an explicit
+  click (auto-fix, fallback, completion popup, snapshots, capture,
+  rechecks, lint transforms), regrouped in one tab. Each toggle also
+  lives in its home Settings tab; both places share the same state.
+  Auto-fix, ESLint fix on save, and body capture offer Off / Ask / On:
+  Ask is semi-manual, pausing for your decision each time.
 
 ## Install
 

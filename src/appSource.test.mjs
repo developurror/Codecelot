@@ -181,7 +181,7 @@ test("network inspector lists, filters, inspects, and jumps to faulty line", () 
   assert.match(app, /statusExplanation\(event\)/);
   assert.match(app, /formatCapturedBody\(value, headers, malformedFlag\)/);
   assert.match(app, /malformed JSON/);
-  assert.match(app, /Body capture is off\. Enable it in Settings/);
+  assert.match(app, /Body capture is off\. Set it to Ask or On in Settings/);
   assert.match(app, /setErrorAnnotation\(\{/);
   assert.match(app, /ok: false/);
   assert.match(styles, /\.networkEventError \.networkStatus \{ color: var\(--errorRed\); \}/);
@@ -214,7 +214,7 @@ test("auto capture arming, heartbeat status, and live annotation are wired", () 
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   assert.match(app, /\/api\/agent\/capture\/arm/);
   assert.match(app, /runningCapturePorts/);
-  assert.match(app, /captureStatusLabel\(\s*captureStatus, settings\.captureLiveBodies, runningCapturePorts\(\),?\s*\)/);
+  assert.match(app, /captureStatusLabel\(\s*captureStatus, effectiveCaptureBodies, runningCapturePorts\(\),?\s*\)/);
   assert.match(app, /mergeCapturedEvents\(previous, incoming\)/);
   assert.match(app, /listed\.bootId/);
   assert.match(app, /liveIdOffsetRef/);
@@ -289,7 +289,7 @@ test("usage ledger and capacity fallback are wired", () => {
   assert.match(app, /usageBadgeLabel\(entry\.answeredBy, entry\.usage, entry\.fallbackNote\)/);
   assert.match(app, /Usage today/);
   assert.match(app, /Cooling down/);
-  assert.match(app, /Allow fallback to another saved provider/);
+  assert.match(app, /renderAutomationControl\("fallbackCrossProvider"\)/);
   assert.match(app, /apiJson\("\/api\/agent\/usage"/);
   assert.match(app, /estimateTokenCount\(promptText\)/);
 });
@@ -423,7 +423,7 @@ test("language support wiring: detection, effective lint, connections", () => {
   assert.match(app, /effectiveEditorSettings\(\s*languageConfigs, filePath, settings\.lint, settings\.honourProjectConfigs,/s);
   assert.match(app, /lintCode\(editorText, effective\.lint\)/);
   assert.match(app, /applyFileBasics\(repairStrayImports\(nextFileText\), effective\)/);
-  assert.match(app, /Honour project configs \(EditorConfig, tsconfig, VS Code settings\)/);
+  assert.match(app, /renderAutomationControl\("honourProjectConfigs"\)/);
   assert.match(app, /Effective for \{currentFile\}/);
   // Tree blocks/connections use all sources, not runnable JS only.
   assert.match(app, /const treeSourceFiles = useMemo/);
@@ -495,27 +495,63 @@ test("language support wiring: detection, effective lint, connections", () => {
   assert.match(app, /matchesBinding\(event, shortcuts\.definition\)/);
   assert.match(app, /diagnosticsByBlock\(mergedDiagnostics, blocks\)/);
   assert.match(app, /Language server unavailable:/);
-  assert.match(app, /Language servers \(diagnostics, completion, hover, definition, rename, references, code actions/);
-  assert.match(app, /Auto-detect language by file type/);
+  assert.match(app, /renderAutomationControl\("languageServer"\)/);
+  assert.match(app, /renderAutomationControl\("autoDetect"\)/);
   assert.match(app, /languagePreviewCode/);
   // Language support has its own Settings category; Linting stays
   // limited to lint rules and ESLint.
-  assert.match(app, /"General", "Agent", "Providers", "Shortcuts", "Language support", "Linting"/);
+  assert.match(app, /"General", "Agent", "Providers", "Shortcuts", "Language support", "Linting", "Automation"/);
   const languageSection = app.slice(app.indexOf('{settingsTab === "Language support"'), app.indexOf('{settingsTab === "Linting"'));
-  const lintingSection = app.slice(app.indexOf('{settingsTab === "Linting"'), app.indexOf('{settingsTab === "Agent" ? (\n              <>\n            <h3>Auto-fix</h3>'));
-  assert.match(languageSection, /Auto-detect language by file type/);
+  const lintingSection = app.slice(app.indexOf('{settingsTab === "Linting"'), app.indexOf('{settingsTab === "Automation"'));
+  assert.match(languageSection, /renderAutomationControl\("autoDetect"\)/);
+  assert.match(languageSection, /renderAutomationControl\("autoCompletion"\)/);
   assert.match(languageSection, /Project language/);
   assert.match(languageSection, /languagePreviewCode/);
   assert.match(languageSection, /Preview example/);
   assert.match(languageSection, /languagePreviewGroups/);
   assert.match(languageSection, /<optgroup key=\{group\.category\}/);
   assert.doesNotMatch(languageSection, /languagePreviewRow|click a language\/framework below/);
-  assert.doesNotMatch(languageSection, /Project ESLint|Imports first/);
-  assert.match(lintingSection, /Project ESLint/);
-  assert.match(lintingSection, /Imports first/);
-  assert.doesNotMatch(lintingSection, /Auto-detect language|languagePreviewCode|Project language/);
+  assert.doesNotMatch(languageSection, /renderAutomationControl\("eslintEnabled"\)|renderAutomationControl\("importsFirst"\)/);
+  assert.match(lintingSection, /renderAutomationControl\("eslintEnabled"\)/);
+  assert.match(lintingSection, /renderAutomationControl\("importsFirst"\)/);
+  assert.doesNotMatch(lintingSection, /renderAutomationControl\("autoDetect"\)|languagePreviewCode|Project language/);
   assert.match(styles, /\.completionPopup \{/);
   assert.match(styles, /\.block\.hasDiagnostics \{/);
+});
+
+// Automation toggles: each control lives in its home Settings tab and
+// is regrouped in Settings \u25b8 Automation through the same
+// renderAutomationControl, so both places share one state. Off/Ask/On
+// semi-manual modes wire to real prompts for auto-fix, ESLint fix on
+// save, and body capture.
+test("automation toggles mirror home tabs in the Automation tab", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  const registry = readFileSync(new URL("./automation.ts", import.meta.url), "utf8");
+  assert.match(app, /settingsTab === "Automation"/);
+  assert.match(app, /automationGroups\(\)\.map/);
+  assert.match(app, /group\.definitions\.map\(\(definition\) => renderAutomationControl\(definition\.id\)\)/);
+  // Home tabs render their own controls.
+  for (const id of ["rememberSession", "captureBodies", "autoSnapshots", "fallback",
+    "autoFix", "recheckAfterApply", "honourProjectConfigs", "languageServer",
+    "autoDetect", "autoCompletion", "eslintEnabled", "eslintFixOnSave",
+    "importsFirst", "trimTrailing", "applyWhileTyping"]) {
+    assert.match(app, new RegExp(`renderAutomationControl\\("${id}"\\)`), id);
+  }
+  // Labels live once, in the registry.
+  assert.match(registry, /Allow fallback to another saved provider/);
+  assert.match(registry, /Auto-detect language by file type/);
+  assert.match(registry, /Project ESLint in the agent container/);
+  // Semi-manual Ask prompts and new toggles are wired, not decorative.
+  assert.match(app, /settings\.automation\.autoFix === "ask"/);
+  assert.match(app, /Auto-fix this error\?/);
+  assert.match(app, /settings\.automation\.eslintFixOnSave === "ask"/);
+  assert.match(app, /Apply ESLint fixes to/);
+  assert.match(app, /settings\.automation\.captureBodies === "ask"/);
+  assert.match(app, /Capture request\/response bodies/);
+  assert.match(app, /if \(!settings\.automation\.autoCompletion\) return;/);
+  assert.match(app, /if \(!settings\.automation\.autoSnapshots\) return;/);
+  assert.match(app, /settings\.automation\.recheckAfterApply/);
+  assert.match(app, /sanitizeAutomation\(savedAutomation, loaded\)/);
 });
 
 // History + Git: persistent undo stacks, timeline snapshots, and local

@@ -929,6 +929,11 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .settingsSection .settingsRow { display: grid; grid-template-columns: 140px 180px; align-items: center; gap: 10px; margin-top: 10px; }
 .settingsSection .settingsRow select, .settingsSection .settingsRow input { width: 100%; box-sizing: border-box; }
 .settingsSection .settingsSwitch { display: flex; margin-top: 14px; }
+.automationRow { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-top: 14px; }
+.automationModes { display: flex; gap: 4px; flex: none; }
+.automationMode { color: var(--muted); }
+.automationMode.active { background: var(--surfaceRaised); border-color: var(--accent); color: var(--text); }
+.automationMode:disabled { opacity: 0.45; cursor: default; }
 
 /* Sticky inspector tab headers: controls stay visible while the tab scrolls. */
 .stickyPanelHeader, .chatStickyHeader {
