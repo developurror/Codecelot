@@ -11573,7 +11573,7 @@ export function App() {
                               part.kind === "text" ? (
                                 <p key={partIndex}>{entry.proposals?.some((proposal) => proposal.file === ".codecelot/rules") ? proposalSummary(part.text, "Proposal ready — not applied yet.") : stripEchoedInstructions(part.text)}</p>
                               ) : (
-                                <button key={partIndex} type="button" className="toolGroupLink" onClick={() => setActiveTab("Agent logs")}>{summarizeToolCalls(part.calls)} — view in Agent logs</button>
+                                <button key={partIndex} type="button" className={`toolGroupLink ${part.calls.some((call) => call.status === "failed") ? "logBad" : part.calls.some((call) => call.status === "running") ? "logWarn" : "logOk"}`} onClick={() => setActiveTab("Agent logs")}>{summarizeToolCalls(part.calls)} — view in Agent logs</button>
                               ),
                             )
                           ) : (
@@ -11767,9 +11767,9 @@ export function App() {
                 {chatEntries.flatMap((entry) => (entry.parts ?? []).filter((part) => part.kind === "tools")).length === 0
                   ? <p className="panelText">No agent activity yet. Tool calls and failures will appear here; chat stays conversation.</p>
                   : chatEntries.map((entry, entryIndex) => (entry.parts ?? []).filter((part) => part.kind === "tools").map((part, partIndex) => (
-                    <details key={`${entryIndex}-${partIndex}`} className="toolGroup" open>
+                    <details key={`${entryIndex}-${partIndex}`} className={`toolGroup ${part.calls.some((call) => call.status === "failed") ? "logBad" : part.calls.some((call) => call.status === "running") ? "logWarn" : "logOk"}`} open>
                       <summary>{summarizeToolCalls(part.calls)}</summary>
-                      <ul>{part.calls.map((call, callIndex) => <li key={callIndex}>{toolCallDetail(call)}{checkpointIdOf(call) ? <span style={{ display: "block", color: "var(--muted)", fontSize: 11 }}>Checkpoint {checkpointIdOf(call)} — Restore in Chat ▸ Checkpoints</span> : null}</li>)}</ul>
+                      <ul>{part.calls.map((call, callIndex) => <li key={callIndex} className={call.status === "failed" ? "logBad" : call.status === "running" ? "logWarn" : "logOk"}>{toolCallDetail(call)}{checkpointIdOf(call) ? <span style={{ display: "block", color: "var(--muted)", fontSize: 11 }}>Checkpoint {checkpointIdOf(call)} — Restore in Chat ▸ Checkpoints</span> : null}</li>)}</ul>
                     </details>
                   )))}
               </div>

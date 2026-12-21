@@ -1769,3 +1769,8 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   white-space: pre;
 }
 .languagePreviewCode .codeLine { display: block; min-height: 1.55em; }
+
+.logOk { color: #57c98a; }
+.logWarn { color: #e0a83e; }
+.logBad { color: #e06c6c; }
+.toolGroupLink { text-align: left; }
