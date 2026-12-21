@@ -432,7 +432,7 @@ export function loadRegistry(
     const registry = factory(
       makeConsole(sink),
       (key: string, entry: unknown) => collector ? collector.wrap(key, entry) : entry,
-      () => new Proxy(function () {}, { get: (_t, prop) => prop === Symbol.toPrimitive ? () => "" : (...args: unknown[]) => args.join("/"), apply: () => ({}) }), { exports: {} }, {}, { env: {} }, "", "",
+      () => ({}), { exports: {} }, {}, { env: {} }, "", "",
     ) as Registry;
     if (collector) {
       // Blocks the source transform could not wrap (duplicate names,
@@ -2957,7 +2957,18 @@ export async function checkRules(
   proofChecker?: ProofChecker,
   options: { sourceFiles?: ProjectFile[]; pureExecutor?: PureBlockExecutor } = {},
 ): Promise<RuleResult[]> {
-  const registry = loadRegistry(files, sink);
+  // Load the registry lazily, only for rules that run code. Static
+  // rules scan text, so Node/CommonJS top-level code (require, server
+  // startup) must not crash them. A failed load leaves runtime rules
+  // not checked, never held.
+  let registry: Registry | null = null;
+  const getRegistry = (): Registry => {
+    if (!registry) {
+      try { registry = loadRegistry(files, sink); }
+      catch { registry = {}; }
+    }
+    return registry;
+  };
   const results: RuleResult[] = [];
   // Same-file sources for the code-body proof adapter: every block in
   // the file (helpers/constants) plus the whole file text, so a block
@@ -2987,7 +2998,7 @@ export async function checkRules(
           });
           continue;
         }
-        const checked = await checkOneRule(rule, block, registry, runInput, proofChecker, file, options.pureExecutor, sourcesForFile(file));
+        const checked = await checkOneRule(rule, block, rule.kind.startsWith("static") ? {} : getRegistry(), runInput, proofChecker, file, options.pureExecutor, sourcesForFile(file));
         results.push({
           rule, scope: block.name, ...identity, ok: checked.ok,
           label: checked.evidence?.level ?? ruleLabels[rule.kind],
@@ -3071,7 +3082,7 @@ export async function checkRules(
       }
       const outcomes = [];
       for (const { file, block } of proofCandidates) {
-        const caller = callerFor(block, registry, file, options.pureExecutor) ?? undefined;
+        const caller = callerFor(block, getRegistry(), file, options.pureExecutor) ?? undefined;
         outcomes.push({
           file, block,
           checked: await checkProofRule(
@@ -3174,7 +3185,7 @@ export async function checkRules(
     let unchecked = 0;
     let evidence: ProofEvidence | undefined;
     for (const { file, block } of candidates) {
-      const checked = await checkOneRuleUnchecked(rule, block, registry, runInput, proofChecker, file, options.pureExecutor, sourcesForFile(file));
+      const checked = await checkOneRuleUnchecked(rule, block, getRegistry(), runInput, proofChecker, file, options.pureExecutor, sourcesForFile(file));
       if (checked.ok === false) {
         breakers.push(block.name);
         breakerLocations.push(...(checked.locations?.length
