@@ -14103,7 +14103,7 @@ export function App() {
                     placeholder={form.hasKey ? "set — leave empty to keep" : "paste once, stored outside workspace"}
                     onChange={(event) => updateProviderForm(form.id, { apiKey: event.target.value, clearKey: false })} />
                 </label>
-                <label>Or key from environment variable<input value={form.apiKeyRef ?? ""} placeholder="GEMINI_API_KEY" onChange={(event) => updateProviderForm(form.id, { apiKeyRef: event.target.value })} /></label>
+                <label>Or key from environment variable<input value={form.apiKeyRef ?? ""} placeholder="PROVIDER_API_KEY" onChange={(event) => updateProviderForm(form.id, { apiKeyRef: event.target.value })} /></label>
                 <label>Data use
                   <select value={form.dataUse ?? "unknown"} onChange={(event) => updateProviderForm(form.id, { dataUse: event.target.value as DataUse })}>
                     {(Object.keys(dataUseLabels) as DataUse[]).map((value) => <option key={value} value={value}>{dataUseLabels[value]}</option>)}
@@ -14124,7 +14124,7 @@ export function App() {
                   <input type="number" min="0" step="1" value={form.maxToolCalls ?? ""} placeholder="50"
                     onChange={(event) => updateProviderForm(form.id, { maxToolCalls: Number(event.target.value) || undefined })} />
                 </label>
-                <label>Note<input value={form.note ?? ""} placeholder="free tier — may train on prompts" onChange={(event) => updateProviderForm(form.id, { note: event.target.value })} /></label>
+                <label>Note<input value={form.note ?? ""} placeholder="optional note" onChange={(event) => updateProviderForm(form.id, { note: event.target.value })} /></label>
                 <details className="providerAdvanced">
                   <summary>Advanced</summary>
                 <label>
