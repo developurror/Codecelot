@@ -11405,6 +11405,7 @@ export function App() {
                   </select>
                 </label>
                 <Switch
+                  className="chatTeacherSwitch"
                   checked={settings.teacherMode}
                   ariaLabel="Teacher mode"
                   title="Teacher mode: the agent teaches while building — small steps simple to complex, you try first, hints before answers, docs summarised, practice in this project. Loads the bundled TEACHER.md skill. Off costs nothing."

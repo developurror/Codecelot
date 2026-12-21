@@ -950,6 +950,8 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .inspectorMain .historySection h3, .inspectorMain .historySection h4 { color: var(--tabColor, var(--text)); }
 .chatStickyHeader { border-bottom: 1px solid var(--border); padding-bottom: 4px; }
 .chatHeaderActions { align-items: center; padding-top: 8px; padding-bottom: 6px; }
+/* Teacher switch lines up with the 14px inset of the pickers/actions. */
+.chatTeacherSwitch { display: flex; padding: 10px 14px 0; }
 .chatHealthStatus { color: var(--muted); font-size: 12px; }
 
 /* Drag files/folders in Project tree; distinct kind icons; test groups. */

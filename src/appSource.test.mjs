@@ -671,6 +671,9 @@ test("eslint and skills tab wiring, duplicates removed", () => {
   assert.match(app, /teacherMode: settings\.teacherMode/);
   assert.match(app, /Teacher mode is on: teach while building/);
   assert.match(app, /teacher mode teach learn/);
+  // Chat-header switch shares the 14px inset of the pickers/actions.
+  assert.match(app, /className="chatTeacherSwitch"/);
+  assert.match(styles, /\.chatTeacherSwitch \{ display: flex; padding: 10px 14px 0; \}/);
   // Skills UI: Add skill opens a modal form, the list refreshes itself
   // after adding (no Refresh button). Load all skills flips every
   // individual switch (bulk toggle, in-between state shown); there is
