@@ -32,6 +32,11 @@ const providerRequestTimeout = 60 * time.Second
 // zero means no segment cap.
 const defaultSegmentTokenBudget = 80000
 
+// Tool-loop limits are per provider row (maxToolRounds/maxToolCalls in
+// model settings); zero keeps these defaults.
+const defaultMaxToolRounds = 20
+const defaultMaxToolCalls = 50
+
 // maxProviderBodyBytes caps provider responses and chat requests.
 const maxProviderBodyBytes = 1 << 20
 
@@ -54,6 +59,8 @@ type storedProvider struct {
 	DataUse          string     `json:"dataUse,omitempty"`
 	TierModels       tierModels `json:"tierModels,omitempty"`
 	SegmentTokenBudget int        `json:"segmentTokenBudget,omitempty"`
+	MaxToolRounds      int        `json:"maxToolRounds,omitempty"`
+	MaxToolCalls       int        `json:"maxToolCalls,omitempty"`
 }
 
 type tierModels struct {
@@ -81,6 +88,8 @@ type providerInput struct {
 	DataUse          string     `json:"dataUse,omitempty"`
 	TierModels       tierModels `json:"tierModels,omitempty"`
 	SegmentTokenBudget int        `json:"segmentTokenBudget,omitempty"`
+	MaxToolRounds      int        `json:"maxToolRounds,omitempty"`
+	MaxToolCalls       int        `json:"maxToolCalls,omitempty"`
 }
 
 // publicProvider is what the browser may see: key presence, never the key.
@@ -101,6 +110,8 @@ type publicProvider struct {
 	DataUse          string               `json:"dataUse"`
 	TierModels       tierModels           `json:"tierModels"`
 	SegmentTokenBudget int        `json:"segmentTokenBudget,omitempty"`
+	MaxToolRounds      int        `json:"maxToolRounds,omitempty"`
+	MaxToolCalls       int        `json:"maxToolCalls,omitempty"`
 	Models           []string             `json:"models,omitempty"`
 	ModelEntries     []providerModelEntry `json:"modelEntries,omitempty"`
 	ModelCount       int                  `json:"modelCount,omitempty"`
@@ -334,6 +345,8 @@ func toPublicProvider(provider storedProvider) publicProvider {
 		DataUse:          normalizeDataUse(provider.DataUse, provider.Local),
 		TierModels:       provider.TierModels,
 		SegmentTokenBudget: provider.SegmentTokenBudget,
+		MaxToolRounds:      provider.MaxToolRounds,
+		MaxToolCalls:       provider.MaxToolCalls,
 	}
 }
 
@@ -368,6 +381,12 @@ func validateProviderInput(input providerInput) error {
 	}
 	if input.SegmentTokenBudget < 0 {
 		return fmt.Errorf("segmentTokenBudget must be zero or more")
+	}
+	if input.MaxToolRounds < 0 {
+		return fmt.Errorf("maxToolRounds must be zero or more")
+	}
+	if input.MaxToolCalls < 0 {
+		return fmt.Errorf("maxToolCalls must be zero or more")
 	}
 	if input.APIKeyRef != "" && !envNamePattern.MatchString(input.APIKeyRef) {
 		return fmt.Errorf("apiKeyRef must be an environment variable name")
@@ -525,6 +544,8 @@ func (config serverConfig) handleSaveProviders(response http.ResponseWriter, req
 			DataUse:          normalizeDataUse(input.DataUse, providerIsLocal(input.Category, input.Local)),
 			TierModels:       input.TierModels,
 			SegmentTokenBudget: input.SegmentTokenBudget,
+			MaxToolRounds:      input.MaxToolRounds,
+			MaxToolCalls:       input.MaxToolCalls,
 		}
 		switch {
 		case input.APIKey != "":
@@ -566,6 +587,8 @@ func (config serverConfig) resolveProviderInput(input providerInput) (storedProv
 		DataUse:          normalizeDataUse(input.DataUse, providerIsLocal(input.Category, input.Local)),
 		TierModels:       input.TierModels,
 		SegmentTokenBudget: input.SegmentTokenBudget,
+		MaxToolRounds:      input.MaxToolRounds,
+		MaxToolCalls:       input.MaxToolCalls,
 	}
 	if stored.APIKey == "" && !input.ClearKey && input.ID != "" {
 		if existing, err := config.loadProviders(); err == nil {
@@ -1991,8 +2014,14 @@ candidateLoop:
 		// them through the permission table (project-confined, secret
 		// files refused, writes checkpointed) and hands results back,
 		// capped per turn. Each provider call is recorded.
-		const maxToolRounds = 20
-		const maxToolCalls = 50
+		maxToolRounds := current.MaxToolRounds
+		if maxToolRounds <= 0 {
+			maxToolRounds = defaultMaxToolRounds
+		}
+		maxToolCalls := current.MaxToolCalls
+		if maxToolCalls <= 0 {
+			maxToolCalls = defaultMaxToolCalls
+		}
 		var status int
 		var data []byte
 		var headers http.Header
