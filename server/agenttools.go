@@ -16,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1530,7 +1531,7 @@ func (config serverConfig) waitForProcess(ctx context.Context, project string, i
 	deadline := time.Now().Add(time.Duration(waitSeconds) * time.Second)
 	var last map[string]any
 	for {
-		reply, err := config.sidecarCall(ctx, http.MethodGet, "/process?project="+project, nil, 10*time.Second)
+		reply, err := config.sidecarCall(ctx, http.MethodGet, "/process?project="+url.QueryEscape(project), nil, 10*time.Second)
 		if err == nil {
 			if processes, ok := reply["processes"].([]any); ok {
 				for _, raw := range processes {
@@ -1812,12 +1813,12 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 			summary: "Read project status",
 			run: func() (readToolResult, error) {
 				processes, err := config.sidecarCall(ctx, http.MethodGet,
-					"/process?project="+project, nil, 10*time.Second)
+					"/process?project="+url.QueryEscape(project), nil, 10*time.Second)
 				if err != nil {
 					return readToolResult{}, err
 				}
 				checkpoints, err := config.sidecarCall(ctx, http.MethodGet,
-					"/checkpoints?project="+project, nil, 10*time.Second)
+					"/checkpoints?project="+url.QueryEscape(project), nil, 10*time.Second)
 				if err != nil {
 					return readToolResult{}, err
 				}
@@ -1995,7 +1996,7 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 		// stopped process needs no approval prompt, and the prompt
 		// for a real one names the command being stopped.
 		listed, err := config.sidecarCall(ctx, http.MethodGet,
-			"/process?project="+project, nil, 10*time.Second)
+			"/process?project="+url.QueryEscape(project), nil, 10*time.Second)
 		if err != nil {
 			return preparedTool{}, err
 		}

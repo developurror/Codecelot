@@ -88,12 +88,12 @@ func TestResolveProjectPathAllowsSymlinkInsideProject(t *testing.T) {
 }
 
 func TestValidateProjectName(t *testing.T) {
-	for _, name := range []string{"todo-app", "my_game2", "a.b", "X"} {
+	for _, name := range []string{"todo-app", "my_game2", "a.b", "X", "P0 1 Provider and tool smoke test", "P0-1 — Provider", "-lead", "l'été"} {
 		if err := validateProjectName(name); err != nil {
 			t.Fatalf("name %q refused: %v", name, err)
 		}
 	}
-	for _, name := range []string{"", ".hidden", "../escape", "a/b", `a\b`, "a..b", "-lead", "has space"} {
+	for _, name := range []string{"", " ", ".hidden", "../escape", "a/b", `a\b`, "trailing.", "trailing ", "bad\nname"} {
 		if err := validateProjectName(name); err == nil {
 			t.Fatalf("name %q was allowed, expected refusal", name)
 		}

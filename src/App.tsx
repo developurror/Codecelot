@@ -13419,7 +13419,7 @@ export function App() {
               <input
                 autoFocus
                 value={newProjectName}
-                placeholder="new-project-name"
+                placeholder="new project name"
                 onChange={(event) => {
                   setNewProjectName(event.target.value);
                   setNewProjectError("");
@@ -13430,7 +13430,7 @@ export function App() {
               />
               <button type="button" onClick={() => void createProject()}>Create</button>
             </div>
-            {newProjectError ? <p className="panelText" role="alert" style={{ color: "var(--errorRed)" }}>{newProjectError}. Use letters, numbers, -, _ or .</p> : null}
+            {newProjectError ? <p className="panelText" role="alert" style={{ color: "var(--errorRed)" }}>{newProjectError}</p> : null}
             <h3>Open project</h3>
             {projects.length === 0 ? <p className="panelText">No projects in the workspace yet.</p> : null}
             <ul className="projectList">
