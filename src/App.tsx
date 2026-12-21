@@ -13,6 +13,10 @@ import {
 } from "./agentTools.ts";
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
 import { buildScopeGraph, graphScopes, scopeDown, scopeUp, type GraphScope, type ScopeNode } from "./graphScopes.ts";
+import {
+  automationDefinitions, automationGroups, defaultAutomation, sanitizeAutomation,
+  type AutomationId, type AutomationMode, type AutomationSettings,
+} from "./automation.ts";
 import { applyChainClick, chainCandidates } from "./chain.ts";
 import {
   appendSnapshot, blockForLine, debugContext, emptyDebuggerState,
@@ -394,6 +398,9 @@ interface Settings {
   shortcuts: Record<ShortcutAction, string>;
   shortcutsVersion: number;
   lint: LintSettings;
+  // Automation modes and new toggles; the older boolean fields above
+  // stay synced (mode "on") for the code paths that read them.
+  automation: AutomationSettings;
 }
 
 interface Checkpoint { id: string; at: string; reason: string; kind: string }
@@ -584,6 +591,7 @@ const defaultSettings: Settings = {
   shortcuts: defaultShortcuts,
   shortcutsVersion: shortcutDefaultsVersion,
   lint: defaultLint,
+  automation: defaultAutomation,
 };
 
 // loadJson reads one localStorage key, falling back when absent or corrupt.
@@ -641,14 +649,19 @@ export function App() {
     // loadJson fills absent fields from defaults, so read the saved
     // shortcuts version separately to migrate old defaults only once.
     let savedShortcutsVersion: unknown;
+    let savedAutomation: unknown;
     try {
       const rawSettings = JSON.parse(localStorage.getItem("codecelot.settings") ?? "null") as
-        | { shortcutsVersion?: unknown }
+        | { shortcutsVersion?: unknown; automation?: unknown }
         | null;
       savedShortcutsVersion = rawSettings?.shortcutsVersion;
+      savedAutomation = rawSettings?.automation;
     } catch {
       savedShortcutsVersion = undefined;
+      savedAutomation = undefined;
     }
+    // Old settings carry booleans only; migrate them to modes once.
+    const automation = sanitizeAutomation(savedAutomation, loaded);
     return {
       ...defaultSettings,
       ...loaded,
@@ -667,7 +680,10 @@ export function App() {
       languageDiagnosticsMode: loaded.languageDiagnosticsMode === "save" ? "save" : "idle",
       languageDiagnosticsDelayMs: clampLspDelay(loaded.languageDiagnosticsDelayMs, 2500, 500, 10000),
       eslintEnabled: loaded.eslintEnabled !== false,
-      eslintFixOnSave: loaded.eslintFixOnSave === true,
+      eslintFixOnSave: automation.eslintFixOnSave === "on",
+      autoFixEnabled: automation.autoFix === "on",
+      captureLiveBodies: automation.captureBodies === "on",
+      automation,
       languageCompletionDelayMs: clampLspDelay(loaded.languageCompletionDelayMs, 350, 0, 2000),
       shortcuts: sanitizeShortcuts(
         loaded.shortcuts,
@@ -734,7 +750,7 @@ export function App() {
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"General" | "Agent" | "Providers" | "Shortcuts" | "Language support" | "Linting">("General");
+  const [settingsTab, setSettingsTab] = useState<"General" | "Agent" | "Providers" | "Shortcuts" | "Language support" | "Linting" | "Automation">("General");
   const [languagePreview, setLanguagePreview] = useState<string | null>(null);
   const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null);
   const [usageNote, setUsageNote] = useState("");
@@ -1011,6 +1027,12 @@ export function App() {
   const applyingRunSyncRef = useRef(false);
   const autoFixStopRef = useRef(false);
   const autoFixRunningRef = useRef(false);
+  // Ask mode: last error signature already prompted about.
+  const autoFixAskRef = useRef("");
+  // Ask mode body capture: decision for the current running ports.
+  const [captureAskDecision, setCaptureAskDecision] = useState<{ key: string; approved: boolean }>({ key: "", approved: false });
+  const effectiveCaptureBodies = settings.automation.captureBodies === "on"
+    || (settings.automation.captureBodies === "ask" && captureAskDecision.approved);
   const quotaStoppedRef = useRef(false);
   const chatBodyRef = useRef<HTMLDivElement>(null);
   const refreshedInstallIdsRef = useRef(new Set<number>());
@@ -2001,6 +2023,9 @@ export function App() {
   // after the configured pause since the last keystroke, with the
   // latest text and caret. Manual completion stays immediate.
   function scheduleCompletion(typed: { displayText: string; caret: number }) {
+    // Automation toggle: no popup while typing; manual completion
+    // (Ctrl+Space, editor tools) stays available either way.
+    if (!settings.automation.autoCompletion) return;
     window.clearTimeout(completionTimerRef.current);
     completionSeqRef.current += 1;
     completionTimerRef.current = window.setTimeout(() => {
@@ -3174,7 +3199,9 @@ export function App() {
       // assembled file before it lands. Unavailable never blocks the
       // save; the note says why it did not run.
       let eslintSaveNote = "";
-      if (settings.eslintEnabled && settings.eslintFixOnSave && eslintFileSupported(currentFile)) {
+      if (settings.eslintEnabled && settings.automation.eslintFixOnSave !== "off" && eslintFileSupported(currentFile)
+        && (settings.automation.eslintFixOnSave === "on"
+          || window.confirm(`Apply ESLint fixes to ${currentFile} as part of this save?`))) {
         const result = await eslintCall(currentFile, nextFileText, true);
         setEslintDisplayed({ key: `${project}::${currentFile}`, result });
         if (result.available && result.fixedText !== undefined) {
@@ -3185,6 +3212,8 @@ export function App() {
         } else if (!result.available) {
           eslintSaveNote = ` ${result.reason ?? "ESLint unavailable"}; saved without ESLint fixes.`;
         }
+      } else if (settings.eslintEnabled && settings.automation.eslintFixOnSave === "ask" && eslintFileSupported(currentFile)) {
+        eslintSaveNote = " ESLint fixes skipped (you declined).";
       }
       if (nextFileText !== assembledFileText) {
         // Repair/EOL/final-newline changed the whole file: re-read the
@@ -3244,7 +3273,7 @@ export function App() {
     } finally {
       setBusy("");
     }
-  }, [project, currentFile, isDirty, editorMode, selectedBlock, selectedMember, editorText, fileText, loadProjectFiles, log, effectiveForFile, annotationDisplayLine, peekDisplayLine, settings.eslintEnabled, settings.eslintFixOnSave, eslintCall]);
+  }, [project, currentFile, isDirty, editorMode, selectedBlock, selectedMember, editorText, fileText, loadProjectFiles, log, effectiveForFile, annotationDisplayLine, peekDisplayLine, settings.eslintEnabled, settings.automation.eslintFixOnSave, eslintCall]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -5461,7 +5490,7 @@ export function App() {
       if (!port) {
         return <span className="panelText">Preview appears once the server prints its localhost address, or add a monitor URL.</span>;
       }
-      const previewUrl = agentPreviewUrl(port, window.location, settings.captureLiveBodies);
+      const previewUrl = agentPreviewUrl(port, window.location, effectiveCaptureBodies);
       return (
         <>
           <button type="button" title="Show the agent-run app in Performance ▸ Monitor." onClick={() => showAgentPreview(port, label)}>
@@ -5688,9 +5717,9 @@ export function App() {
         {agentPreview ? (
           <>
             <p className="panelText">Agent preview: {agentPreview.label} (port {agentPreview.port} in the agent container)</p>
-            <iframe className="monitorFrame" title="Agent-run app" src={agentPreviewUrl(agentPreview.port, window.location, settings.captureLiveBodies)} />
+            <iframe className="monitorFrame" title="Agent-run app" src={agentPreviewUrl(agentPreview.port, window.location, effectiveCaptureBodies)} />
             <div className="panelActions">
-              <button type="button" onClick={() => window.open(agentPreviewUrl(agentPreview.port, window.location, settings.captureLiveBodies), "_blank", "noopener")}>Open in new window</button>
+              <button type="button" onClick={() => window.open(agentPreviewUrl(agentPreview.port, window.location, effectiveCaptureBodies), "_blank", "noopener")}>Open in new window</button>
               <button type="button" onClick={() => setAgentPreview(null)}>Hide agent preview</button>
             </div>
             <p className="panelText">Blank or broken assets usually mean the app expects a different base path or HMR host; check its logs, or run it on the host and monitor that address.</p>
@@ -5844,7 +5873,7 @@ export function App() {
             </tbody>
           </table>
         ) : (
-          <p className="panelText">No headers captured. Headers ride with opt-in body capture (Settings ▸ General), armed automatically for running project ports. Cookie/auth values are always redacted.</p>
+          <p className="panelText">No headers captured. Headers ride with opt-in body capture (Settings ▸ General or Automation: Off, Ask, or On). Cookie/auth values are always redacted.</p>
         )}
       </div>
     );
@@ -5862,9 +5891,9 @@ export function App() {
           {formatted.malformed ? <span className="networkMalformed">malformed JSON</span> : null}
           {value === undefined ? (
             <p className="panelText">
-              {settings.captureLiveBodies
+              {effectiveCaptureBodies
                 ? "No body captured for this event (empty body or module/asset load). Check the capture status: page connected means poke the app again."
-                : "Body capture is off. Enable it in Settings ▸ General; capture arms automatically for running project ports. Bodies stay in memory only."}
+                : "Body capture is off. Set it to Ask or On in Settings ▸ General or Automation. Bodies stay in memory only."}
             </p>
           ) : (
             <>
@@ -6021,9 +6050,9 @@ export function App() {
       : filterNetworkEvents(allEvents, networkFilter).slice(0, 60);
     const selectedEvent = allEvents.find((event) =>
       networkEventKey(event) === selectedNetworkKey) ?? null;
-    const noBodies = settings.captureLiveBodies && diagnostics.eventsSeen > 0 && diagnostics.bodiesCaptured === 0;
+    const noBodies = effectiveCaptureBodies && diagnostics.eventsSeen > 0 && diagnostics.bodiesCaptured === 0;
     const networkStatus = captureStatusLabel(
-      captureStatus, settings.captureLiveBodies, runningCapturePorts(),
+      captureStatus, effectiveCaptureBodies, runningCapturePorts(),
     );
     const networkDisconnected = networkStatus === "No network connected"
       && allEvents.length === 0;
@@ -6041,7 +6070,7 @@ export function App() {
             className="lightbulb"
             title={mode === "debugger"
               ? `Errors for ${debuggerScopeLabel}. Click a row to inspect. Full list: Performance ▸ Monitor.`
-              : "Click a row to inspect. Capture: Settings ▸ General."}
+              : "Click a row to inspect. Capture: Settings ▸ Automation."}
           >
             <i className="fa-solid fa-lightbulb" aria-hidden="true" />
           </span>
@@ -6117,7 +6146,7 @@ export function App() {
     const routes = networkPerformance(allEvents);
     const slowest = slowestNetworkEvents(allEvents, 10);
     const networkStatus = captureStatusLabel(
-      captureStatus, settings.captureLiveBodies, runningCapturePorts(),
+      captureStatus, effectiveCaptureBodies, runningCapturePorts(),
     );
     const formatMs = (value: number) => value ? `${Math.round(value)} ms` : "—";
     return (
@@ -6179,7 +6208,7 @@ export function App() {
     const diagnosis = block ? realDiagnosisFor(focus.length ? focus : [block]) : null;
     const real = diagnosis?.choice ?? null;
     const networkStatus = captureStatusLabel(
-      captureStatus, settings.captureLiveBodies, runningCapturePorts(),
+      captureStatus, effectiveCaptureBodies, runningCapturePorts(),
     );
     return (
       <div className="inputSource">
@@ -8367,7 +8396,7 @@ export function App() {
           } else if (event.type === "error") {
             appendLine(`Agent error: ${event.message}`);
           } else if (event.type === "turn-done") {
-            appendLine(`Turn done (${event.stopReason ?? "end_turn"}). Rechecking tests and rules…`);
+            appendLine(`Turn done (${event.stopReason ?? "end_turn"}).${settings.automation.recheckAfterApply ? " Rechecking tests and rules…" : ""}`);
           }
         }
       }
@@ -8481,7 +8510,12 @@ export function App() {
   }
 
   // recheckAfterApply reruns all tests and rules on fresh file contents.
-  async function recheckAfterApply(loaded: ProjectFile[], sources: ProjectFile[] = loaded): Promise<{ ok: boolean; summary: string }> {
+  // The Automation toggle can turn it off for accepted proposals and
+  // harness turns; auto-fix forces it, since its loop needs the verdict.
+  async function recheckAfterApply(loaded: ProjectFile[], sources: ProjectFile[] = loaded, force = false): Promise<{ ok: boolean; summary: string }> {
+    if (!force && !settings.automation.recheckAfterApply) {
+      return { ok: true, summary: "Recheck is off (Settings ▸ Automation); tests and rules were not rerun." };
+    }
     const tests = collectTests(loaded, consoleSink);
     const testOutcome = await runTests(loaded, tests, consoleSink);
     setTestResults(testOutcome);
@@ -8734,7 +8768,7 @@ export function App() {
       }
     }
     log(`Applied proposal: ${proposal.title}`);
-    return recheckAfterApply(loaded, sources);
+    return recheckAfterApply(loaded, sources, autoFixRunningRef.current);
   }
 
   async function resolveProposal(entryIndex: number, proposalIndex: number, accept: boolean) {
@@ -8779,7 +8813,7 @@ export function App() {
   // Auto-fix: opt-in, off by default. Attempts count per error; a different
   // error after a successful fix starts a fresh count.
   async function autoFixLoop(firstError: string) {
-    if (!settings.autoFixEnabled || autoFixRunningRef.current) return;
+    if (settings.automation.autoFix === "off" || autoFixRunningRef.current) return;
     if (settings.chatMode === "direct" && !agentChoiceForTier("heavy")) return;
     autoFixRunningRef.current = true;
     autoFixStopRef.current = false;
@@ -8846,7 +8880,126 @@ export function App() {
   }
 
   function maybeAutoFix(errorText: string) {
-    if (settings.autoFixEnabled && errorText) void autoFixLoop(errorText);
+    if (!errorText || settings.automation.autoFix === "off") return;
+    if (settings.automation.autoFix === "ask") {
+      // Semi-manual: confirm once per error signature, then run.
+      const signature = errorText.slice(0, 200);
+      if (autoFixAskRef.current === signature) return;
+      autoFixAskRef.current = signature;
+      if (!window.confirm(`Auto-fix this error?\n\n${errorText.slice(0, 300)}`)) {
+        setAutoFixNote("Auto-fix skipped for this error (Ask mode).");
+        return;
+      }
+    }
+    void autoFixLoop(errorText);
+  }
+
+  // Automation controls: one render function for the home Settings
+  // tab and the regrouped Automation tab, reading and writing the
+  // same settings fields, so the two places can never drift apart.
+  function automationSwitchValue(id: AutomationId): boolean {
+    switch (id) {
+      case "rememberSession": return settings.rememberSession;
+      case "autoSnapshots": return settings.automation.autoSnapshots;
+      case "fallback": return settings.fallbackEnabled;
+      case "fallbackCrossProvider": return settings.fallbackCrossProvider;
+      case "recheckAfterApply": return settings.automation.recheckAfterApply;
+      case "honourProjectConfigs": return settings.honourProjectConfigs;
+      case "languageServer": return settings.languageServer;
+      case "autoDetect": return settings.languageSettings.autoDetect;
+      case "autoCompletion": return settings.automation.autoCompletion;
+      case "eslintEnabled": return settings.eslintEnabled;
+      case "importsFirst": return settings.lint.importsFirst;
+      case "trimTrailing": return settings.lint.trimTrailing;
+      case "applyWhileTyping": return settings.lint.applyWhileTyping;
+      default: return false;
+    }
+  }
+
+  function setAutomationSwitch(id: AutomationId, checked: boolean) {
+    setSettings((previous) => {
+      switch (id) {
+        case "rememberSession": return { ...previous, rememberSession: checked };
+        case "autoSnapshots":
+          return { ...previous, automation: { ...previous.automation, autoSnapshots: checked } };
+        case "fallback": return { ...previous, fallbackEnabled: checked };
+        case "fallbackCrossProvider": return { ...previous, fallbackCrossProvider: checked };
+        case "recheckAfterApply":
+          return { ...previous, automation: { ...previous.automation, recheckAfterApply: checked } };
+        case "honourProjectConfigs": return { ...previous, honourProjectConfigs: checked };
+        case "languageServer": return { ...previous, languageServer: checked };
+        case "autoDetect":
+          return { ...previous, languageSettings: { ...previous.languageSettings, autoDetect: checked } };
+        case "autoCompletion":
+          return { ...previous, automation: { ...previous.automation, autoCompletion: checked } };
+        case "eslintEnabled": return { ...previous, eslintEnabled: checked };
+        case "importsFirst": return { ...previous, lint: { ...previous.lint, importsFirst: checked } };
+        case "trimTrailing": return { ...previous, lint: { ...previous.lint, trimTrailing: checked } };
+        case "applyWhileTyping":
+          return { ...previous, lint: { ...previous.lint, applyWhileTyping: checked } };
+        default: return previous;
+      }
+    });
+  }
+
+  function setAutomationMode(id: "captureBodies" | "autoFix" | "eslintFixOnSave", mode: AutomationMode) {
+    setSettings((previous) => ({
+      ...previous,
+      automation: { ...previous.automation, [id]: mode },
+      // Keep the older boolean fields synced for paths that read them.
+      ...(id === "autoFix" ? { autoFixEnabled: mode === "on" } : {}),
+      ...(id === "captureBodies" ? { captureLiveBodies: mode === "on" } : {}),
+      ...(id === "eslintFixOnSave" ? { eslintFixOnSave: mode === "on" } : {}),
+    }));
+    if (id === "autoFix" && mode !== "off" && quotaData
+      && !quotaData.quotas.some((quota) => quota.scope === "automatic" || quota.automaticOnly)
+      && window.confirm("Add a starter automatic-task budget? 30 requests / 200k tokens / USD 1.00 estimated per day. Automatic work pauses at the limit; you can edit it in Settings ▸ Agent ▸ Quotas.")) {
+      void saveQuotas({ ...quotaData, quotas: [...quotaData.quotas, starterAutomaticQuota()] });
+    }
+  }
+
+  function renderAutomationControl(id: AutomationId) {
+    const definition = automationDefinitions.find((entry) => entry.id === id);
+    if (!definition) return null;
+    const label = (
+      <>{definition.label} <span className="lightbulb" title={definition.help}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></>
+    );
+    if (definition.kind === "mode") {
+      const modeId = id as "captureBodies" | "autoFix" | "eslintFixOnSave";
+      const disabled = id === "eslintFixOnSave" && !settings.eslintEnabled;
+      return (
+        <div className="automationRow" key={id}>
+          <span>{label}</span>
+          <span role="group" aria-label={`${definition.label} mode`} className="automationModes">
+            {(["off", "ask", "on"] as AutomationMode[]).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                disabled={disabled}
+                aria-pressed={settings.automation[modeId] === mode}
+                title={mode === "off" ? "Never do this automatically"
+                  : mode === "ask" ? "Ask me first each time it would happen"
+                    : "Do this automatically"}
+                className={settings.automation[modeId] === mode ? "automationMode active" : "automationMode"}
+                onClick={() => setAutomationMode(modeId, mode)}
+              >
+                {mode === "off" ? "Off" : mode === "ask" ? "Ask" : "On"}
+              </button>
+            ))}
+          </span>
+        </div>
+      );
+    }
+    return (
+      <Switch
+        key={id}
+        className="settingsSwitch"
+        label={label}
+        checked={automationSwitchValue(id)}
+        disabled={id === "fallbackCrossProvider" && !settings.fallbackEnabled}
+        onChange={(checked) => setAutomationSwitch(id, checked)}
+      />
+    );
   }
 
 
@@ -9296,6 +9449,7 @@ export function App() {
   // auto snapshot. Not every letter: debounce + minimum change + a
   // 15s floor between snapshots, size-capped, whole-file view only.
   useEffect(() => {
+    if (!settings.automation.autoSnapshots) return;
     if (!project || !currentFile || editorMode !== "whole" || showingTests || !isDirty) return;
     if (editorText.length > 262144) return;
     const key = `${project}::${currentFile}`;
@@ -9318,7 +9472,7 @@ export function App() {
     }, 2500);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editorText, project, currentFile, editorMode, showingTests, isDirty]);
+  }, [editorText, project, currentFile, editorMode, showingTests, isDirty, settings.automation.autoSnapshots]);
 
   const runGitAction = async (action: string, extra: Record<string, unknown> = {}) => {
     if (!project || gitBusy) return;
@@ -9762,16 +9916,29 @@ export function App() {
   }
   const runningCapturePortsKey = runningCapturePorts().join(",");
   useEffect(() => {
-    if (!project || !runningCapturePortsKey) return;
+    if (!project || !runningCapturePortsKey) {
+      // App stopped: the next run asks again in Ask mode.
+      if (captureAskDecision.key) setCaptureAskDecision({ key: "", approved: false });
+      return;
+    }
     const ports = runningCapturePortsKey.split(",").map(Number);
+    // Ask mode: confirm once per running app before bodies capture.
+    let capture = effectiveCaptureBodies;
+    if (settings.automation.captureBodies === "ask" && captureAskDecision.key !== runningCapturePortsKey) {
+      const approved = window.confirm(
+        `Capture request/response bodies and headers for the app on port ${ports.join(", ")}? Bodies stay in memory only; cookie/auth values are redacted.`,
+      );
+      setCaptureAskDecision({ key: runningCapturePortsKey, approved });
+      capture = approved;
+    }
     void apiJson<{ capture: CaptureStatus }>("/api/agent/capture/arm", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ports, capture: settings.captureLiveBodies }),
+      body: JSON.stringify({ ports, capture }),
     }).then((result) => setCaptureStatus(result.capture)).catch(() => {
       // Agent profile off: the poll error already says so plainly.
     });
-  }, [project, runningCapturePortsKey, settings.captureLiveBodies]);
+  }, [project, runningCapturePortsKey, effectiveCaptureBodies, settings.automation.captureBodies, captureAskDecision.key]);
 
   useEffect(() => {
     const fresh: LiveRequestEvent[] = [];
@@ -10919,7 +11086,7 @@ export function App() {
                       <button type="button" disabled={chatBusy} onClick={() => { setActiveTab("Chat with your agent"); void sendChat(`Explain this bug to me: ${previewError.block} failed: ${previewError.message}`, undefined, false, "standard", { task: "ask-agent" }); }}>
                         Ask your agent for help
                       </button>
-                      {settings.autoFixEnabled ? (
+                      {settings.automation.autoFix !== "off" ? (
                         <button type="button" disabled={chatBusy} onClick={() => void autoFixLoop(`Debugger failed in ${previewError.block}: ${previewError.message}`)}>
                           Auto-fix this error
                         </button>
@@ -13264,7 +13431,7 @@ export function App() {
           <div className="modal modalWide" role="dialog" aria-label="Settings" onClick={(event) => event.stopPropagation()}>
             <h2>Settings</h2>
             <nav className="settingsTabs" aria-label="Settings sections">
-              {(["General", "Agent", "Providers", "Shortcuts", "Language support", "Linting"] as const).map((tab) => (
+              {(["General", "Agent", "Providers", "Shortcuts", "Language support", "Linting", "Automation"] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -13312,20 +13479,10 @@ export function App() {
                 Reset layout
               </button>
             </fieldset>
-            <Switch
-              className="settingsSwitch"
-              label="Remember last session"
-              checked={settings.rememberSession}
-              onChange={(checked) =>
-                setSettings((previous) => ({ ...previous, rememberSession: checked }))
-              }
-            />
-            <Switch
-              className="settingsSwitch"
-              label={<>Capture live request/response bodies and headers <span className="lightbulb" title="Opt-in. The agent preview interceptor also reports JSON request/response bodies and safe headers (16 KiB bodies, memory only, never written to disk; cookie/auth values redacted) so Debugger Network can inspect requests and feed real captured inputs instead of mocks. Bodies can contain tokens or passwords; only enable for your own local app. Capture arms automatically when a project command is running, and an open preview page switches on by heartbeat."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></>}
-              checked={settings.captureLiveBodies}
-              onChange={(checked) => setSettings((previous) => ({ ...previous, captureLiveBodies: checked }))}
-            />
+            <h3>Automation</h3>
+            {renderAutomationControl("rememberSession")}
+            {renderAutomationControl("captureBodies")}
+            {renderAutomationControl("autoSnapshots")}
 
               </>
             ) : null}
@@ -13405,19 +13562,8 @@ export function App() {
                       );
                     })}
                     <h3>Automatic fallback</h3>
-                    <Switch
-                      className="settingsSwitch"
-                      label={<>Fall back to the next smaller tier on 429/503 <span className="lightbulb" title="Only capacity failures fall back: rate-limited (429) or busy/unavailable (503). Heavy falls to Standard then Light; Standard falls to Light. A bad key or refused prompt stops and shows the real error. The answer badge names the model that actually answered, and a busy model cools down before it is tried again."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></>}
-                      checked={settings.fallbackEnabled}
-                      onChange={(checked) => setSettings((previous) => ({ ...previous, fallbackEnabled: checked }))}
-                    />
-                    <Switch
-                      className="settingsSwitch"
-                      label={<>Allow fallback to another saved provider <span className="lightbulb" title="Off by default: fallback stays on the same provider. Turn this on only if the smaller tiers use a provider you are happy to spend on when the first provider is busy."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></>}
-                      checked={settings.fallbackCrossProvider}
-                      disabled={!settings.fallbackEnabled}
-                      onChange={(checked) => setSettings((previous) => ({ ...previous, fallbackCrossProvider: checked }))}
-                    />
+                    {renderAutomationControl("fallback")}
+                    {renderAutomationControl("fallbackCrossProvider")}
                   </>
                 )}
               </>
@@ -13895,10 +14041,12 @@ export function App() {
             {settingsTab === "Language support" ? (
               <div className="settingsSection">
             <h3>Language support <span className="lightbulb" title="Codecelot reads the configs this project already has instead of inventing its own. Detection is read-only: config files are never rewritten. EditorConfig, tsconfig, and VS Code settings basics apply on save. Open LSP language servers run in the agent container (preview dropdown below; GDScript connects to Godot, external servers must be installed in the container). No VS Code extensions are run. Auto-detect uses file extension; a file pick wins, then detection, then the project pick for unknown extensions. With auto-detect off, the project pick is forced. Choices persist per project in browser settings. Project Prettier, Biome, and Stylelint run there too, only when you click Format/Check/Fix in the editor tools. tsconfig extends chains and Vite aliases (read statically, never executed) feed import wires. Agent skill files live in the Skills tab."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
-            <Switch className="settingsSwitch" label="Honour project configs (EditorConfig, tsconfig, VS Code settings)" checked={settings.honourProjectConfigs} onChange={(checked) => setSettings((previous) => ({ ...previous, honourProjectConfigs: checked }))} />
-            <Switch className="settingsSwitch" label="Language servers (diagnostics, completion, hover, definition, rename, references, code actions)" checked={settings.languageServer} onChange={(checked) => setSettings((previous) => ({ ...previous, languageServer: checked }))} />
+            <h4>Automation</h4>
+            {renderAutomationControl("honourProjectConfigs")}
+            {renderAutomationControl("languageServer")}
 
-            <Switch className="settingsSwitch" label="Auto-detect language by file type" checked={settings.languageSettings.autoDetect} onChange={(checked) => setSettings((previous) => ({ ...previous, languageSettings: { ...previous.languageSettings, autoDetect: checked } }))} />
+            {renderAutomationControl("autoDetect")}
+            {renderAutomationControl("autoCompletion")}
             <label className="settingsRow">
               <span>Project language{project ? ` (${project})` : ""}</span>
               <select
@@ -14099,8 +14247,8 @@ export function App() {
             {settingsTab === "Linting" ? (
               <div className="settingsSection">
             <h3>Linting <span className="lightbulb" title="Applied when you Save file, never while you type unless you opt in. Blocks keep the position they were written in."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
-            <Switch className="settingsSwitch" label="Project ESLint in the agent container (diagnostics for JavaScript, TypeScript, and Vue; uses the project's own ESLint and config)" checked={settings.eslintEnabled} onChange={(checked) => setSettings((previous) => ({ ...previous, eslintEnabled: checked }))} />
-            <Switch className="settingsSwitch" label="ESLint fix on save (opt-in; off by default. The Fix with ESLint button in the editor always asks first by being clicked)" checked={settings.eslintFixOnSave} disabled={!settings.eslintEnabled} onChange={(checked) => setSettings((previous) => ({ ...previous, eslintFixOnSave: checked }))} />
+            {renderAutomationControl("eslintEnabled")}
+            {renderAutomationControl("eslintFixOnSave")}
             <p className="panelText">
               {eslintStatusLabel(eslintResult, settings.eslintEnabled, Boolean(currentFile) && eslintFileSupported(currentFile))}
             </p>
@@ -14121,26 +14269,27 @@ export function App() {
                 onChange={(event) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, indentWidth: Math.min(8, Math.max(1, Number(event.target.value) || 2)) } }))}
               />
             </label>
-            <Switch className="settingsSwitch" label="Imports first" checked={settings.lint.importsFirst} onChange={(checked) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, importsFirst: checked } }))} />
-            <Switch className="settingsSwitch" label="Trim trailing whitespace" checked={settings.lint.trimTrailing} onChange={(checked) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, trimTrailing: checked } }))} />
-            <Switch className="settingsSwitch" label="Apply while typing (off by default; the editor should not yank control)" checked={settings.lint.applyWhileTyping} onChange={(checked) => setSettings((previous) => ({ ...previous, lint: { ...previous.lint, applyWhileTyping: checked } }))} />
+            {renderAutomationControl("importsFirst")}
+            {renderAutomationControl("trimTrailing")}
+            {renderAutomationControl("applyWhileTyping")}
+              </div>
+            ) : null}
+            {settingsTab === "Automation" ? (
+              <div className="settingsSection">
+            <h3>Automation <span className="lightbulb" title="Everything that acts without an explicit click, regrouped in one place. These are the same switches and Off/Ask/On controls as in their home tabs (General, Agent, Language support, Linting); changing one here changes it there. Ask is the semi-manual middle: the feature pauses for your decision instead of running on its own."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            {automationGroups().map((group) => (
+              <Fragment key={group.home}>
+                <h4>{group.home}</h4>
+                {group.definitions.map((definition) => renderAutomationControl(definition.id))}
+              </Fragment>
+            ))}
               </div>
             ) : null}
             {settingsTab === "Agent" ? (
               <>
             <h3>Auto-fix</h3>
-            <Switch
-              className="settingsSwitch"
-              label="Automatically report and fix errors"
-              checked={settings.autoFixEnabled}
-              onChange={(enabled) => {
-                  setSettings((previous) => ({ ...previous, autoFixEnabled: enabled }));
-                  if (enabled && quotaData && !quotaData.quotas.some((quota) => quota.scope === "automatic" || quota.automaticOnly)
-                    && window.confirm("Add a starter automatic-task budget? 30 requests / 200k tokens / USD 1.00 estimated per day. Automatic work pauses at the limit; you can edit it in Settings ▸ Agent ▸ Quotas.")) {
-                    void saveQuotas({ ...quotaData, quotas: [...quotaData.quotas, starterAutomaticQuota()] });
-                  }
-              }}
-            />
+            {renderAutomationControl("autoFix")}
+            {renderAutomationControl("recheckAfterApply")}
             <label>
               Maximum fix attempts per error
               <input
