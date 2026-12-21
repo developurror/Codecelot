@@ -11432,8 +11432,8 @@ export function App() {
                       if (mode === "harness") { void checkAgentHealth(); void refreshCheckpoints(); }
                     }}
                   >
-                    <option value="direct">Direct API (tools + proposals)</option>
-                    <option value="harness">Harness (OpenCode)</option>
+                    <option value="direct">Connected model</option>
+                    <option value="harness">OpenCode harness</option>
                   </select>
                 </label>
                 <Switch
@@ -13569,7 +13569,7 @@ export function App() {
             ) : null}
             {settingsTab === "Agent" ? (
               <div className="agentSettings">
-            <h3>Agent route <span className="lightbulb" title="Direct API talks to a saved provider; Harness runs OpenCode in the agent container. Both use the same tools, under the tool permissions below. Edits take a checkpoint first."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            <h3>Agent card <span className="lightbulb" title="Connected model talks to a saved provider and can chat, use tools, and make proposals. OpenCode harness runs an external agent in the agent container. Both use the same project tools and permissions. Edits take a checkpoint first."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <label>
               Route
               <select
@@ -13580,15 +13580,15 @@ export function App() {
                   if (mode === "harness") { void checkAgentHealth(); void refreshCheckpoints(); }
                 }}
               >
-                <option value="direct">Direct API (tools + proposals)</option>
-                <option value="harness">Harness (OpenCode)</option>
+                <option value="direct">Connected model</option>
+                <option value="harness">OpenCode harness</option>
               </select>
             </label>
             <Switch
               checked={settings.teacherMode}
               ariaLabel="Teacher mode"
               title="Same switch as in Chat. Teacher mode loads the bundled TEACHER.md skill: the agent teaches while building, you try each step first, hints before answers, docs summarised honestly, practice steps simple to complex. Saying just do it still just does it."
-              label={<><i className="fa-solid fa-chalkboard-user" aria-hidden="true" /> Teacher mode (teach while building; you try first)</>}
+              label={<><i className="fa-solid fa-chalkboard-user" aria-hidden="true" /> Teacher mode <span className="lightbulb" title="Teach while building; you try first."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></>}
               onChange={(checked) => setSettings((previous) => ({ ...previous, teacherMode: checked }))}
             />
             {settings.chatMode === "direct" ? (
@@ -13616,11 +13616,6 @@ export function App() {
                       />
                       {renderModelDatalist("agent-models", activeProvider)}
                     </label>
-                    {activeProvider ? (
-                      <p className="panelText">
-                        {activeProvider.name} · {(savedProviderWithModels(activeProvider).modelCount ?? modelPickerOptions(savedProviderWithModels(activeProvider)).length)} models · {fetchedAgeLabel(savedProviderWithModels(activeProvider).modelsFetchedAt)} · {dataUseLabels[activeProvider.dataUse ?? "unknown"]}
-                      </p>
-                    ) : null}
                     <h3>Model by job size</h3>
                     <p className="panelText">Small jobs spend small models. Each tier can use a different saved provider.</p>
                     {(Object.keys(tierLabels) as TaskTier[]).map((tier) => {
