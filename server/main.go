@@ -345,17 +345,42 @@ func (config serverConfig) handleCreateProject(response http.ResponseWriter, req
 		writeError(response, http.StatusInternalServerError, err)
 		return
 	}
-	metadataDir := filepath.Join(projectRoot, ".codecelot")
-	if err := os.Mkdir(metadataDir, 0o755); err != nil {
-		writeError(response, http.StatusInternalServerError, err)
-		return
-	}
-	metadata := "{\n  \"blocks\": {},\n  \"blockRules\": {},\n  \"projectRules\": [],\n  \"groups\": []\n}\n"
-	if err := os.WriteFile(filepath.Join(metadataDir, "project.json"), []byte(metadata), 0o644); err != nil {
+	if err := ensureProjectMetadata(projectRoot); err != nil {
 		writeError(response, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(response, http.StatusCreated, projectInfo{Name: body.Name, FileCount: 2})
+}
+
+// ensureProjectMetadata seeds .codecelot/project.json when it is missing,
+// for new projects and folders created before seeding existed. It never
+// overwrites an existing file and refuses a metadata folder that escapes
+// the project through a symlink.
+func ensureProjectMetadata(projectRoot string) error {
+	metadataDir := filepath.Join(projectRoot, ".codecelot")
+	if err := os.Mkdir(metadataDir, 0o755); err != nil {
+		if !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+		resolvedRoot, rootErr := filepath.EvalSymlinks(projectRoot)
+		resolvedDir, dirErr := filepath.EvalSymlinks(metadataDir)
+		if rootErr != nil || dirErr != nil || !isInsideDir(resolvedRoot, resolvedDir) {
+			return errors.New("metadata folder escapes the project")
+		}
+	}
+	file, err := os.OpenFile(filepath.Join(metadataDir, "project.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	metadata := "{\n  \"blocks\": {},\n  \"blockRules\": {},\n  \"projectRules\": [],\n  \"groups\": []\n}\n"
+	if _, err := file.WriteString(metadata); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
 }
 
 type fileEntry struct {
@@ -372,6 +397,10 @@ func (config serverConfig) handleListFiles(response http.ResponseWriter, request
 	if !ok {
 		return
 	}
+	// Best effort: opening an older or copied-in folder seeds its
+	// metadata instead of 404ing on every open. A read-only folder
+	// still lists; the screen treats missing metadata as empty.
+	_ = ensureProjectMetadata(projectRoot)
 	entries := []fileEntry{}
 	nodeModulesDirs := []string{}
 	walkErr := filepath.WalkDir(projectRoot, func(path string, entry fs.DirEntry, err error) error {
