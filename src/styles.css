@@ -149,6 +149,14 @@ button.active { border-color: var(--accent); color: var(--accent); }
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
+.graphScopeBar { display: flex; gap: 4px; align-items: center; flex: 0 0 auto; }
+.graphScopeButton { padding: 4px 8px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--muted); font-size: 12px; cursor: pointer; white-space: nowrap; }
+.graphScopeButton:hover { color: var(--text); }
+.graphScopeButton.active { color: var(--text); border-color: var(--accent); background: var(--surfaceRaised); }
+.graphScopeFocus { font-family: ui-monospace, monospace; font-size: 12px; color: var(--accent); }
+.scopeNode { min-height: 150px; }
+.scopeWire-api { stroke: var(--okGreen); }
+.scopeWire-external { stroke: var(--muted); stroke-dasharray: 6 4; }
 .fileTabs { display: flex; gap: 4px; flex-wrap: nowrap; overflow-x: auto; flex: 1; min-width: 0; scrollbar-width: thin; }
 .fileTab { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; font-family: ui-monospace, monospace; font-size: 12px; padding: 4px 6px 4px 10px; border: 1px solid transparent; border-radius: 6px; color: var(--muted); cursor: pointer; user-select: none; }
 .fileTab:hover { color: var(--text); }
