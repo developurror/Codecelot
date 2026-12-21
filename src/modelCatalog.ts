@@ -220,6 +220,23 @@ export function modelPickerOptions(provider: AgentProviderLike): ModelPickerOpti
   }));
 }
 
+// isCodingAgentModel keeps model selects focused on coding/agentic LLMs.
+// Provider metadata is inconsistent, so known tool support wins, obvious
+// non-chat models drop out, and common coding model families stay.
+export function isCodingAgentModel(option: ModelPickerOption): boolean {
+  const id = option.id.toLowerCase();
+  if (/(embed|embedding|rerank|image|vision-only|audio|speech|tts|whisper|transcri|moderation|roleplay|role-play|uncensored|nsfw)/.test(id)) return false;
+  if (option.known) return true;
+  return /(coder|coding|code|deepseek|qwen|glm|kimi|claude|gpt|gemini|grok|llama|mistral|devstral|codestral|command|phi|gemma|ministral|nemotron|hermes|o[134](-|$)|sonnet|opus|haiku|flash|pro|mini|nano|turbo|instruct|chat|agent|reason|thinking)/.test(id);
+}
+
+export function codingModelPickerOptions(provider: AgentProviderLike, showAll = false): ModelPickerOption[] {
+  const options = modelPickerOptions(provider).filter((option) => option.available);
+  if (showAll) return options;
+  const coding = options.filter(isCodingAgentModel);
+  return coding.length ? coding : options;
+}
+
 // defaultTierModel is one provider's model for a tier: its saved tier
 // model first, then the preset default, then its main model.
 export function defaultTierModel(provider: AgentProviderLike, tier: TaskTier): string {

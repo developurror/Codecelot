@@ -27,7 +27,7 @@ import {
   type DebugSnapshot, type DebuggerState,
 } from "./debugger.ts";
 import {
-  buildFallbackChain, dataUseLabels, defaultTierModel, estimateTokenCount, fetchedAgeLabel,
+  buildFallbackChain, codingModelPickerOptions, dataUseLabels, defaultTierModel, estimateTokenCount, fetchedAgeLabel,
   filterModelRows, harnessModelOptions, isLocalProvider, knownModelFor, migrateSavedProvider,
   modelPickerOptions, overlayModels, providerCategoryOf, providerHost, resolveAgentTierChoices,
   quotaBlockedMessage, quotaStatusLabel, sanitizeAgentTierChoices, sanitizeHarnessTierModels,
@@ -756,6 +756,7 @@ export function App() {
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
+  const [showAllModels, setShowAllModels] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"General" | "Agent" | "Providers" | "Shortcuts" | "Language support" | "Linting" | "Automation">("General");
   const [languagePreview, setLanguagePreview] = useState<string | null>(null);
   const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null);
@@ -9266,6 +9267,22 @@ export function App() {
     );
   }
 
+  function renderModelSelect(provider: Provider | null, value: string, onChange: (model: string) => void) {
+    if (!provider) return null;
+    const options = codingModelPickerOptions(savedProviderWithModels(provider), showAllModels);
+    const hasValue = options.some((option) => option.id === value);
+    return (
+      <>
+        <select value={value} onChange={(event) => onChange(event.target.value)}>
+          {!hasValue && value ? <option value={value}>{value} · current</option> : null}
+          {options.map((option) => (
+            <option key={option.id} value={option.id}>{option.id} · {option.label}</option>
+          ))}
+        </select>
+      </>
+    );
+  }
+
   function renderHarnessModelDatalist(id: string) {
     return (
       <datalist id={id}>
@@ -13607,15 +13624,16 @@ export function App() {
                       </select>
                     </label>
                     <label>
-                      Model <span className="lightbulb" title="Pick a fetched or known model, or type any model id your key can use. This is the Standard tier model."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
-                      <input
-                        value={settings.agentModel}
-                        list="agent-models"
-                        placeholder={activeProvider?.model || "model name"}
-                        onChange={(event) => selectAgentModel(event.target.value)}
-                      />
-                      {renderModelDatalist("agent-models", activeProvider)}
+                      Model <span className="lightbulb" title="Models listed by the provider API, filtered to coding/agentic models. This is the Standard tier model."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                      {renderModelSelect(activeProvider, settings.agentModel, selectAgentModel)}
                     </label>
+                    <Switch
+                      label="Show all models"
+                      ariaLabel="Show all models"
+                      title="Off shows coding/agentic models only. On shows every model the provider API lists."
+                      checked={showAllModels}
+                      onChange={setShowAllModels}
+                    />
                     <h3>Model by job size</h3>
                     <p className="panelText">Small jobs spend small models. Each tier can use a different saved provider.</p>
                     {(Object.keys(tierLabels) as TaskTier[]).map((tier) => {
@@ -13633,13 +13651,7 @@ export function App() {
                           </label>
                           <label>
                             Model
-                            <input
-                              value={choice.model}
-                              list={`agent-tier-models-${tier}`}
-                              placeholder={tierProvider ? defaultTierModel(tierProvider, tier) : "model name"}
-                              onChange={(event) => selectTierModel(tier, event.target.value)}
-                            />
-                            {renderModelDatalist(`agent-tier-models-${tier}`, tierProvider)}
+                            {renderModelSelect(tierProvider, choice.model, (model) => selectTierModel(tier, model))}
                           </label>
                         </fieldset>
                       );
