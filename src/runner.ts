@@ -426,12 +426,13 @@ export function loadRegistry(
   const returns = names.map((name) => `${JSON.stringify(name)}: typeof ${name} !== "undefined" ? ${name} : undefined`);
   try {
     const factory = new Function(
-      "console", "__codecelotWrap",
+      "console", "__codecelotWrap", "require", "module", "exports", "process", "__dirname", "__filename",
       `"use strict";\n${registryBody(files, collector)}\nreturn { ${returns.join(", ")} };`,
     );
     const registry = factory(
       makeConsole(sink),
       (key: string, entry: unknown) => collector ? collector.wrap(key, entry) : entry,
+      () => ({}), { exports: {} }, {}, { env: {} }, "", "",
     ) as Registry;
     if (collector) {
       // Blocks the source transform could not wrap (duplicate names,
