@@ -292,6 +292,8 @@ interface Provider {
   dataUse?: DataUse;
   tierModels?: Partial<Record<TaskTier, string>>;
   segmentTokenBudget?: number;
+  maxToolRounds?: number;
+  maxToolCalls?: number;
   models?: string[]; modelEntries?: FetchedModel[]; modelCount?: number;
   modelsFetchedAt?: string; lastTestAt?: string; lastTestOk?: boolean; lastTestMessage?: string;
 }
@@ -9056,7 +9058,7 @@ export function App() {
             model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
             clearKey: Boolean(form.clearKey), category: providerCategoryOf(form), local: isLocalProvider(form), note: form.note ?? "",
             structuredOutput: form.structuredOutput ?? "auto", apiStyle: form.apiStyle ?? "chat",
-            dataUse: form.dataUse ?? "unknown", tierModels: form.tierModels ?? {}, segmentTokenBudget: form.segmentTokenBudget ?? 0,
+            dataUse: form.dataUse ?? "unknown", tierModels: form.tierModels ?? {}, segmentTokenBudget: form.segmentTokenBudget ?? 0, maxToolRounds: form.maxToolRounds ?? 0, maxToolCalls: form.maxToolCalls ?? 0,
           })),
         }),
       });
@@ -9100,7 +9102,7 @@ export function App() {
             model: form.model, apiKeyRef: form.apiKeyRef ?? "", apiKey: form.apiKey,
             clearKey: Boolean(form.clearKey), category: providerCategoryOf(form), local: isLocalProvider(form), note: form.note ?? "",
             structuredOutput: form.structuredOutput ?? "auto", apiStyle: form.apiStyle ?? "chat",
-            dataUse: form.dataUse ?? "unknown", tierModels: form.tierModels ?? {}, segmentTokenBudget: form.segmentTokenBudget ?? 0,
+            dataUse: form.dataUse ?? "unknown", tierModels: form.tierModels ?? {}, segmentTokenBudget: form.segmentTokenBudget ?? 0, maxToolRounds: form.maxToolRounds ?? 0, maxToolCalls: form.maxToolCalls ?? 0,
           },
         }),
       });
@@ -14049,6 +14051,16 @@ export function App() {
                   Segment token budget <span className="lightbulb" title="Estimated resent input tokens allowed in one tool segment before Codecelot stops Incomplete and offers Continue. Blank means no cap. Free tiers often want about 80000; paid providers can use more or no cap."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                   <input type="number" min="0" step="1000" value={form.segmentTokenBudget ?? ""} placeholder="no cap"
                     onChange={(event) => updateProviderForm(form.id, { segmentTokenBudget: Number(event.target.value) || undefined })} />
+                </label>
+                <label>
+                  Max tool rounds <span className="lightbulb" title="How many tool rounds one agent turn may use before it stops Incomplete and offers Continue. Blank uses the default of 20. Paid providers can use more."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                  <input type="number" min="0" step="1" value={form.maxToolRounds ?? ""} placeholder="20"
+                    onChange={(event) => updateProviderForm(form.id, { maxToolRounds: Number(event.target.value) || undefined })} />
+                </label>
+                <label>
+                  Max tool calls <span className="lightbulb" title="How many tool calls one agent turn may use before it stops Incomplete and offers Continue. Blank uses the default of 50. Paid providers can use more."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+                  <input type="number" min="0" step="1" value={form.maxToolCalls ?? ""} placeholder="50"
+                    onChange={(event) => updateProviderForm(form.id, { maxToolCalls: Number(event.target.value) || undefined })} />
                 </label>
                 <label>Note<input value={form.note ?? ""} placeholder="free tier — may train on prompts" onChange={(event) => updateProviderForm(form.id, { note: event.target.value })} /></label>
                 <details className="providerAdvanced">

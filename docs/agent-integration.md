@@ -60,8 +60,9 @@ todo app done after one file): `set_plan`/`update_plan` keep the
 request's parts as server state, edits and checks are sequenced, and
 a final answer with open items, unverified edits, a failing check, or
 a done claim with no work is sent back with the gaps named (3 bounces,
-then the turn ends labelled incomplete). Tool budget is 20 rounds /
-50 calls; capacity fallback after tool work stops incomplete instead
+then the turn ends labelled incomplete). Tool budget defaults to 20 rounds /
+50 calls and is set per provider in model settings (Max tool rounds /
+Max tool calls, blank keeps the default); capacity fallback after tool work stops incomplete instead
 of restarting a weaker model from the original request. Token diet:
 compact direct tool descriptions, relevance-loaded bundled skills
 (RULE/TDD only on matching turns), capped context/history, valid-JSON
