@@ -474,14 +474,15 @@ Stylelint without a config is named instead of run into its error;
 Prettier/Biome without a config use their defaults and say so.
 
 The Skills tab (same slice) is the one home for agent markdown:
-`server/agent_skills.go` discovers `CODECELOT.md`, `RULE.md`, `TDD.md`, `SKILLS.md`,
+`server/agent_skills.go` discovers `CODECELOT.md`, `RULE.md`, `TDD.md`, `TEACHER.md`, `SKILLS.md`,
 `AGENTS.md`, `CLAUDE.md` (nested copies included),
 `.cursor/rules/*.md|mdc`, `.github/muse-instructions.md`, and
 `skills/*.md`, skipping dependency/output folders and symlinks that
-escape the project. Three bundled skills are virtual entries
-(`CODECELOT.md` editor, `RULE.md` rules, and `TDD.md`
-tests-and-rules-first skills; `bundled: true, written: false`,
-ids `bundled:CODECELOT.md`, `bundled:RULE.md`, `bundled:TDD.md`): always listed, enabled by default, viewable in
+escape the project. Four bundled skills are virtual entries
+(`CODECELOT.md` editor, `RULE.md` rules, `TDD.md`
+tests-and-rules-first, and `TEACHER.md` teacher-mode skills;
+`bundled: true, written: false`,
+ids `bundled:CODECELOT.md`, `bundled:RULE.md`, `bundled:TDD.md`, `bundled:TEACHER.md`): always listed, enabled by default, viewable in
 the tab, and loaded directly with no project file. Write a copy
 creates a real file beside its bundled entry (`copy: true`; a legacy
 root `SKILLS.md` holding exactly the editor skill text counts as its
@@ -503,6 +504,21 @@ adds snapshot the old version into the timeline first. Agents get
 `list_skills` (read) and `propose_skill_change` (write class, skill
 paths only): a proposal writes nothing until the user accepts it in
 chat, and accepting checkpoints first, like every agent write.
+
+Teacher mode is a switch in Chat (mirrored in Settings ▸ Agent),
+off by default and persisted with settings. On, direct chat sends
+`teacherMode: true`: the server folds a marker into the relevance
+hint so bundled `TEACHER.md` loads, adds a short teacher contract
+to the system prompt (so it holds even if the skill is switched
+off in Skills), and the completion gate lets a reply labelled
+"Your turn:" end the turn with practice items still open — only
+when nothing is unverified; a failed check or unverified edit
+still bounces. Harness turns carry the same contract plus the
+bundled text (hint-gated server-side), and a written `TEACHER.md`
+copy is only named for reading on teacher/learn turns. Asking to
+learn/teach in the message also loads the skill without the
+switch. Off and not asked, TEACHER.md never rides and costs no
+tokens.
 
 ## History: undo, timeline, and Git
 

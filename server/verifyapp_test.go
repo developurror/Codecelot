@@ -128,7 +128,7 @@ func TestAlreadyDoneDetection(t *testing.T) {
 	if !done || !strings.Contains(why, "bookkeeping") {
 		t.Fatalf("already-done not detected: %v %q", done, why)
 	}
-	problems := gateProblems("demo", "Done!", 0, true, true)
+	problems := gateProblems("demo", "Done!", 0, true, true, false)
 	joined := strings.Join(problems, "; ")
 	if !strings.Contains(joined, "already done") ||
 		!strings.Contains(joined, "Do not edit or re-run checks") ||

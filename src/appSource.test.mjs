@@ -661,7 +661,16 @@ test("eslint and skills tab wiring, duplicates removed", () => {
   assert.doesNotMatch(app, /already loads with chat when its switch is on/);
   assert.match(styles, /\.skillList \{/);
   // One copy action per bundled skill in the modal, from one list.
-  assert.match(app, /\["CODECELOT\.md", "RULE\.md", "TDD\.md"\]\.map/);
+  assert.match(app, /\["CODECELOT\.md", "RULE\.md", "TDD\.md", "TEACHER\.md"\]\.map/);
+  // Teacher mode: one persisted switch in Chat and Settings ▸ Agent,
+  // sent on direct turns, folded into the harness prompt and hint.
+  assert.match(app, /teacherMode: false/);
+  assert.match(app, /teacherMode: loaded\.teacherMode === true/);
+  assert.equal((app.match(/ariaLabel="Teacher mode"/g) ?? []).length, 2);
+  assert.match(app, /fa-chalkboard-user/);
+  assert.match(app, /teacherMode: settings\.teacherMode/);
+  assert.match(app, /Teacher mode is on: teach while building/);
+  assert.match(app, /teacher mode teach learn/);
   // Skills UI: Add skill opens a modal form, the list refreshes itself
   // after adding (no Refresh button). Load all skills flips every
   // individual switch (bulk toggle, in-between state shown); there is

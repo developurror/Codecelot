@@ -91,6 +91,9 @@ func prefixComponents(hint string) []diagComponent {
 	if tddRelevant(hint) {
 		skills += relevantSkillTextBundled("tdd", bundledTDDSkill, hint, true, true)
 	}
+	if teacherRelevant(hint) {
+		skills += bundledTeacherSkill
+	}
 	parts := []struct {
 		name  string
 		chars int

@@ -60,7 +60,7 @@ export function classifyConfigPath(path: string): { kind: ConfigKind; label: str
   if (viteNames.test(name)) return { kind: "vite", label: "Vite config" };
   if (stylelintNames.test(name)) return { kind: "stylelint", label: "Stylelint config" };
   if (name === "package.json") return { kind: "package", label: "package.json" };
-  if (name === "CODECELOT.md" || name === "RULE.md" || name === "TDD.md" || name === "SKILLS.md" || name === "AGENTS.md" || name === "CLAUDE.md") {
+  if (name === "CODECELOT.md" || name === "RULE.md" || name === "TDD.md" || name === "TEACHER.md" || name === "SKILLS.md" || name === "AGENTS.md" || name === "CLAUDE.md") {
     return { kind: "agent-markdown", label: name };
   }
   if (/(^|\/)\.cursor\/rules\//.test(path) && /\.(md|mdc)$/.test(name)) {

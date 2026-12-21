@@ -19,6 +19,7 @@ test("new skill names become skills/<name>.md, shaped paths kept", () => {
   assert.deepEqual(skills.newSkillPath("AGENTS.md"), { path: "AGENTS.md" });
   assert.deepEqual(skills.newSkillPath("codecelot.md"), { path: "CODECELOT.md" });
   assert.deepEqual(skills.newSkillPath("tdd.md"), { path: "TDD.md" });
+  assert.deepEqual(skills.newSkillPath("teacher.md"), { path: "TEACHER.md" });
   assert.deepEqual(skills.newSkillPath(".cursor/rules/style.mdc"), { path: ".cursor/rules/style.mdc" });
   assert.deepEqual(skills.newSkillPath(".github/muse-instructions.md"),
     { path: ".github/muse-instructions.md" });
@@ -66,4 +67,17 @@ test("bundled and copy count as one loaded version for load all", () => {
   const noneOn = files.map((file) => ({ ...file, enabled: false }));
   assert.equal(skills.allSkillsLoaded(noneOn), false);
   assert.equal(skills.someSkillsLoaded(noneOn), false);
+});
+
+test("teacher bundled skill has its own icon and group", () => {
+  assert.equal(skills.skillKindIcons.teacher, "fa-chalkboard-user");
+  const files = skills.normalizeSkillFiles([
+    { id: "bundled:TEACHER.md", path: "TEACHER.md", label: "Teacher skill",
+      kind: "teacher", enabled: true, bytes: 10, bundled: true, copy: false, written: false, group: "teacher" },
+    { id: "TEACHER.md", path: "TEACHER.md", label: "Teacher skill copy",
+      kind: "teacher", enabled: false, bytes: 12, bundled: false, copy: true, written: true, group: "teacher" },
+  ]);
+  // Exactly one teacher version on: load all is satisfied.
+  assert.equal(skills.allSkillsLoaded(files), true);
+  assert.deepEqual(skills.bundledSkillsToEmbed(files).map((file) => file.path), ["TEACHER.md"]);
 });

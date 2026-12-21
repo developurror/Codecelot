@@ -161,7 +161,7 @@ func TestProposeSkillChangeTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list_skills: %v", err)
 	}
-	if !strings.Contains(result.Summary, "4 agent skills, 4 enabled") {
+	if !strings.Contains(result.Summary, "5 agent skills, 5 enabled") {
 		t.Fatalf("list_skills summary: %s", result.Summary)
 	}
 }
@@ -200,7 +200,7 @@ func TestBundledSkillCopyAndLoadAll(t *testing.T) {
 	// Listed first, enabled, bundled, not written.
 	recorder := doProviderRequest(handler, http.MethodGet, "/api/skills?project=demo", "")
 	skills := skillListFromBody(t, recorder.Body.String())
-	if recorder.Code != http.StatusOK || len(skills) != 4 {
+	if recorder.Code != http.StatusOK || len(skills) != 5 {
 		t.Fatalf("skills list: %d %s", recorder.Code, recorder.Body.String())
 	}
 	bundled := skillByID(t, skills, bundledSkillID)

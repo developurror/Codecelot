@@ -1,13 +1,15 @@
 package main
 
 // Agent skills tab backend: every agent-markdown file a project
-// carries (CODECELOT.md, RULE.md, TDD.md, SKILLS.md, AGENTS.md, CLAUDE.md,
+// carries (CODECELOT.md, RULE.md, TDD.md, TEACHER.md, SKILLS.md, AGENTS.md, CLAUDE.md,
 // Cursor rules, Copilot instructions, skills/*.md), with per-skill
 // enable/disable kept in the config folder so the project itself is
-// not polluted. Three bundled skills are virtual entries, listed and
+// not polluted. Four bundled skills are virtual entries, listed and
 // enabled by default, usable without writing anything: CODECELOT.md
 // (how to work in the editor), RULE.md (clean, safe, fast code
-// and effective rules), and TDD.md (tests and rules first). Writing a copy creates a real file beside
+// and effective rules), TDD.md (tests and rules first), and TEACHER.md
+// (teacher mode: teach while building; gated to teacher/learn turns
+// so it costs nothing while the mode is off). Writing a copy creates a real file beside
 // its bundled entry; bundled and copy form one group per skill, so
 // only one version of each loads with chat. Enabled skills are what
 // direct chat loads; harness chat reads the written files and gets
@@ -38,6 +40,8 @@ const bundledRulePath = "RULE.md"
 const bundledRuleID = "bundled:RULE.md"
 const bundledTDDPath = "TDD.md"
 const bundledTDDID = "bundled:TDD.md"
+const bundledTeacherPath = "TEACHER.md"
+const bundledTeacherID = "bundled:TEACHER.md"
 
 // bundledSkillDef is one virtual bundled skill. Group ties the
 // bundled entry to its written copy: one member loads at a time.
@@ -50,6 +54,7 @@ func bundledSkillDefs() []bundledSkillDef {
 		{bundledSkillPath, bundledSkillID, "Codecelot editor skill", "codecelot", "codecelot", bundledCodecelotSkill},
 		{bundledRulePath, bundledRuleID, "Rules skill", "rule", "rule", bundledRuleSkill},
 		{bundledTDDPath, bundledTDDID, "TDD skill", "tdd", "tdd", bundledTDDSkill},
+		{bundledTeacherPath, bundledTeacherID, "Teacher skill", "teacher", "teacher", bundledTeacherSkill},
 	}
 }
 
@@ -87,7 +92,7 @@ type agentSkillFile struct {
 	Bundled bool `json:"bundled"`
 	Copy    bool `json:"copy"`
 	Written bool `json:"written"`
-	// Group is "codecelot", "rule", or "tdd" for a bundled entry or its
+	// Group is "codecelot", "rule", "tdd", or "teacher" for a bundled entry or its
 	// copy, "" for ordinary written skills.
 	Group string `json:"group"`
 }
@@ -115,6 +120,11 @@ func classifyAgentSkillPath(path string) (label string, kind string, ok bool) {
 			return "TDD skill copy", "tdd", true
 		}
 		return "TDD skill", "tdd", true
+	case name == bundledTeacherPath:
+		if clean == bundledTeacherPath {
+			return "Teacher skill copy", "teacher", true
+		}
+		return "Teacher skill", "teacher", true
 	case name == "SKILLS.md":
 		return "Skills", "skills", true
 	case name == "AGENTS.md":
@@ -147,8 +157,8 @@ func skillLoadRank(path string) int {
 	depth := strings.Count(clean, "/")
 	_, kind, _ := classifyAgentSkillPath(clean)
 	base := map[string]int{
-		"codecelot": 0, "rule": 1, "tdd": 2, "skills": 3, "agents": 4, "claude": 5,
-		"copilot": 6, "cursor": 7, "skill": 8,
+		"codecelot": 0, "rule": 1, "tdd": 2, "teacher": 3, "skills": 4, "agents": 5, "claude": 6,
+		"copilot": 7, "cursor": 8, "skill": 9,
 	}[kind]
 	return base*100 + depth
 }
@@ -424,7 +434,7 @@ func (config serverConfig) skillFileFromQuery(response http.ResponseWriter, requ
 	}
 	if _, _, ok := classifyAgentSkillPath(path); !ok {
 		writeError(response, http.StatusBadRequest,
-			fmt.Errorf("%s is not an agent skill file (CODECELOT.md, RULE.md, TDD.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules, Copilot instructions, skills/*.md)", path))
+			fmt.Errorf("%s is not an agent skill file (CODECELOT.md, RULE.md, TDD.md, TEACHER.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules, Copilot instructions, skills/*.md)", path))
 		return "", "", "", false
 	}
 	absolutePath, err := resolveProjectPath(projectRoot, path)
@@ -454,6 +464,8 @@ func (config serverConfig) handleAgentSkillRead(response http.ResponseWriter, re
 			if def.Group == "rule" && !hintHas(lowerHint, "rule", "proof", "law", "performance", "slow") {
 				content = ""
 			} else if def.Group == "tdd" && !tddRelevant(hint) {
+				content = ""
+			} else if def.Group == "teacher" && !teacherRelevant(hint) {
 				content = ""
 			} else {
 				content = relevantSkillTextBundled(def.Group, content, hint, true, true)
@@ -520,7 +532,7 @@ func (config serverConfig) handleAgentSkillWrite(response http.ResponseWriter, r
 	}
 	if _, _, ok := classifyAgentSkillPath(path); !ok {
 		writeError(response, http.StatusBadRequest,
-			fmt.Errorf("%s is not an agent skill file (CODECELOT.md, RULE.md, TDD.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules, Copilot instructions, skills/*.md)", path))
+			fmt.Errorf("%s is not an agent skill file (CODECELOT.md, RULE.md, TDD.md, TEACHER.md, SKILLS.md, AGENTS.md, CLAUDE.md, .cursor/rules, Copilot instructions, skills/*.md)", path))
 		return
 	}
 	if len(body.Content) > maxAgentSkillBytes {
