@@ -1790,10 +1790,11 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		toolMessages = resumeState.toolMessages
 		responsesInput = resumeState.responsesInput
 		responsesToolHistory = resumeState.responsesToolHistory
-		toolRounds = resumeState.toolRounds
-		toolCallsMade = resumeState.toolCallsMade
-		gateBounces = resumeState.gateBounces
-		limitHit = resumeState.limitHit
+		// Continue gets a fresh tool budget; history/plan carry over.
+		toolRounds = 0
+		toolCallsMade = 0
+		gateBounces = 0
+		limitHit = false
 		lastToolFailed = resumeState.lastToolFailed
 		if resumeState.repeatCounts != nil {
 			repeatCounts = resumeState.repeatCounts
