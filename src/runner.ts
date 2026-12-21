@@ -432,7 +432,7 @@ export function loadRegistry(
     const registry = factory(
       makeConsole(sink),
       (key: string, entry: unknown) => collector ? collector.wrap(key, entry) : entry,
-      () => ({}), { exports: {} }, {}, { env: {} }, "", "",
+      () => new Proxy(function () {}, { get: (_t, prop) => prop === Symbol.toPrimitive ? () => "" : (...args: unknown[]) => args.join("/"), apply: () => ({}) }), { exports: {} }, {}, { env: {} }, "", "",
     ) as Registry;
     if (collector) {
       // Blocks the source transform could not wrap (duplicate names,
