@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // maxFileBytes caps one file read/write so a stray huge file cannot wedge
@@ -634,26 +636,24 @@ func (config serverConfig) entryFromQuery(response http.ResponseWriter, request 
 	return absolutePath, true
 }
 
-// validateProjectName keeps a project name to one plain folder name:
-// letters, numbers, dash, underscore, and single dots, starting with a
-// letter or number. No slashes, no leading dot, no "..".
+// validateProjectName keeps a project name to one plain folder name.
+// Spaces and ordinary punctuation are fine; only path separators, control
+// characters, hidden-dot names, and traversal names are refused.
 func validateProjectName(name string) error {
-	if name == "" {
+	if strings.TrimSpace(name) == "" {
 		return errors.New("project name is empty")
 	}
-	if len(name) > 64 {
+	if utf8.RuneCountInString(name) > 64 {
 		return errors.New("project name is longer than 64 characters")
 	}
-	if strings.Contains(name, "..") {
-		return errors.New("project name must not contain \"..\"")
+	if name == "." || name == ".." || strings.HasPrefix(name, ".") {
+		return errors.New("project name must not start with a dot")
 	}
-	for index, character := range name {
-		isLetter := (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
-		isDigit := character >= '0' && character <= '9'
-		if index == 0 && !isLetter && !isDigit {
-			return errors.New("project name must start with a letter or number")
-		}
-		if !isLetter && !isDigit && character != '-' && character != '_' && character != '.' {
+	if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
+		return errors.New("project name must not end with a dot or space")
+	}
+	for _, character := range name {
+		if character == '/' || character == '\\' || unicode.IsControl(character) {
 			return fmt.Errorf("project name must not contain %q", character)
 		}
 	}
