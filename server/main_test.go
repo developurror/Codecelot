@@ -100,6 +100,41 @@ func TestValidateProjectName(t *testing.T) {
 	}
 }
 
+// A folder created before metadata seeding (or copied in by hand) gets
+// .codecelot/project.json on first open instead of 404ing, and an
+// existing metadata file is never overwritten.
+func TestListFilesSeedsMissingMetadata(t *testing.T) {
+	workspaceRoot := t.TempDir()
+	projectRoot := filepath.Join(workspaceRoot, "P0 1 smoke test")
+	if err := os.Mkdir(projectRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	handler := newHandler(serverConfig{workspaceRoot: workspaceRoot, webRoot: workspaceRoot, address: ":0"})
+	doRequest := func(method, target string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(method, target, nil))
+		return recorder
+	}
+	if recorder := doRequest(http.MethodGet, "/api/files?project=P0%201%20smoke%20test"); recorder.Code != http.StatusOK {
+		t.Fatalf("list files: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	recorder := doRequest(http.MethodGet, "/api/file?project=P0%201%20smoke%20test&path=.codecelot%2Fproject.json")
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"blocks"`) {
+		t.Fatalf("seeded metadata: status %d, body %q", recorder.Code, recorder.Body.String())
+	}
+	metadataPath := filepath.Join(projectRoot, ".codecelot", "project.json")
+	if err := os.WriteFile(metadataPath, []byte("{\"blocks\":{\"x\":{}}}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if recorder := doRequest(http.MethodGet, "/api/files?project=P0%201%20smoke%20test"); recorder.Code != http.StatusOK {
+		t.Fatalf("list files again: status %d", recorder.Code)
+	}
+	content, err := os.ReadFile(metadataPath)
+	if err != nil || !strings.Contains(string(content), `"x"`) {
+		t.Fatalf("existing metadata overwritten: %q, %v", content, err)
+	}
+}
+
 func TestResolveProjectRootRefusesSymlinkEscape(t *testing.T) {
 	workspaceRoot := t.TempDir()
 	outsideDir := t.TempDir()
