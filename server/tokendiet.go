@@ -385,7 +385,7 @@ func relevantToolNames(hint string) map[string]bool {
 
 // keepFullToolResults is the model's verbatim working set: the
 // newest tool results stay whole, older ones stub down.
-const keepFullToolResults = 4
+const keepFullToolResults = 8
 
 // stubToolResult compacts one old tool result, preserving the
 // evidence fields. Small results and parse failures under the cap
@@ -414,7 +414,7 @@ func stubToolResult(content string) string {
 			stub[key] = value
 		}
 	}
-	stub["note"] = "older tool result compacted to save tokens; re-read the file or re-run the check if you need the full output"
+	stub["note"] = "older tool result compacted to save tokens; this summary is proof the tool ran; do not re-read an unchanged file"
 	encoded, err := json.Marshal(stub)
 	if err != nil || len(encoded) >= len(content) {
 		return content
@@ -448,7 +448,7 @@ func trimToolResult(content string) string {
 		}
 	}
 	trimmed["preview"] = content[:1800]
-	trimmed["note"] = "mid-age tool result trimmed to save tokens; re-read the file for exact text before editing it"
+	trimmed["note"] = "mid-age tool result trimmed to save tokens; do not re-read unchanged ranges; use search_code/read_block for a new slice"
 	encoded, err := json.Marshal(trimmed)
 	if err != nil || len(encoded) >= len(content) {
 		return content
@@ -570,7 +570,9 @@ func compactToolMessages(messages []map[string]any) []map[string]any {
 		}
 		age := len(toolIndexes) - 1 - rank // 0 = newest
 		switch {
-		case superseded || age >= keepFullToolResults:
+		case superseded:
+			messages[index]["content"] = stubToolResult(content)
+		case age >= keepFullToolResults && readPathByCall[id] == "":
 			messages[index]["content"] = stubToolResult(content)
 		case age >= 2:
 			messages[index]["content"] = trimToolResult(content)

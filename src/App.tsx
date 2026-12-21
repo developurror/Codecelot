@@ -11781,6 +11781,7 @@ export function App() {
             ) : activeTab === "Agent performance" ? (() => {
               const calls = chatEntries.flatMap((entry) => (entry.parts ?? []).filter((part) => part.kind === "tools").flatMap((part) => part.calls));
               const failed = calls.filter((call) => call.status === "failed");
+              try { localStorage.setItem("codecelot-agent-metrics", JSON.stringify({ at: new Date().toISOString(), calls: calls.length, failed: failed.length })); } catch {}
               const byTool = new Map<string, { total: number; failed: number }>();
               calls.forEach((call) => { const row = byTool.get(call.name ?? call.title) ?? { total: 0, failed: 0 }; row.total++; if (call.status === "failed") row.failed++; byTool.set(call.name ?? call.title, row); });
               return <div><div className="panelHeading stickyPanelHeader"><span>Agent performance</span></div>

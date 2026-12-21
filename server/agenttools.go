@@ -10,6 +10,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -122,8 +124,8 @@ func agentToolDefinitions() []readToolDef {
 				"newText":             stringArg("Replacement text"),
 				"expectedOccurrences": intArg("How many times oldText must occur, default 1"),
 				"contextBefore":       stringArg("Optional exact text before the edit, to pin which occurrence"),
-				"contextAfter":        stringArg("Optional exact text after the edit, to pin which occurrence"),
-			}, "path", "oldText", "newText")},
+				"contextAfter":        stringArg("Optional exact text after the edit, to pin which occurrence"), "insertAfter": stringArg("Insert newText after this exact unique anchor instead of replacing oldText"), "insertBefore": stringArg("Insert newText before this exact unique anchor"),
+			}, "path", "newText")},
 		readToolDef{Name: "write_file", Annotations: destructiveAnnotations,
 			Description: "Write a whole project file, creating folders as needed. A checkpoint is made before writing and the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
 			InputSchema: toolSchema(map[string]any{
@@ -1180,9 +1182,12 @@ func editChange(projectRoot string, args map[string]any) (fileChange, error) {
 	}
 	oldText, hasOld := rawArgString(args, "oldText")
 	newText, hasNew := rawArgString(args, "newText")
-	if path == "" || !hasOld || !hasNew || oldText == "" {
-		return fileChange{}, errors.New("edit needs path, oldText, and newText")
+	insertAfter, _ := rawArgString(args, "insertAfter")
+	insertBefore, _ := rawArgString(args, "insertBefore")
+	if path == "" || !hasNew || (oldText == "" && insertAfter == "" && insertBefore == "") {
+		return fileChange{}, errors.New("edit needs path, newText, and oldText or insertAfter/insertBefore anchor")
 	}
+	_ = hasOld
 	current, exists, err := readChangeTarget(projectRoot, path)
 	if err != nil {
 		return fileChange{}, err
@@ -1193,7 +1198,23 @@ func editChange(projectRoot string, args map[string]any) (fileChange, error) {
 	expected := argInt(args, "expectedOccurrences", 1, 1, 1000)
 	before, _ := rawArgString(args, "contextBefore")
 	after, _ := rawArgString(args, "contextAfter")
-	next, note, err := resolveEdit(current, path, oldText, newText, expected, before, after)
+	var next, note string
+	var err error
+	if insertAfter != "" || insertBefore != "" {
+		anchor := insertAfter
+		if anchor == "" { anchor = insertBefore }
+		if strings.Count(current, anchor) != 1 {
+			return fileChange{}, fmt.Errorf("insert anchor occurs %d times in %s, expected exactly 1; copy exact anchor text from read_file", strings.Count(current, anchor), path)
+		}
+		if insertAfter != "" {
+			next = strings.Replace(current, anchor, anchor+"\n"+newText, 1)
+		} else {
+			next = strings.Replace(current, anchor, newText+"\n"+anchor, 1)
+		}
+		note = "Inserted at anchor; no oldText match needed."
+	} else {
+		next, note, err = resolveEdit(current, path, oldText, newText, expected, before, after)
+	}
 	if err != nil {
 		return fileChange{}, err
 	}
@@ -1498,7 +1519,7 @@ func (config serverConfig) applyFileChange(ctx context.Context, project, project
 		Data: map[string]any{
 			"path": change.path, "created": !change.exists,
 			"bytes": len(change.newText), "verified": true, "checkpoint": checkpoint, "diff": change.diff,
-			"matchNote": change.note,
+			"matchNote": change.note, "hash": func() string { h := sha256.Sum256([]byte(change.newText)); return hex.EncodeToString(h[:])[:12] }(), "context": func() string { lines := strings.Split(change.newText, "\n"); if len(lines) > 30 { lines = lines[:30] }; return strings.Join(lines, "\n") }(), "note": "Edit verified on disk; diff+context above are proof, no re-read needed.",
 		},
 		Blocks: touchedBlocks(change.path, change.newText),
 		Files:  []string{change.path}, Edited: true,
