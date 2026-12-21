@@ -46,9 +46,13 @@ function childEnv() {
 // projectDir validates a project name and returns its folder, refusing
 // anything that is not one plain folder inside the workspace.
 function projectDir(name) {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name || "") || name.includes("..")) {
+  const value = String(name || "");
+  if (!value.trim() || [...value].length > 64 || value.startsWith(".")
+    || value.endsWith(".") || value.endsWith(" ")
+    || /[/\\\u0000-\u001f\u007f]/.test(value)) {
     throw new Error("bad project name");
   }
+  name = value;
   const dir = path.join(workspaceRoot, name);
   if (!existsSync(dir)) throw new Error(`project "${name}" not found`);
   return dir;
