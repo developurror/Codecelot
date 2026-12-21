@@ -1199,7 +1199,6 @@ func editChange(projectRoot string, args map[string]any) (fileChange, error) {
 	before, _ := rawArgString(args, "contextBefore")
 	after, _ := rawArgString(args, "contextAfter")
 	var next, note string
-	var err error
 	if insertAfter != "" || insertBefore != "" {
 		anchor := insertAfter
 		if anchor == "" { anchor = insertBefore }
