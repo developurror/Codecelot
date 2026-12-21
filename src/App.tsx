@@ -5761,7 +5761,7 @@ export function App() {
         )}
         {visibleProcesses.length > 0 ? (
           <div className="panelHeading">
-            <span>Logs</span>
+            <span>Running commands & logs</span>
             <span className="lightbulb" title={mode === "build" ? "Install process output." : "Run process output."}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
           </div>
         ) : null}
@@ -5770,6 +5770,7 @@ export function App() {
             {visibleProcesses.map((entry) => (
               <details key={entry.id} open={entry.status === "running"}>
                 <summary>{entry.dir ? `${entry.dir}/` : ""}{entry.command || `npm run ${entry.script}`} · {entry.status === "running" && runStatusOf(entry).kind === "crashed" ? "crashed (watcher still running)" : entry.status}{entry.exitCode !== null ? ` · exit ${entry.exitCode}` : ""}</summary>
+                {entry.status === "running" ? <button type="button" disabled={processBusy} onClick={() => void stopAgentScript(entry.id)}>Stop process {entry.id}</button> : null}
                 <pre className="previewOutput processLogs">{entry.logs || "(no output yet)"}</pre>
               </details>
             ))}
