@@ -181,6 +181,7 @@ func newHandler(config serverConfig) http.Handler {
 	mux.HandleFunc("GET /api/health", config.handleHealth)
 	mux.HandleFunc("GET /api/projects", config.handleListProjects)
 	mux.HandleFunc("POST /api/projects", config.handleCreateProject)
+	mux.HandleFunc("DELETE /api/projects", config.handleDeleteProject)
 	mux.HandleFunc("GET /api/files", config.handleListFiles)
 	mux.HandleFunc("GET /api/file", config.handleReadFile)
 	mux.HandleFunc("PUT /api/file", config.handleWriteFile)
@@ -350,6 +351,41 @@ func (config serverConfig) handleCreateProject(response http.ResponseWriter, req
 		return
 	}
 	writeJSON(response, http.StatusCreated, projectInfo{Name: body.Name, FileCount: 2})
+}
+
+// handleDeleteProject removes one project folder after the browser's
+// irreversible-action confirmation. The name must pass the same checks
+// as creation and resolve inside the workspace, so this cannot delete
+// the workspace itself or follow a symlink outside it.
+func (config serverConfig) handleDeleteProject(response http.ResponseWriter, request *http.Request) {
+	name := request.URL.Query().Get("name")
+	if err := validateProjectName(name); err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	if info, err := os.Lstat(filepath.Join(config.workspaceRoot, name)); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		writeError(response, http.StatusBadRequest, errors.New("refusing to delete a symlinked project folder"))
+		return
+	}
+	projectRoot, err := resolveProjectRoot(config.workspaceRoot, name)
+	if err != nil {
+		writeError(response, http.StatusBadRequest, err)
+		return
+	}
+	info, err := os.Stat(projectRoot)
+	if err != nil {
+		writeError(response, http.StatusNotFound, err)
+		return
+	}
+	if !info.IsDir() {
+		writeError(response, http.StatusBadRequest, errors.New("project is not a folder"))
+		return
+	}
+	if err := os.RemoveAll(projectRoot); err != nil {
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(response, http.StatusOK, map[string]string{"deleted": name})
 }
 
 // ensureProjectMetadata seeds .codecelot/project.json when it is missing,
