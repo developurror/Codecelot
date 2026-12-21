@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseBlocks } from "./blocks.ts";
-import { appGroupOf, buildScopeGraph, categoryOf, scopeUp } from "./graphScopes.ts";
+import { appGroupOf, buildScopeGraph, categoryOf, scopeDown, scopeUp } from "./graphScopes.ts";
 
 const file = (path, text) => ({ path, text, blocks: parseBlocks(text, path) });
 const project = [
@@ -22,6 +22,10 @@ test("scope levels nest block < component < app < architecture", () => {
   assert.equal(scopeUp("component"), "app");
   assert.equal(scopeUp("app"), "architecture");
   assert.equal(scopeUp("architecture"), null);
+  assert.equal(scopeDown("architecture"), "app");
+  assert.equal(scopeDown("app"), "component");
+  assert.equal(scopeDown("component"), "block");
+  assert.equal(scopeDown("block"), null);
   assert.equal(appGroupOf("apps/web/src/main.ts"), "apps/web");
   assert.equal(appGroupOf("server.js"), "project");
   assert.equal(categoryOf("client"), "Frontend");
