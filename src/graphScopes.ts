@@ -257,9 +257,16 @@ export function buildScopeGraph(scope: Exclude<GraphScope, "block">, files: Scop
   return { nodes, wires: aggregate(raw, ids) };
 }
 
-// scopeUp returns the scope one level up, or null at the top.
+const scopeOrder: GraphScope[] = ["block", "component", "app", "architecture"];
+
+// scopeUp returns the scope one level up (zoom out), or null at the top.
 export function scopeUp(scope: GraphScope): GraphScope | null {
-  const order: GraphScope[] = ["block", "component", "app", "architecture"];
-  const index = order.indexOf(scope);
-  return index >= 0 && index < order.length - 1 ? order[index + 1] : null;
+  const index = scopeOrder.indexOf(scope);
+  return index >= 0 && index < scopeOrder.length - 1 ? scopeOrder[index + 1] : null;
+}
+
+// scopeDown returns the scope one level down (zoom in), or null at Blocks.
+export function scopeDown(scope: GraphScope): GraphScope | null {
+  const index = scopeOrder.indexOf(scope);
+  return index > 0 ? scopeOrder[index - 1] : null;
 }

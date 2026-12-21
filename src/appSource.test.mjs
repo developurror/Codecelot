@@ -55,7 +55,7 @@ test("every collapsed side view keeps a reachable restore rail", () => {
   assert.match(app, /<div className="editorBar">\s*\{collapseButton\("editor"\)\}/);
   assert.match(app, /\{collapseButton\("tools"\)\}/);
   assert.doesNotMatch(app, /layout\.collapsed\.graph \? "Show the Graph view"/);
-  assert.match(styles, /\.graphPane\.collapsed \.graphBar,\s*\.graphPane\.collapsed \.graphCanvas,\s*\.editorPane\.collapsed \.editorBar \{ display: none; \}/);
+  assert.match(styles, /\.graphPane\.collapsed \.graphBar,\s*\.graphPane\.collapsed \.graphScopeBar,\s*\.graphPane\.collapsed \.graphCanvas,\s*\.editorPane\.collapsed \.editorBar \{ display: none; \}/);
   assert.match(styles, /\.collapsedViewRail\.slot-left, \.collapsedViewRail\.slot-right \{[^}]*flex-direction: column; width: 44px;/s);
   assert.match(styles, /\.collapsedViewRail\.slot-top, \.collapsedViewRail\.slot-bottom \{[^}]*flex-direction: row; width: 100%; height: 44px;/s);
   assert.match(styles, /\.inspector\.slot-left \.inspectorTabs \.collapseToggleButton,[\s\S]*?position: sticky; bottom: 0;/);
@@ -917,5 +917,21 @@ test("graph scope levels selector and drill down are wired", () => {
   assert.match(app, /aria-label="Graph scope level"/);
   assert.match(app, /buildScopeGraph\(graphScope/);
   assert.match(app, /onDoubleClick=\{\(\) => drillScopeNode\(node\)\}/);
-  assert.match(app, /Zoom out one scope level/);
+  // The scope selector sits on its own bar below the graph tools,
+  // not inside graphBar fighting Node/Class/Export/Import for width.
+  const graphBar = app.indexOf('className="graphBar"');
+  const scopeBar = app.indexOf('className="graphScopeBar"');
+  const graphCanvas = app.indexOf('className="graphCanvas"');
+  assert.ok(graphBar >= 0 && graphBar < scopeBar && scopeBar < graphCanvas);
+  assert.ok(app.indexOf('className="graphCreate"') < scopeBar);
+  // Up/down scope zoom pair: Font Awesome magnifying glass -/+,
+  // each disabled at its end of the level range.
+  assert.match(app, /fa-magnifying-glass-minus/);
+  assert.match(app, /fa-magnifying-glass-plus/);
+  assert.match(app, /Zoom out one scope level \(up\)/);
+  assert.match(app, /Zoom in one scope level \(down\)/);
+  assert.match(app, /disabled=\{scopeUp\(graphScope\) === null\}/);
+  assert.match(app, /disabled=\{scopeDown\(graphScope\) === null\}/);
+  const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  assert.match(styles, /\.graphPane\.collapsed \.graphScopeBar/);
 });

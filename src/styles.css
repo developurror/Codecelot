@@ -149,11 +149,35 @@ button.active { border-color: var(--accent); color: var(--accent); }
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
-.graphScopeBar { display: flex; gap: 4px; align-items: center; flex: 0 0 auto; }
+/* Scope levels get their own bar under the graph tools, so the
+   selector never fights Node/Class/Export/Import for width. */
+.graphScopeBar {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
 .graphScopeButton { padding: 4px 8px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--muted); font-size: 12px; cursor: pointer; white-space: nowrap; }
 .graphScopeButton:hover { color: var(--text); }
 .graphScopeButton.active { color: var(--text); border-color: var(--accent); background: var(--surfaceRaised); }
 .graphScopeFocus { font-family: ui-monospace, monospace; font-size: 12px; color: var(--accent); }
+.graphScopeZoom { display: inline-flex; gap: 4px; margin-left: auto; }
+.graphScopeZoomButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 24px;
+  padding: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+.graphScopeZoomButton:hover:not(:disabled) { color: var(--text); border-color: var(--accent); }
 .scopeNode { min-height: 150px; }
 .scopeWire-api { stroke: var(--okGreen); }
 .scopeWire-external { stroke: var(--muted); stroke-dasharray: 6 4; }
@@ -1061,6 +1085,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 /* Collapsed side views keep only a restore rail. The rail is outside
    the pane content, so graph/editor/tool content cannot clip it. */
 .graphPane.collapsed .graphBar,
+.graphPane.collapsed .graphScopeBar,
 .graphPane.collapsed .graphCanvas,
 .editorPane.collapsed .editorBar { display: none; }
 .graphPane.slot-left, .editorPane.slot-left { border-right: 1px solid var(--border); }

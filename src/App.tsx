@@ -12,7 +12,7 @@ import {
   type PermissionsData, type ToolEvent, type ToolJob,
 } from "./agentTools.ts";
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
-import { buildScopeGraph, graphScopes, scopeUp, type GraphScope, type ScopeNode } from "./graphScopes.ts";
+import { buildScopeGraph, graphScopes, scopeDown, scopeUp, type GraphScope, type ScopeNode } from "./graphScopes.ts";
 import { applyChainClick, chainCandidates } from "./chain.ts";
 import {
   appendSnapshot, blockForLine, debugContext, emptyDebuggerState,
@@ -9565,7 +9565,7 @@ export function App() {
   );
   // drillScopeNode opens the level below a scope box: a component
   // opens its file's blocks, an app opens its components, a system
-  // part opens the apps. Up is the selector / breadcrumb button.
+  // part opens the apps. The scope bar steps up/down one level.
   function drillScopeNode(node: ScopeNode) {
     if (!node.drillScope) return;
     setSelectedScopeNode("");
@@ -9578,12 +9578,20 @@ export function App() {
     setScopeFocus(node.focus);
     setGraphScope(node.drillScope);
   }
+  // selectGraphScope is the one way the scope bar changes level:
+  // selector pills and the zoom pair share the focus rules.
+  function selectGraphScope(scope: GraphScope) {
+    setSelectedScopeNode("");
+    if (scope !== "component") setScopeFocus("");
+    setGraphScope(scope);
+  }
   function graphScopeUp() {
     const up = scopeUp(graphScope);
-    if (!up) return;
-    setSelectedScopeNode("");
-    if (up !== "component") setScopeFocus("");
-    setGraphScope(up);
+    if (up) selectGraphScope(up);
+  }
+  function graphScopeDown() {
+    const down = scopeDown(graphScope);
+    if (down) selectGraphScope(down);
   }
 
   const testCounts = useMemo(() => {
@@ -11904,24 +11912,6 @@ export function App() {
           {graphCollapsed ? collapsedViewRail("graph") : null}
           <div className="graphBar">
             {collapseButton("graph")}
-            <div className="graphScopeBar" role="group" aria-label="Graph scope level">
-              {graphScopes.map((scope) => (
-                <button
-                  key={scope.id}
-                  type="button"
-                  className={graphScope === scope.id ? "graphScopeButton active" : "graphScopeButton"}
-                  title={scope.hint}
-                  aria-pressed={graphScope === scope.id}
-                  onClick={() => { setGraphScope(scope.id); setSelectedScopeNode(""); if (scope.id !== "component") setScopeFocus(""); }}
-                >{scope.label}</button>
-              ))}
-              {graphScope !== "architecture" ? (
-                <button type="button" className="graphScopeButton" title="Zoom out one scope level" onClick={graphScopeUp}>
-                  <i className="fa-solid fa-arrow-up" aria-hidden="true" /> Up
-                </button>
-              ) : null}
-              {scopeFocus ? <span className="graphScopeFocus" title="Drilled into this app group">{scopeFocus}</span> : null}
-            </div>
             <div className="fileTabs" role="tablist" aria-label="Open files">
               {openTabs.map((tab) => {
                 const dirty = dirtyFiles.includes(tab.path);
@@ -12026,6 +12016,37 @@ export function App() {
             </div>
             <span className="lightbulb" title="Graph of the open file's code blocks. Click a box to edit it and start a chain, hold Shift to highlight connected next blocks, shift-click to add one, drag to move, right-drag to pan, Shift+scroll to zoom.">
               <i className="fa-solid fa-lightbulb" aria-hidden="true" />
+            </span>
+          </div>
+          <div className="graphScopeBar" role="group" aria-label="Graph scope level">
+            {graphScopes.map((scope) => (
+              <button
+                key={scope.id}
+                type="button"
+                className={graphScope === scope.id ? "graphScopeButton active" : "graphScopeButton"}
+                title={scope.hint}
+                aria-pressed={graphScope === scope.id}
+                onClick={() => selectGraphScope(scope.id)}
+              >{scope.label}</button>
+            ))}
+            {scopeFocus ? <span className="graphScopeFocus" title="Drilled into this app group">{scopeFocus}</span> : null}
+            <span className="graphScopeZoom">
+              <button
+                type="button"
+                className="graphScopeZoomButton"
+                title="Zoom out one scope level (up)"
+                aria-label="Zoom out one scope level (up)"
+                disabled={scopeUp(graphScope) === null}
+                onClick={graphScopeUp}
+              ><i className="fa-solid fa-magnifying-glass-minus" aria-hidden="true" /></button>
+              <button
+                type="button"
+                className="graphScopeZoomButton"
+                title="Zoom in one scope level (down)"
+                aria-label="Zoom in one scope level (down)"
+                disabled={scopeDown(graphScope) === null}
+                onClick={graphScopeDown}
+              ><i className="fa-solid fa-magnifying-glass-plus" aria-hidden="true" /></button>
             </span>
           </div>
 
