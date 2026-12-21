@@ -345,7 +345,17 @@ func (config serverConfig) handleCreateProject(response http.ResponseWriter, req
 		writeError(response, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(response, http.StatusCreated, projectInfo{Name: body.Name, FileCount: 1})
+	metadataDir := filepath.Join(projectRoot, ".codecelot")
+	if err := os.Mkdir(metadataDir, 0o755); err != nil {
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	metadata := "{\n  \"blocks\": {},\n  \"blockRules\": {},\n  \"projectRules\": [],\n  \"groups\": []\n}\n"
+	if err := os.WriteFile(filepath.Join(metadataDir, "project.json"), []byte(metadata), 0o644); err != nil {
+		writeError(response, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(response, http.StatusCreated, projectInfo{Name: body.Name, FileCount: 2})
 }
 
 type fileEntry struct {
