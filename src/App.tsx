@@ -767,6 +767,8 @@ export function App() {
   const [treeExpansionProject, setTreeExpansionProject] = useState("");
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectError, setNewProjectError] = useState("");
+  const [deleteProjectTarget, setDeleteProjectTarget] = useState<ProjectInfo | null>(null);
+  const [deleteProjectError, setDeleteProjectError] = useState("");
   const [treeSearch, setTreeSearch] = useState("");
   const [selectedTreePath, setSelectedTreePath] = useState("");
   const [dragTreePath, setDragTreePath] = useState("");
@@ -3457,6 +3459,25 @@ export function App() {
       const message = error instanceof Error ? error.message : "could not create project";
       setNewProjectError(message);
       log(message);
+    }
+  }
+
+  async function deleteProject() {
+    if (!deleteProjectTarget) return;
+    const target = deleteProjectTarget;
+    setDeleteProjectError("");
+    try {
+      await apiJson(`/api/projects?name=${encodeURIComponent(target.name)}`, { method: "DELETE" });
+      const result = await apiJson<{ projects: ProjectInfo[] }>("/api/projects");
+      setProjects(result.projects);
+      setDeleteProjectTarget(null);
+      log(`Project ${target.name} deleted.`);
+      if (target.name === project) {
+        if (result.projects[0]) await openProject(result.projects[0].name);
+        else window.location.reload();
+      }
+    } catch (error) {
+      setDeleteProjectError(error instanceof Error ? error.message : "could not delete project");
     }
   }
 
@@ -13436,10 +13457,10 @@ export function App() {
             {projects.length === 0 ? <p className="panelText">No projects in the workspace yet.</p> : null}
             <ul className="projectList">
               {projects.map((entry) => (
-                <li key={entry.name}>
+                <li key={entry.name} className="projectListItem">
                   <button
                     type="button"
-                    className={entry.name === project ? "active" : ""}
+                    className={entry.name === project ? "active projectOpenButton" : "projectOpenButton"}
                     onClick={() => {
                       setProjectModalOpen(false);
                       void openProject(entry.name).catch((error) => log(String(error)));
@@ -13447,11 +13468,38 @@ export function App() {
                   >
                     {entry.name} ({entry.fileCount} files)
                   </button>
+                  <button
+                    type="button"
+                    className="projectDeleteButton"
+                    title={`Delete ${entry.name}`}
+                    aria-label={`Delete ${entry.name}`}
+                    onClick={() => {
+                      setDeleteProjectError("");
+                      setDeleteProjectTarget(entry);
+                    }}
+                  >
+                    <i className="fa-solid fa-trash" aria-hidden="true" />
+                  </button>
                 </li>
               ))}
             </ul>
             <div className="modalActions">
               <button type="button" onClick={() => setProjectModalOpen(false)}>Close</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {deleteProjectTarget ? (
+        <div className="modalOverlay" onClick={() => setDeleteProjectTarget(null)}>
+          <div className="modal" role="alertdialog" aria-label="Delete project" onClick={(event) => event.stopPropagation()}>
+            <h2>Delete project?</h2>
+            <p>Are you sure you want to delete this project? This operation is irreversible.</p>
+            <p><strong>{deleteProjectTarget.name}</strong> ({deleteProjectTarget.fileCount} files)</p>
+            {deleteProjectError ? <p className="panelText" role="alert" style={{ color: "var(--errorRed)" }}>{deleteProjectError}</p> : null}
+            <div className="modalActions">
+              <button type="button" onClick={() => setDeleteProjectTarget(null)}>Cancel</button>
+              <button type="button" className="dangerButton" onClick={() => void deleteProject()}>Delete project</button>
             </div>
           </div>
         </div>

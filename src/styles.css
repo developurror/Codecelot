@@ -389,7 +389,10 @@ button.active { border-color: var(--accent); color: var(--accent); }
 input[type="checkbox"], input[type="radio"] { width: auto; flex: 0 0 auto; margin: 0; }
 .savedNote { color: var(--okGreen); }
 .projectList { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.projectList button { width: 100%; text-align: left; }
+.projectListItem { display: flex; gap: 6px; align-items: stretch; }
+.projectOpenButton { flex: 1; min-width: 0; text-align: left; }
+.projectDeleteButton { color: var(--errorRed); border-color: var(--errorRed); }
+.dangerButton { color: var(--errorRed); border-color: var(--errorRed); }
 .modalActions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
 .modal .entryForm { padding: 0; }
 
