@@ -40,7 +40,7 @@ export interface NativeResult {
 export const nativeRunnerLabels: Record<NativeRunnerId, string> = {
   vitest: "Vitest",
   jest: "Jest",
-  node: "Node test",
+  node: "Project tests (npm test)",
   pytest: "pytest",
   go: "go test",
   cargo: "cargo test",
@@ -180,8 +180,8 @@ export function detectNativeSuites(
         if (info.deps.has("vitest") || /\bvitest\b/.test(info.testScript)) {
           add("vitest", dir, info.deps.has("vitest") ? "vitest in package.json" : "test script runs vitest");
         }
-        if (/\bnode\s+--test\b/.test(info.testScript)) {
-          add("node", dir, "test script runs node --test");
+        if (info.testScript && !/no test specified|\bvitest\b|\bjest\b/i.test(info.testScript)) {
+          add("node", dir, `package.json test script: ${info.testScript}`);
         }
         if (info.deps.has("jest") || info.hasJestKey || /\bjest\b/.test(info.testScript)) {
           add("jest", dir, info.deps.has("jest") ? "jest in package.json" : "jest config in package.json");

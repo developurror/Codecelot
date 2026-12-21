@@ -4004,7 +4004,7 @@ export function App() {
     if (!files) { setTestRunNote("Could not load project files to run tests."); return; }
     const nativeFile = files.some((file) => /\.test\./.test(file.path)
       && /(?:require\(|from\s+)["'](?:node:test|vitest|jest)["']/.test(file.text));
-    if (nativeFile && scope !== "selected") {
+    if ((nativeFile || nativeSuites.length > 0) && scope !== "selected") {
       try {
         const result = await runNativeSuite();
         setTestRunNote(result.summary);
@@ -10595,7 +10595,9 @@ export function App() {
                   <span className="lightbulb" title={tabHelp["Unit tests"]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
                 </div>
                 <p className="panelText">
-                  {scopeName ? `Tests for ${scopeName}` : `Tests for ${currentFile || "this file"}`} · {matchingTestPath}
+                  {nativeSuites.length
+                    ? `Project test suite detected (${nativeSuites[0].label}); Run file / Run all use it. Codecelot spec cards are fallback.`
+                    : scopeName ? `Tests for ${scopeName}` : `Tests for ${currentFile || "this file"} · ${matchingTestPath}`}
                 </p>
                 <div className="panelActions testRunActions">
                   <button type="button" className="magentaButton" disabled={Boolean(busy) || selectedTests.length === 0} title={scopeName ? `Run tests for ${scopeName}` : "Select a block first"} onClick={() => void runTestsScope("selected")}>
