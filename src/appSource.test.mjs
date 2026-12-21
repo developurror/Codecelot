@@ -265,8 +265,8 @@ test("provider cards and model overlay are wired", () => {
 
 test("agent settings picker is wired and persisted", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
-  assert.match(app, /Agent route/);
-  assert.match(app, /Direct API \(tools \+ proposals\)/);
+  assert.match(app, /Agent card/);
+  assert.match(app, /Connected model/);
   assert.match(app, /Harness \(OpenCode\)/);
   assert.match(app, /renderProviderOptions\(\)/);
   assert.match(app, /modelPickerOptions\(savedProviderWithModels\(provider\)\)/);
@@ -284,10 +284,10 @@ test("usage ledger and capacity fallback are wired", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   assert.match(app, /buildFallbackChain\(/);
   assert.match(app, /fallbackEnabled: settings\.fallbackEnabled/);
-  assert.match(app, /allowCrossProvider: settings\.fallbackCrossProvider/);
+  assert.match(app, /allowCrossProvider: agentAutomationFor\(\)\.fallbackCrossProvider/);
   assert.match(app, /task: "auto-fix", automatic: true/);
   assert.match(app, /usageBadgeLabel\(entry\.answeredBy, entry\.usage, entry\.fallbackNote\)/);
-  assert.match(app, /Usage today/);
+  assert.match(app, /Usage per day, per agent/);
   assert.match(app, /Cooling down/);
   assert.match(app, /renderAutomationControl\("fallbackCrossProvider"\)/);
   assert.match(app, /apiJson\("\/api\/agent\/usage"/);
@@ -297,7 +297,7 @@ test("usage ledger and capacity fallback are wired", () => {
 test("quotas, prices, and stop-and-ask are wired", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   assert.match(app, /Quotas and budgets/);
-  assert.match(app, /Price table \(estimated cost\)/);
+  assert.match(app, /Add quota/);
   assert.match(app, /\/api\/agent\/quota-check/);
   assert.match(app, /quotaOverride,/);
   assert.match(app, /quotaBlockedMessage\(result\.decisions, automatic\)/);
@@ -312,7 +312,7 @@ test("direct tools collapse in chat and light the graph; drafts keep structured"
   assert.match(app, /appendToolToParts\(parts, call\)/);
   assert.match(app, /applyToolEvents\(result\.toolEvents\.map/);
   assert.match(app, /Codecelot tools are available over MCP/);
-  assert.match(app, /Direct API \(tools \+ proposals\)/);
+  assert.match(app, /Connected model/);
 });
 
 // Slice 7 write/run tools: permissions in Settings ▸ Agent, approval
@@ -322,8 +322,8 @@ test("agent write/run tools are wired in the UI", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   // Permissions: load, segmented control, immediate save, hard refusals.
   assert.match(app, /<h3>Tool permissions /);
-  assert.match(app, /apiJson<PermissionsData>\("\/api\/agent\/permissions"\)/);
-  assert.match(app, /method: "PUT",\n\s+headers: \{ "Content-Type": "application\/json" \},\n\s+body: JSON\.stringify\(\{ permissions: nextPermissions \}\)/);
+  assert.match(app, /api\/agent\/permissions\?agentId=/);
+  assert.match(app, /method: "PUT",\n\s+headers: \{ "Content-Type": "application\/json" \},\n\s+body: JSON\.stringify\(\{ agentId: settings\.agentProviderId, permissions: nextPermissions \}\)/);
   assert.match(app, /\["allow", "ask", "deny"\] as PermissionMode\[\]/);
   assert.match(app, /Outside the project is always refused; secret files \(\.env, keys\) are always refused\./);
   // Approvals: poll, modal with exact action, three decisions, queue count.
@@ -528,7 +528,7 @@ test("automation toggles mirror home tabs in the Automation tab", () => {
   const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
   const registry = readFileSync(new URL("./automation.ts", import.meta.url), "utf8");
   assert.match(app, /settingsTab === "Automation"/);
-  assert.match(app, /automationGroups\(\)\.map/);
+  assert.match(app, /automationGroups\(\)\.filter\(\(group\) => group\.home !== "Agent"\)\.map/);
   assert.match(app, /group\.definitions\.map\(\(definition\) => renderAutomationControl\(definition\.id\)\)/);
   // Home tabs render their own controls.
   for (const id of ["rememberSession", "captureBodies", "autoSnapshots", "fallback",
@@ -542,7 +542,7 @@ test("automation toggles mirror home tabs in the Automation tab", () => {
   assert.match(registry, /Auto-detect language by file type/);
   assert.match(registry, /Project ESLint in the agent container/);
   // Semi-manual Ask prompts and new toggles are wired, not decorative.
-  assert.match(app, /settings\.automation\.autoFix === "ask"/);
+  assert.match(app, /agentAutomationFor\(\)\.autoFix === "ask"/);
   assert.match(app, /Auto-fix this error\?/);
   assert.match(app, /settings\.automation\.eslintFixOnSave === "ask"/);
   assert.match(app, /Apply ESLint fixes to/);

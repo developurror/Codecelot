@@ -135,7 +135,7 @@ test("quota labels, starter budget, and stop messages", () => {
   assert.deepEqual(starterAutomaticQuota(), {
     id: "automatic-daily", scope: "automatic", automaticOnly: true,
     period: "day", maxRequests: 30, maxTokens: 200000,
-    maxEstimatedCost: 1, currency: "USD", enabled: true,
+    enabled: true,
   });
   const decisions = [{ candidate: { providerId: "fake", model: "m" }, allowed: false, blockedBy: ["automatic tasks today — request budget used up (30/30)"] }];
   assert.match(quotaBlockedMessage(decisions, true), /^Automatic task paused: quota reached/);
