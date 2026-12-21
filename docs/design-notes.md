@@ -1,5 +1,13 @@
 # Design notes: shelved ideas
 
+## User-first design philosophy
+
+Make the editor work for the user, not against them. When a project
+already has a stack/design (test runner, lint config, language
+tooling, scripts), Codecelot conforms to it and shows/uses that first;
+its own built-in equivalent is fallback, not an imposition. Same for
+limits and automation: user picks, per agent where agents differ.
+
 Ideas worth keeping, not built yet. Nothing here is implemented, and
 nothing here gets built until Semy says so. Each note says what the
 idea is, why it came up, and what to check first when it is unshelved.
