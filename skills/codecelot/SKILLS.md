@@ -266,6 +266,8 @@ kinds/examples). Structured-output turns fill `{reply, proposals}`.
 - Headless MCP (no editor): same tools; ask refuses (no UI to
   answer), editor checks refuse — verify with run_native_tests and
   verify_app. One project per agent in a swarm.
+- Discord mode pairs with headless: /codecelot commands and
+  Approve/Deny buttons make ask answerable by an allowlisted human.
 - Both: inspect before changing, checkpoint before writing, verify
   after. If a tool is missing, use proposals or say so.
 

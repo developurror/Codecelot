@@ -6,7 +6,8 @@ package main
 // classes, project confinement, secret refusal, and checkpoints without
 // a browser. "ask" permissions have nobody to answer, so they refuse
 // plainly unless the operator explicitly opts into treating ask as
-// allow. Editor-only checks (run_tests, check_rules, run_chain,
+// allow, or Discord mode (server/discord.go) posts the prompt to a
+// human there. Editor-only checks (run_tests, check_rules, run_chain,
 // proof_obligation) refuse immediately with the headless alternative
 // named; run_native_tests runs server-side through the agent container.
 
@@ -121,13 +122,17 @@ func (config serverConfig) handleMCPMessage(ctx context.Context, project string,
 				version = supported
 			}
 		}
+		askNote := "ask refuses because nobody can answer, deny refuses plainly. "
+		if config.discord && config.discordApprovalChannelID != "" {
+			askNote = "ask posts an Approve/Deny prompt to the operator's Discord channel and waits for a human, deny refuses plainly. "
+		}
 		return mcpResult(request.ID, map[string]any{
 			"protocolVersion": version,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": "codecelot-headless", "version": "0.0.1"},
 			"instructions": "Codecelot headless: MCP tools only, no editor UI. " +
 				"Permission classes (read, runChecks, write, runProject, destructive) are set by the operator; " +
-				"ask refuses because nobody can answer, deny refuses plainly. Writes and commands checkpoint " +
+				askNote + "Writes and commands checkpoint " +
 				"first through the agent container. Secret files are always refused. Editor-only checks " +
 				"(run_tests, check_rules, run_chain, proof_obligation) do not run headless; verify with " +
 				"run_native_tests (list_native_tests names the suite) and verify_app. Record a plan with " +
@@ -252,20 +257,33 @@ func (config serverConfig) runMCPStdio(ctx context.Context, input io.Reader, out
 	return scanner.Err()
 }
 
-// newHeadlessHandler is the stripped HTTP surface: health plus MCP.
-// No UI, no file API, no provider keys, no approvals endpoint.
+// newHeadlessHandler is the stripped HTTP surface: health plus MCP,
+// plus Discord interactions when Discord mode pairs with it. No UI,
+// no file API, no provider keys. Approvals arrive as signed Discord
+// button clicks, never as an unauthenticated approvals endpoint.
 func (config serverConfig) newHeadlessHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", func(response http.ResponseWriter, request *http.Request) {
+		mode := "headless"
+		if config.discord {
+			mode = "discord-headless"
+		}
 		writeJSON(response, http.StatusOK, map[string]any{
-			"status": "ok", "mode": "headless",
+			"status": "ok", "mode": mode,
 			"workspace": workspaceBase(config.workspaceRoot),
 		})
 	})
 	mux.HandleFunc("POST /mcp", config.handleMCPHTTP)
+	if config.discord {
+		mux.HandleFunc("POST /discord/interactions", config.handleDiscordInteraction)
+	}
 	mux.HandleFunc("/", func(response http.ResponseWriter, request *http.Request) {
+		surface := "POST /mcp (and GET /api/health)"
+		if config.discord {
+			surface = "POST /mcp and POST /discord/interactions (and GET /api/health)"
+		}
 		writeError(response, http.StatusNotFound, errors.New(
-			"headless mode serves MCP only: POST /mcp (and GET /api/health). There is no web UI or file API in this mode"))
+			"headless mode serves "+surface+". There is no web UI or file API in this mode"))
 	})
 	return mux
 }

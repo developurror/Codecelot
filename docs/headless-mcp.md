@@ -52,7 +52,10 @@ Unset classes keep the editor defaults (destructive = ask). A typo is
 a startup error, never a silent widening. **Ask has nobody to answer
 it headless**, so ask refuses immediately with the fix named, unless
 the operator explicitly sets `CODECELOT_HEADLESS_ASK=allow` to treat
-ask as allow. That is the swarm opt-in: say it once, on purpose.
+ask as allow. That is the swarm opt-in: say it once, on purpose. The
+one human surface is [Discord mode](discord.md), paired in the same
+process: ask posts Approve/Deny buttons to an allowlisted human
+there instead of refusing.
 
 Reaching beyond this machine requires a token: binding anything but
 loopback without `CODECELOT_MCP_TOKEN` refuses to start. Clients send
@@ -87,7 +90,8 @@ pointed at the same headless server.
   binary, one boundary, two transports (stdio and HTTP) plus the UI.
 - **Not ask-over-HTTP approvals**: an approval endpoint would let any
   token holder approve its own destructive calls, which is allow with
-  extra steps. The honest choices are deny, allow, or ask-refuses.
+  extra steps. The honest choices are deny, allow, ask-refuses, or a
+  signed, allowlisted human click in Discord mode.
 - **Not server-sent events / sessions**: stateless request-reply is
   enough for tool calls and keeps swarm clients trivial. A client that
   needs notifications can poll `project_status`.

@@ -105,7 +105,13 @@ are classed into the same table by the sidecar. Headless mode
 tool boundary over MCP with no UI at all for external agents and
 swarms: operator-set permission table, ask refuses (nobody to answer),
 token required beyond loopback, editor-only checks refuse plainly
-while native tests run server-side. See `docs/headless-mcp.md`. Provider settings and keys live outside the workspace in
+while native tests run server-side. See `docs/headless-mcp.md`.
+Discord mode (`-discord`, `server/discord.go`) pairs with headless in
+one process: signed slash-command interactions and Approve/Deny
+buttons make ask answerable by an allowlisted human, commands run
+the same tool boundary with concise private replies, and the bot
+token comes from the environment only. See `docs/discord.md`.
+Provider settings and keys live outside the workspace in
 `CODECELOT_CONFIG_DIR` (Docker: the `codecelot-config` named volume at
 `/config`; local: `~/.config/codecelot`), file permissions 0600. Keys are
 write-only from the screen: the server reports only whether one is set.
