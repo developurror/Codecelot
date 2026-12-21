@@ -405,6 +405,15 @@ interface Settings {
   // Automation modes and new toggles; the older boolean fields above
   // stay synced (mode "on") for the code paths that read them.
   automation: AutomationSettings;
+  agentAutomation: Record<string, AgentAutomationSettings>;
+}
+
+interface AgentAutomationSettings {
+  fallbackEnabled?: boolean;
+  fallbackCrossProvider?: boolean;
+  autoFix?: AutomationMode;
+  recheckAfterApply?: boolean;
+  autoFixMaxAttempts?: number;
 }
 
 interface Checkpoint { id: string; at: string; reason: string; kind: string }
@@ -597,6 +606,7 @@ const defaultSettings: Settings = {
   shortcutsVersion: shortcutDefaultsVersion,
   lint: defaultLint,
   automation: defaultAutomation,
+  agentAutomation: {},
 };
 
 // loadJson reads one localStorage key, falling back when absent or corrupt.
@@ -6917,6 +6927,29 @@ export function App() {
     ?? providers.find((provider) => provider.id === settings.agentProviderId)
     ?? providers[0] ?? null;
 
+  function agentAutomationFor(providerId = settings.agentProviderId): Required<AgentAutomationSettings> {
+    return {
+      fallbackEnabled: agentAutomationFor().fallbackEnabled,
+      fallbackCrossProvider: settings.fallbackCrossProvider,
+      autoFix: settings.automation.autoFix,
+      recheckAfterApply: settings.automation.recheckAfterApply,
+      autoFixMaxAttempts: settings.autoFixMaxAttempts,
+      ...(settings.agentAutomation[providerId] ?? {}),
+    };
+  }
+
+  function updateAgentAutomation(patch: AgentAutomationSettings) {
+    const providerId = settings.agentProviderId || activeProvider?.id || "";
+    if (!providerId) return;
+    setSettings((previous) => ({
+      ...previous,
+      agentAutomation: {
+        ...previous.agentAutomation,
+        [providerId]: { ...(previous.agentAutomation[providerId] ?? {}), ...patch },
+      },
+    }));
+  }
+
   // agentChoiceForTier resolves one job size to a saved provider + model.
   // Tier choices win; the main provider/model is the standard fallback.
   function agentChoiceForTier(tier: TaskTier): { provider: Provider; model: string } | null {
@@ -7097,7 +7130,7 @@ export function App() {
           standard: { providerId: tierChoices.standard?.provider.id ?? "", model: tierChoices.standard?.model ?? "" },
           heavy: { providerId: tierChoices.heavy?.provider.id ?? "", model: tierChoices.heavy?.model ?? "" },
         },
-        { enabled: settings.fallbackEnabled, allowCrossProvider: settings.fallbackCrossProvider },
+        { enabled: agentAutomationFor().fallbackEnabled, allowCrossProvider: agentAutomationFor().fallbackCrossProvider },
       );
       const quotaOverride = await quotaPreflight(
         [
@@ -7139,8 +7172,8 @@ export function App() {
           quotaOverride,
           tzOffsetMinutes: new Date().getTimezoneOffset(),
           fallbacks,
-          fallbackEnabled: settings.fallbackEnabled,
-          allowCrossProvider: settings.fallbackCrossProvider,
+          fallbackEnabled: agentAutomationFor().fallbackEnabled,
+          allowCrossProvider: agentAutomationFor().fallbackCrossProvider,
           project,
           loadSkills: true,
           messages: history.map((entry) => ({ role: entry.role, content: entry.text })),
@@ -7578,9 +7611,9 @@ export function App() {
     testDirty: Boolean(testEditor && testEditor.text !== testEditor.saved),
   };
 
-  async function refreshPermissions() {
+  async function refreshPermissions(agentId = settings.agentProviderId) {
     try {
-      const data = await apiJson<PermissionsData>("/api/agent/permissions");
+      const data = await apiJson<PermissionsData>(`/api/agent/permissions?agentId=${encodeURIComponent(agentId)}`);
       setPermissionsData(data);
       setPermissionsNote("");
     } catch (error) {
@@ -7603,7 +7636,7 @@ export function App() {
       const saved = await apiJson<PermissionsData>("/api/agent/permissions", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ permissions: nextPermissions }),
+        body: JSON.stringify({ agentId: settings.agentProviderId, permissions: nextPermissions }),
       });
       setPermissionsData(saved);
     } catch (error) {
@@ -8442,7 +8475,7 @@ export function App() {
           } else if (event.type === "error") {
             appendLine(`Agent error: ${event.message}`);
           } else if (event.type === "turn-done") {
-            appendLine(`Turn done (${event.stopReason ?? "end_turn"}).${settings.automation.recheckAfterApply ? " Rechecking tests and rules…" : ""}`);
+            appendLine(`Turn done (${event.stopReason ?? "end_turn"}).${agentAutomationFor().recheckAfterApply ? " Rechecking tests and rules…" : ""}`);
           }
         }
       }
@@ -8559,7 +8592,7 @@ export function App() {
   // The Automation toggle can turn it off for accepted proposals and
   // harness turns; auto-fix forces it, since its loop needs the verdict.
   async function recheckAfterApply(loaded: ProjectFile[], sources: ProjectFile[] = loaded, force = false): Promise<{ ok: boolean; summary: string }> {
-    if (!force && !settings.automation.recheckAfterApply) {
+    if (!force && !agentAutomationFor().recheckAfterApply) {
       return { ok: true, summary: "Recheck is off (Settings ▸ Automation); tests and rules were not rerun." };
     }
     const tests = collectTests(loaded, consoleSink);
@@ -8859,7 +8892,7 @@ export function App() {
   // Auto-fix: opt-in, off by default. Attempts count per error; a different
   // error after a successful fix starts a fresh count.
   async function autoFixLoop(firstError: string) {
-    if (settings.automation.autoFix === "off" || autoFixRunningRef.current) return;
+    if (agentAutomationFor().autoFix === "off" || autoFixRunningRef.current) return;
     if (settings.chatMode === "direct" && !agentChoiceForTier("heavy")) return;
     autoFixRunningRef.current = true;
     autoFixStopRef.current = false;
@@ -8872,8 +8905,8 @@ export function App() {
         const signature = errorText.slice(0, 200);
         attemptsForError = signature === lastSignature ? attemptsForError + 1 : 1;
         lastSignature = signature;
-        if (attemptsForError > settings.autoFixMaxAttempts) {
-          setAutoFixNote(`Auto-fix stopped: same error after ${settings.autoFixMaxAttempts} attempts per error.`);
+        if (attemptsForError > agentAutomationFor().autoFixMaxAttempts) {
+          setAutoFixNote(`Auto-fix stopped: same error after ${agentAutomationFor().autoFixMaxAttempts} attempts per error.`);
           break;
         }
         setAutoFixNote(`Auto-fix attempt ${attemptsForError} for this error…`);
@@ -8927,7 +8960,7 @@ export function App() {
 
   function maybeAutoFix(errorText: string) {
     if (!errorText || settings.automation.autoFix === "off") return;
-    if (settings.automation.autoFix === "ask") {
+    if (agentAutomationFor().autoFix === "ask") {
       // Semi-manual: confirm once per error signature, then run.
       const signature = errorText.slice(0, 200);
       if (autoFixAskRef.current === signature) return;
@@ -8947,9 +8980,9 @@ export function App() {
     switch (id) {
       case "rememberSession": return settings.rememberSession;
       case "autoSnapshots": return settings.automation.autoSnapshots;
-      case "fallback": return settings.fallbackEnabled;
-      case "fallbackCrossProvider": return settings.fallbackCrossProvider;
-      case "recheckAfterApply": return settings.automation.recheckAfterApply;
+      case "fallback": return agentAutomationFor().fallbackEnabled;
+      case "fallbackCrossProvider": return agentAutomationFor().fallbackCrossProvider;
+      case "recheckAfterApply": return agentAutomationFor().recheckAfterApply;
       case "honourProjectConfigs": return settings.honourProjectConfigs;
       case "languageServer": return settings.languageServer;
       case "autoDetect": return settings.languageSettings.autoDetect;
@@ -8968,10 +9001,10 @@ export function App() {
         case "rememberSession": return { ...previous, rememberSession: checked };
         case "autoSnapshots":
           return { ...previous, automation: { ...previous.automation, autoSnapshots: checked } };
-        case "fallback": return { ...previous, fallbackEnabled: checked };
-        case "fallbackCrossProvider": return { ...previous, fallbackCrossProvider: checked };
+        case "fallback": updateAgentAutomation({ fallbackEnabled: checked }); return previous;
+        case "fallbackCrossProvider": updateAgentAutomation({ fallbackCrossProvider: checked }); return previous;
         case "recheckAfterApply":
-          return { ...previous, automation: { ...previous.automation, recheckAfterApply: checked } };
+          updateAgentAutomation({ recheckAfterApply: checked }); return previous;
         case "honourProjectConfigs": return { ...previous, honourProjectConfigs: checked };
         case "languageServer": return { ...previous, languageServer: checked };
         case "autoDetect":
@@ -8989,6 +9022,7 @@ export function App() {
   }
 
   function setAutomationMode(id: "captureBodies" | "autoFix" | "eslintFixOnSave", mode: AutomationMode) {
+    if (id === "autoFix") updateAgentAutomation({ autoFix: mode });
     setSettings((previous) => ({
       ...previous,
       automation: { ...previous.automation, [id]: mode },
@@ -9022,11 +9056,11 @@ export function App() {
                 key={mode}
                 type="button"
                 disabled={disabled}
-                aria-pressed={settings.automation[modeId] === mode}
+                aria-pressed={(modeId === "autoFix" ? agentAutomationFor().autoFix : settings.automation[modeId]) === mode}
                 title={mode === "off" ? "Never do this automatically"
                   : mode === "ask" ? "Ask me first each time it would happen"
                     : "Do this automatically"}
-                className={settings.automation[modeId] === mode ? "automationMode active" : "automationMode"}
+                className={(modeId === "autoFix" ? agentAutomationFor().autoFix : settings.automation[modeId]) === mode ? "automationMode active" : "automationMode"}
                 onClick={() => setAutomationMode(modeId, mode)}
               >
                 {mode === "off" ? "Off" : mode === "ask" ? "Ask" : "On"}
@@ -9042,7 +9076,7 @@ export function App() {
         className="settingsSwitch"
         label={label}
         checked={automationSwitchValue(id)}
-        disabled={id === "fallbackCrossProvider" && !settings.fallbackEnabled}
+        disabled={id === "fallbackCrossProvider" && !agentAutomationFor().fallbackEnabled}
         onChange={(checked) => setAutomationSwitch(id, checked)}
       />
     );
@@ -9188,6 +9222,7 @@ export function App() {
         }
         : previous.agentTiers,
     }));
+    void refreshPermissions(providerIdValue);
   }
 
   function selectAgentModel(model: string) {
@@ -11148,7 +11183,7 @@ export function App() {
                       <button type="button" disabled={chatBusy} onClick={() => { setActiveTab("Chat with your agent"); void sendChat(`Explain this bug to me: ${previewError.block} failed: ${previewError.message}`, undefined, false, "standard", { task: "ask-agent" }); }}>
                         Ask your agent for help
                       </button>
-                      {settings.automation.autoFix !== "off" ? (
+                      {agentAutomationFor().autoFix !== "off" ? (
                         <button type="button" disabled={chatBusy} onClick={() => void autoFixLoop(`Debugger failed in ${previewError.block}: ${previewError.message}`)}>
                           Auto-fix this error
                         </button>
@@ -13913,11 +13948,10 @@ export function App() {
               {renderAutomationControl("recheckAfterApply")}
               <label>
                 Maximum fix attempts per error
-                <input type="number" min={1} max={20} value={settings.autoFixMaxAttempts}
-                  onChange={(event) => setSettings((previous) => ({
-                    ...previous,
+                <input type="number" min={1} max={20} value={agentAutomationFor().autoFixMaxAttempts}
+                  onChange={(event) => updateAgentAutomation({
                     autoFixMaxAttempts: Math.min(20, Math.max(1, Number(event.target.value) || 10)),
-                  }))} />
+                  })} />
               </label>
             </>) : null}
               </div>
