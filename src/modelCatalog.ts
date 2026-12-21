@@ -425,8 +425,7 @@ export function quotaStatusLabel(status: QuotaStatus): string {
 export function starterAutomaticQuota(): QuotaRecord {
   return {
     id: "automatic-daily", scope: "automatic", automaticOnly: true,
-    period: "day", maxRequests: 30, maxTokens: 200000,
-    maxEstimatedCost: 1, currency: "USD", enabled: true,
+    period: "day", maxRequests: 30, maxTokens: 200000, enabled: true,
   };
 }
 

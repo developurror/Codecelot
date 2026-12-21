@@ -757,6 +757,9 @@ export function App() {
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [showAllModels, setShowAllModels] = useState(false);
+  const [agentCardTab, setAgentCardTab] = useState<"Config" | "Permissions" | "Usage" | "Quotas" | "Automation">("Config");
+  const [quotaFormOpen, setQuotaFormOpen] = useState(false);
+  const [editingQuotaId, setEditingQuotaId] = useState("");
   const [settingsTab, setSettingsTab] = useState<"General" | "Agent" | "Providers" | "Shortcuts" | "Language support" | "Linting" | "Automation">("General");
   const [languagePreview, setLanguagePreview] = useState<string | null>(null);
   const [usageSummary, setUsageSummary] = useState<UsageSummary | null>(null);
@@ -8996,7 +8999,7 @@ export function App() {
     }));
     if (id === "autoFix" && mode !== "off" && quotaData
       && !quotaData.quotas.some((quota) => quota.scope === "automatic" || quota.automaticOnly)
-      && window.confirm("Add a starter automatic-task budget? 30 requests / 200k tokens / USD 1.00 estimated per day. Automatic work pauses at the limit; you can edit it in Settings ▸ Agent ▸ Quotas.")) {
+      && window.confirm("Add a starter automatic-task budget? 30 requests / 200k tokens per day. Automatic work pauses at the limit; you can edit it in Settings ▸ Agent ▸ Quotas.")) {
       void saveQuotas({ ...quotaData, quotas: [...quotaData.quotas, starterAutomaticQuota()] });
     }
   }
@@ -13586,6 +13589,14 @@ export function App() {
             ) : null}
             {settingsTab === "Agent" ? (
               <div className="agentSettings">
+            <nav className="settingsTabs" aria-label="Agent card sections">
+              {(["Config", "Permissions", "Usage", "Quotas", "Automation"] as const).map((tab) => (
+                <button key={tab} type="button" aria-pressed={agentCardTab === tab}
+                  className={agentCardTab === tab ? "settingsTab active" : "settingsTab"}
+                  onClick={() => setAgentCardTab(tab)}>{tab}</button>
+              ))}
+            </nav>
+            {agentCardTab === "Config" ? (<>
             <h3>Agent card <span className="lightbulb" title="Connected model talks to a saved provider and can chat, use tools, and make proposals. OpenCode harness runs an external agent in the agent container. Both use the same project tools and permissions. Edits take a checkpoint first."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             <label>
               Route
@@ -13656,9 +13667,6 @@ export function App() {
                         </fieldset>
                       );
                     })}
-                    <h3>Automatic fallback</h3>
-                    {renderAutomationControl("fallback")}
-                    {renderAutomationControl("fallbackCrossProvider")}
                   </>
                 )}
               </>
@@ -13690,6 +13698,8 @@ export function App() {
                 ))}
               </>
             )}
+            </>) : null}
+            {agentCardTab === "Permissions" ? (<>
             <h3>Tool permissions <span className="lightbulb" title="What the agent may do with its tools, on either route. Allow runs it, Ask pauses the turn for your approval, Deny refuses it. Changes save right away."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             {permissionsNote ? <p className="panelText">{permissionsNote}</p> : null}
             {permissionsData ? (
@@ -13735,7 +13745,9 @@ export function App() {
                 <button type="button" onClick={() => void refreshPermissions()}>Retry</button>
               </p>
             )}
-            <h3>Usage today <span className="lightbulb" title="Codecelot's own count from its usage ledger in the config folder. Measured means the provider reported token counts; estimated means counted from text length. Other tools using the same key are not counted here."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
+            </>) : null}
+            {agentCardTab === "Usage" ? (<>
+            <h3>Usage per day, per agent <span className="lightbulb" title="Codecelot's own count from its usage ledger in the config folder. Measured means the provider reported token counts; estimated means counted from text length. Other tools using the same key are not counted here."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
             {usageNote ? <p className="panelText">Usage unavailable: {usageNote}</p> : null}
             {usageSummary ? (
               <div className="usageSummary">
@@ -13745,8 +13757,8 @@ export function App() {
                   {" "}{usageSummary.today.measuredRequests} measured, {usageSummary.today.estimatedRequests} estimated ·
                   {" "}{usageSummary.today.fallbacks} fallback answers, {usageSummary.today.failures} failed calls
                 </p>
-                {usageSummary.byModel.length === 0 ? <p className="panelText">No agent calls counted today yet.</p> : null}
-                {usageSummary.byModel.map((row) => (
+                {usageSummary.byModel.filter((row) => !activeProvider || row.provider === activeProvider.name).length === 0 ? <p className="panelText">No calls counted today for this agent yet.</p> : null}
+                {usageSummary.byModel.filter((row) => !activeProvider || row.provider === activeProvider.name).map((row) => (
                   <p key={row.key} className="panelText usageRow">
                     <strong>{row.model}</strong> · {row.provider} · {row.requests} requests · {row.totalTokens.toLocaleString()} tokens
                     {row.fallbacks ? ` · ${row.fallbacks} fallback` : ""}
@@ -13772,15 +13784,17 @@ export function App() {
                 <button type="button" onClick={() => void refreshUsageSummary()}>Refresh usage</button>
               </div>
             ) : <p className="panelText">Loading usage…</p>}
+            </>) : null}
+            {agentCardTab === "Quotas" ? (<>
             <h3>Quotas and budgets <span className="lightbulb" title="Limits you set inside Codecelot, checked before every agent call using the usage ledger. Warning at 80%. At the limit automatic tasks pause and manual turns ask before sending anyway. Fallback skips a model that would break a quota. Daily and monthly periods use your local timezone; Google free models reset at midnight Pacific, which may differ. Cost is an estimate from the price table below, not a bill."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
-            <p className="panelText">Cap requests, tokens, or estimated cost per provider, model, tier, or automatic tasks, daily or monthly. No quota means no cap. Periods reset at local midnight / on the 1st ({Intl.DateTimeFormat().resolvedOptions().timeZone}).</p>
+            <p className="panelText">Cap requests or tokens for this agent, daily or monthly. No quota means no cap. Periods reset at local midnight / on the 1st ({Intl.DateTimeFormat().resolvedOptions().timeZone}).</p>
             {quotaNote ? <p className="panelText">{quotaNote}</p> : null}
             {quotaData ? (
               <div className="quotaSettings">
                 {quotaData.quotas.length === 0 ? <p className="panelText">No quotas yet. Automatic tasks are unbounded until you add one.</p> : null}
                 {!quotaData.quotas.some((quota) => quota.scope === "automatic" || quota.automaticOnly) ? (
                   <button type="button" onClick={() => void saveQuotas({ ...quotaData, quotas: [...quotaData.quotas, starterAutomaticQuota()] })}>
-                    Add starter automatic budget (30 requests / 200k tokens / USD 1.00 estimated per day)
+                    Add starter automatic budget (30 requests / 200k tokens per day)
                   </button>
                 ) : null}
                 {quotaData.quotas.map((quota) => {
@@ -13800,14 +13814,27 @@ export function App() {
                           <p className={status.exceeded || status.warning ? "providerWarning" : "panelText"}>{quotaStatusLabel(status)}</p>
                         </>
                       ) : null}
-                      <Switch className="settingsSwitch" label="Enabled" checked={quota.enabled} onChange={(checked) => update({ enabled: checked })} />
-                      <label>Max requests<input type="number" min={0} value={quota.maxRequests ?? ""} placeholder="no cap" onChange={(event) => update({ maxRequests: Number(event.target.value) || undefined })} /></label>
-                      <label>Max tokens<input type="number" min={0} value={quota.maxTokens ?? ""} placeholder="no cap" onChange={(event) => update({ maxTokens: Number(event.target.value) || undefined })} /></label>
-                      <label>Max estimated cost<input type="number" min={0} step="0.01" value={quota.maxEstimatedCost ?? ""} placeholder="no cap" onChange={(event) => update({ maxEstimatedCost: Number(event.target.value) || undefined })} /></label>
-                      <button type="button" onClick={() => setQuotaData({ ...quotaData, quotas: quotaData.quotas.filter((entry) => entry.id !== quota.id) })}>Remove quota</button>
+                      {status ? <p className="panelText">{Math.round(status.percent)}% used</p> : null}
+                      {editingQuotaId === quota.id ? (<>
+                        <Switch className="settingsSwitch" label="Enabled" checked={quota.enabled} onChange={(checked) => update({ enabled: checked })} />
+                        <label>Max requests<input type="number" min={0} value={quota.maxRequests ?? ""} placeholder="no cap" onChange={(event) => update({ maxRequests: Number(event.target.value) || undefined })} /></label>
+                        <label>Max tokens<input type="number" min={0} value={quota.maxTokens ?? ""} placeholder="no cap" onChange={(event) => update({ maxTokens: Number(event.target.value) || undefined })} /></label>
+                        <div className="panelActions">
+                          <button type="button" onClick={() => { void saveQuotas(quotaData); setEditingQuotaId(""); }}>Save</button>
+                          <button type="button" onClick={() => { setEditingQuotaId(""); void refreshQuotas(); }}>Cancel</button>
+                        </div>
+                      </>) : (
+                        <div className="panelActions">
+                          <button type="button" onClick={() => setEditingQuotaId(quota.id)}>Edit</button>
+                          <button type="button" className="dangerButton" onClick={() => void saveQuotas({ ...quotaData, quotas: quotaData.quotas.filter((entry) => entry.id !== quota.id) })}>Delete</button>
+                        </div>
+                      )}
                     </fieldset>
                   );
                 })}
+                {!quotaFormOpen ? (
+                  <button type="button" onClick={() => setQuotaFormOpen(true)}>Add quota</button>
+                ) : (
                 <fieldset className="agentTier">
                   <legend>Add a quota</legend>
                   <label>Scope
@@ -13846,7 +13873,6 @@ export function App() {
                   </label>
                   <label>Max requests<input type="number" min={0} value={newQuota.maxRequests} placeholder="no cap" onChange={(event) => setNewQuota({ ...newQuota, maxRequests: event.target.value })} /></label>
                   <label>Max tokens<input type="number" min={0} value={newQuota.maxTokens} placeholder="no cap" onChange={(event) => setNewQuota({ ...newQuota, maxTokens: event.target.value })} /></label>
-                  <label>Max estimated cost ({newQuota.currency})<input type="number" min={0} step="0.01" value={newQuota.maxEstimatedCost} placeholder="no cap" onChange={(event) => setNewQuota({ ...newQuota, maxEstimatedCost: event.target.value })} /></label>
                   <button type="button" onClick={() => {
                     const provider = providers.find((entry) => entry.id === newQuota.providerId);
                     const quota: QuotaRecord = {
@@ -13860,68 +13886,40 @@ export function App() {
                       period: newQuota.period as QuotaRecord["period"],
                       maxRequests: Number(newQuota.maxRequests) || undefined,
                       maxTokens: Number(newQuota.maxTokens) || undefined,
-                      maxEstimatedCost: Number(newQuota.maxEstimatedCost) || undefined,
-                      currency: newQuota.currency,
                       enabled: true,
                     };
-                    if (!quota.maxRequests && !quota.maxTokens && !quota.maxEstimatedCost) {
-                      setQuotaNote("Set at least one limit: requests, tokens, or estimated cost.");
+                    if (!quota.maxRequests && !quota.maxTokens) {
+                      setQuotaNote("Set at least one limit: requests or tokens.");
                       return;
                     }
                     void saveQuotas({ ...quotaData, quotas: [...quotaData.quotas, quota] });
-                  }}>Add quota</button>
+                    setQuotaFormOpen(false);
+                  }}>Save</button>
+                  <button type="button" onClick={() => setQuotaFormOpen(false)}>Cancel</button>
                 </fieldset>
-                <h4>Price table (estimated cost)</h4>
-                <p className="panelText">USD per million input/output tokens, checked 2026-12-16 for defaults. Edit a row to override it; unknown price is never counted as zero. Free-tier rows price at zero — edit them if you use the paid tier of the same model.</p>
-                {quotaData.prices.map((price, index) => {
-                  const updatePrice = (patch: Partial<PriceEntry>) => setQuotaData({
-                    ...quotaData,
-                    prices: quotaData.prices.map((entry, at) => at === index ? { ...entry, ...patch, edited: true } : entry),
-                  });
-                  return (
-                    <div key={`${price.providerId ?? ""}|${price.model}|${index}`} className="priceRow">
-                      <strong>{price.model}</strong>
-                      <span className="panelText">{price.providerId ? `${price.providerId} · ` : ""}{price.edited ? "edited by you" : `checked ${price.checked ?? "unknown"}`}</span>
-                      <label>Input / 1M<input type="number" min={0} step="0.01" value={price.inputPerMillion} onChange={(event) => updatePrice({ inputPerMillion: Number(event.target.value) || 0 })} /></label>
-                      <label>Output / 1M<input type="number" min={0} step="0.01" value={price.outputPerMillion} onChange={(event) => updatePrice({ outputPerMillion: Number(event.target.value) || 0 })} /></label>
-                    </div>
-                  );
-                })}
-                <fieldset className="agentTier">
-                  <legend>Add a price row</legend>
-                  <label>Provider
-                    <select value={newPrice.providerId} onChange={(event) => setNewPrice({ ...newPrice, providerId: event.target.value })}>
-                      <option value="">Any provider</option>
-                      {providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
-                      <option value="harness">OpenCode harness</option>
-                    </select>
-                  </label>
-                  <label>Model<input value={newPrice.model} placeholder="model id" onChange={(event) => setNewPrice({ ...newPrice, model: event.target.value })} /></label>
-                  <label>Input USD / 1M<input type="number" min={0} step="0.01" value={newPrice.inputPerMillion} onChange={(event) => setNewPrice({ ...newPrice, inputPerMillion: event.target.value })} /></label>
-                  <label>Output USD / 1M<input type="number" min={0} step="0.01" value={newPrice.outputPerMillion} onChange={(event) => setNewPrice({ ...newPrice, outputPerMillion: event.target.value })} /></label>
-                  <button type="button" onClick={() => {
-                    if (!newPrice.model.trim()) { setQuotaNote("Price row needs a model id."); return; }
-                    const provider = providers.find((entry) => entry.id === newPrice.providerId);
-                    void saveQuotas({
-                      ...quotaData,
-                      prices: [...quotaData.prices, {
-                        providerId: newPrice.providerId || undefined,
-                        provider: provider?.name,
-                        model: newPrice.model.trim(),
-                        inputPerMillion: Number(newPrice.inputPerMillion) || 0,
-                        outputPerMillion: Number(newPrice.outputPerMillion) || 0,
-                        currency: newPrice.currency, edited: true,
-                      }],
-                    });
-                    setNewPrice({ ...newPrice, model: "", inputPerMillion: "", outputPerMillion: "" });
-                  }}>Add price row</button>
-                </fieldset>
+                )}
                 <div className="panelActions">
-                  <button type="button" onClick={() => void saveQuotas(quotaData)}>Save quotas and prices</button>
+                  <button type="button" onClick={() => void saveQuotas(quotaData)}>Save quotas</button>
                   <button type="button" onClick={() => void refreshQuotas()}>Refresh quotas</button>
                 </div>
               </div>
             ) : <p className="panelText">Loading quotas…</p>}
+            </>) : null}
+            {agentCardTab === "Automation" ? (<>
+              <h3>Automation</h3>
+              {renderAutomationControl("fallback")}
+              {renderAutomationControl("fallbackCrossProvider")}
+              {renderAutomationControl("autoFix")}
+              {renderAutomationControl("recheckAfterApply")}
+              <label>
+                Maximum fix attempts per error
+                <input type="number" min={1} max={20} value={settings.autoFixMaxAttempts}
+                  onChange={(event) => setSettings((previous) => ({
+                    ...previous,
+                    autoFixMaxAttempts: Math.min(20, Math.max(1, Number(event.target.value) || 10)),
+                  }))} />
+              </label>
+            </>) : null}
               </div>
             ) : null}
             {settingsTab === "Providers" ? (
@@ -14387,36 +14385,13 @@ export function App() {
             {settingsTab === "Automation" ? (
               <div className="settingsSection">
             <h3>Automation <span className="lightbulb" title="Everything that acts without an explicit click, regrouped in one place. These are the same switches and Off/Ask/On controls as in their home tabs (General, Agent, Language support, Linting); changing one here changes it there. Ask is the semi-manual middle: the feature pauses for your decision instead of running on its own."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></h3>
-            {automationGroups().map((group) => (
+            {automationGroups().filter((group) => group.home !== "Agent").map((group) => (
               <Fragment key={group.home}>
                 <h4>{group.home}</h4>
                 {group.definitions.map((definition) => renderAutomationControl(definition.id))}
               </Fragment>
             ))}
               </div>
-            ) : null}
-            {settingsTab === "Agent" ? (
-              <>
-            <h3>Auto-fix</h3>
-            {renderAutomationControl("autoFix")}
-            {renderAutomationControl("recheckAfterApply")}
-            <label>
-              Maximum fix attempts per error
-              <input
-                type="number"
-                min={1}
-                max={20}
-                value={settings.autoFixMaxAttempts}
-                onChange={(event) =>
-                  setSettings((previous) => ({
-                    ...previous,
-                    autoFixMaxAttempts: Math.min(20, Math.max(1, Number(event.target.value) || 10)),
-                  }))
-                }
-              />
-            </label>
-            <p className="panelText">Off by default. The count resets when a fix clears its error.</p>
-              </>
             ) : null}
             {settingsSaved ? <p className="savedNote">Settings saved!</p> : null}
             <div className="modalActions">
