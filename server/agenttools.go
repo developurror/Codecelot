@@ -329,9 +329,46 @@ func (config serverConfig) permissionsPath() string {
 	return filepath.Join(dir, "agent-permissions.json")
 }
 
+type agentContextKey string
+
+const agentIDContextKey agentContextKey = "agentID"
+
+func withAgentID(ctx context.Context, agentID string) context.Context {
+	if agentID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, agentIDContextKey, agentID)
+}
+
+func agentIDFromContext(ctx context.Context) string {
+	agentID, _ := ctx.Value(agentIDContextKey).(string)
+	return agentID
+}
+
+type permissionsFile struct {
+	Permissions map[string]string            `json:"permissions"`
+	Agents      map[string]map[string]string `json:"agents,omitempty"`
+}
+
+func (config serverConfig) readPermissionsFile() permissionsFile {
+	data, err := os.ReadFile(config.permissionsPath())
+	if err != nil {
+		return permissionsFile{}
+	}
+	var file permissionsFile
+	if json.Unmarshal(data, &file) != nil {
+		return permissionsFile{}
+	}
+	return file
+}
+
 // loadPermissions reads the saved table over the defaults. A missing or
 // unreadable file means defaults; bad values never widen access.
 func (config serverConfig) loadPermissions() map[string]string {
+	return config.loadPermissionsFor("")
+}
+
+func (config serverConfig) loadPermissionsFor(agentID string) map[string]string {
 	permissions := defaultPermissions()
 	if config.headless {
 		// Operator-set env table wins over any saved UI table: the
@@ -344,17 +381,13 @@ func (config serverConfig) loadPermissions() map[string]string {
 			return permissions
 		}
 	}
-	data, err := os.ReadFile(config.permissionsPath())
-	if err != nil {
-		return permissions
-	}
-	var file struct {
-		Permissions map[string]string `json:"permissions"`
-	}
-	if json.Unmarshal(data, &file) != nil {
-		return permissions
-	}
+	file := config.readPermissionsFile()
 	for class, mode := range file.Permissions {
+		if _, known := permissions[class]; known && validPermissionMode(mode) {
+			permissions[class] = mode
+		}
+	}
+	for class, mode := range file.Agents[agentID] {
 		if _, known := permissions[class]; known && validPermissionMode(mode) {
 			permissions[class] = mode
 		}
@@ -367,11 +400,24 @@ func validPermissionMode(mode string) bool {
 }
 
 func (config serverConfig) savePermissions(permissions map[string]string) error {
+	return config.savePermissionsFor("", permissions)
+}
+
+func (config serverConfig) savePermissionsFor(agentID string, permissions map[string]string) error {
 	path := config.permissionsPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(map[string]any{"permissions": permissions}, "", "  ")
+	file := config.readPermissionsFile()
+	if agentID == "" {
+		file.Permissions = permissions
+	} else {
+		if file.Agents == nil {
+			file.Agents = map[string]map[string]string{}
+		}
+		file.Agents[agentID] = permissions
+	}
+	data, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -399,18 +445,19 @@ func permissionsView(permissions map[string]string) map[string]any {
 }
 
 func (config serverConfig) handlePermissions(response http.ResponseWriter, request *http.Request) {
-	writeJSON(response, http.StatusOK, permissionsView(config.loadPermissions()))
+	writeJSON(response, http.StatusOK, permissionsView(config.loadPermissionsFor(request.URL.Query().Get("agentId"))))
 }
 
 func (config serverConfig) handleSavePermissions(response http.ResponseWriter, request *http.Request) {
 	var body struct {
+		AgentID     string            `json:"agentId"`
 		Permissions map[string]string `json:"permissions"`
 	}
 	if err := decodeJSONBody(request, &body); err != nil {
 		writeError(response, http.StatusBadRequest, err)
 		return
 	}
-	permissions := config.loadPermissions()
+	permissions := config.loadPermissionsFor(body.AgentID)
 	for class, mode := range body.Permissions {
 		if _, known := permissions[class]; !known {
 			writeError(response, http.StatusBadRequest, fmt.Errorf("unknown permission class %q", class))
@@ -422,7 +469,7 @@ func (config serverConfig) handleSavePermissions(response http.ResponseWriter, r
 		}
 		permissions[class] = mode
 	}
-	if err := config.savePermissions(permissions); err != nil {
+	if err := config.savePermissionsFor(body.AgentID, permissions); err != nil {
 		writeError(response, http.StatusInternalServerError, err)
 		return
 	}
@@ -555,7 +602,7 @@ func decideApproval(id int64, decision string) bool {
 // class and project). Headless without a Discord approval surface
 // still refuses ask: nobody can answer it.
 func (config serverConfig) checkPermission(ctx context.Context, project, tool, class, summary, detail, diff string) error {
-	mode := config.loadPermissions()[class]
+	mode := config.loadPermissionsFor(agentIDFromContext(ctx))[class]
 	if mode == "allow" {
 		return nil
 	}
@@ -2568,7 +2615,7 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 	if name == "propose_change" || name == "propose_skill_change" {
 		// A proposal writes nothing; the user's Accept is the permission.
 		// Only a deny on writes stops proposals too.
-		if config.loadPermissions()["write"] == "deny" {
+		if config.loadPermissionsFor(agentIDFromContext(ctx))["write"] == "deny" {
 			return finish(readToolResult{}, errors.New(
 				"refused: write tools are set to deny in Settings ▸ Agent ▸ Tool permissions, so no proposal was made"))
 		}

@@ -2237,7 +2237,7 @@ candidateLoop:
 						// table still decides inside executeAgentTool.
 						toolNames[call.Name] = true
 						handled = true
-						result, toolErr := config.executeAgentTool(request.Context(), body.Project, call.Name, arguments)
+						result, toolErr := config.executeAgentTool(withAgentID(request.Context(), current.ID), body.Project, call.Name, arguments)
 						lastToolFailed = toolErr != nil
 						if toolErr != nil {
 							encoded, _ := json.Marshal(map[string]any{"error": toolErr.Error()})
@@ -2275,7 +2275,7 @@ candidateLoop:
 						case repeatCounts[repeatKey] > 2:
 							toolErr = fmt.Errorf("same %s call with identical arguments already ran twice; change approach instead of repeating it", call.Name)
 						default:
-							result, toolErr = config.executeAgentTool(request.Context(), body.Project, call.Name, arguments)
+							result, toolErr = config.executeAgentTool(withAgentID(request.Context(), current.ID), body.Project, call.Name, arguments)
 						}
 					}
 					if !handled {
