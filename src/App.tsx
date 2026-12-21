@@ -762,6 +762,7 @@ export function App() {
   const [selectedBlockId, setSelectedBlockId] = useState("");
   const [highlightBlockId, setHighlightBlockId] = useState("");
   const [activeTab, setActiveTab] = useState<InspectorTab>("Project");
+  const [agentLogFilter, setAgentLogFilter] = useState<"all"|"ok"|"warn"|"bad">("all");
   const [metadata, setMetadata] = useState<ProjectMeta>(emptyMeta);
   // Latest persisted metadata for async proposal applies, which can
   // run several times inside one chat closure.
@@ -11763,13 +11764,13 @@ export function App() {
               </div>
             ) : activeTab === "Agent logs" ? (
               <div>
-                <div className="panelHeading stickyPanelHeader"><span>Agent logs</span><span className="lightbulb" title={tabHelp["Agent logs"]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></div>
+                <div className="panelHeading stickyPanelHeader"><span>Agent logs</span><span className="lightbulb" title={tabHelp["Agent logs"]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></div><div>{([["all","All"],["ok","OK"],["warn","Warnings"],["bad","Errors"]] as const).map(([value,label]) => <button key={value} type="button" className={value==="ok"?"logOk":value==="warn"?"logWarn":value==="bad"?"logBad":""} aria-pressed={agentLogFilter===value} onClick={() => setAgentLogFilter(value)}>{label}</button>)}</div>
                 {chatEntries.flatMap((entry) => (entry.parts ?? []).filter((part) => part.kind === "tools")).length === 0
                   ? <p className="panelText">No agent activity yet. Tool calls and failures will appear here; chat stays conversation.</p>
                   : chatEntries.map((entry, entryIndex) => (entry.parts ?? []).filter((part) => part.kind === "tools").map((part, partIndex) => (
                     <details key={`${entryIndex}-${partIndex}`} className={`toolGroup ${part.calls.some((call) => call.status === "failed") ? "logBad" : part.calls.some((call) => call.status === "running") ? "logWarn" : "logOk"}`} open>
                       <summary>{summarizeToolCalls(part.calls)}</summary>
-                      <ul>{part.calls.map((call, callIndex) => <li key={callIndex} className={call.status === "failed" ? "logBad" : call.status === "running" ? "logWarn" : "logOk"}>{toolCallDetail(call)}{checkpointIdOf(call) ? <span style={{ display: "block", color: "var(--muted)", fontSize: 11 }}>Checkpoint {checkpointIdOf(call)} — Restore in Chat ▸ Checkpoints</span> : null}</li>)}</ul>
+                      <ul>{part.calls.filter((call) => agentLogFilter === "all" || (agentLogFilter === "bad" ? call.status === "failed" : agentLogFilter === "warn" ? call.status === "running" : call.status !== "failed" && call.status !== "running")).map((call, callIndex) => <li key={callIndex} className={call.status === "failed" ? "logBad" : call.status === "running" ? "logWarn" : "logOk"}>{toolCallDetail(call)}{checkpointIdOf(call) ? <span style={{ display: "block", color: "var(--muted)", fontSize: 11 }}>Checkpoint {checkpointIdOf(call)} — Restore in Chat ▸ Checkpoints</span> : null}</li>)}</ul>
                     </details>
                   )))}
               </div>
