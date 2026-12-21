@@ -332,6 +332,17 @@ func (config serverConfig) permissionsPath() string {
 // unreadable file means defaults; bad values never widen access.
 func (config serverConfig) loadPermissions() map[string]string {
 	permissions := defaultPermissions()
+	if config.headless {
+		// Operator-set env table wins over any saved UI table: the
+		// swarm's boundary is what was launched, not what a browser
+		// session once clicked.
+		for class, mode := range config.headlessPermissions {
+			permissions[class] = mode
+		}
+		if len(config.headlessPermissions) > 0 {
+			return permissions
+		}
+	}
 	data, err := os.ReadFile(config.permissionsPath())
 	if err != nil {
 		return permissions
@@ -517,6 +528,13 @@ func (config serverConfig) checkPermission(ctx context.Context, project, tool, c
 	if mode == "deny" {
 		return fmt.Errorf("refused: %s tools are set to deny in Settings ▸ Agent ▸ Tool permissions, so %s did not run", class, tool)
 	}
+	if config.headless {
+		// Nobody can answer an approval prompt without the UI.
+		if config.headlessAsk == "allow" {
+			return nil
+		}
+		return fmt.Errorf("refused: %s tools are set to ask, and headless mode has no UI to answer, so %s did not run. Set CODECELOT_HEADLESS_PERMISSIONS=%s=allow, or CODECELOT_HEADLESS_ASK=allow to treat ask as allow", class, tool, class)
+	}
 	grantKey := project + "|" + class
 	// Identical pending requests share one prompt. A model asking
 	// four times to stop the same process must not make the user
@@ -664,6 +682,18 @@ func (config serverConfig) handlePermissionCheck(response http.ResponseWriter, r
 // runBrowserJob hands one check tool to the open editor, which runs it
 // with the same runner the tabs use, and waits for its result.
 func (config serverConfig) runBrowserJob(ctx context.Context, project, tool string, args map[string]any) (readToolResult, error) {
+	if config.headless {
+		if tool == "run_native_tests" {
+			projectRoot, err := resolveProjectRoot(config.workspaceRoot, project)
+			if err != nil {
+				return readToolResult{}, err
+			}
+			return config.runHeadlessNativeTests(ctx, project, projectRoot, args)
+		}
+		return readToolResult{}, fmt.Errorf(
+			"%s needs the open editor and does not run in headless mode. Verify headless with run_native_tests (list_native_tests names the suite) and verify_app, or open the %s project in Codecelot",
+			tool, project)
+	}
 	agentToolState.mu.Lock()
 	agentToolState.nextID++
 	job := &browserJob{
@@ -2355,6 +2385,9 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 	class, known := toolClass[name]
 	if !known {
 		return readToolResult{}, fmt.Errorf("tool %q is not a Codecelot agent tool; available tools are listed by tools/list", name)
+	}
+	if config.headless && class != "read" {
+		defer lockHeadlessProject(project)()
 	}
 	if args == nil {
 		args = map[string]any{}

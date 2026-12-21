@@ -100,7 +100,12 @@ destructive — behind one allow/ask/deny permission table
 checkpoint through the agent sidecar first and return a diff;
 proposals wait for the user's Accept. The harness route reaches the
 same tools over MCP (`agent/mcp-server.mjs`), and native harness calls
-are classed into the same table by the sidecar. Provider settings and keys live outside the workspace in
+are classed into the same table by the sidecar. Headless mode
+(`-headless` HTTP, `-mcp-stdio`, `server/headless.go`) serves that same
+tool boundary over MCP with no UI at all for external agents and
+swarms: operator-set permission table, ask refuses (nobody to answer),
+token required beyond loopback, editor-only checks refuse plainly
+while native tests run server-side. See `docs/headless-mcp.md`. Provider settings and keys live outside the workspace in
 `CODECELOT_CONFIG_DIR` (Docker: the `codecelot-config` named volume at
 `/config`; local: `~/.config/codecelot`), file permissions 0600. Keys are
 write-only from the screen: the server reports only whether one is set.

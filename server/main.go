@@ -5,8 +5,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -30,12 +32,42 @@ type serverConfig struct {
 	webRoot       string
 	address       string
 	configDir     string
+	// Headless MCP-only mode (server/headless.go).
+	headless            bool
+	mcpToken            string
+	headlessAsk         string // deny (default) or allow
+	headlessPermissions map[string]string
+	defaultProject      string
 }
 
 func main() {
+	headlessFlag := flag.Bool("headless", false, "MCP-only mode over HTTP: no web UI (POST /mcp)")
+	stdioFlag := flag.Bool("mcp-stdio", false, "MCP-only mode over stdio: no web UI, no HTTP listener")
+	projectFlag := flag.String("project", "", "default project for headless MCP calls")
+	flag.Parse()
 	config, err := loadConfig()
 	if err != nil {
 		log.Fatalf("config: %v", err)
+	}
+	if *headlessFlag || *stdioFlag {
+		config.headless = true
+	}
+	if *projectFlag != "" {
+		config.defaultProject = *projectFlag
+	}
+	if config.headless {
+		if err := config.validateHeadless(*stdioFlag); err != nil {
+			log.Fatalf("headless: %v", err)
+		}
+		if *stdioFlag {
+			log.Printf("Codecelot headless MCP on stdio, workspace folder %s", config.workspaceRoot)
+			if err := config.runMCPStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
+				log.Fatalf("headless stdio: %v", err)
+			}
+			return
+		}
+		log.Printf("Codecelot headless MCP listening on %s/mcp, workspace folder %s", config.address, config.workspaceRoot)
+		log.Fatal(http.ListenAndServe(config.address, config.newHeadlessHandler()))
 	}
 	handler := newHandler(config)
 	log.Printf("Codecelot standalone listening on %s, workspace folder %s", config.address, config.workspaceRoot)
@@ -77,7 +109,16 @@ func loadConfig() (serverConfig, error) {
 	if address == "" {
 		address = ":8080"
 	}
-	return serverConfig{workspaceRoot: absoluteRoot, webRoot: absoluteWebRoot, address: address, configDir: configDirPath()}, nil
+	config := serverConfig{workspaceRoot: absoluteRoot, webRoot: absoluteWebRoot, address: address, configDir: configDirPath()}
+	if err := config.headlessFromEnv(); err != nil {
+		return serverConfig{}, err
+	}
+	if config.headless && os.Getenv("CODECELOT_ADDR") == "" {
+		// Headless defaults to loopback; reaching further needs an
+		// explicit address plus a token (validateHeadless enforces).
+		config.address = "127.0.0.1:8080"
+	}
+	return config, nil
 }
 
 // firstExistingDir returns the first candidate that exists, else the first

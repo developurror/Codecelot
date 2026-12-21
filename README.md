@@ -209,6 +209,23 @@ in a Docker volume named `agent-home`. A local provider can reach a
 model server on your computer (`host.docker.internal`); other providers
 cannot reach your home network.
 
+### Headless mode (agents only, no editor)
+
+For external agents or a swarm, Codecelot can run with no web UI at
+all, serving only its tools over MCP (stdio or HTTP) under the same
+permissions, confinement, and checkpoints:
+
+```sh
+CODECELOT_MCP_TOKEN=change-me docker compose --profile headless --profile agent up --build
+# POST http://127.0.0.1:18081/mcp with Authorization: Bearer change-me
+```
+
+Permissions come from `CODECELOT_HEADLESS_PERMISSIONS` at launch;
+`ask` refuses because nobody can answer it. Editor-only checks
+(block tests, rules, chains) refuse plainly headless — native tests
+and `verify_app` are the verification path. Full detail:
+[docs/headless-mcp.md](docs/headless-mcp.md).
+
 ### Teach your agent
 
 A project can carry instructions for agents: `SKILLS.md`, `AGENTS.md`,
