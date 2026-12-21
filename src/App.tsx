@@ -326,6 +326,7 @@ interface ChatEntry {
   proposals?: Proposal[];
   retryDraft?: { prompt: string; displayText?: string; expectedProposal: ExpectedProposal };
   incomplete?: boolean;
+  incompleteReason?: string;
   retryAt?: string;
   structured?: boolean;
   structuredFallback?: boolean;
@@ -355,6 +356,7 @@ interface DirectChatResult {
   usage?: ChatUsage;
   quotaWarnings?: string[];
   incomplete?: boolean;
+  incompleteReason?: string;
   retryAt?: string;
 }
 
@@ -824,6 +826,7 @@ export function App() {
   const [nativeChoice, setNativeChoice] = useState<NativeChoice>({ suiteId: "", customCommand: "", customDir: "" });
   const [nativeResult, setNativeResult] = useState<NativeResult | null>(null);
   const [nativeError, setNativeError] = useState("");
+  const [testRunNote, setTestRunNote] = useState("");
   const [ruleResults, setRuleResults] = useState<RuleResult[]>([]);
   const [ruleDraft, setRuleDraft] = useState<Rule[]>([]);
   // Saved rules list as title-only cards; expanding one shows its
@@ -3996,8 +3999,20 @@ export function App() {
   // runTestsScope flushes edited cards first, then runs one scope from
   // the freshly loaded files.
   async function runTestsScope(scope: "selected" | "file" | "all") {
+    setTestRunNote("Running tests…");
     const files = await flushSpecDrafts();
-    if (!files) return;
+    if (!files) { setTestRunNote("Could not load project files to run tests."); return; }
+    const nativeFile = files.some((file) => /\.test\./.test(file.path)
+      && /(?:require\(|from\s+)["'](?:node:test|vitest|jest)["']/.test(file.text));
+    if (nativeFile && scope !== "selected") {
+      try {
+        const result = await runNativeSuite();
+        setTestRunNote(result.summary);
+      } catch (error) {
+        setTestRunNote(error instanceof Error ? error.message : "Native tests failed to run.");
+      }
+      return;
+    }
     const all = parseTestList(files);
     const testsToRun = scope === "all"
       ? all
@@ -4007,7 +4022,10 @@ export function App() {
             const base = currentFile.replace(/\.test\.(js|mjs|cjs)$/, "").replace(/\.(js|mjs|cjs)$/, "");
             return test.file.replace(/\.test\.(js|mjs|cjs)$/, "") === base || blocks.some((block) => block.name === test.blockName);
           });
-    await runTestsAction(testsToRun, scope === "selected" ? scopeName : scope === "file" ? currentFile : "all", files);
+    const results = await runTestsAction(testsToRun, scope === "selected" ? scopeName : scope === "file" ? currentFile : "all", files);
+    setTestRunNote(results.length
+      ? `Unit tests: ${results.filter((result) => result.ok).length}/${results.length} passed.`
+      : "No runnable spec tests found. Native tests run with Run suite below.");
   }
 
   // chosenNativeSuite resolves the saved choice against detected
@@ -7309,6 +7327,7 @@ export function App() {
           usage: result.usage,
           quotaWarnings: result.quotaWarnings,
           incomplete: result.incomplete,
+          incompleteReason: result.incompleteReason,
           retryAt: result.retryAt,
           retryDraft:
             expectedProposal && proposals.length === 0
@@ -10592,6 +10611,7 @@ export function App() {
                     <i className="fa-solid fa-plus" aria-hidden="true" /> Add test
                   </button>
                 </div>
+                {testRunNote ? <p className="panelText" role="status">{testRunNote}</p> : null}
                 <div className="selectedSpecSection">
                   {!scopeName ? (
                     <p className="panelText">Select a block in the graph to see its test cards here.</p>
@@ -11594,7 +11614,7 @@ export function App() {
                           ) : null}
                           {entry.incomplete ? (
                             <div className="draftWarning">
-                              <span>Incomplete — plan and tool history are saved.{entry.retryAt ? ` Rate limit clears around ${new Date(entry.retryAt).toLocaleTimeString()}; Continue waits for it if needed.` : ""}</span>
+                              <span>Incomplete{entry.incompleteReason ? `: ${entry.incompleteReason}` : ""} — plan and tool history are saved.{entry.retryAt ? ` Rate limit clears around ${new Date(entry.retryAt).toLocaleTimeString()}; Continue waits for it if needed.` : ""}</span>
                               <button type="button" disabled={chatBusy}
                                 onClick={() => void sendChat("Continue: finish every open plan item from the original request, run a passing check after the last edit, and update_plan each item done with evidence. Do not claim done until verified.", undefined, false, "standard", { resume: true })}>
                                 {chatBusy ? <span className="spinner" /> : null} Continue

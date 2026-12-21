@@ -4,7 +4,7 @@
 // parsed into one concise result. Pure parsing here; App.tsx fetches
 // config texts and posts the command to the agent container.
 
-export type NativeRunnerId = "vitest" | "jest" | "pytest" | "go" | "cargo" | "custom";
+export type NativeRunnerId = "vitest" | "jest" | "node" | "pytest" | "go" | "cargo" | "custom";
 
 export interface NativeSuite {
   id: string; // runner + dir, stable for the saved choice
@@ -40,6 +40,7 @@ export interface NativeResult {
 export const nativeRunnerLabels: Record<NativeRunnerId, string> = {
   vitest: "Vitest",
   jest: "Jest",
+  node: "Node test",
   pytest: "pytest",
   go: "go test",
   cargo: "cargo test",
@@ -53,6 +54,7 @@ export function nativeCommand(runner: NativeRunnerId): string[] {
   switch (runner) {
     case "vitest": return ["npx", "--no-install", "vitest", "run"];
     case "jest": return ["npx", "--no-install", "jest", "--ci"];
+    case "node": return ["npm", "test"];
     case "pytest": return ["python3", "-m", "pytest", "-q"];
     case "go": return ["go", "test", "-json", "./..."];
     case "cargo": return ["cargo", "test"];
@@ -177,6 +179,9 @@ export function detectNativeSuites(
       if (info) {
         if (info.deps.has("vitest") || /\bvitest\b/.test(info.testScript)) {
           add("vitest", dir, info.deps.has("vitest") ? "vitest in package.json" : "test script runs vitest");
+        }
+        if (/\bnode\s+--test\b/.test(info.testScript)) {
+          add("node", dir, "test script runs node --test");
         }
         if (info.deps.has("jest") || info.hasJestKey || /\bjest\b/.test(info.testScript)) {
           add("jest", dir, info.deps.has("jest") ? "jest in package.json" : "jest config in package.json");

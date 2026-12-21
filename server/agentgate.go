@@ -140,3 +140,8 @@ func toolResultContent(result readToolResult) string {
 	})
 	return string(trimmed)
 }
+
+// incompleteReason is the short user-facing why for the Incomplete box.
+func incompleteReason(problems []string) string {
+	return strings.Join(problems, "; ")
+}

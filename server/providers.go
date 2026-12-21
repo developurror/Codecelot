@@ -2478,9 +2478,10 @@ candidateLoop:
 		// when the reply says done.
 		report := agentWorkReport(body.Project)
 		incomplete := false
+		var problems []string
 		if toolsEnabled && (report.Edits > 0 || len(report.Plan) > 0 || taskLikeRequest(body.Messages)) {
-			problems := gateProblems(body.Project, cleanReply, len(proposals), taskLikeRequest(body.Messages), lastToolFailed, body.TeacherMode)
-			if limitHit {
+			problems = gateProblems(body.Project, cleanReply, len(proposals), taskLikeRequest(body.Messages), lastToolFailed, body.TeacherMode)
+			if limitHit && !(report.Verified && len(report.OpenItems) == 0) {
 				problems = append(problems, "tool limit for this turn was reached")
 			}
 			if len(problems) > 0 {
@@ -2526,7 +2527,7 @@ candidateLoop:
 			"structured":    structuredUsed, "structuredFallback": structuredFallback,
 			"toolEvents": toolEvents, "toolsFallback": toolsFallback,
 			"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
-			"incomplete": incomplete, "workReport": report,
+			"incomplete": incomplete, "incompleteReason": incompleteReason(problems), "workReport": report,
 		})
 		stream.done(response, map[string]any{
 			"reply": cleanReply, "proposals": proposals, "events": events,
@@ -2539,7 +2540,7 @@ candidateLoop:
 			"structured":    structuredUsed, "structuredFallback": structuredFallback,
 			"toolEvents": toolEvents, "toolsFallback": toolsFallback,
 			"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
-			"incomplete": incomplete, "workReport": report,
+			"incomplete": incomplete, "incompleteReason": incompleteReason(problems), "workReport": report,
 		})
 		return
 	}
