@@ -226,6 +226,22 @@ Permissions come from `CODECELOT_HEADLESS_PERMISSIONS` at launch;
 and `verify_app` are the verification path. Full detail:
 [docs/headless-mcp.md](docs/headless-mcp.md).
 
+### Discord (commands and approvals, paired with headless)
+
+A Discord bot can pair with headless mode in one process: concise
+`/codecelot` slash commands (status, files, search, tests, verify,
+git, approvals) with private replies, and Approve/Deny buttons when
+a permission is set to ask — so agents run over MCP while a human
+approves from Discord. Only allowlisted Discord users may command or
+approve; the bot token comes from the environment only.
+
+```sh
+docker compose --profile discord --profile agent up --build
+```
+
+Setup (developer-portal app, env vars, command registration,
+interactions endpoint): [docs/discord.md](docs/discord.md).
+
 ### Teach your agent
 
 A project can carry instructions for agents: `SKILLS.md`, `AGENTS.md`,

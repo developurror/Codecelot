@@ -88,9 +88,12 @@ services:
   # Headless MCP-only mode (opt-in): no web UI, agents only.
   #   CODECELOT_MCP_TOKEN=change-me docker compose --profile headless --profile agent up --build
   # POST http://127.0.0.1:18081/mcp with Authorization: Bearer <token>.
-  # The agent profile is needed for checkpoints/writes. Do not run this
-  # and the editor service against the same workspace at the same time
-  # unless you mean it: both can write the same projects.
+  # The token defaults empty here so normal/agent builds interpolate
+  # without it; the headless server itself refuses to start without
+  # one (its container bind is not loopback). The agent profile is
+  # needed for checkpoints/writes. Do not run this and the editor
+  # service against the same workspace at the same time unless you
+  # mean it: both can write the same projects.
   headless:
     profiles: ["headless"]
     build: .
@@ -103,11 +106,60 @@ services:
       CODECELOT_CONFIG_DIR: /config
       CODECELOT_AGENT_URL: http://agent:8090
       CODECELOT_ADDR: :8080
-      CODECELOT_MCP_TOKEN: ${CODECELOT_MCP_TOKEN:?set CODECELOT_MCP_TOKEN for headless mode}
+      CODECELOT_MCP_TOKEN: ${CODECELOT_MCP_TOKEN:-}
       CODECELOT_PROJECT: ${CODECELOT_PROJECT:-}
       CODECELOT_HEADLESS_PERMISSIONS: ${CODECELOT_HEADLESS_PERMISSIONS:-}
       CODECELOT_HEADLESS_ASK: ${CODECELOT_HEADLESS_ASK:-}
     networks:
+      - agent-net
+    volumes:
+      - ${CODECELOT_WORKSPACE:-./workspace}:/workspace
+      - codecelot-config:/config
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 2.0
+
+  # Discord bot paired with headless MCP (opt-in): slash commands and
+  # Approve/Deny buttons for ask permissions, no web UI. See
+  # docs/discord.md. Every secret defaults empty so normal/agent
+  # builds interpolate without them; the Discord server itself refuses
+  # to start until token, public key, application id, allowed users,
+  # and the MCP token are set. Point Discord's Interactions Endpoint
+  # URL at https://your-host/discord/interactions through your proxy;
+  # keep /mcp off the public proxy (token or not).
+  #   docker compose --profile discord --profile agent up --build
+  discord:
+    profiles: ["discord"]
+    build: .
+    command: ["-discord"]
+    ports:
+      - "127.0.0.1:${CODECELOT_DISCORD_PORT:-18082}:8080"
+    user: "${CODECELOT_UID:-1000}:${CODECELOT_GID:-1000}"
+    environment:
+      CODECELOT_WORKSPACE_ROOT: /workspace
+      CODECELOT_CONFIG_DIR: /config
+      CODECELOT_AGENT_URL: http://agent:8090
+      CODECELOT_ADDR: :8080
+      CODECELOT_MCP_TOKEN: ${CODECELOT_MCP_TOKEN:-}
+      CODECELOT_PROJECT: ${CODECELOT_PROJECT:-}
+      CODECELOT_HEADLESS_PERMISSIONS: ${CODECELOT_HEADLESS_PERMISSIONS:-}
+      CODECELOT_DISCORD_TOKEN: ${CODECELOT_DISCORD_TOKEN:-}
+      CODECELOT_DISCORD_PUBLIC_KEY: ${CODECELOT_DISCORD_PUBLIC_KEY:-}
+      CODECELOT_DISCORD_APPLICATION_ID: ${CODECELOT_DISCORD_APPLICATION_ID:-}
+      CODECELOT_DISCORD_GUILD_ID: ${CODECELOT_DISCORD_GUILD_ID:-}
+      CODECELOT_DISCORD_APPROVAL_CHANNEL_ID: ${CODECELOT_DISCORD_APPROVAL_CHANNEL_ID:-}
+      CODECELOT_DISCORD_ALLOWED_USERS: ${CODECELOT_DISCORD_ALLOWED_USERS:-}
+      CODECELOT_DISCORD_ALLOWED_GUILDS: ${CODECELOT_DISCORD_ALLOWED_GUILDS:-}
+      CODECELOT_DISCORD_ALLOWED_CHANNELS: ${CODECELOT_DISCORD_ALLOWED_CHANNELS:-}
+    networks:
+      - default
       - agent-net
     volumes:
       - ${CODECELOT_WORKSPACE:-./workspace}:/workspace

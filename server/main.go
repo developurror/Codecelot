@@ -38,11 +38,27 @@ type serverConfig struct {
 	headlessAsk         string // deny (default) or allow
 	headlessPermissions map[string]string
 	defaultProject      string
+	// Discord mode (server/discord.go), paired with headless MCP:
+	// slash commands plus Approve/Deny buttons for ask permissions.
+	// The bot token comes from the environment only.
+	discord                  bool
+	discordToken             string
+	discordPublicKey         []byte
+	discordApplicationID     string
+	discordGuildID           string
+	discordApprovalChannelID string
+	discordAllowedUsers      map[string]bool
+	discordAllowedGuilds     map[string]bool
+	discordAllowedChannels   map[string]bool
+	discordAPIBase           string
+	discordHTTPClient        *http.Client
 }
 
 func main() {
 	headlessFlag := flag.Bool("headless", false, "MCP-only mode over HTTP: no web UI (POST /mcp)")
 	stdioFlag := flag.Bool("mcp-stdio", false, "MCP-only mode over stdio: no web UI, no HTTP listener")
+	discordFlag := flag.Bool("discord", false, "Discord bot paired with headless MCP: slash commands and approvals, no web UI")
+	registerFlag := flag.Bool("discord-register-commands", false, "register the /codecelot slash commands with Discord, then exit")
 	projectFlag := flag.String("project", "", "default project for headless MCP calls")
 	flag.Parse()
 	config, err := loadConfig()
@@ -52,8 +68,27 @@ func main() {
 	if *headlessFlag || *stdioFlag {
 		config.headless = true
 	}
+	if *discordFlag {
+		config.discord = true
+		config.headless = true
+	}
 	if *projectFlag != "" {
 		config.defaultProject = *projectFlag
+	}
+	if *registerFlag {
+		if err := config.validateDiscordRegistration(); err != nil {
+			log.Fatalf("discord: %v", err)
+		}
+		if err := config.registerDiscordCommands(context.Background()); err != nil {
+			log.Fatalf("discord: %v", err)
+		}
+		log.Print("Discord /codecelot commands registered")
+		return
+	}
+	if config.discord {
+		if err := config.validateDiscord(); err != nil {
+			log.Fatalf("discord: %v", err)
+		}
 	}
 	if config.headless {
 		if err := config.validateHeadless(*stdioFlag); err != nil {
@@ -66,7 +101,11 @@ func main() {
 			}
 			return
 		}
-		log.Printf("Codecelot headless MCP listening on %s/mcp, workspace folder %s", config.address, config.workspaceRoot)
+		if config.discord {
+			log.Printf("Codecelot Discord + headless MCP listening on %s (/discord/interactions, /mcp), workspace folder %s", config.address, config.workspaceRoot)
+		} else {
+			log.Printf("Codecelot headless MCP listening on %s/mcp, workspace folder %s", config.address, config.workspaceRoot)
+		}
 		log.Fatal(http.ListenAndServe(config.address, config.newHeadlessHandler()))
 	}
 	handler := newHandler(config)
@@ -111,6 +150,9 @@ func loadConfig() (serverConfig, error) {
 	}
 	config := serverConfig{workspaceRoot: absoluteRoot, webRoot: absoluteWebRoot, address: address, configDir: configDirPath()}
 	if err := config.headlessFromEnv(); err != nil {
+		return serverConfig{}, err
+	}
+	if err := config.discordFromEnv(); err != nil {
 		return serverConfig{}, err
 	}
 	if config.headless && os.Getenv("CODECELOT_ADDR") == "" {

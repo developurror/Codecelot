@@ -517,9 +517,42 @@ func resetAgentToolState() {
 	agentToolState.sessionGrants = map[string]bool{}
 }
 
+// getApproval copies one pending request, for approval surfaces
+// (the editor UI, Discord buttons) to describe what they decided.
+func getApproval(id int64) (approvalRequest, bool) {
+	agentToolState.mu.Lock()
+	defer agentToolState.mu.Unlock()
+	item, ok := agentToolState.approvals[id]
+	if !ok {
+		return approvalRequest{}, false
+	}
+	return *item, true
+}
+
+// decideApproval records the first decision for one request and wakes
+// its waiters. Later decisions lose: the prompt is already answered.
+func decideApproval(id int64, decision string) bool {
+	agentToolState.mu.Lock()
+	defer agentToolState.mu.Unlock()
+	item, ok := agentToolState.approvals[id]
+	if !ok || item.decision != "" {
+		return false
+	}
+	item.decision = decision
+	if decision == "allow_session" {
+		agentToolState.sessionGrants[item.Project+"|"+item.Class] = true
+	}
+	delete(agentToolState.approvals, item.ID)
+	delete(agentToolState.approvalByKey, item.key)
+	close(item.done)
+	return true
+}
+
 // checkPermission applies the table for one call. Allow passes, deny
-// refuses plainly, ask pauses until the user answers in the UI (or a
-// session grant from an earlier answer covers this class and project).
+// refuses plainly, ask pauses until the user answers in the UI or on
+// Discord (or a session grant from an earlier answer covers this
+// class and project). Headless without a Discord approval surface
+// still refuses ask: nobody can answer it.
 func (config serverConfig) checkPermission(ctx context.Context, project, tool, class, summary, detail, diff string) error {
 	mode := config.loadPermissions()[class]
 	if mode == "allow" {
@@ -528,12 +561,16 @@ func (config serverConfig) checkPermission(ctx context.Context, project, tool, c
 	if mode == "deny" {
 		return fmt.Errorf("refused: %s tools are set to deny in Settings ▸ Agent ▸ Tool permissions, so %s did not run", class, tool)
 	}
+	notify := approvalNotifierFromContext(ctx)
 	if config.headless {
-		// Nobody can answer an approval prompt without the UI.
 		if config.headlessAsk == "allow" {
 			return nil
 		}
-		return fmt.Errorf("refused: %s tools are set to ask, and headless mode has no UI to answer, so %s did not run. Set CODECELOT_HEADLESS_PERMISSIONS=%s=allow, or CODECELOT_HEADLESS_ASK=allow to treat ask as allow", class, tool, class)
+		discordCanAnswer := config.discord &&
+			(notify != nil || config.discordApprovalChannelID != "")
+		if !discordCanAnswer {
+			return fmt.Errorf("refused: %s tools are set to ask, and headless mode has no UI to answer, so %s did not run. Set CODECELOT_HEADLESS_PERMISSIONS=%s=allow, CODECELOT_HEADLESS_ASK=allow to treat ask as allow, or run Discord mode with CODECELOT_DISCORD_APPROVAL_CHANNEL_ID so a human can approve there", class, tool, class)
+		}
 	}
 	grantKey := project + "|" + class
 	// Identical pending requests share one prompt. A model asking
@@ -549,7 +586,8 @@ func (config serverConfig) checkPermission(ctx context.Context, project, tool, c
 		agentToolState.approvalByKey = map[string]*approvalRequest{}
 	}
 	request := agentToolState.approvalByKey[key]
-	if request == nil {
+	created := request == nil
+	if created {
 		agentToolState.nextID++
 		request = &approvalRequest{
 			ID: agentToolState.nextID, Project: project, Tool: tool, Class: class,
@@ -562,6 +600,21 @@ func (config serverConfig) checkPermission(ctx context.Context, project, tool, c
 	}
 	request.waiters++
 	agentToolState.mu.Unlock()
+	if created {
+		// Post the prompt where a human can answer: the Discord
+		// command's private follow-up, else the approval channel.
+		// The editor UI polls pending approvals, so it needs none.
+		post := notify
+		if post == nil && config.discord && config.discordApprovalChannelID != "" {
+			post = config.postDiscordApproval
+		}
+		if post != nil {
+			if err := post(ctx, request); err != nil {
+				decideApproval(request.ID, "deny")
+				return fmt.Errorf("refused: the approval prompt could not be posted, so %s did not run (%v)", tool, err)
+			}
+		}
+	}
 	leave := func() {
 		agentToolState.mu.Lock()
 		request.waiters--
@@ -629,19 +682,7 @@ func (config serverConfig) handleApprovalDecision(response http.ResponseWriter, 
 		writeError(response, http.StatusBadRequest, errors.New("decision must be allow_once, allow_session, or deny"))
 		return
 	}
-	agentToolState.mu.Lock()
-	item, ok := agentToolState.approvals[id]
-	if ok && item.decision == "" {
-		item.decision = body.Decision
-		if body.Decision == "allow_session" {
-			agentToolState.sessionGrants[item.Project+"|"+item.Class] = true
-		}
-		delete(agentToolState.approvals, item.ID)
-		delete(agentToolState.approvalByKey, item.key)
-		close(item.done)
-	}
-	agentToolState.mu.Unlock()
-	if !ok {
+	if !decideApproval(id, body.Decision) {
 		writeError(response, http.StatusNotFound, errors.New("that approval is no longer waiting"))
 		return
 	}
