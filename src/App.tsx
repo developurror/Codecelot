@@ -6929,12 +6929,12 @@ export function App() {
 
   function agentAutomationFor(providerId = settings.agentProviderId): Required<AgentAutomationSettings> {
     return {
-      fallbackEnabled: agentAutomationFor().fallbackEnabled,
+      fallbackEnabled: settings.fallbackEnabled,
       fallbackCrossProvider: settings.fallbackCrossProvider,
       autoFix: settings.automation.autoFix,
       recheckAfterApply: settings.automation.recheckAfterApply,
       autoFixMaxAttempts: settings.autoFixMaxAttempts,
-      ...(settings.agentAutomation[providerId] ?? {}),
+      ...((settings.agentAutomation ?? {})[providerId] ?? {}),
     };
   }
 
@@ -6945,7 +6945,7 @@ export function App() {
       ...previous,
       agentAutomation: {
         ...previous.agentAutomation,
-        [providerId]: { ...(previous.agentAutomation[providerId] ?? {}), ...patch },
+        [providerId]: { ...((previous.agentAutomation ?? {})[providerId] ?? {}), ...patch },
       },
     }));
   }
@@ -8959,7 +8959,7 @@ export function App() {
   }
 
   function maybeAutoFix(errorText: string) {
-    if (!errorText || settings.automation.autoFix === "off") return;
+    if (!errorText || agentAutomationFor().autoFix === "off") return;
     if (agentAutomationFor().autoFix === "ask") {
       // Semi-manual: confirm once per error signature, then run.
       const signature = errorText.slice(0, 200);
@@ -8996,15 +8996,14 @@ export function App() {
   }
 
   function setAutomationSwitch(id: AutomationId, checked: boolean) {
+    if (id === "fallback") { updateAgentAutomation({ fallbackEnabled: checked }); return; }
+    if (id === "fallbackCrossProvider") { updateAgentAutomation({ fallbackCrossProvider: checked }); return; }
+    if (id === "recheckAfterApply") { updateAgentAutomation({ recheckAfterApply: checked }); return; }
     setSettings((previous) => {
       switch (id) {
         case "rememberSession": return { ...previous, rememberSession: checked };
         case "autoSnapshots":
           return { ...previous, automation: { ...previous.automation, autoSnapshots: checked } };
-        case "fallback": updateAgentAutomation({ fallbackEnabled: checked }); return previous;
-        case "fallbackCrossProvider": updateAgentAutomation({ fallbackCrossProvider: checked }); return previous;
-        case "recheckAfterApply":
-          updateAgentAutomation({ recheckAfterApply: checked }); return previous;
         case "honourProjectConfigs": return { ...previous, honourProjectConfigs: checked };
         case "languageServer": return { ...previous, languageServer: checked };
         case "autoDetect":
