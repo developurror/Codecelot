@@ -360,3 +360,5 @@ export function parseChatStreamChunk(
   }
   return { events, buffer: rest };
 }
+
+export function closeStaleRunning<T extends {status?: string}>(calls: T[]): T[] { return calls.map((c) => c.status === "running" ? { ...c, status: "interrupted" } : c); }

@@ -2273,8 +2273,8 @@ candidateLoop:
 						switch {
 						case argsErr != nil:
 							toolErr = fmt.Errorf("arguments for %s were not valid JSON (%v); retry the call with valid JSON arguments", call.Name, argsErr)
-						case repeatCounts[repeatKey] > 2:
-							toolErr = fmt.Errorf("same %s call with identical arguments already ran twice; change approach instead of repeating it", call.Name)
+						case repeatCounts[repeatKey] > 3:
+							toolErr = fmt.Errorf("same %s call with identical arguments already ran; cached result stands, change approach instead of repeating it", call.Name)
 						default:
 							result, toolErr = config.executeAgentTool(withAgentID(request.Context(), current.ID), body.Project, call.Name, arguments)
 						}

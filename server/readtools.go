@@ -8,6 +8,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -644,7 +646,8 @@ func (config serverConfig) executeReadTool(ctx context.Context, project, name st
 		}
 		result.Summary = fmt.Sprintf("%s lines %d-%d of %d", path, start, end, len(lines))
 		result.Files = []string{path}
-		result.Data = map[string]any{"path": path, "startLine": start, "endLine": end, "totalLines": len(lines), "text": kept}
+		hash := sha256.Sum256([]byte(text))
+		result.Data = map[string]any{"path": path, "startLine": start, "endLine": end, "totalLines": len(lines), "text": kept, "hash": hex.EncodeToString(hash[:])[:12], "truncated": result.Truncated, "note": fmt.Sprintf("Showing lines %d-%d of %d. Do not re-read this range while hash is unchanged.", start, end, len(lines))}
 
 	case "search_code":
 		query := argString(args, "query")

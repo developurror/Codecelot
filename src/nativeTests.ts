@@ -467,7 +467,7 @@ export function parseNativeResult(
     : "";
   if (missingTool) {
     status = "error";
-    summary = `${suite.label}: runner not available in the agent container. Install the project dependencies (Build tab) or rebuild the agent container.`;
+    summary = `${suite.label}: runner not available in the agent container. Next: run_command npm test if package.json defines it, else install dependencies (Build tab).`;
   } else if (noTests && exitCode !== 0) {
     status = "error";
     summary = `${suite.label}: no tests found.`;

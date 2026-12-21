@@ -88,19 +88,27 @@ func setAgentPlan(project string, raw any) ([]planItem, error) {
 		case string:
 			item.Text = strings.TrimSpace(value)
 		case map[string]any:
-			item.Text = strings.TrimSpace(fmt.Sprint(value["text"]))
+			for _, key := range []string{"text", "title", "name", "task"} {
+				if text, ok := value[key].(string); ok && strings.TrimSpace(text) != "" {
+					item.Text = strings.TrimSpace(text)
+					break
+				}
+			}
 			if id := strings.TrimSpace(fmt.Sprint(value["id"])); id != "" && id != "<nil>" {
 				item.ID = id
 			}
 		}
 		if item.Text == "" || item.Text == "<nil>" {
-			return nil, fmt.Errorf("set_plan item %d has no text", index+1)
+			continue // drop empty items instead of failing whole plan
 		}
 		if seen[item.ID] {
 			return nil, fmt.Errorf("set_plan item id %q is used twice", item.ID)
 		}
 		seen[item.ID] = true
 		items = append(items, item)
+	}
+	if len(items) == 0 {
+		return nil, fmt.Errorf("set_plan needs at least one item with text")
 	}
 	state := workState(project)
 	agentWork.Lock()
