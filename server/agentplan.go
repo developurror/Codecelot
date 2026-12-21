@@ -275,6 +275,15 @@ var verificationTools = map[string]bool{
 	"monitor_health": true, "verify_app": true,
 }
 
+// resultAlreadyRunning reports a run_command that reused a live
+// process. That neither passes nor fails verification: the process
+// may serve code from before the last edit.
+func resultAlreadyRunning(result readToolResult) bool {
+	data, _ := result.Data.(map[string]any)
+	already, _ := data["alreadyRunning"].(bool)
+	return already
+}
+
 // checkPassed reads a check result honestly: any failed/unchecked
 // count, a non-zero exit, ok=false, a dead monitor, or an unfinished
 // process means the check did not pass. Zero tests/rules is no
@@ -330,7 +339,7 @@ func checkPassed(name string, result readToolResult) (bool, string) {
 // check after the last edit counts as verification. It returns how
 // many times this check has now failed with no edit between.
 func recordAgentVerify(project, name string, result readToolResult) int {
-	if !verificationTools[name] {
+	if !verificationTools[name] || resultAlreadyRunning(result) {
 		return 0
 	}
 	passed, why := checkPassed(name, result)

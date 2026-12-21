@@ -313,7 +313,10 @@ test("package script process starts, logs, and stops", async () => {
     assert.equal(started.body.process.status, "running");
     assert.ok(started.body.checkpoint.id);
     const duplicate = await call("POST", "/process/start", { project: "demo", script: "dev" });
-    assert.equal(duplicate.status, 400);
+    assert.equal(duplicate.status, 200);
+    assert.equal(duplicate.body.alreadyRunning, true);
+    assert.equal(duplicate.body.process.id, started.body.process.id);
+    assert.equal(duplicate.body.checkpoint.id, started.body.checkpoint.id);
     let logs = "";
     for (let attempt = 0; attempt < 50 && !logs.includes("dev up"); attempt++) {
       const listed = await call("GET", "/process?project=demo");
@@ -341,7 +344,9 @@ test("package script process starts, logs, and stops", async () => {
       dir: "client",
       command: "node -e \"console.log('manual up'); setInterval(() => {}, 1000)\"",
     });
-    assert.equal(manualDuplicate.status, 400);
+    assert.equal(manualDuplicate.status, 200);
+    assert.equal(manualDuplicate.body.alreadyRunning, true);
+    assert.equal(manualDuplicate.body.process.id, manual.body.process.id);
     let manualLogs = "";
     for (let attempt = 0; attempt < 50 && !manualLogs.includes("manual up"); attempt++) {
       const listed = await call("GET", "/process?project=demo");
