@@ -263,6 +263,9 @@ kinds/examples). Structured-output turns fill `{reply, proposals}`.
 - Harness chat (OpenCode in the agent container): same tools over
   MCP under the same permissions, plus harness file/terminal tools
   inside the container. Checkpoint before each turn/command.
+- Headless MCP (no editor): same tools; ask refuses (no UI to
+  answer), editor checks refuse — verify with run_native_tests and
+  verify_app. One project per agent in a swarm.
 - Both: inspect before changing, checkpoint before writing, verify
   after. If a tool is missing, use proposals or say so.
 

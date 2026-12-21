@@ -85,6 +85,44 @@ services:
     mem_limit: 2g
     cpus: 2.0
 
+  # Headless MCP-only mode (opt-in): no web UI, agents only.
+  #   CODECELOT_MCP_TOKEN=change-me docker compose --profile headless --profile agent up --build
+  # POST http://127.0.0.1:18081/mcp with Authorization: Bearer <token>.
+  # The agent profile is needed for checkpoints/writes. Do not run this
+  # and the editor service against the same workspace at the same time
+  # unless you mean it: both can write the same projects.
+  headless:
+    profiles: ["headless"]
+    build: .
+    command: ["-headless"]
+    ports:
+      - "127.0.0.1:${CODECELOT_MCP_PORT:-18081}:8080"
+    user: "${CODECELOT_UID:-1000}:${CODECELOT_GID:-1000}"
+    environment:
+      CODECELOT_WORKSPACE_ROOT: /workspace
+      CODECELOT_CONFIG_DIR: /config
+      CODECELOT_AGENT_URL: http://agent:8090
+      CODECELOT_ADDR: :8080
+      CODECELOT_MCP_TOKEN: ${CODECELOT_MCP_TOKEN:?set CODECELOT_MCP_TOKEN for headless mode}
+      CODECELOT_PROJECT: ${CODECELOT_PROJECT:-}
+      CODECELOT_HEADLESS_PERMISSIONS: ${CODECELOT_HEADLESS_PERMISSIONS:-}
+      CODECELOT_HEADLESS_ASK: ${CODECELOT_HEADLESS_ASK:-}
+    networks:
+      - agent-net
+    volumes:
+      - ${CODECELOT_WORKSPACE:-./workspace}:/workspace
+      - codecelot-config:/config
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 2.0
+
   # Optional frontend dev server with the source bind-mounted for live edits:
   #   docker compose --profile dev up web-dev
   web-dev:
