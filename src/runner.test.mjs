@@ -772,3 +772,16 @@ test("measured graph run counts sibling calls in Vue preview registry", async ()
   assert.ok(measured["Feed.vue::helper"].calls >= 2, JSON.stringify(measured));
   assert.ok(measured["Feed.vue::total"].calls >= 1);
 });
+
+test("checkRules: static project rule does not load Node top-level code", async () => {
+  const files = [{
+    path: "main.js",
+    text: "const http = require('node:http');\nconst path = require('node:path');\nconst css = '@media (prefers-color-scheme: dark) {}';\nhttp.createServer(() => {}).listen(3000);\n",
+  }];
+  const results = await checkRules(
+    files, [{ file: "main.js", blocks: parseBlocks(files[0].text) }], {},
+    [{ text: "dark mode media query present", kind: "static-contains", pattern: "prefers-color-scheme: dark" }],
+    {}, sink, undefined, { sourceFiles: files },
+  );
+  assert.equal(results[0].ok, true);
+});
