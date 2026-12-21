@@ -765,6 +765,7 @@ export function App() {
   const [treeExpansion, setTreeExpansion] = useState<TreeExpansion>({});
   const [treeExpansionProject, setTreeExpansionProject] = useState("");
   const [newProjectName, setNewProjectName] = useState("");
+  const [newProjectError, setNewProjectError] = useState("");
   const [treeSearch, setTreeSearch] = useState("");
   const [selectedTreePath, setSelectedTreePath] = useState("");
   const [dragTreePath, setDragTreePath] = useState("");
@@ -3433,7 +3434,11 @@ export function App() {
 
   async function createProject() {
     const name = newProjectName.trim();
-    if (!name) return;
+    if (!name) {
+      setNewProjectError("Enter a project name.");
+      return;
+    }
+    setNewProjectError("");
     try {
       await apiJson("/api/projects", {
         method: "POST",
@@ -3443,11 +3448,14 @@ export function App() {
       const result = await apiJson<{ projects: ProjectInfo[] }>("/api/projects");
       setProjects(result.projects);
       setNewProjectName("");
+      setNewProjectError("");
       setProjectModalOpen(false);
       await openProject(name);
       log(`Project ${name} created in the workspace folder.`);
     } catch (error) {
-      log(error instanceof Error ? error.message : "could not create project");
+      const message = error instanceof Error ? error.message : "could not create project";
+      setNewProjectError(message);
+      log(message);
     }
   }
 
@@ -13411,14 +13419,18 @@ export function App() {
               <input
                 autoFocus
                 value={newProjectName}
-                placeholder="new project name"
-                onChange={(event) => setNewProjectName(event.target.value)}
+                placeholder="new-project-name"
+                onChange={(event) => {
+                  setNewProjectName(event.target.value);
+                  setNewProjectError("");
+                }}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") void createProject();
                 }}
               />
               <button type="button" onClick={() => void createProject()}>Create</button>
             </div>
+            {newProjectError ? <p className="panelText" role="alert" style={{ color: "var(--errorRed)" }}>{newProjectError}. Use letters, numbers, -, _ or .</p> : null}
             <h3>Open project</h3>
             {projects.length === 0 ? <p className="panelText">No projects in the workspace yet.</p> : null}
             <ul className="projectList">
