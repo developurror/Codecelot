@@ -911,3 +911,11 @@ test("all proposal types verify persistence before applied", () => {
   assert.match(app, /Mark only this auto-fix turn's proposals/);
   assert.match(app, /entryIndex !== lastEntryIndex/);
 });
+
+test("graph scope levels selector and drill down are wired", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /aria-label="Graph scope level"/);
+  assert.match(app, /buildScopeGraph\(graphScope/);
+  assert.match(app, /onDoubleClick=\{\(\) => drillScopeNode\(node\)\}/);
+  assert.match(app, /Zoom out one scope level/);
+});

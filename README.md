@@ -34,7 +34,10 @@ folder, and only that folder is shared with the editor.
   installed in the container; GDScript connects to Godot). Auto-detect
   by file type, or pick the language per project or per file; click a
   row for a highlighted code preview.
-- **Graph** — boxes and wires for the open file. Click a box to edit it,
+- **Graph** — boxes and wires at four scope levels: Blocks (open file),
+  Components (files/classes), Apps / APIs (runnable groups), and
+  Architecture (whole system). Double-click a box to drill down, Up to
+  zoom out. Click a block box to edit it,
   Shift-click connected boxes to build a chain, pop any view out into
   its own window. Views can move between centre, left, right, top, and
   bottom, and side views collapse.

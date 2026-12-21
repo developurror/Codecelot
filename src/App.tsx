@@ -12,6 +12,7 @@ import {
   type PermissionsData, type ToolEvent, type ToolJob,
 } from "./agentTools.ts";
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
+import { buildScopeGraph, graphScopes, scopeUp, type GraphScope, type ScopeNode } from "./graphScopes.ts";
 import { applyChainClick, chainCandidates } from "./chain.ts";
 import {
   appendSnapshot, blockForLine, debugContext, emptyDebuggerState,
@@ -752,6 +753,10 @@ export function App() {
   const [newEntryKind, setNewEntryKind] = useState<"file" | "folder" | "">("");
   const [newEntryPath, setNewEntryPath] = useState("");
   const [zoom, setZoom] = useState(1);
+  // Graph scope level: blocks < components < apps/APIs < architecture.
+  const [graphScope, setGraphScope] = useState<GraphScope>("block");
+  const [scopeFocus, setScopeFocus] = useState("");
+  const [selectedScopeNode, setSelectedScopeNode] = useState("");
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [fitOn, setFitOn] = useState(false);
   const [heatView, setHeatView] = useState(() => {
@@ -9550,6 +9555,37 @@ export function App() {
     () => treeSourceFiles.map((file) => ({ file: file.path, blocks: parseBlocks(file.text, file.path) })),
     [treeSourceFiles],
   );
+  const scopeGraph = useMemo(
+    () => graphScope === "block" ? { nodes: [], wires: [] }
+      : buildScopeGraph(graphScope, treeSourceFiles.map((file) => ({
+          path: file.path, text: file.text,
+          blocks: allBlocksByFile.find((entry) => entry.file === file.path)?.blocks ?? [],
+        })), scopeFocus),
+    [graphScope, treeSourceFiles, allBlocksByFile, scopeFocus],
+  );
+  // drillScopeNode opens the level below a scope box: a component
+  // opens its file's blocks, an app opens its components, a system
+  // part opens the apps. Up is the selector / breadcrumb button.
+  function drillScopeNode(node: ScopeNode) {
+    if (!node.drillScope) return;
+    setSelectedScopeNode("");
+    if (node.drillFile) {
+      setGraphScope("block");
+      setScopeFocus("");
+      void openFile(project, node.drillFile, "activate").catch((error) => log(String(error)));
+      return;
+    }
+    setScopeFocus(node.focus);
+    setGraphScope(node.drillScope);
+  }
+  function graphScopeUp() {
+    const up = scopeUp(graphScope);
+    if (!up) return;
+    setSelectedScopeNode("");
+    if (up !== "component") setScopeFocus("");
+    setGraphScope(up);
+  }
+
   const testCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const test of collectedTests) {
@@ -11868,6 +11904,24 @@ export function App() {
           {graphCollapsed ? collapsedViewRail("graph") : null}
           <div className="graphBar">
             {collapseButton("graph")}
+            <div className="graphScopeBar" role="group" aria-label="Graph scope level">
+              {graphScopes.map((scope) => (
+                <button
+                  key={scope.id}
+                  type="button"
+                  className={graphScope === scope.id ? "graphScopeButton active" : "graphScopeButton"}
+                  title={scope.hint}
+                  aria-pressed={graphScope === scope.id}
+                  onClick={() => { setGraphScope(scope.id); setSelectedScopeNode(""); if (scope.id !== "component") setScopeFocus(""); }}
+                >{scope.label}</button>
+              ))}
+              {graphScope !== "architecture" ? (
+                <button type="button" className="graphScopeButton" title="Zoom out one scope level" onClick={graphScopeUp}>
+                  <i className="fa-solid fa-arrow-up" aria-hidden="true" /> Up
+                </button>
+              ) : null}
+              {scopeFocus ? <span className="graphScopeFocus" title="Drilled into this app group">{scopeFocus}</span> : null}
+            </div>
             <div className="fileTabs" role="tablist" aria-label="Open files">
               {openTabs.map((tab) => {
                 const dirty = dirtyFiles.includes(tab.path);
@@ -11997,6 +12051,47 @@ export function App() {
               className="graphWorld"
               style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
             >
+              {graphScope !== "block" ? (
+                <>
+                  <svg className="wireLayer" width="4000" height="3000">
+                    {scopeGraph.wires.map((wire) => {
+                      const from = scopeGraph.nodes.find((node) => node.id === wire.from);
+                      const to = scopeGraph.nodes.find((node) => node.id === wire.to);
+                      if (!from || !to) return null;
+                      const startX = from.x + 320; const startY = from.y + 80;
+                      const endX = to.x; const endY = to.y + 80;
+                      const bend = Math.max(40, Math.abs(endX - startX) / 2);
+                      return (
+                        <path
+                          key={wire.key}
+                          d={`M ${startX} ${startY} C ${startX + bend} ${startY}, ${endX - bend} ${endY}, ${endX} ${endY}`}
+                          className={`wire scopeWire scopeWire-${wire.kind}`}
+                        >
+                          <title>{wire.label}{wire.count > 1 ? ` (${wire.count})` : ""}</title>
+                        </path>
+                      );
+                    })}
+                  </svg>
+                  {scopeGraph.nodes.map((node) => (
+                    <article
+                      key={node.id}
+                      className={node.id === selectedScopeNode ? "block scopeNode selected" : "block scopeNode"}
+                      style={{ left: node.x, top: node.y, width: 320 }}
+                      title={`${node.detail}${node.drillScope ? " — double-click to drill down" : ""}`}
+                      onPointerDown={(event) => { event.stopPropagation(); setSelectedScopeNode(node.id); }}
+                      onDoubleClick={() => drillScopeNode(node)}
+                    >
+                      <header className="blockHeader"><span>{node.label}</span><span className="blockKind">{node.kind}</span></header>
+                      <p className="blockDescription">{node.detail}</p>
+                      <div className="blockStatus">
+                        <span>{node.files.length} files · {node.blockCount} blocks</span>
+                        <span>{node.drillScope ? "double-click to drill down" : "outside the project"}</span>
+                      </div>
+                    </article>
+                  ))}
+                  {scopeGraph.nodes.length === 0 ? <p className="graphEmpty">No code files found for this scope yet.</p> : null}
+                </>
+              ) : (<>
               <svg className="wireLayer" width="4000" height="3000">
                 {wires.map((wire) => {
                   const from = positions[wire.from.id] ?? { x: 40, y: 40 };
@@ -12263,6 +12358,7 @@ export function App() {
                 <p className="graphEmpty">No top-level code blocks found in {currentFile} yet.</p>
               ) : null}
               {!currentFile ? <p className="graphEmpty">No file open. Pick a file in the Project tree to see its blocks here.</p> : null}
+              </>)}
             </div>
             <div className="graphControls">
               <button type="button" title="Zoom out" aria-label="Zoom out" onClick={() => { setFitOn(false); setZoom((value) => Math.max(0.2, value * 0.9)); }}><i className="fa-solid fa-magnifying-glass-minus" aria-hidden="true" /></button>
