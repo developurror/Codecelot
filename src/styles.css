@@ -1784,6 +1784,8 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 }
 .snapshotWatchValues code { color: var(--amber); }
 .snapshotWatchValues .watchChanged { color: var(--text); font-weight: 700; }
+.entryPickTitle { margin-bottom: 2px; }
+.entryPickList { margin-top: 4px; max-height: 240px; }
 .snapshotDetail { margin: 0 14px; }
 .snapshotDetail .previewOutput { margin: 0 0 8px; }
 .snapshotDetail .runPanelLabel { margin-left: 0; }

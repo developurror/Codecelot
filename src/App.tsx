@@ -933,6 +933,10 @@ export function App() {
   // Entry-point pick: when a file has several starting points, Run
   // graph highlights them and waits for the user to click one.
   const [entryPick, setEntryPick] = useState<EntryPoint[]>([]);
+  // Which starting point the list last picked (file::blockId), so a
+  // pick in another file stays selected while that file opens. Graph
+  // clicks clear it: the graph selection then drives the list.
+  const [entryPickSelection, setEntryPickSelection] = useState("");
   // Selected external caller circle (Luna-style): click shows its
   // incoming/outgoing data in the Debugger panel; Ctrl+click jumps
   // to the caller's definition/file like peek definition.
@@ -3685,11 +3689,13 @@ export function App() {
       ?? entryPick.find((entry) => entry.blockId === chainIds[0]);
     if (picked) {
       setEntryPick([]);
+      setEntryPickSelection("");
       return blocks.find((block) => block.id === picked.blockId) ?? null;
     }
     const entries = findEntryPoints(blocks, projectFiles, currentFile);
     if (entries.length === 1) {
       setEntryPick([]);
+      setEntryPickSelection("");
       return blocks.find((block) => block.id === entries[0].blockId) ?? null;
     }
     const candidates = entries.length
@@ -3701,12 +3707,10 @@ export function App() {
           label: "starting point", reason: "no clear starting point found",
         }));
     setEntryPick(candidates);
-    setDebuggerRunNote({
-      ok: true,
-      text: entries.length
-        ? `This file has ${entries.length} starting points (${entries.map((entry) => `${entry.blockName} — ${entry.label}`).join("; ")}). Pick one of the highlighted nodes, then hit Run graph again.`
-        : "No clear starting point in this file. Pick one of the highlighted nodes, then hit Run graph again.",
-    });
+    setEntryPickSelection("");
+    // The starting-points list under the run controls carries the
+    // title and the picks; no paragraph note repeating them.
+    setDebuggerRunNote(null);
     return null;
   }
 
@@ -3939,6 +3943,7 @@ export function App() {
   function resetStepRun() {
     if (debugResumeRef.current) resumeDebug("stop");
     setEntryPick([]);
+    setEntryPickSelection("");
     stepRunRef.current = null;
     stepCollectorRef.current = null;
     setStepState(null);
@@ -6998,6 +7003,88 @@ export function App() {
     );
   }
 
+  // pickEntryPoint selects a starting point from the list exactly
+  // like clicking its highlighted graph node: chain head + selected
+  // block, so Run graph resolves it and the graph shows it selected.
+  // A pick in another file opens that file at block scope first; the
+  // effect below selects the block once it is parsed.
+  function pickEntryPoint(entry: EntryPoint) {
+    setEntryPickSelection(`${entry.file}::${entry.blockId}`);
+    setChainIds([entry.blockId]);
+    setChainResults([]);
+    setChainNote("");
+    if (entry.file !== currentFile) {
+      changeScope("block", "", "");
+      void openFile(project, entry.file, "activate").catch((error) => log(String(error)));
+      return;
+    }
+    const block = blocks.find((candidate) => candidate.id === entry.blockId);
+    if (block) selectBlock(block);
+  }
+
+  useEffect(() => {
+    if (!entryPickSelection) return;
+    const entry = entryPick.find(
+      (candidate) => `${candidate.file}::${candidate.blockId}` === entryPickSelection,
+    );
+    if (!entry || entry.file !== currentFile) return;
+    if (selectedBlockId === entry.blockId && chainIds[0] === entry.blockId) return;
+    const block = blocks.find((candidate) => candidate.id === entry.blockId);
+    if (!block) return;
+    setChainIds([entry.blockId]);
+    selectBlock(block);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entryPickSelection, entryPick, currentFile, blocks]);
+
+  // Starting-points list: snapshot-style rows, method name only.
+  // Selectable here or on the graph; both selections stay in sync
+  // through selectedBlockId / chainIds.
+  function renderEntryPickList() {
+    if (entryPick.length === 0) return null;
+    const sameFile = entryPick.every((entry) => entry.file === currentFile);
+    const noClear = entryPick.every(
+      (entry) => entry.reason === "no clear starting point found",
+    );
+    const title = sameFile
+      ? `${noClear ? "No clear starting point — this" : "This"} file exposes ${entryPick.length} method${entryPick.length === 1 ? "" : "s"} — pick one, then hit Run graph`
+      : `${entryPick.length} starting points — pick one, then hit Run graph`;
+    return (
+      <div className="entryPickPanel">
+        <p className="runResultOk entryPickTitle">{title}</p>
+        <ol className="snapshotList entryPickList" aria-label="Starting points">
+          {entryPick.map((entry, index) => {
+            const selected = entryPickSelection
+              ? entryPickSelection === `${entry.file}::${entry.blockId}`
+              : selectedBlockId === entry.blockId || chainIds[0] === entry.blockId;
+            return (
+              <li key={`${entry.file}::${entry.blockId}`}>
+                <button
+                  type="button"
+                  className={[
+                    "snapshotListItem",
+                    selected ? "snapshotListSelected" : "",
+                  ].join(" ")}
+                  aria-current={selected ? "true" : undefined}
+                  aria-pressed={selected}
+                  title={`${entry.blockName} — ${entry.label}${sameFile ? "" : ` (${entry.file})`}. Pick it, then hit Run graph.`}
+                  onClick={() => pickEntryPoint(entry)}
+                >
+                  <span className="snapshotListHead">
+                    <span className="chainBadge">{index + 1}</span>
+                    <strong>{entry.blockName}</strong>
+                    {sameFile ? null : (
+                      <span className="snapshotListTime">{entry.file}</span>
+                    )}
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+      </div>
+    );
+  }
+
   function renderChainPanel() {
     const heading = (
       <div className="panelHeading">
@@ -7036,6 +7123,7 @@ export function App() {
           <i className="fa-solid fa-rotate-left" aria-hidden="true" /> Reset
         </button>
       </div>
+      {renderEntryPickList()}
       {debuggerRunNote ? (
         <p className={debuggerRunNote.ok ? "runResultOk" : "runResultFailed"}>{debuggerRunNote.text}</p>
       ) : null}
@@ -10198,10 +10286,8 @@ export function App() {
       return;
     }
     setEntryPick(entries);
-    setDebuggerRunNote({
-      ok: true,
-      text: `${node.label} has ${entries.length} starting points (${entries.map((entry) => `${entry.blockName} — ${entry.label}`).join("; ")}). Delving in: pick one of the highlighted nodes, then hit Run graph again. Back returns to ${node.label}.`,
-    });
+    setEntryPickSelection("");
+    setDebuggerRunNote(null);
     drillScopeNode(node);
   }
   // Run graph at a higher scope runs the selected box, or asks for a
@@ -13004,6 +13090,7 @@ export function App() {
                       setChainIds([block.id]);
                       setChainResults([]);
                       setChainNote("");
+                      setEntryPickSelection("");
                       selectBlock(block);
                       dragRef.current = {
                         kind: "box",
