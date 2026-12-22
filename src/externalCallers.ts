@@ -83,11 +83,18 @@ export function findExternalCallers(
 ): ExternalCaller[] {
   const callers: ExternalCaller[] = [];
   const seen = new Set<string>();
+  const seenIds = new Set<string>();
   const add = (caller: ExternalCaller) => {
     const key = `${caller.entryBlockId}|${caller.kind}|${caller.callerFile}|${caller.callerLine}|${caller.label}`;
     if (seen.has(key)) return;
     seen.add(key);
-    callers.push(caller);
+    // Ids must be unique per file + label: PATCH and PUT branches on
+    // one dispatch line otherwise share an id, and duplicate React
+    // keys made circles duplicate and stick across file switches.
+    let id = `${filePath}::${caller.id}::${caller.label}`;
+    for (let suffix = 2; seenIds.has(id); suffix += 1) id = `${filePath}::${caller.id}::${caller.label}#${suffix}`;
+    seenIds.add(id);
+    callers.push({ ...caller, id });
   };
   const parsedByFile = new Map(files.map((file) => [file.path, parseBlocks(file.text, file.path)]));
 
