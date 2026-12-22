@@ -348,3 +348,16 @@ test("node append and replace verify; missing replace target refuses", () => {
     /that block was not found.*Nothing was changed/,
   );
 });
+
+test("rule proposal drops leaked agent reasoning from text", () => {
+  const proposal = normalizeProposal({
+    title: "Clamp rule", file: ".codecelot/rules", mode: "append",
+    newCode: "Every function must return a number between 0 and 100.",
+    description: "Wait — description must be one sentence. Hmm, final JSON below.",
+    rule: { text: "Every function must return a number between 0 and 100. Wait — I should shorten this. The junk inside text is unfortunate.",
+      kind: "contract-generated", post: "result >= 0 && result <= 100",
+      domain: { value: { min: -200, max: 300 } }, cases: 100, seed: 1 },
+  });
+  assert.equal(proposal.rule.text, "Every function must return a number between 0 and 100.");
+  assert.equal(proposal.description, undefined);
+});
