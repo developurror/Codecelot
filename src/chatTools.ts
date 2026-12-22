@@ -176,6 +176,48 @@ export function toolCallDetail(call: ToolCall): string {
   return `${toolCallLabel(call)}${status}${detail}${locations}`;
 }
 
+export interface AgentToolPerformanceRow {
+  name: string; total: number; failed: number; tokens: number;
+}
+export interface AgentPerformanceSummary {
+  calls: number; failed: number; tokens: number; attributedTokens: number;
+  rows: AgentToolPerformanceRow[];
+}
+
+// agentPerformanceSummary counts tool outcomes per tool name. Providers
+// report tokens per turn, never per tool call, so a turn's tokens split
+// evenly across its calls: a labelled estimate for comparing categories,
+// not an exact per-tool bill. Turns with tokens but no calls stay
+// unattributed (tokens - attributedTokens).
+export function agentPerformanceSummary(
+  entries: { parts?: ChatPart[]; usage?: { totalTokens: number } }[],
+): AgentPerformanceSummary {
+  const byTool = new Map<string, AgentToolPerformanceRow>();
+  let calls = 0; let failed = 0; let tokens = 0; let attributedTokens = 0;
+  for (const entry of entries) {
+    const entryCalls = (entry.parts ?? [])
+      .filter((part) => part.kind === "tools")
+      .flatMap((part) => part.calls);
+    const entryTokens = Math.max(0, Math.round(entry.usage?.totalTokens ?? 0));
+    tokens += entryTokens;
+    if (entryCalls.length) attributedTokens += entryTokens;
+    const share = entryCalls.length ? Math.floor(entryTokens / entryCalls.length) : 0;
+    let remainder = entryCalls.length ? entryTokens - share * entryCalls.length : 0;
+    for (const call of entryCalls) {
+      const name = call.name ?? call.title;
+      const row = byTool.get(name) ?? { name, total: 0, failed: 0, tokens: 0 };
+      row.total++; calls++;
+      if (call.status === "failed") { row.failed++; failed++; }
+      row.tokens += share + (remainder > 0 ? 1 : 0);
+      if (remainder > 0) remainder--;
+      byTool.set(name, row);
+    }
+  }
+  const rows = [...byTool.values()]
+    .sort((a, b) => b.failed - a.failed || b.total - a.total || b.tokens - a.tokens);
+  return { calls, failed, tokens, attributedTokens, rows };
+}
+
 // partsToText flattens parts for storage/history: message text plus one
 // summary line per tool group, never the per-status flood.
 export function partsToText(parts: ChatPart[]): string {

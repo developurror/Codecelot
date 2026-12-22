@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  agentPerformanceSummary,
   appendLineToParts,
   chatDisplayText,
   checkpointIdOf,
@@ -244,4 +245,24 @@ test("persisted legacy entries gain display text beside the full prompt", () => 
   assert.equal(withChatDisplayText(friendly), friendly);
   const plain = { role: "user", text: "hello" };
   assert.equal(withChatDisplayText(plain), plain);
+});
+
+test("agent performance splits turn tokens evenly across its tool calls", () => {
+  const summary = agentPerformanceSummary([
+    { usage: { totalTokens: 100 }, parts: [{ kind: "tools", calls: [
+      { title: "read_file", name: "read_file", status: "completed" },
+      { title: "read_file", name: "read_file", status: "failed" },
+      { title: "edit_file", name: "edit_file", status: "completed" },
+    ] }] },
+    { usage: { totalTokens: 50 }, parts: [{ kind: "text", text: "no tools" }] },
+    { parts: [{ kind: "tools", calls: [{ title: "read_file", name: "read_file", status: "completed" }] }] },
+  ]);
+  assert.equal(summary.calls, 4);
+  assert.equal(summary.failed, 1);
+  assert.equal(summary.tokens, 150);
+  assert.equal(summary.attributedTokens, 100);
+  assert.deepEqual(summary.rows, [
+    { name: "read_file", total: 3, failed: 1, tokens: 67 },
+    { name: "edit_file", total: 1, failed: 0, tokens: 33 },
+  ]);
 });
