@@ -1239,7 +1239,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .externalCaller {
   position: absolute; width: 185px; min-height: 92px;
   display: flex; flex-direction: column; align-items: center; gap: 3px;
-  text-align: center; cursor: pointer; user-select: none; padding: 4px 6px;
+  text-align: center; cursor: grab; user-select: none; padding: 4px 6px; touch-action: none;
   font-family: ui-monospace, monospace;
 }
 .externalCallerRing {
@@ -1259,6 +1259,12 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .externalCaller-ran .externalCallerRing { border-color: var(--okGreen); }
 .wire.externalWire { stroke-dasharray: 7 5; opacity: 0.9; }
 .wire.externalWireRan { stroke: var(--okGreen); }
+.externalCaller:active { cursor: grabbing; }
+.externalCaller-outgoing .externalCallerRing { border-style: dashed; }
+.externalBandLabel {
+  position: absolute; font-size: 11px; font-weight: 700; letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--muted); user-select: none; pointer-events: none;
+}
 .externalCallerPanel { border-top: 1px solid var(--border); padding-bottom: 10px; }
 .externalCallerPanel .panelHeading { justify-content: space-between; }
 

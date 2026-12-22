@@ -215,3 +215,74 @@ export function externalCallerState(
   if (runResult) return runResult.ok ? "ran" : "error";
   return "idle";
 }
+
+// Direction: a real caller (route, other file, wiring, listener)
+// sends data INTO this file, so its circle sits in the incoming band
+// above the file's nodes. An "outside the project" circle is where
+// an export's result goes OUT to a consumer nobody here calls, so it
+// sits in the outgoing band below.
+export type ExternalCallerDirection = "incoming" | "outgoing";
+export function externalCallerDirection(caller: ExternalCaller): ExternalCallerDirection {
+  return caller.kind === "outside" ? "outgoing" : "incoming";
+}
+
+// Stable layout key for a dragged circle: entry + kind + label +
+// caller file, no line numbers, so editing code above the call site
+// does not lose the user's placement.
+export function externalCallerLayoutKey(caller: ExternalCaller): string {
+  return `external:${caller.entryBlockName}:${caller.kind}:${caller.label}:${caller.callerFile}`;
+}
+
+export interface ExternalCallerLayout {
+  x: number;
+  y: number;
+  direction: ExternalCallerDirection;
+}
+
+// layoutExternalCallers places circles in two orderly bands: incoming
+// in rows above the topmost block, outgoing in rows below the
+// bottommost block, each row sorted left-to-right by its entry box so
+// wires mostly drop straight down/up. Saved (dragged) positions win.
+export function layoutExternalCallers(
+  callers: ExternalCaller[],
+  blockPositions: Record<string, { x: number; y: number }>,
+  saved: Record<string, { x: number; y: number }> = {},
+): Record<string, ExternalCallerLayout> {
+  const points = Object.values(blockPositions);
+  const minX = points.length ? Math.min(...points.map((point) => point.x)) : 40;
+  const minY = points.length ? Math.min(...points.map((point) => point.y)) : 40;
+  const maxY = points.length ? Math.max(...points.map((point) => point.y)) : 40;
+  const blockHeight = 280;
+  const circleWidth = 185;
+  const slotWidth = 215;
+  const rowHeight = 150;
+  const columns = Math.max(1, Math.floor(((points.length
+    ? Math.max(...points.map((point) => point.x)) + 300 - minX
+    : slotWidth)) / slotWidth));
+  const layout: Record<string, ExternalCallerLayout> = {};
+  for (const direction of ["incoming", "outgoing"] as const) {
+    const band = callers
+      .filter((caller) => externalCallerDirection(caller) === direction)
+      .sort((left, right) =>
+        (blockPositions[left.entryBlockId]?.x ?? 0) - (blockPositions[right.entryBlockId]?.x ?? 0)
+        || left.entryBlockName.localeCompare(right.entryBlockName)
+        || left.label.localeCompare(right.label));
+    band.forEach((caller, index) => {
+      const column = index % columns;
+      const row = Math.floor(index / columns);
+      const entryX = blockPositions[caller.entryBlockId]?.x ?? minX;
+      // Centre over the entry box when the slot allows, else slot grid.
+      const slotX = minX + column * slotWidth;
+      const centredX = entryX + 150 - circleWidth / 2;
+      const x = Math.abs(centredX - slotX) < slotWidth / 2 ? centredX : slotX;
+      const y = direction === "incoming"
+        ? minY - 190 - row * rowHeight
+        : maxY + blockHeight + 60 + row * rowHeight;
+      const kept = saved[externalCallerLayoutKey(caller)];
+      layout[caller.id] = kept
+        ? { x: kept.x, y: kept.y, direction }
+        : { x: Math.round(x), y: Math.round(y), direction };
+    });
+  }
+  return layout;
+}
