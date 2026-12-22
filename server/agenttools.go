@@ -2546,7 +2546,7 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 		if result.Edited {
 			recordAgentEdit(project)
 		}
-		if verificationTools[name] && !resultAlreadyRunning(result) {
+		if verificationTools[name] && !resultAlreadyRunning(result) && !resultProcessRunning(result) {
 			if passed, why := checkPassed(name, result); passed {
 				result.Status = "passed"
 			} else if strings.Contains(why, "nothing was checked") {
