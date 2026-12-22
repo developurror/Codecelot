@@ -1234,6 +1234,34 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 /* Entry-point candidates waiting for a pick: green dashed, pulsing. */
 .block.entryPick { border-color: var(--okGreen); border-style: dashed; box-shadow: 0 0 0 2px rgba(87, 201, 138, 0.55), 0 0 18px rgba(87, 201, 138, 0.35); }
 .block.notProbed { border-color: var(--amber); box-shadow: 0 0 0 1px rgba(224, 176, 92, 0.6); }
+/* External caller circles (Luna-like): round, dashed-wire, clearly
+   not internal boxes. They light with their entry block. */
+.externalCaller {
+  position: absolute; width: 185px; min-height: 92px;
+  display: flex; flex-direction: column; align-items: center; gap: 3px;
+  text-align: center; cursor: pointer; user-select: none; padding: 4px 6px;
+  font-family: ui-monospace, monospace;
+}
+.externalCallerRing {
+  width: 54px; height: 54px; border-radius: 50%;
+  border: 3px solid var(--accent);
+  box-shadow: inset 0 0 0 5px var(--background), inset 0 0 0 8px rgba(122, 162, 255, 0.45);
+  background: var(--surfaceRaised);
+}
+.externalCallerLabel { font-size: 12px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
+.externalCallerKind { font-size: 10px; text-transform: uppercase; color: var(--muted); }
+.externalCallerData { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.externalCaller.selected .externalCallerRing { border-color: var(--amber); box-shadow: 0 0 0 2px var(--amber), 0 0 18px rgba(224, 176, 92, 0.45), inset 0 0 0 5px var(--background); }
+.externalCaller-live .externalCallerRing { border-color: var(--okGreen); animation: livePulse 1s ease-out 3; }
+.externalCaller-live .externalCallerData { color: var(--okGreen); }
+.externalCaller-error .externalCallerRing { border-color: var(--errorRed); animation: liveErrorPulse 1s ease-out 3; }
+.externalCaller-error .externalCallerData { color: var(--errorRed); }
+.externalCaller-ran .externalCallerRing { border-color: var(--okGreen); }
+.wire.externalWire { stroke-dasharray: 7 5; opacity: 0.9; }
+.wire.externalWireRan { stroke: var(--okGreen); }
+.externalCallerPanel { border-top: 1px solid var(--border); padding-bottom: 10px; }
+.externalCallerPanel .panelHeading { justify-content: space-between; }
+
 .wire.chainWire { stroke: var(--amber); stroke-width: 3.5; opacity: 1; }
 .wire.chainCandidateWire { stroke: var(--okGreen); stroke-width: 3.5; opacity: 1; stroke-dasharray: 7 5; }
 /* Live hit wins over selected/chain borders while it pulses (3s), so a
