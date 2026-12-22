@@ -366,11 +366,16 @@ function legacyDraftDisplay(text: string): string {
 // request, else one recovered from a legacy draft template, else the
 // text itself. The full prompt stays in text for the agent/history.
 export function stripDSML(text: string): string {
-  return text.replace(/<\s*[|｜]\s*DSML[\s\S]*?(?:<\s*\/\s*[|｜]\s*DSML\s*[|｜]\s*calls\s*>|$)/g, "").trim();
+  // Spaced variant included: "< | DSML | calls> ... </ | DSML | calls>".
+  return text
+    .replace(/<\s*\/?\s*[|｜]\s*DSML[\s\S]*?(?:<\s*\/\s*[|｜]\s*DSML\s*[|｜]\s*calls\s*>|$)/g, "")
+    .trim();
 }
 export function chatDisplayText(entry: ChatDisplayEntry): string {
   const display = entry.displayText?.trim();
-  if (display) return cleanDuplicatedDraftDisplay(display);
+  // Stored display text can carry leaked DSML from a streamed turn;
+  // strip it here too, not only on the raw-text path.
+  if (display) return stripDSML(cleanDuplicatedDraftDisplay(display));
   return stripDSML(legacyDraftDisplay(entry.text.trim()) || entry.text);
 }
 
