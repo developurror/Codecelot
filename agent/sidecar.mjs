@@ -660,10 +660,11 @@ async function startProcess(project, dir, script, command) {
   }
   const label = script ? `npm run ${script}` : manualCommand;
   const running = [...processes.values()].filter((entry) => entry.status === "running");
-  if (running.some((entry) => entry.project === project && entry.dir === dir &&
-      entry.script === script && entry.command === manualCommand)) {
-    throw new Error(`"${label}" is already running for this project`);
-  }
+  const existing = running.find((entry) => entry.project === project && entry.dir === dir &&
+      entry.script === script && entry.command === manualCommand);
+  // Starting what is already running is not an error: hand back the
+  // live process so the caller reuses it (no new checkpoint either).
+  if (existing) return { entry: existing, alreadyRunning: true };
   if (running.length >= maxProcesses) throw new Error(`at most ${maxProcesses} project processes at once; stop one first`);
   const checkpoint = await makeCheckpoint(project, `before ${label}`);
   const child = script
@@ -702,7 +703,7 @@ async function startProcess(project, dir, script, command) {
     entry.exitCode = code;
   });
   processes.set(entry.id, entry);
-  return entry;
+  return { entry, alreadyRunning: false };
 }
 
 // stopProcess kills the whole process group and waits until it has
@@ -1720,8 +1721,8 @@ const server = createServer(async (request, response) => {
       sendJson(response, 200, { ...result, checkpoint });
     } else if (request.method === "POST" && url.pathname === "/process/start") {
       const body = await readBody(request);
-      const entry = await startProcess(body.project, String(body.dir || ""), String(body.script || ""), String(body.command || ""));
-      sendJson(response, 200, { process: processView(entry), checkpoint: entry.checkpoint });
+      const { entry, alreadyRunning } = await startProcess(body.project, String(body.dir || ""), String(body.script || ""), String(body.command || ""));
+      sendJson(response, 200, { process: processView(entry), checkpoint: entry.checkpoint, alreadyRunning });
     } else if (request.method === "POST" && url.pathname === "/process/stop") {
       const body = await readBody(request);
       sendJson(response, 200, { process: processView(await stopProcess(body.id)) });

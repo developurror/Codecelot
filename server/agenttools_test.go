@@ -18,12 +18,13 @@ import (
 // terminal runs. It records calls and the demo file's content at
 // checkpoint time, so tests can prove the checkpoint came first.
 type fakeSidecar struct {
-	mu            sync.Mutex
-	calls         []string
-	bodies        []map[string]any
-	checkpointAt  string
-	processStatus string
-	projectFile   string
+	mu             sync.Mutex
+	calls          []string
+	bodies         []map[string]any
+	checkpointAt   string
+	processStatus  string
+	alreadyRunning bool
+	projectFile    string
 }
 
 func (fake *fakeSidecar) handler() http.Handler {
@@ -61,7 +62,8 @@ func (fake *fakeSidecar) handler() http.Handler {
 					"id": float64(7), "status": "running", "logs": "starting\n",
 					"script": body["script"], "command": body["command"], "dir": body["dir"],
 				},
-				"checkpoint": map[string]any{"id": "cp-2"},
+				"checkpoint":     map[string]any{"id": "cp-2"},
+				"alreadyRunning": fake.alreadyRunning,
 			})
 		case "/process":
 			status := fake.processStatus
@@ -457,6 +459,18 @@ func TestProjectCommandsAndStatus(t *testing.T) {
 	if err != nil || !strings.Contains(result.Summary, "npm run dev in client is running") {
 		t.Fatalf("script command: %+v %v", result, err)
 	}
+	// Starting the same script again reuses the live process:
+	// success with a restart note, never a FAILED check.
+	fake.alreadyRunning = true
+	result, err = config.executeAgentTool(ctx, "demo", "run_command", map[string]any{
+		"script": "dev", "dir": "client",
+	})
+	if err != nil || !strings.Contains(result.Summary, "already running (process 7); reusing it") ||
+		result.Status == "failed" || strings.Contains(result.Summary, "FAILED") ||
+		result.Checkpoint != nil {
+		t.Fatalf("already running reuse: %+v %v", result, err)
+	}
+	fake.alreadyRunning = false
 	result, err = config.executeAgentTool(ctx, "demo", "project_status", map[string]any{})
 	if err != nil || !strings.Contains(result.Summary, "checkpoints") {
 		t.Fatalf("status: %+v %v", result, err)

@@ -2463,8 +2463,9 @@ func (config serverConfig) startProjectProcess(ctx context.Context, project, too
 	}
 	process, _ := reply["process"].(map[string]any)
 	checkpoint := reply["checkpoint"]
+	alreadyRunning, _ := reply["alreadyRunning"].(bool)
 	finished := false
-	if waitSeconds > 0 && process != nil {
+	if waitSeconds > 0 && process != nil && !alreadyRunning {
 		if id, ok := process["id"].(float64); ok {
 			if waited, done := config.waitForProcess(ctx, project, id, waitSeconds); waited != nil {
 				process = waited
@@ -2476,6 +2477,24 @@ func (config serverConfig) startProjectProcess(ctx context.Context, project, too
 		if logs, ok := process["logs"].(string); ok {
 			process["logs"] = tailText(logs, 8000)
 		}
+	}
+	if alreadyRunning {
+		// Reuse is success, not a failed check, and no checkpoint
+		// was made: the process may predate the latest edits, so
+		// say how to restart it instead of claiming verification.
+		id := any(nil)
+		if process != nil {
+			id = process["id"]
+		}
+		return readToolResult{
+			Tool: tool,
+			Summary: fmt.Sprintf("%s is already running (process %v); reusing it, no new process or checkpoint. "+
+				"It may predate your latest edits: stop_command %v then run again to restart with new code, "+
+				"or verify_app/monitor_health to check what it serves now.", label, id, id),
+			Data: map[string]any{
+				"process": process, "finished": false, "alreadyRunning": true,
+			},
+		}, nil
 	}
 	return readToolResult{
 		Tool: tool,
@@ -2527,7 +2546,7 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 		if result.Edited {
 			recordAgentEdit(project)
 		}
-		if verificationTools[name] {
+		if verificationTools[name] && !resultAlreadyRunning(result) {
 			if passed, why := checkPassed(name, result); passed {
 				result.Status = "passed"
 			} else if strings.Contains(why, "nothing was checked") {
