@@ -286,3 +286,19 @@ export function layoutExternalCallers(
   }
   return layout;
 }
+
+// callerTargetBlock: the block a Jump to caller should land on —
+// the named caller block when known, else the smallest block
+// enclosing the call line. Null for top-level wiring / listeners
+// (no caller method exists; jump lands on the wiring line itself).
+export function callerTargetBlock(
+  blocks: CodeBlock[],
+  caller: Pick<ExternalCaller, "callerName" | "callerLine">,
+): CodeBlock | null {
+  if (caller.callerName) {
+    const named = blocks.find((block) => block.name === caller.callerName);
+    if (named) return named;
+  }
+  if (!caller.callerLine) return null;
+  return enclosingBlock(blocks, caller.callerLine);
+}

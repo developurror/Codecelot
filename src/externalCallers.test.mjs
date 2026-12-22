@@ -82,3 +82,13 @@ test("layout: incoming above, outgoing below, saved drag wins", () => {
     { x: 900, y: 900, direction: "incoming" });
   assert.ok(!externalCallerLayoutKey(callers[0]).includes(":" + "1"), "no line numbers in key");
 });
+
+import { callerTargetBlock } from "./externalCallers.ts";
+
+test("jump target: named caller, enclosing block, wiring null", () => {
+  const blocks = parseBlocks(appJs, "public/app.js");
+  const guard = blocks.find((block) => block.name === "guard");
+  assert.equal(callerTargetBlock(blocks, { callerName: "guard", callerLine: 1 }).name, "guard");
+  assert.equal(callerTargetBlock(blocks, { callerName: "", callerLine: guard.startLine }).name, "guard");
+  assert.equal(callerTargetBlock(blocks, { callerName: "", callerLine: blocks.length + 100 }), null);
+});
