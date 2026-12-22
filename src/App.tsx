@@ -2980,6 +2980,7 @@ export function App() {
       setEditorMode("whole");
       setSelectedBlockId("");
       setSelectedGroupId("");
+      setSelectedExternalCallerId("");
       setSelectedTreePath(path);
     },
     [],
@@ -10233,7 +10234,10 @@ export function App() {
   // starting point from outside it (route, other file, wiring).
   const externalCallers = useMemo(
     () => currentFile && blocks.length
+      // Only circles whose entry block is in the open file: a stale
+      // list from the previous file must never render here.
       ? findExternalCallers(blocks, treeSourceFiles, currentFile)
+        .filter((caller) => blocks.some((block) => block.id === caller.entryBlockId))
       : [],
     [blocks, treeSourceFiles, currentFile],
   );
@@ -13054,7 +13058,7 @@ export function App() {
                   const bend = Math.max(40, Math.abs(endY - startY) / 2);
                   return (
                     <path
-                      key={`wire-${caller.id}`}
+                      key={`wire-${currentFile}::${caller.id}`}
                       d={`M ${startX} ${startY} C ${startX} ${startY + bend}, ${endX} ${endY - bend}, ${endX} ${endY}`}
                       className={["wire externalWire", caller.id === selectedExternalCallerId || caller.entryBlockId === selectedBlockId ? "externalWireSelected" : "", state === "live" ? "liveWire" : state === "error" ? "liveWireError" : state === "ran" ? "externalWireRan" : ""].filter(Boolean).join(" ")}
                     >
@@ -13336,7 +13340,7 @@ export function App() {
                   blockResults[caller.entryBlockId]);
                 return (
                   <article
-                    key={caller.id}
+                    key={`${currentFile}::${caller.id}`}
                     className={["externalCaller", `externalCaller-${state}`, `externalCaller-${position.direction}`,
                       caller.id === selectedExternalCallerId ? "selected" : "", caller.entryBlockId === selectedBlockId ? "linked" : ""].filter(Boolean).join(" ")}
                     style={{ left: position.x, top: position.y }}

@@ -110,3 +110,25 @@ test("endpoint jump follows api POST to server handler; layout slots never overl
   const spots = Object.values(layout).map(p=>`${p.x},${p.y}`);
   assert.equal(new Set(spots).size, spots.length);
 });
+
+test("caller ids unique across same-line methods and across files", () => {
+  const dispatch = `
+function sendJson(res, status, payload) { res.end(JSON.stringify(payload)); }
+export function handleApi(req, res) {
+  if (req.method === 'PATCH' || req.method === 'PUT') { sendJson(res, 200, {}); }
+}
+`;
+  const files = [
+    { path: "public/app.js", text: appJs },
+    { path: "src/server.js", text: dispatch },
+  ];
+  const serverCallers = findExternalCallers(parseBlocks(dispatch, "src/server.js"), files, "src/server.js");
+  const ids = serverCallers.map((caller) => caller.id);
+  assert.equal(new Set(ids).size, ids.length, `duplicate ids: ${ids.join(", ")}`);
+  assert.ok(serverCallers.some((caller) => caller.label === "PATCH"));
+  assert.ok(serverCallers.some((caller) => caller.label === "PUT"));
+  const appCallers = findExternalCallers(parseBlocks(appJs, "public/app.js"), files, "public/app.js");
+  assert.ok(appCallers.every((caller) => caller.id.startsWith("public/app.js::")));
+  assert.ok(serverCallers.every((caller) => caller.id.startsWith("src/server.js::")));
+  assert.equal(appCallers.filter((caller) => ids.includes(caller.id)).length, 0);
+});
