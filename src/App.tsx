@@ -70,6 +70,7 @@ import {
   segmentsFromText,
   summarizeToolCalls,
   toolCallDetail,
+  toolCallDiagnostics,
   withChatDisplayText,
   type ChatPart,
   type ChatStreamEvent,
@@ -11776,7 +11777,7 @@ export function App() {
                   : chatEntries.map((entry, entryIndex) => (entry.parts ?? []).filter((part) => part.kind === "tools").map((part, partIndex) => (
                     <details key={`${entryIndex}-${partIndex}`} className={`toolGroup ${part.calls.some((call) => call.status === "failed") ? "logBad" : part.calls.some((call) => call.status === "running") ? "logWarn" : "logOk"}`} open>
                       <summary>{summarizeToolCalls(part.calls)}</summary>
-                      <ul>{part.calls.filter((call) => agentLogFilter === "all" || (agentLogFilter === "bad" ? call.status === "failed" : agentLogFilter === "warn" ? call.status === "running" : call.status !== "failed" && call.status !== "running")).map((call, callIndex) => <li key={callIndex} className={call.status === "failed" ? "logBad" : call.status === "running" ? "logWarn" : "logOk"}>{toolCallDetail(call)}{checkpointIdOf(call) ? <span style={{ display: "block", color: "var(--muted)", fontSize: 11 }}>Checkpoint {checkpointIdOf(call)} — Restore in Chat ▸ Checkpoints</span> : null}</li>)}</ul>
+                      <ul>{part.calls.filter((call) => agentLogFilter === "all" || (agentLogFilter === "bad" ? call.status === "failed" : agentLogFilter === "warn" ? call.status === "running" : call.status !== "failed" && call.status !== "running")).map((call, callIndex) => <li key={callIndex} className={call.status === "failed" ? "logBad" : call.status === "running" ? "logWarn" : "logOk"}>{toolCallDetail(call)}{checkpointIdOf(call) ? <span style={{ display: "block", color: "var(--muted)", fontSize: 11 }}>Checkpoint {checkpointIdOf(call)} — Restore in Chat ▸ Checkpoints</span> : null}{call.status === "failed" && toolCallDiagnostics(call).length ? <details style={{ fontSize: 11 }}><summary>diagnostics</summary>{toolCallDiagnostics(call).map((line) => <span key={line} style={{ display: "block", color: "var(--muted)" }}>{line}</span>)}</details> : null}</li>)}</ul>
                     </details>
                   )))}
               </div>

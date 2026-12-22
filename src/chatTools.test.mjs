@@ -14,6 +14,7 @@ import {
   segmentsFromText,
   summarizeToolCalls,
   toolCallDetail,
+  toolCallDiagnostics,
   withChatDisplayText,
 } from "./chatTools.ts";
 
@@ -265,4 +266,24 @@ test("agent performance splits turn tokens evenly across its tool calls", () => 
     { name: "read_file", total: 3, failed: 1, tokens: 67 },
     { name: "edit_file", total: 1, failed: 0, tokens: 33 },
   ]);
+});
+
+test("failed call diagnostics show arguments, duration, repeat attempt", () => {
+  assert.deepEqual(toolCallDiagnostics({
+    title: "set_plan", status: "failed",
+    argsSummary: 'items=["a", … 2 items]', durationMs: 1234, attempt: 2,
+  }), [
+    'arguments: items=["a", … 2 items]',
+    "duration: 1.2s",
+    "attempt 2 — identical to an earlier call this turn",
+  ]);
+  assert.deepEqual(toolCallDiagnostics({ title: "read_file", durationMs: 42, attempt: 1 }), ["duration: 42ms"]);
+  assert.deepEqual(toolCallDiagnostics({ title: "read_file" }), []);
+  // Diagnostics survive the running -> failed merge.
+  const merged = dedupeToolCalls([
+    { id: "x", toolCallId: "x", title: "run_command", status: "running" },
+    { id: "y", toolCallId: "x", title: "run_command", status: "failed", argsSummary: 'command="npm test"', durationMs: 500, attempt: 3 },
+  ]);
+  assert.equal(merged[0].argsSummary, 'command="npm test"');
+  assert.equal(merged[0].attempt, 3);
 });

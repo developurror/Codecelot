@@ -1821,6 +1821,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	limitHit := false
 	lastToolFailed := false
 	repeatCounts := map[string]int{}
+	attemptCounts := map[string]int{}
 	capacityWaits := 0
 	if resumeState != nil {
 		toolEvents = resumeState.toolEvents
@@ -2231,8 +2232,13 @@ candidateLoop:
 			}{}
 			for _, call := range calls {
 				toolCallsMade++
+				callStarted := time.Now()
+				repeatKey := call.Name + "\x00" + call.Arguments
+				attemptCounts[repeatKey]++
 				event := map[string]any{
 					"id": call.ID, "name": call.Name, "title": call.Name, "status": "completed",
+					"argsSummary": summarizeToolArguments(call.Arguments),
+					"attempt":     attemptCounts[repeatKey],
 				}
 				stream.emit(map[string]any{"type": "tool", "tool": map[string]any{
 					"id": call.ID, "toolCallId": call.ID, "name": call.Name,
@@ -2257,7 +2263,6 @@ candidateLoop:
 					if strings.TrimSpace(call.Arguments) != "" {
 						argsErr = json.Unmarshal([]byte(call.Arguments), &arguments)
 					}
-					repeatKey := call.Name + "\x00" + call.Arguments
 					repeatCounts[repeatKey]++
 					var result readToolResult
 					var toolErr error
@@ -2364,6 +2369,7 @@ candidateLoop:
 						failed                  bool
 					}{content, fmt.Sprint(event["status"]), fmt.Sprint(event["detail"]), lastToolFailed}
 				}
+				event["durationMs"] = time.Since(callStarted).Milliseconds()
 				diagRecordTool(call.Name, event["status"] == "failed")
 				toolEvents = append(toolEvents, event)
 				stream.emit(map[string]any{"type": "tool", "tool": event})
