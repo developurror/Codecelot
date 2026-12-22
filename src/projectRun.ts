@@ -38,7 +38,7 @@ export interface RunProcessState {
   logs: string;
 }
 
-export type RunStatusKind = "idle" | "booting" | "running" | "crashed" | "stopped" | "installed";
+export type RunStatusKind = "idle" | "booting" | "running" | "stopping" | "crashed" | "stopped" | "installed";
 
 export interface RunStatus {
   kind: RunStatusKind;
@@ -170,6 +170,12 @@ export function runStatusOf(
       message: process.exitCode !== null ? `Exited with code ${process.exitCode}.` : "The command failed.",
       errorLines: lastLogLines(process.logs, 4),
     };
+  }
+  if (process.status === "stopping") {
+    // Not "Not running": the group is being killed and verified.
+    // Showing idle here made a slow stop look like a restart when
+    // the status flipped back.
+    return { kind: "stopping", label: "Stopping", message: "Killing the whole process tree…", errorLines: [] };
   }
   if (process.status === "stopped") {
     return { kind: "stopped", label: "Stopped", message: "Stopped from Codecelot.", errorLines: [] };

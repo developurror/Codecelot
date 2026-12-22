@@ -5533,8 +5533,14 @@ export function App() {
       left.trim().replace(/\/+$/, "") === right.trim().replace(/\/+$/, "");
     const monitorUpFor = (url: string) =>
       url && sameUrl(url, monitorUrl) ? monitorHealth?.up ?? null : null;
-    const latestProcess = (match: (entry: AgentProcess) => boolean) =>
-      [...agentProcesses].sort((left, right) => right.id - left.id).find(match);
+    // Prefer a live duplicate over a newer stopped entry: stopping
+    // one copy while another still serves must keep showing Running
+    // with a Stop button, not "Not running" over a live port.
+    const latestProcess = (match: (entry: AgentProcess) => boolean) => {
+      const sorted = [...agentProcesses].sort((left, right) => right.id - left.id);
+      return sorted.find((entry) => match(entry) && (entry.status === "running" || entry.status === "stopping"))
+        ?? sorted.find(match);
+    };
     const renderRunStatus = (status: RunStatus, startError: string) => (
       <>
         <p className={`runStatus runStatus-${status.kind}`} role="status">
@@ -5603,7 +5609,7 @@ export function App() {
             </div>
             {installTargets.map((target) => {
               const latest = latestProcess((entry) => entry.command === target.command && entry.dir === target.dir);
-              const running = latest?.status === "running" ? latest : undefined;
+              const running = latest?.status === "running" || latest?.status === "stopping" ? latest : undefined;
               const status = installStatusOf(latest, {
                 starting: startingRunKey === target.id,
                 installed: target.installed,
@@ -5667,7 +5673,7 @@ export function App() {
           const latest = config.kind === "package"
             ? latestProcess((entry) => entry.script === config.script && entry.dir === config.dir && !entry.command)
             : undefined;
-          const running = latest?.status === "running" ? latest : undefined;
+          const running = latest?.status === "running" || latest?.status === "stopping" ? latest : undefined;
           const monitorUp = monitorUpFor(config.url);
           const status: RunStatus = config.kind === "package"
             ? runStatusOf(latest, { starting: startingRunKey === config.id, monitorUp })
@@ -5708,7 +5714,7 @@ export function App() {
         </div>
         {manualCommands.map((entry) => {
           const latest = latestProcess((item) => item.command === entry.command && item.dir === entry.dir);
-          const running = latest?.status === "running" ? latest : undefined;
+          const running = latest?.status === "running" || latest?.status === "stopping" ? latest : undefined;
           const status = runStatusOf(latest, {
             starting: startingRunKey === entry.id,
             monitorUp: monitorUpFor(entry.url),

@@ -665,6 +665,12 @@ async function startProcess(project, dir, script, command) {
   // Starting what is already running is not an error: hand back the
   // live process so the caller reuses it (no new checkpoint either).
   if (existing) return { entry: existing, alreadyRunning: true };
+  // Starting a twin while the old one is still stopping frees no
+  // port and looks like the stop restarted it; refuse plainly.
+  const stopping = [...processes.values()].find((entry) => entry.status === "stopping" &&
+      entry.project === project && entry.dir === dir &&
+      entry.script === script && entry.command === manualCommand);
+  if (stopping) throw new Error(`${label} is still stopping; wait a moment and try again`);
   if (running.length >= maxProcesses) throw new Error(`at most ${maxProcesses} project processes at once; stop one first`);
   const checkpoint = await makeCheckpoint(project, `before ${label}`);
   const child = script
@@ -722,15 +728,37 @@ async function stopProcess(id) {
     try { process.kill(-entry.child.pid, signal); return true; } catch { /* group gone */ }
     try { return entry.child.kill(signal); } catch { return false; }
   };
-  const groupAlive = () => {
+  // A zombie is dead: its port is free and SIGKILL cannot clear it.
+  // Dev servers leave zombie grandchildren (vite/esbuild, tsx watch)
+  // adopted by this sidecar as container PID 1, which Node does not
+  // reap; kill(-pgid, 0) then reports the group alive forever, stop
+  // "fails", and the card flips back to Running. Scan /proc and only
+  // count live (non-zombie) group members.
+  const groupAlive = async () => {
+    try {
+      const pids = await readdir("/proc");
+      let sawGroup = false;
+      for (const pid of pids) {
+        if (!/^\d+$/.test(pid)) continue;
+        let statText;
+        try { statText = await readFile(`/proc/${pid}/stat`, "utf8"); } catch { continue; }
+        // comm in parens may contain spaces/parens; fields after the
+        // last ")" are: state ppid pgrp ...
+        const fields = statText.slice(statText.lastIndexOf(")") + 2).split(" ");
+        if (Number(fields[2]) !== entry.child.pid) continue;
+        sawGroup = true;
+        if (fields[0] !== "Z" && fields[0] !== "X") return true;
+      }
+      if (sawGroup) return false; // only zombies left: really stopped
+    } catch { /* no /proc: fall through to the signal probe */ }
     try { process.kill(-entry.child.pid, 0); return true; } catch { return false; }
   };
   const waitGroupGone = async (ms) => {
     const deadline = Date.now() + ms;
-    while (groupAlive() && Date.now() < deadline) {
+    while (await groupAlive() && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    return !groupAlive();
+    return !await groupAlive();
   };
   entry.stopPromise = (async () => {
     signalGroup("SIGTERM");
@@ -738,7 +766,7 @@ async function stopProcess(id) {
       signalGroup("SIGKILL");
       await waitGroupGone(3000);
     }
-    if (!groupAlive()) {
+    if (!await groupAlive()) {
       entry.status = "stopped";
     } else {
       // Honest state: still alive after SIGKILL (unkillable wait,

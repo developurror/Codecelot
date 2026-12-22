@@ -121,6 +121,10 @@ test("run status: stopped and finished are neutral, unknown is idle", () => {
   assert.equal(finished.kind, "stopped");
   assert.equal(finished.label, "Finished");
   assert.equal(runStatusOf({ ...base, status: "mystery", exitCode: null }).kind, "idle");
+  // Stopping is its own state, never idle: idle mid-stop read as a restart.
+  const stopping = runStatusOf({ ...base, status: "stopping", exitCode: null });
+  assert.equal(stopping.kind, "stopping");
+  assert.equal(stopping.label, "Stopping");
 });
 
 test("install targets: lockfile picks manager, node_modules presence reported", () => {

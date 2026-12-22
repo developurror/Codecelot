@@ -51,6 +51,10 @@ services:
   # First harness login, once: docker compose exec agent opencode auth login
   agent:
     profiles: ["agent"]
+    # A real init reaps orphaned grandchildren (vite/esbuild, tsx
+    # watch); Node as PID 1 leaves zombies that made stopped dev
+    # servers look alive forever.
+    init: true
     build:
       context: .
       dockerfile: agent/Dockerfile

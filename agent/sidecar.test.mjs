@@ -379,6 +379,26 @@ test("package script process starts, logs, and stops", async () => {
     // Stopping again is idempotent, not an error.
     const stoppedAgain = await call("POST", "/process/stop", { id: stubborn.body.process.id });
     assert.equal(stoppedAgain.body.process.status, "stopped");
+    // Watcher shape (vite/esbuild, tsx watch): a grandchild dies and
+    // stays a zombie in the group while the parent keeps serving.
+    // A zombie is dead; stop must not wait on it or flip back to
+    // running (the palette-app "Stop restarts it" bug).
+    const zombie = await call("POST", "/process/start", {
+      project: "demo",
+      command: "python3 -c \"import os,time,sys; os.fork() or os._exit(0); print('zombie-parent up', flush=True); time.sleep(60)\"",
+    });
+    assert.equal(zombie.body.process.status, "running");
+    let zombieLogs = "";
+    for (let attempt = 0; attempt < 50 && !zombieLogs.includes("zombie-parent up"); attempt++) {
+      const listed = await call("GET", "/process?project=demo");
+      zombieLogs = listed.body.processes.find((entry) => entry.id === zombie.body.process.id)?.logs ?? "";
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.match(zombieLogs, /zombie-parent up/);
+    const stopStarted = Date.now();
+    const zombieStopped = await call("POST", "/process/stop", { id: zombie.body.process.id });
+    assert.equal(zombieStopped.body.process.status, "stopped");
+    assert.ok(Date.now() - stopStarted < 4000, "stop waited on a zombie grandchild");
   } finally {
     sidecar.kill("SIGKILL");
   }
