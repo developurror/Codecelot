@@ -35,7 +35,7 @@ var permissionClasses = []map[string]any{
 	{"id": "runChecks", "label": "Run checks", "description": "Run unit tests, check rules, and run graph chains in the editor."},
 	{"id": "write", "label": "Write files", "description": "Edit or write project files directly. A checkpoint is made first. Proposals always wait for your Accept."},
 	{"id": "runProject", "label": "Build / Run", "description": "Install dependencies and run project or terminal commands inside the agent container. A checkpoint is made first."},
-	{"id": "destructive", "label": "Destructive", "description": "Delete files, stop processes, and restore checkpoints."},
+	{"id": "destructive", "label": "Destructive", "description": "Delete files (including rm-style terminal commands), stop processes, and restore checkpoints."},
 }
 
 func defaultPermissions() map[string]string {
@@ -139,7 +139,7 @@ func agentToolDefinitions() []readToolDef {
 			Description: "Apply a change now: file+mode+newCode, path+content, or path+oldText+newText. A checkpoint is made before writing and the result carries the diff. Rules are the exception: use propose_change with file .codecelot/rules and a structured rule object, so Accept stores and checks the rule in the editor. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
 			InputSchema: toolSchema(proposalProperties)},
 		readToolDef{Name: "delete_file", Annotations: destructiveAnnotations,
-			Description: "Delete one project file. A checkpoint is made first. Secret files are refused.",
+			Description: "Delete one project file. A checkpoint is made first. Secret files are refused. Use this tool to delete files, never rm or another terminal command: terminal deletes are classed destructive and ask the same way, without the diff.",
 			InputSchema: toolSchema(map[string]any{"path": pathArg}, "path")},
 		readToolDef{Name: "run_tests", Annotations: checkAnnotations,
 			Description: "Run the project's unit tests in the editor (same runner as the Unit tests tab), optionally for one file or block. Results light the graph.",
@@ -203,7 +203,7 @@ func agentToolDefinitions() []readToolDef {
 				"waitSeconds": intArg("Seconds to wait for completion, default 120, max 540"),
 			})},
 		readToolDef{Name: "run_command", Annotations: runAnnotations,
-			Description: "Run a project command in the agent container: a package script (script, optional dir), a manual command line (command), or an argv list (argv, no shell). A checkpoint is made first. Scripts and manual commands keep running unless waitSeconds waits for exit.",
+			Description: "Run a project command in the agent container: a package script (script, optional dir), a manual command line (command), or an argv list (argv, no shell). A checkpoint is made first. Scripts and manual commands keep running unless waitSeconds waits for exit. Destructive commands (rm, git clean, truncating redirection, and similar) are classed destructive and ask first; delete files with delete_file instead.",
 			InputSchema: toolSchema(map[string]any{
 				"script":         stringArg("package.json script name"),
 				"command":        stringArg("Manual command line"),
@@ -213,7 +213,7 @@ func agentToolDefinitions() []readToolDef {
 				"timeoutSeconds": intArg("Kill an argv command after this long, default 60, max 300"),
 			})},
 		readToolDef{Name: "run_terminal_command", Annotations: runAnnotations,
-			Description: "Run one argv command without a shell inside the agent container, confined to the project. A checkpoint is made first.",
+			Description: "Run one argv command without a shell inside the agent container, confined to the project. A checkpoint is made first. Destructive commands (rm, git clean, and similar) are classed destructive and ask first; delete files with delete_file instead.",
 			InputSchema: toolSchema(map[string]any{
 				"argv":           stringListSchema("Command words, for example [\"npm\", \"test\"]"),
 				"dir":            stringArg("Project-relative folder to run in"),
@@ -761,6 +761,12 @@ func (config serverConfig) handlePermissionCheck(response http.ResponseWriter, r
 	if body.Project == "" || body.Summary == "" {
 		writeError(response, http.StatusBadRequest, errors.New("project and summary are required"))
 		return
+	}
+	if body.Class == "runProject" {
+		if reason := destructiveShellReason(body.Summary+" "+body.Detail, nil); reason != "" {
+			body.Class = "destructive"
+			body.Detail = strings.TrimSpace(body.Detail + " Destructive command: " + reason + ".")
+		}
 	}
 	err := config.checkPermission(request.Context(), body.Project, body.Tool, body.Class, body.Summary, body.Detail, body.Diff)
 	if err != nil {
@@ -1724,7 +1730,8 @@ type preparedTool struct {
 	summary        string
 	detail         string
 	diff           string
-	skipPermission bool // already-done idempotent work needs no prompt
+	class          string // permission class override, empty keeps the tool class
+	skipPermission bool   // already-done idempotent work needs no prompt
 	run            func() (readToolResult, error)
 }
 
@@ -1862,9 +1869,17 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 			}
 			summary = "Run graph chain: " + strings.Join(names, " → ")
 		}
+		class, detail := "", "Runs in the open editor, same runner as the tabs. Results light the graph."
+		if name == "run_native_tests" {
+			if reason := destructiveShellReason(argString(args, "command"),
+				projectPathExists(projectRoot, argString(args, "dir"))); reason != "" {
+				class = "destructive"
+				detail = "Destructive command: " + reason + ". Delete files with delete_file instead of a terminal command."
+			}
+		}
 		return preparedTool{
 			summary: summary,
-			detail:  "Runs in the open editor, same runner as the tabs. Results light the graph.",
+			detail:  detail, class: class,
 			run: func() (readToolResult, error) {
 				result, err := config.runBrowserJob(ctx, project, name, args)
 				if err != nil {
@@ -2005,9 +2020,14 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 			}
 			timeoutSeconds := argInt(args, "timeoutSeconds", 60, 1, 300)
 			label := strings.Join(argv, " ")
+			class, detail := "", "Runs without a shell inside the agent container. A checkpoint is made first."
+			if reason := runCommandDestructiveReason(projectRoot, dir, argv, "", ""); reason != "" {
+				class = "destructive"
+				detail = "Destructive command: " + reason + ". A checkpoint is made first. Delete files with delete_file instead of a terminal command."
+			}
 			return preparedTool{
 				summary: "Run command: " + label,
-				detail:  "Runs without a shell inside the agent container. A checkpoint is made first.",
+				detail:  detail, class: class,
 				run: func() (readToolResult, error) {
 					reply, err := config.sidecarCall(ctx, http.MethodPost, "/run", map[string]any{
 						"project": project, "command": argv, "dir": dir,
@@ -2046,9 +2066,14 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 		if dir != "" {
 			label += " in " + dir
 		}
+		class, detail := "", "Runs inside the agent container. A checkpoint is made first."
+		if reason := runCommandDestructiveReason(projectRoot, dir, nil, script, command); reason != "" {
+			class = "destructive"
+			detail = "Destructive command: " + reason + ". A checkpoint is made first. Delete files with delete_file instead of a terminal command."
+		}
 		return preparedTool{
 			summary: "Run command: " + label,
-			detail:  "Runs inside the agent container. A checkpoint is made first.",
+			detail:  detail, class: class,
 			run: func() (readToolResult, error) {
 				return config.startProjectProcess(ctx, project, name, dir, script, command, label, waitSeconds)
 			},
@@ -2690,6 +2715,9 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 		return finish(readToolResult{}, err)
 	}
 	if !prepared.skipPermission {
+		if prepared.class != "" {
+			class = prepared.class
+		}
 		if err := config.checkPermission(ctx, project, name, class, prepared.summary, prepared.detail, prepared.diff); err != nil {
 			return finish(readToolResult{}, err)
 		}
