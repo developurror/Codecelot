@@ -153,6 +153,7 @@ import {
 import { translateCodeBody } from "./codeProof.ts";
 import { adaptedRunInput, buildMockEnvironment, collectMockNames, mockInputForBlock, type MockSpec } from "./mocks.ts";
 import { findEntryPoints, reachableBlocks, type EntryPoint } from "./entryPoints.ts";
+import { externalCallerState, findExternalCallers, type ExternalCaller } from "./externalCallers.ts";
 import {
   applyFileBasics,
   buildConnections,
@@ -932,6 +933,10 @@ export function App() {
   // Entry-point pick: when a file has several starting points, Run
   // graph highlights them and waits for the user to click one.
   const [entryPick, setEntryPick] = useState<EntryPoint[]>([]);
+  // Selected external caller circle (Luna-style): click shows its
+  // incoming/outgoing data in the Debugger panel; Ctrl+click jumps
+  // to the caller's definition/file like peek definition.
+  const [selectedExternalCallerId, setSelectedExternalCallerId] = useState("");
   const [capturedEvents, setCapturedEvents] = useState<LiveRequestEvent[]>([]);
   // Capture diagnostics: total preview events the sidecar has recorded
   // (its latest id) and the last poll error, so "none captured" is
@@ -3369,7 +3374,7 @@ export function App() {
     const graph = graphRef.current;
     if (!graph || blocks.length === 0) return;
     const points = blocks.map((block) => positions[block.id] ?? { x: 40, y: 40 });
-    const minX = Math.min(...points.map((point) => point.x)) - 24;
+    const minX = Math.min(...points.map((point) => point.x)) - 24 - (blocks.some((block) => entryPick.some((entry) => entry.blockId === block.id)) ? 0 : 215);
     const minY = Math.min(...points.map((point) => point.y)) - 24;
     const maxX = Math.max(...points.map((point) => point.x + 300));
     const maxY = Math.max(...points.map((point) => point.y + 280));
@@ -6949,6 +6954,50 @@ export function App() {
     );
   }
 
+  // External caller detail: data in, data back out, and how it
+  // changes across the chain (run input -> entry output when known).
+  function renderExternalCaller() {
+    const caller = selectedExternalCaller;
+    if (!caller) return null;
+    const result = blockResults[caller.entryBlockId];
+    const live = lastLive && lastLive.matches.some(
+      (match) => match.file === currentFile && match.blockName === caller.entryBlockName)
+      ? lastLive : null;
+    return (
+      <div className="externalCallerPanel">
+        <div className="panelHeading">
+          <span>◯ {caller.label} → {caller.entryBlockName}</span>
+          <button type="button" className="graphScopeButton" title="Close external caller detail" onClick={() => setSelectedExternalCallerId("")}>✕</button>
+        </div>
+        <p className="panelText">
+          External caller ({caller.kind}) of starting point {caller.entryBlockName} ({caller.entryLabel})
+          {caller.callerFile ? <> at {caller.callerFile}:{caller.callerLine}</> : null}.
+          Ctrl+click the circle to jump to the caller.
+        </p>
+        {caller.callText ? <pre className="previewOutput">{caller.callText}</pre> : null}
+        <span className="runPanelLabel">Incoming data</span>
+        <pre className="previewOutput">{live
+          ? `${liveEventLabel(live.event)}${live.event.requestBody !== undefined ? `\n${displayValue(live.event.requestBody, 1000)}` : ""}`
+          : result ? displayValue(result.input, 1000) : caller.incoming}</pre>
+        <span className="runPanelLabel">Outgoing data</span>
+        <pre className="previewOutput">{live
+          ? `${live.event.status}${live.event.responseBody !== undefined ? `\n${displayValue(live.event.responseBody, 1000)}` : ""}`
+          : result
+            ? result.skipped ? `not probed: ${result.skipped}`
+              : result.ok ? displayValue(result.output, 1000) : `✕ ${result.error}`
+            : caller.outgoing}</pre>
+        <p className="panelText">{caller.outgoing}. Run graph or use the app and this panel shows the real values crossing the circle.</p>
+        {caller.callerFile ? (
+          <div className="panelActions">
+            <button type="button" title="Open the caller's file at the call site, graph included" onClick={() => jumpToExternalCaller(caller)}>
+              <i className="fa-solid fa-arrow-up-right-from-square" aria-hidden="true" /> Jump to caller
+            </button>
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
   function renderChainPanel() {
     const heading = (
       <div className="panelHeading">
@@ -6998,6 +7047,7 @@ export function App() {
           <div className="runPanel chainPanel">
             {heading}
             {graphRunControls}
+            {renderExternalCaller()}
             {chainNote ? <p className="runFieldError">{chainNote}</p> : null}
           </div>
           {renderDebuggerPanel()}
@@ -7016,6 +7066,7 @@ export function App() {
       <div className="runPanel chainPanel">
         {heading}
         {graphRunControls}
+        {renderExternalCaller()}
         <ol className="chainList">
           {chainBlocks.map((block, index) => {
             const step = chainResults[index];
@@ -10057,6 +10108,39 @@ export function App() {
       findEntryPoints(entry.blocks, treeSourceFiles, entry.file)),
     [allBlocksByFile, treeSourceFiles],
   );
+  // External caller circles for the open file: who calls each
+  // starting point from outside it (route, other file, wiring).
+  const externalCallers = useMemo(
+    () => currentFile && blocks.length
+      ? findExternalCallers(blocks, treeSourceFiles, currentFile)
+      : [],
+    [blocks, treeSourceFiles, currentFile],
+  );
+  const selectedExternalCaller = externalCallers.find(
+    (caller) => caller.id === selectedExternalCallerId) ?? null;
+  // Circle position: left of its entry box, stacked per entry.
+  function externalCallerPosition(caller: ExternalCaller) {
+    const entryPosition = positions[caller.entryBlockId] ?? { x: 40, y: 40 };
+    const index = externalCallers
+      .filter((entry) => entry.entryBlockId === caller.entryBlockId)
+      .indexOf(caller);
+    return { x: entryPosition.x - 215, y: entryPosition.y + 10 + index * 118 };
+  }
+  // Ctrl+click a circle: navigate to the caller's file/line and its
+  // graph (block scope), like peek definition's Jump. Plain click
+  // only selects and shows data; it never moves the editor.
+  function jumpToExternalCaller(caller: ExternalCaller) {
+    if (!caller.callerFile) {
+      setDebuggerRunNote({ ok: true, text: `${caller.label} calls ${caller.entryBlockName} from outside the project — no definition here to jump to.` });
+      return;
+    }
+    changeScope("block", "", "");
+    void jumpToLocation(caller.callerFile, Math.max(0, caller.callerLine - 1), 0);
+    setDebuggerRunNote({
+      ok: true,
+      text: `Caller of ${caller.entryBlockName}: ${caller.label} at ${caller.callerFile}:${caller.callerLine}. Back on the scope bar returns.`,
+    });
+  }
   // changeScope is the one way scope level changes: it records the
   // delve trail and per-scope selection, and never touches run
   // results, chain, or entry pick, so down-and-back is lossless.
@@ -12769,6 +12853,25 @@ export function App() {
                     />
                   );
                 })}
+                {externalCallers.map((caller) => {
+                  const from = externalCallerPosition(caller);
+                  const to = positions[caller.entryBlockId] ?? { x: 40, y: 40 };
+                  const state = externalCallerState(
+                    caller, liveHits[`${currentFile}::${caller.entryBlockId}`],
+                    blockResults[caller.entryBlockId]);
+                  const startX = from.x + 92; const startY = from.y + 46;
+                  const endX = to.x; const endY = to.y + 90;
+                  const bend = Math.max(40, Math.abs(endX - startX) / 2);
+                  return (
+                    <path
+                      key={`wire-${caller.id}`}
+                      d={`M ${startX} ${startY} C ${startX + bend} ${startY}, ${endX - bend} ${endY}, ${endX} ${endY}`}
+                      className={["wire externalWire", state === "live" ? "liveWire" : state === "error" ? "liveWireError" : state === "ran" ? "externalWireRan" : ""].filter(Boolean).join(" ")}
+                    >
+                      <title>{caller.label} → {caller.entryBlockName}: {caller.incoming}</title>
+                    </path>
+                  );
+                })}
               </svg>
               {metadata.groups.filter((group) => group.file === currentFile).map((group) => {
                 const memberBlocks = blocks.filter((block) => group.members.includes(block.name));
@@ -13020,6 +13123,32 @@ export function App() {
                   </article>
                 );
               })}
+              {externalCallers.map((caller) => {
+                const position = externalCallerPosition(caller);
+                const state = externalCallerState(
+                  caller, liveHits[`${currentFile}::${caller.entryBlockId}`],
+                  blockResults[caller.entryBlockId]);
+                return (
+                  <article
+                    key={caller.id}
+                    className={["externalCaller", `externalCaller-${state}`,
+                      caller.id === selectedExternalCallerId ? "selected" : ""].filter(Boolean).join(" ")}
+                    style={{ left: position.x, top: position.y }}
+                    title={`External caller of ${caller.entryBlockName}: ${caller.label}${caller.callerFile ? ` (${caller.callerFile}:${caller.callerLine})` : ""}. Click for incoming/outgoing data. Ctrl+click to jump to the caller.`}
+                    onPointerDown={(event) => {
+                      if (event.button !== 0) return;
+                      event.stopPropagation();
+                      setSelectedExternalCallerId(caller.id);
+                      if (event.ctrlKey || event.metaKey) jumpToExternalCaller(caller);
+                    }}
+                  >
+                    <span className="externalCallerRing" aria-hidden="true" />
+                    <span className="externalCallerLabel">{caller.label}</span>
+                    <span className="externalCallerKind">{caller.kind} caller → {caller.entryBlockName}</span>
+                    <span className="externalCallerData">{state === "live" ? "● data passing" : state === "error" ? "✕ error" : state === "ran" ? "✓ ran" : caller.incoming}</span>
+                  </article>
+                );
+              })}
               {currentFile && blocks.length === 0 ? (
                 <p className="graphEmpty">No top-level code blocks found in {currentFile} yet.</p>
               ) : null}
@@ -13051,7 +13180,7 @@ export function App() {
               </button>
               {popOutButton("graph", "the Graph view")}
             </div>
-            <span className="graphHint">Click a block · hold Shift for connected next blocks · shift-click to chain · Esc clears · drag to pan · Shift+scroll to zoom</span>
+            <span className="graphHint">Click a block · ◯ external caller circles: click for data in/out, Ctrl+click jumps to caller · Shift-click chains · drag pans · Shift+scroll zooms</span>
           </div>
         </section>
         ) : null}

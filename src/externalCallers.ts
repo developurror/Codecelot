@@ -1,0 +1,217 @@
+// External caller nodes: who calls a starting point from outside it.
+// Luna-style circles in the graph, distinct from internal boxes: a
+// route (GET /api/todos), a caller block in another file, top-level
+// wiring / an event listener in the same file, or "outside the
+// project" for an export nobody here calls yet. Each carries the data
+// it sends in (call arguments / route) and what it does with the
+// result coming back, read from the call site, never invented.
+
+import { parseBlocks, type CodeBlock } from "./blocks.ts";
+import { findEntryPoints, type EntryFile, type EntryPoint } from "./entryPoints.ts";
+
+export type ExternalCallerKind = "route" | "file" | "top-level" | "event" | "outside";
+
+export interface ExternalCaller {
+  id: string;
+  entryBlockId: string;
+  entryBlockName: string;
+  entryLabel: string;
+  kind: ExternalCallerKind;
+  // Circle label: "GET /api/todos", "main.js · boot", "submit listener".
+  label: string;
+  callerName: string; // enclosing block, or "" for wiring/routes
+  callerFile: string;
+  callerLine: number; // 1-based call/registration line, 0 when outside
+  callText: string; // the call site line, trimmed
+  incoming: string; // data sent into the entry block
+  outgoing: string; // what happens to the result coming back
+}
+
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const clip = (text: string, max = 160) =>
+  text.length > max ? `${text.slice(0, max - 1)}…` : text;
+
+// callArguments reads the balanced (...) after a call at `index`
+// (index of the opening paren), so incoming data is the real text.
+function callArguments(text: string, openIndex: number): string {
+  let depth = 0;
+  for (let index = openIndex; index < text.length && index < openIndex + 600; index += 1) {
+    const char = text[index];
+    if (char === "(") depth += 1;
+    else if (char === ")") {
+      depth -= 1;
+      if (depth === 0) return text.slice(openIndex + 1, index).trim();
+    }
+  }
+  return text.slice(openIndex + 1, openIndex + 200).trim();
+}
+
+// outgoingFor reads what the call site does with the result: returned,
+// stored in a variable, sent as a response, or not captured.
+function outgoingFor(lineBefore: string, entryName: string): string {
+  const before = lineBefore.trim();
+  if (/\breturn\s+(?:await\s*)?$/.test(before)) return `returns ${entryName}() result to its own caller`;
+  const stored = before.match(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s*)?$/);
+  if (stored) return `result stored in ${stored[1]}`;
+  const assigned = before.match(/([A-Za-z_$][\w$.]*)\s*=\s*(?:await\s*)?$/);
+  if (assigned) return `result assigned to ${assigned[1]}`;
+  if (/\b(?:res|response)\s*\.\s*(?:json|send|end)\s*\(\s*(?:await\s*)?$/.test(before)) {
+    return "result sent back as the HTTP response";
+  }
+  return "return value not captured at this call site";
+}
+
+function lineOf(text: string, index: number): number {
+  return text.slice(0, index).split("\n").length;
+}
+
+function enclosingBlock(blocks: CodeBlock[], line: number): CodeBlock | null {
+  return blocks
+    .filter((block) => line >= block.startLine && line <= block.endLine)
+    .sort((left, right) => (left.endLine - left.startLine) - (right.endLine - right.startLine))[0]
+    ?? null;
+}
+
+// findExternalCallers lists the outside callers of every starting
+// point of one file. Internal callers (another block in the same
+// file) are already wires, so they never become circles.
+export function findExternalCallers(
+  blocks: CodeBlock[],
+  files: EntryFile[],
+  filePath: string,
+  entries: EntryPoint[] = findEntryPoints(blocks, files, filePath),
+): ExternalCaller[] {
+  const callers: ExternalCaller[] = [];
+  const seen = new Set<string>();
+  const add = (caller: ExternalCaller) => {
+    const key = `${caller.entryBlockId}|${caller.kind}|${caller.callerFile}|${caller.callerLine}|${caller.label}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    callers.push(caller);
+  };
+  const parsedByFile = new Map(files.map((file) => [file.path, parseBlocks(file.text, file.path)]));
+
+  for (const entry of entries) {
+    const name = entry.blockName;
+    const escaped = escapeRegExp(name);
+    let found = 0;
+
+    for (const file of files) {
+      const fileBlocks = file.path === filePath ? blocks : parsedByFile.get(file.path) ?? [];
+      // Route registration naming this handler: app.post('/x', handler).
+      for (const match of file.text.matchAll(
+        /\b(?:app|router|server|api)\s*\.\s*(get|post|put|patch|delete|all|use)\s*\(\s*["'`]([^"'`]+)["'`]\s*,\s*(?:async\s*)?\(?[^)]*?\)?\s*(?:=>|,)?\s*([A-Za-z_$][\w$]*)?/gi,
+      )) {
+        if (match[3] !== name) continue;
+        const line = lineOf(file.text, match.index);
+        const label = `${match[1].toUpperCase()} ${match[2]}`;
+        add({
+          id: `${entry.blockId}::route::${file.path}:${line}`,
+          entryBlockId: entry.blockId, entryBlockName: name, entryLabel: entry.label,
+          kind: "route", label, callerName: "", callerFile: file.path, callerLine: line,
+          callText: clip(file.text.split("\n")[line - 1]?.trim() ?? label),
+          incoming: `${label} request (req, res)`,
+          outgoing: "handler writes the HTTP response (res)",
+        });
+        found += 1;
+      }
+      // Hand-written dispatch: req.method === 'POST' … handler(…).
+      for (const match of file.text.matchAll(
+        /(?:req(?:uest)?\.method\s*===?\s*["'`](GET|POST|PUT|PATCH|DELETE)["'`]|case\s+["'`](GET|POST|PUT|PATCH|DELETE)["'`]\s*:)/g,
+      )) {
+        const window = file.text.slice(match.index, match.index + 600);
+        if (!new RegExp(`\\b${escaped}\\s*\\(`).test(window)) continue;
+        const route = window.match(/(?:pathname|url|path)\s*===?\s*["'`](\/[^"'`]*)["'`]/)?.[1]
+          ?? window.match(/["'`](\/api\/[^"'`]*)["'`]/)?.[1];
+        const label = route ? `${match[1] ?? match[2]} ${route}` : (match[1] ?? match[2]);
+        const line = lineOf(file.text, match.index);
+        add({
+          id: `${entry.blockId}::route::${file.path}:${line}`,
+          entryBlockId: entry.blockId, entryBlockName: name, entryLabel: entry.label,
+          kind: "route", label, callerName: "", callerFile: file.path, callerLine: line,
+          callText: clip(file.text.split("\n")[line - 1]?.trim() ?? label),
+          incoming: `${label} request (req, res)`,
+          outgoing: "handler writes the HTTP response (res)",
+        });
+        found += 1;
+      }
+      // Plain call sites.
+      for (const match of file.text.matchAll(new RegExp(`\\b${escaped}\\s*\\(`, "g"))) {
+        const line = lineOf(file.text, match.index);
+        const lineText = file.text.split("\n")[line - 1] ?? "";
+        // The declaration itself is not a caller.
+        if (new RegExp(`\\b(?:function|class)\\s+${escaped}\\b`).test(lineText)) continue;
+        const enclosing = enclosingBlock(fileBlocks, line);
+        const sameFile = file.path === filePath;
+        if (sameFile && enclosing && enclosing.id !== entry.blockId) continue; // internal wire
+        if (enclosing && enclosing.name === name && sameFile) continue; // recursion
+        const args = callArguments(file.text, match.index + match[0].length - 1);
+        const before = lineText.slice(0, Math.max(0, lineText.indexOf(name)));
+        const lookback = file.text.slice(Math.max(0, match.index - 400), match.index);
+        const listenerAt = lookback.lastIndexOf("addEventListener");
+        const insideListener = listenerAt >= 0 && !lookback.slice(listenerAt).includes("});");
+        const eventMatch = lineText.match(/addEventListener\s*\(\s*["'`]([^"'`]+)["'`]/)
+          ?? (insideListener
+            ? lookback.slice(listenerAt).match(/addEventListener\s*\(\s*["'`]([^"'`]+)["'`]/)
+            : null);
+        const kind: ExternalCallerKind = !sameFile ? "file" : eventMatch ? "event" : "top-level";
+        add({
+          id: `${entry.blockId}::${kind}::${file.path}:${line}`,
+          entryBlockId: entry.blockId, entryBlockName: name, entryLabel: entry.label,
+          kind,
+          label: kind === "event"
+            ? `${eventMatch?.[1]} listener`
+            : kind === "file"
+              ? `${file.path.split("/").pop()}${enclosing ? ` · ${enclosing.name}` : ""}`
+              : "top-level wiring",
+          callerName: enclosing?.name ?? "",
+          callerFile: file.path, callerLine: line,
+          callText: clip(lineText.trim()),
+          incoming: args ? clip(args) : "no arguments",
+          outgoing: outgoingFor(before, name),
+        });
+        found += 1;
+      }
+      // Passed by reference: addEventListener('click', handler).
+      for (const match of file.text.matchAll(
+        new RegExp(`addEventListener\\s*\\(\\s*["'\`]([^"'\`]+)["'\`]\\s*,\\s*${escaped}\\b`, "g"),
+      )) {
+        const line = lineOf(file.text, match.index);
+        add({
+          id: `${entry.blockId}::event::${file.path}:${line}`,
+          entryBlockId: entry.blockId, entryBlockName: name, entryLabel: entry.label,
+          kind: "event", label: `${match[1]} listener`, callerName: "",
+          callerFile: file.path, callerLine: line,
+          callText: clip(file.text.split("\n")[line - 1]?.trim() ?? ""),
+          incoming: `${match[1]} event object`,
+          outgoing: "return value not captured (event handler)",
+        });
+        found += 1;
+      }
+    }
+
+    if (found === 0) {
+      add({
+        id: `${entry.blockId}::outside`,
+        entryBlockId: entry.blockId, entryBlockName: name, entryLabel: entry.label,
+        kind: "outside", label: "outside the project", callerName: "",
+        callerFile: "", callerLine: 0, callText: "",
+        incoming: `arguments a caller outside this project passes to ${name}()`,
+        outgoing: `whatever ${name}() returns goes back outside the project`,
+      });
+    }
+  }
+  return callers.slice(0, 40);
+}
+
+// externalCallerActive: a circle lights with its entry block — a live
+// hit on the entry, or a manual run result for it. Error wins.
+export function externalCallerState(
+  caller: ExternalCaller,
+  liveHit: { ok: boolean } | undefined,
+  runResult: { ok: boolean; skipped?: string } | undefined,
+): "idle" | "live" | "error" | "ran" {
+  if (liveHit) return liveHit.ok ? "live" : "error";
+  if (runResult) return runResult.ok ? "ran" : "error";
+  return "idle";
+}
