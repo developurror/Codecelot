@@ -157,7 +157,7 @@ const distilledCodecelotCore = "# Working in Codecelot\n" +
 	"## Finishing a task (enforced)\n" +
 	"set_plan first, one item per part of the request; update_plan done with evidence as each part finishes. After the last edit run a check proving the whole request (tests, rules, or the running app end to end); a failing check means keep fixing. Re-read request + plan before finishing; open items or unverified edits send you back. Blocked = name the exact blocker.\n\n" +
 	"## Inspect first: read tools\n" +
-	"list_files, read_file, search_code before asking the user to paste context. list_native_tests names the real test runner and placement; never guess one.\n\n" +
+	"list_files, read_file, search_code before asking the user to paste context. Read each file once whole when it fits (numbered lines, hash, complete flag); latest reads stay in context, so trust them and do not re-read or print files via run_command (cat/node -e slices are refused — use read_file/search_code). list_native_tests names the real test runner and placement; never guess one.\n\n" +
 	"## Change code: proposals and writes\n" +
 	"edit_file/write_file apply with a checkpoint first; propose_change when the user should decide. edit_file oldText must occur the expected number of times; use contextBefore/contextAfter anchors to pin a repeat, and fix from the nearest-snippet error instead of blind retries.\n\n" +
 	"## The boundary\n" +
@@ -387,6 +387,17 @@ func relevantToolNames(hint string) map[string]bool {
 // newest tool results stay whole, older ones stub down.
 const keepFullToolResults = 8
 
+// readIdentity copies path/range/hash/totalLines from data into a
+// stub/trim so the model can prove what it already read.
+func readIdentity(dst, parsed map[string]any) {
+	data, _ := parsed["data"].(map[string]any)
+	for _, key := range []string{"path", "startLine", "endLine", "totalLines", "hash", "complete"} {
+		if value, ok := data[key]; ok {
+			dst[key] = value
+		}
+	}
+}
+
 // stubToolResult compacts one old tool result, preserving the
 // evidence fields. Small results and parse failures under the cap
 // pass through untouched.
@@ -414,6 +425,7 @@ func stubToolResult(content string) string {
 			stub[key] = value
 		}
 	}
+	readIdentity(stub, parsed)
 	stub["note"] = "older tool result compacted to save tokens; this summary is proof the tool ran; do not re-read an unchanged file"
 	encoded, err := json.Marshal(stub)
 	if err != nil || len(encoded) >= len(content) {
@@ -447,6 +459,7 @@ func trimToolResult(content string) string {
 			trimmed[key] = value
 		}
 	}
+	readIdentity(trimmed, parsed)
 	trimmed["preview"] = content[:1800]
 	trimmed["note"] = "mid-age tool result trimmed to save tokens; do not re-read unchanged ranges; use search_code/read_block for a new slice"
 	encoded, err := json.Marshal(trimmed)
@@ -489,14 +502,76 @@ func stubCallArguments(arguments string) string {
 	return string(encoded)
 }
 
-// compactToolMessages stubs old tool results in chat-style history.
-// Assistant tool-call arguments stub too (see stubCallArguments);
-// thought signatures in extra_content stay verbatim. A read
-// superseded by a later read of the same file stubs even inside
-// the working set.
+// readRange is one read_file/read_block call's coverage.
+type readRange struct {
+	path       string
+	start, end int // end 0 = to EOF
+}
+
+func (r readRange) covers(other readRange) bool {
+	if r.path != other.path || r.start > other.start {
+		return false
+	}
+	return r.end == 0 || (other.end != 0 && r.end >= other.end)
+}
+
+func parseReadRange(name, arguments string) (readRange, bool) {
+	if name != "read_file" && name != "read_block" {
+		return readRange{}, false
+	}
+	var args map[string]any
+	if json.Unmarshal([]byte(arguments), &args) != nil {
+		return readRange{}, false
+	}
+	path, _ := args["path"].(string)
+	if path == "" {
+		path, _ = args["file"].(string)
+	}
+	if path == "" {
+		if name == "read_block" {
+			path, _ = args["name"].(string)
+		}
+	}
+	if path == "" {
+		return readRange{}, false
+	}
+	num := func(key string, fallback int) int {
+		if value, ok := args[key].(float64); ok && value > 0 {
+			return int(value)
+		}
+		return fallback
+	}
+	return readRange{path: path, start: num("startLine", 1), end: num("endLine", 0)}, true
+}
+
+// protectedReads: newest read results not covered by a later read,
+// capped so working set stays bounded. These never trim/stub —
+// trimming the latest read after 2 calls caused re-read distrust.
+func protectedReads(order []int, ranges map[int]readRange) map[int]bool {
+	protected := map[int]bool{}
+	for i := len(order) - 1; i >= 0 && len(protected) < keepFullToolResults; i-- {
+		index := order[i]
+		r, ok := ranges[index]
+		if !ok {
+			continue
+		}
+		covered := false
+		for _, later := range order[i+1:] {
+			if lr, ok := ranges[later]; ok && lr.covers(r) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			protected[index] = true
+		}
+	}
+	return protected
+}
+
 func compactToolMessages(messages []map[string]any) []map[string]any {
 	toolIndexes := []int{}
-	readPathByCall := map[string]string{}
+	readByCall := map[string]readRange{}
 	for index, message := range messages {
 		if message["role"] == "tool" {
 			toolIndexes = append(toolIndexes, index)
@@ -505,26 +580,14 @@ func compactToolMessages(messages []map[string]any) []map[string]any {
 		for _, raw := range calls {
 			call, _ := raw.(map[string]any)
 			function, _ := call["function"].(map[string]any)
-			if function["name"] != "read_file" && function["name"] != "read_block" {
-				continue
-			}
 			id, _ := call["id"].(string)
 			arguments, _ := function["arguments"].(string)
-			var args map[string]any
-			if json.Unmarshal([]byte(arguments), &args) == nil {
-				path, _ := args["path"].(string)
-				if path == "" {
-					path, _ = args["file"].(string)
-				}
-				if id != "" && path != "" {
-					readPathByCall[id] = path
-				}
+			name, _ := function["name"].(string)
+			if r, ok := parseReadRange(name, arguments); ok && id != "" {
+				readByCall[id] = r
 			}
 		}
 	}
-	// Stub large arguments on all but the newest two assistant
-	// tool-call messages, even in a short history: one write_file
-	// of an 18k page otherwise replays on every later round.
 	callIndexes := []int{}
 	for index, message := range messages {
 		if calls, _ := message["tool_calls"].([]any); len(calls) > 0 {
@@ -550,29 +613,28 @@ func compactToolMessages(messages []map[string]any) []map[string]any {
 	if len(toolIndexes) <= keepFullToolResults {
 		return messages
 	}
-	// Latest read result per path stays; earlier reads of it stub.
-	latestReadAt := map[string]int{}
+	ranges := map[int]readRange{}
 	for _, index := range toolIndexes {
 		id, _ := messages[index]["tool_call_id"].(string)
-		if path, ok := readPathByCall[id]; ok {
-			latestReadAt[path] = index
+		if r, ok := readByCall[id]; ok {
+			ranges[index] = r
 		}
 	}
+	protected := protectedReads(toolIndexes, ranges)
 	for rank, index := range toolIndexes {
+		if protected[index] {
+			continue
+		}
 		content, _ := messages[index]["content"].(string)
 		if content == "" {
 			continue
 		}
-		id, _ := messages[index]["tool_call_id"].(string)
-		superseded := false
-		if path, ok := readPathByCall[id]; ok && latestReadAt[path] != index {
-			superseded = true
-		}
-		age := len(toolIndexes) - 1 - rank // 0 = newest
+		_, isRead := ranges[index]
+		age := len(toolIndexes) - 1 - rank
 		switch {
-		case superseded:
+		case isRead:
 			messages[index]["content"] = stubToolResult(content)
-		case age >= keepFullToolResults && readPathByCall[id] == "":
+		case age >= keepFullToolResults:
 			messages[index]["content"] = stubToolResult(content)
 		case age >= 2:
 			messages[index]["content"] = trimToolResult(content)
@@ -581,14 +643,19 @@ func compactToolMessages(messages []map[string]any) []map[string]any {
 	return messages
 }
 
-// compactResponsesInput is the Responses-style twin: reasoning
-// items replay verbatim, old function_call arguments and
-// function_call_output stub.
 func compactResponsesInput(items []any) []any {
 	callIndexes := []int{}
+	readByCall := map[string]readRange{}
 	for index, raw := range items {
-		if item, _ := raw.(map[string]any); item["type"] == "function_call" {
+		item, _ := raw.(map[string]any)
+		if item["type"] == "function_call" {
 			callIndexes = append(callIndexes, index)
+			id, _ := item["call_id"].(string)
+			name, _ := item["name"].(string)
+			arguments, _ := item["arguments"].(string)
+			if r, ok := parseReadRange(name, arguments); ok && id != "" {
+				readByCall[id] = r
+			}
 		}
 	}
 	for rank, index := range callIndexes {
@@ -610,14 +677,29 @@ func compactResponsesInput(items []any) []any {
 	if len(outputIndexes) <= keepFullToolResults {
 		return items
 	}
+	ranges := map[int]readRange{}
+	for _, index := range outputIndexes {
+		item, _ := items[index].(map[string]any)
+		id, _ := item["call_id"].(string)
+		if r, ok := readByCall[id]; ok {
+			ranges[index] = r
+		}
+	}
+	protected := protectedReads(outputIndexes, ranges)
 	for rank, index := range outputIndexes {
+		if protected[index] {
+			continue
+		}
 		item, _ := items[index].(map[string]any)
 		output, _ := item["output"].(string)
 		if output == "" {
 			continue
 		}
+		_, isRead := ranges[index]
 		age := len(outputIndexes) - 1 - rank
 		switch {
+		case isRead:
+			item["output"] = stubToolResult(output)
 		case age >= keepFullToolResults:
 			item["output"] = stubToolResult(output)
 		case age >= 2:
