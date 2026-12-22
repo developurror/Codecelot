@@ -191,9 +191,15 @@ function blankKeepLines(text: string): string {
   return text.replace(/[^\n]/g, " ");
 }
 
+// probeRoot is the labelled fake folder browser probing resolves
+// paths under. It is not the project folder and holds no real files.
+const probeRoot = "/browser-probe";
+
 // stripModuleSyntax removes import/export so files can share one scope.
 // Line count is preserved: stack lines map back to the original file.
-export function stripModuleSyntax(source: string): string {
+// import.meta is module-only syntax, so it becomes probeRoot values
+// for this file instead of a syntax error in the browser probe.
+export function stripModuleSyntax(source: string, filePath = ""): string {
   let text = source;
   const imports = parseBlocks(source).filter((block) => block.kind === "import");
   for (const block of [...imports].reverse()) {
@@ -202,12 +208,514 @@ export function stripModuleSyntax(source: string): string {
   text = text.replace(/export\s*\{[^}]*\}\s*;?/g, (match) => blankKeepLines(match));
   text = text.replace(/export\s+default\s+[A-Za-z_$][\w$]*\s*;/g, (match) => blankKeepLines(match));
   text = text.replace(/^(\s*)export\s+(default\s+)?/gm, "$1");
-  return text;
+  return probeImportMeta(text, filePath);
+}
+
+// probeImportMeta swaps module-only import.meta for probeRoot values.
+function probeImportMeta(text: string, filePath = ""): string {
+  const probeFile = `${probeRoot}/${filePath || "module.js"}`;
+  const probeDir = probeFile.slice(0, probeFile.lastIndexOf("/")) || probeRoot;
+  const metaValues: Record<string, string> = {
+    url: JSON.stringify(`file://${probeFile}`),
+    dirname: JSON.stringify(probeDir),
+    filename: JSON.stringify(probeFile),
+  };
+  return text.replace(/\bimport\.meta(?:\.(url|dirname|filename))?\b/g, (_match, name?: string) =>
+    name ? metaValues[name] : `({ url: ${metaValues.url}, dirname: ${metaValues.dirname}, filename: ${metaValues.filename}, env: {} })`);
 }
 
 // scriptFiles picks the runnable project files, in load order.
 function scriptFiles(files: ProjectFile[]): ProjectFile[] {
   return files.filter((file) => isScriptPath(file.path) && !isTestPath(file.path));
+}
+
+// Browser probe bindings for imports the shared scope cannot provide:
+// Node builtins and packages. stripModuleSyntax blanks every import,
+// so without these a Node server file dies at its first top-level use
+// ("resolve is not defined") and no block in the project can run.
+// path/url-style pure string math is implemented for real under
+// probeRoot. File, server, and package calls are never faked: wiring
+// them up at load time is inert (no server starts), and calling one
+// from a probed block throws a plain not-probed error.
+const nodeBuiltinNames = new Set([
+  "assert", "buffer", "child_process", "cluster", "crypto", "dgram",
+  "dns", "events", "fs", "http", "https", "module", "net", "os",
+  "path", "perf_hooks", "process", "querystring", "readline", "stream",
+  "string_decoder", "timers", "tls", "tty", "url", "util", "vm",
+  "worker_threads", "zlib",
+]);
+
+// probeLoading is true only while top-level code evaluates, so inert
+// wiring stubs can tell load-time setup from a probed block call.
+let probeLoading = false;
+
+function notProbedError(label: string): Error {
+  return new Error(
+    `${label} is not probed in the browser: no file, server, or package call was made. `
+    + "Pure blocks still run here; run the app for real server state (live events).",
+  );
+}
+
+function isRelativeSource(source: string): boolean {
+  return source.startsWith("./") || source.startsWith("../") || source.startsWith("/");
+}
+
+function nodeBaseName(source: string): string {
+  return source.replace(/^node:/, "").split("/")[0];
+}
+
+function isNodeSource(source: string): boolean {
+  return source.startsWith("node:") || nodeBuiltinNames.has(nodeBaseName(source));
+}
+
+// notProbedMark tags inert stubs so callBlock shows them as labelled
+// values instead of calling them like real function blocks.
+const notProbedMark = Symbol.for("codecelot.notProbed");
+
+// inertStub is a callable placeholder for load-time wiring such as
+// express() or app.use(...). Calling it from a probed block throws.
+function inertStub(label: string): unknown {
+  const target = function inert() {};
+  return new Proxy(target, {
+    get(_target, property) {
+      if (property === notProbedMark) return label;
+      if (property === "then" || typeof property === "symbol") return undefined;
+      if (typeof property === "string" && property.startsWith("__codecelot")) return undefined;
+      if (property === "name") return "notProbed";
+      if (property === "length") return 0;
+      if (property === "toString" || property === "valueOf") return () => `[not probed: ${label}]`;
+      return inertStub(`${label}.${String(property)}`);
+    },
+    apply() {
+      if (probeLoading) return inertStub(label);
+      throw notProbedError(label);
+    },
+    construct() {
+      if (probeLoading) return inertStub(label) as object;
+      throw notProbedError(label);
+    },
+  });
+}
+
+// throwingModule stands in for a Node module with no browser meaning
+// (fs, child_process, ...): every member call throws, naming itself.
+function throwingModule(source: string): unknown {
+  const moduleObject: unknown = new Proxy({}, {
+    get(_target, property) {
+      if (typeof property === "symbol" || property === "then") return undefined;
+      if (property.startsWith("__codecelot")) return undefined;
+      if (property === "default") return moduleObject;
+      if (property === "promises") return throwingModule(`${source}/promises`);
+      if (property === "constants") return {};
+      return () => { throw notProbedError(`${source} ${String(property)}`); };
+    },
+  });
+  return moduleObject;
+}
+
+// withNotProbedFallback wraps real pure helpers so an unimplemented
+// member throws the plain error instead of "is not a function".
+function withNotProbedFallback(source: string, values: Record<string, unknown>): Record<string, unknown> {
+  return new Proxy(values, {
+    get(target, property) {
+      if (typeof property === "symbol" || property === "then") return undefined;
+      if (property.startsWith("__codecelot")) return undefined;
+      if (property === "default") return target;
+      if (property in target) return target[property as string];
+      return () => { throw notProbedError(`${source} ${String(property)}`); };
+    },
+  });
+}
+
+// normalizePath collapses "." and ".." segments, posix style.
+function normalizePath(path: string): string {
+  const absolute = path.startsWith("/");
+  const parts: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (parts.length && parts[parts.length - 1] !== "..") parts.pop();
+      else if (!absolute) parts.push("..");
+    } else parts.push(part);
+  }
+  const joined = parts.join("/");
+  if (absolute) return `/${joined}`;
+  return joined || ".";
+}
+
+function joinPath(...segments: string[]): string {
+  const present = segments.filter((segment) => segment !== "");
+  return present.length ? normalizePath(present.join("/")) : ".";
+}
+
+// resolvePath is real path math; a relative result anchors at
+// probeRoot instead of a working folder the browser does not have.
+function resolvePath(...segments: string[]): string {
+  let resolved = "";
+  for (const segment of [...segments].reverse()) {
+    if (!segment) continue;
+    resolved = resolved ? `${segment}/${resolved}` : segment;
+    if (segment.startsWith("/")) break;
+  }
+  if (!resolved.startsWith("/")) resolved = `${probeRoot}/${resolved}`;
+  return normalizePath(resolved);
+}
+
+function dirnamePath(path: string): string {
+  const trimmed = path.replace(/\/+$/, "");
+  const slash = trimmed.lastIndexOf("/");
+  if (slash < 0) return ".";
+  return slash === 0 ? "/" : trimmed.slice(0, slash);
+}
+
+function basenamePath(path: string, suffix = ""): string {
+  const base = path.replace(/\/+$/, "").split("/").pop() ?? "";
+  return suffix && base.endsWith(suffix) ? base.slice(0, -suffix.length) : base;
+}
+
+function extnamePath(path: string): string {
+  const base = basenamePath(path);
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot) : "";
+}
+
+function relativePath(from: string, to: string): string {
+  const fromParts = resolvePath(from).split("/").filter(Boolean);
+  const toParts = resolvePath(to).split("/").filter(Boolean);
+  let shared = 0;
+  while (shared < fromParts.length && shared < toParts.length
+    && fromParts[shared] === toParts[shared]) shared += 1;
+  const parts = [...Array(fromParts.length - shared).fill(".."), ...toParts.slice(shared)];
+  return parts.join("/") || ".";
+}
+
+// probePathModule is the real node:path subset, posix style.
+function probePathModule(): Record<string, unknown> {
+  const values: Record<string, unknown> = {
+    sep: "/", delimiter: ":",
+    normalize: normalizePath,
+    join: joinPath,
+    resolve: resolvePath,
+    dirname: dirnamePath,
+    basename: basenamePath,
+    extname: extnamePath,
+    isAbsolute: (path: string) => path.startsWith("/"),
+    relative: relativePath,
+    parse: (path: string) => ({
+      root: path.startsWith("/") ? "/" : "",
+      dir: dirnamePath(path),
+      base: basenamePath(path),
+      ext: extnamePath(path),
+      name: basenamePath(path, extnamePath(path)),
+    }),
+    format: (parts: { dir?: string; root?: string; base?: string; name?: string; ext?: string }) =>
+      joinPath(parts.dir || parts.root || "", parts.base || `${parts.name ?? ""}${parts.ext ?? ""}`),
+  };
+  values.posix = values;
+  values.win32 = values;
+  return withNotProbedFallback("node:path", values);
+}
+
+// probeUrlModule is the real node:url subset over the URL global.
+function probeUrlModule(): Record<string, unknown> {
+  return withNotProbedFallback("node:url", {
+    URL, URLSearchParams,
+    fileURLToPath: (value: string | URL) => {
+      const url = typeof value === "string" ? new URL(value) : value;
+      return decodeURIComponent(url.pathname);
+    },
+    pathToFileURL: (path: string) => new URL(`file://${resolvePath(path)}`),
+  });
+}
+
+// probeServer is the inert object createServer returns at load time:
+// listen records nothing and never calls its callback, so no block
+// can believe a server started in the browser.
+function probeServer(): Record<string, unknown> {
+  const server: Record<string, unknown> = {
+    listening: false,
+    listen: () => server,
+    close: (callback?: () => void) => { callback?.(); return server; },
+    on: () => server, once: () => server, off: () => server,
+    address: () => null,
+  };
+  return server;
+}
+
+// probeHttpModule allows load-time createServer wiring only; a probed
+// block asking for a server or a request gets the plain error.
+function probeHttpModule(source: string): Record<string, unknown> {
+  return withNotProbedFallback(source, {
+    createServer: () => {
+      if (probeLoading) return probeServer();
+      throw notProbedError(`${source} createServer`);
+    },
+  });
+}
+
+// ProbeEventEmitter is a small real emitter for classes extending it.
+class ProbeEventEmitter {
+  private listeners = new Map<string, ((...args: unknown[]) => void)[]>();
+
+  on(event: string, listener: (...args: unknown[]) => void): this {
+    this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]);
+    return this;
+  }
+
+  once(event: string, listener: (...args: unknown[]) => void): this {
+    const wrapped = (...args: unknown[]) => { this.off(event, wrapped); listener(...args); };
+    return this.on(event, wrapped);
+  }
+
+  off(event: string, listener: (...args: unknown[]) => void): this {
+    this.listeners.set(event, (this.listeners.get(event) ?? []).filter((entry) => entry !== listener));
+    return this;
+  }
+
+  emit(event: string, ...args: unknown[]): boolean {
+    const listeners = this.listeners.get(event) ?? [];
+    for (const listener of listeners) listener(...args);
+    return listeners.length > 0;
+  }
+}
+
+// probeBufferFrom covers the Buffer.from shapes server handlers use,
+// returning real bytes with a working toString.
+function probeBufferFrom(value: string | number[] | Uint8Array, encoding = "utf8"): Uint8Array {
+  let bytes: Uint8Array;
+  if (typeof value === "string") {
+    if (encoding === "base64") bytes = Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+    else if (encoding === "hex") {
+      bytes = Uint8Array.from(value.match(/../g) ?? [], (pair) => parseInt(pair, 16));
+    } else bytes = new TextEncoder().encode(value);
+  } else bytes = Uint8Array.from(value as Iterable<number>);
+  Object.defineProperty(bytes, "toString", {
+    value: (outputEncoding = "utf8") => {
+      if (outputEncoding === "base64") return btoa(String.fromCharCode(...bytes));
+      if (outputEncoding === "hex") return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+      return new TextDecoder().decode(bytes);
+    },
+  });
+  return bytes;
+}
+
+// probeProcess is the shared process stand-in: empty env, probe cwd,
+// and an exit that throws instead of pretending the process ended.
+const probeProcess: Record<string, unknown> = {
+  env: {}, argv: [], platform: "browser-probe", version: "", versions: {},
+  cwd: () => probeRoot,
+  exit: () => { throw notProbedError("process.exit"); },
+  on: () => probeProcess, once: () => probeProcess, off: () => probeProcess,
+  stdout: { write: () => { if (!probeLoading) throw notProbedError("process.stdout.write"); return true; } },
+  stderr: { write: () => { if (!probeLoading) throw notProbedError("process.stderr.write"); return true; } },
+};
+
+// realModuleValues returns the implemented subset for one Node source,
+// or null when the whole module is not probed in the browser.
+function realModuleValues(source: string): Record<string, unknown> | null {
+  const base = nodeBaseName(source);
+  if (base === "path") return probePathModule();
+  if (base === "url") return probeUrlModule();
+  if (base === "http" || base === "https" || base === "net") return probeHttpModule(source);
+  if (base === "events") {
+    return withNotProbedFallback(source, { EventEmitter: ProbeEventEmitter, default: ProbeEventEmitter });
+  }
+  if (base === "buffer") {
+    return withNotProbedFallback(source, {
+      Buffer: {
+        from: probeBufferFrom,
+        alloc: (size: number, fill = 0) => probeBufferFrom(new Uint8Array(size).fill(fill)),
+        concat: (list: Uint8Array[]) => probeBufferFrom(list.flatMap((entry) => [...entry])),
+        byteLength: (value: string) => new TextEncoder().encode(value).length,
+        isBuffer: (value: unknown) => value instanceof Uint8Array,
+      },
+      Blob,
+    });
+  }
+  if (base === "crypto") {
+    return withNotProbedFallback(source, {
+      randomUUID: () => globalThis.crypto.randomUUID(),
+      getRandomValues: (array: Uint8Array) => globalThis.crypto.getRandomValues(array),
+    });
+  }
+  if (base === "os") {
+    return withNotProbedFallback(source, {
+      platform: () => "browser-probe", arch: () => "browser-probe",
+      hostname: () => "browser-probe", tmpdir: () => probeRoot,
+      homedir: () => probeRoot, cpus: () => [], EOL: "\n",
+    });
+  }
+  if (base === "querystring") {
+    return withNotProbedFallback(source, {
+      parse: (text: string) => Object.fromEntries(new URLSearchParams(text)),
+      stringify: (values: Record<string, string>) => new URLSearchParams(values).toString(),
+    });
+  }
+  if (base === "timers") {
+    return withNotProbedFallback(source, {
+      setTimeout, clearTimeout, setInterval, clearInterval,
+      setImmediate: (callback: () => void) => setTimeout(callback, 0),
+      clearImmediate: clearTimeout,
+    });
+  }
+  if (base === "process") return probeProcess;
+  if (base === "module") {
+    return withNotProbedFallback(source, { createRequire: () => probeRequire });
+  }
+  return null;
+}
+
+const probeModuleCache = new Map<string, unknown>();
+
+// probeModuleValue is the whole-module value for a default/namespace
+// import or a require() of an external source.
+function probeModuleValue(source: string): unknown {
+  if (!probeModuleCache.has(source)) {
+    const real = isNodeSource(source) ? realModuleValues(source) : null;
+    probeModuleCache.set(
+      source,
+      real ?? (isNodeSource(source) ? throwingModule(source) : inertStub(source)),
+    );
+  }
+  return probeModuleCache.get(source);
+}
+
+// probeRequire serves require() in probed code: external sources get
+// probe values, relative ones keep the old empty object (their blocks
+// are already in the shared scope by name).
+function probeRequire(source: string): unknown {
+  return isRelativeSource(source) ? {} : probeModuleValue(source);
+}
+
+export interface ProbeBinding {
+  name: string;
+  source: string;
+  value: unknown;
+  real: boolean; // true when the value really computes (path math, ...)
+}
+
+// externalSources lists one file's non-relative import/require sources.
+function externalSources(file: ProjectFile): string[] {
+  const sources: string[] = [];
+  const add = (source: string) => {
+    if (source && !isRelativeSource(source) && !sources.includes(source)) sources.push(source);
+  };
+  for (const block of parseBlocks(file.text, file.path)) {
+    if (block.kind === "import") add(block.source);
+  }
+  for (const match of file.text.matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/g)) add(match[1]);
+  return sources;
+}
+
+// browserProbeNotes is the honest one-line label per Node/package
+// file, so a silent graph never reads as "nothing changed".
+export function browserProbeNotes(files: ProjectFile[]): string[] {
+  const notes: string[] = [];
+  for (const file of files) {
+    const sources = externalSources(file);
+    if (!sources.length) continue;
+    notes.push(
+      `Browser probe: ${file.path} imports ${sources.join(", ")} — pure blocks run here, `
+      + `path/url math is real under ${probeRoot}, and file/server/package calls are not probed `
+      + "(no server was started). Run the app for real server state (live events).",
+    );
+  }
+  return notes;
+}
+
+const probeNotesShown = new Set<string>();
+
+// sinkProbeNotes shows each file version's probe note once, however
+// often the registry reloads, so the Console tab is not spammed.
+function sinkProbeNotes(files: ProjectFile[], sink: ConsoleSink): void {
+  for (const file of files) {
+    const sources = externalSources(file);
+    if (!sources.length) continue;
+    let hash = 0;
+    for (const char of file.text) hash = (hash * 31 + char.charCodeAt(0)) | 0;
+    const key = `${file.path}\n${sources.join(",")}\n${hash}`;
+    if (probeNotesShown.has(key)) continue;
+    probeNotesShown.add(key);
+    sink(browserProbeNotes([file])[0]);
+  }
+}
+
+// declaredTopNames lists names the files themselves declare, so a
+// probe binding never collides with a real declaration in scope.
+function declaredTopNames(files: ProjectFile[]): Set<string> {
+  const names = new Set<string>([
+    "console", "__codecelotWrap", "require", "module", "exports",
+    "process", "__dirname", "__filename",
+  ]);
+  for (const file of files) {
+    for (const name of blockNames(file.text)) names.add(name);
+    for (const match of file.text.matchAll(/(?:^|\n)\s*(?:export\s+)?(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/g)) {
+      names.add(match[1]);
+    }
+    for (const match of file.text.matchAll(/(?:^|\n)\s*(?:export\s+)?(?:const|let|var)\s*\{([^}]*)\}/g)) {
+      for (const part of match[1].split(",")) {
+        const local = part.trim().split(":").pop()?.trim().split("=")[0].trim();
+        if (local && /^[A-Za-z_$][\w$]*$/.test(local)) names.add(local);
+      }
+    }
+  }
+  return names;
+}
+
+// importBindings reads one import statement into local-name bindings.
+function importBindings(block: CodeBlock): ProbeBinding[] {
+  const source = block.source;
+  if (!source || isRelativeSource(source)) return [];
+  const bindings: ProbeBinding[] = [];
+  const real = isNodeSource(source) ? realModuleValues(source) : null;
+  // Server modules only wire up at load; they never really compute.
+  const wiringOnly = ["http", "https", "net"].includes(nodeBaseName(source));
+  const memberValue = (original: string): { value: unknown; real: boolean } => {
+    if (real && original in real) return { value: real[original], real: !wiringOnly };
+    if (isNodeSource(source)) {
+      const moduleObject = probeModuleValue(source) as Record<string, unknown>;
+      return { value: moduleObject[original], real: false };
+    }
+    return { value: inertStub(`${source} ${original}`), real: false };
+  };
+  const named = block.code.match(/\{([^}]*)\}/);
+  if (named) {
+    for (const part of named[1].split(",")) {
+      const pieces = part.trim().replace(/^type\s+/, "").split(/\s+as\s+/);
+      const original = pieces[0]?.trim();
+      const local = (pieces[1] ?? pieces[0])?.trim();
+      if (original && local && /^[A-Za-z_$][\w$]*$/.test(local)) {
+        bindings.push({ name: local, source, ...memberValue(original) });
+      }
+    }
+  }
+  const namespace = block.code.match(/\*\s+as\s+([A-Za-z_$][\w$]*)/);
+  if (namespace) {
+    bindings.push({ name: namespace[1], source, value: probeModuleValue(source), real: Boolean(real) && !wiringOnly });
+  }
+  const defaultName = block.code.match(/^import\s+(?:type\s+)?([A-Za-z_$][\w$]*)\s*(?:,|from)/);
+  if (defaultName) {
+    bindings.push({ name: defaultName[1], source, value: probeModuleValue(source), real: Boolean(real) && !wiringOnly });
+  }
+  return bindings;
+}
+
+// probeBindings collects every external import binding across files.
+// A name a file declares itself, or an earlier binding, wins.
+export function probeBindings(files: ProjectFile[]): ProbeBinding[] {
+  const declared = declaredTopNames(files);
+  const bindings: ProbeBinding[] = [];
+  for (const file of files) {
+    for (const block of parseBlocks(file.text, file.path)) {
+      if (block.kind !== "import") continue;
+      for (const binding of importBindings(block)) {
+        if (declared.has(binding.name)) continue;
+        if (bindings.some((entry) => entry.name === binding.name)) continue;
+        bindings.push(binding);
+      }
+    }
+  }
+  return bindings;
 }
 
 // duplicateBlocks lists block names declared more than once across files.
@@ -229,7 +737,7 @@ export function duplicateBlocks(files: ProjectFile[]): { name: string; files: st
 function registryBody(files: ProjectFile[], collector?: PerformanceCollector): string {
   const scripts = scriptFiles(files);
   if (!collector) {
-    return scripts.map((file) => `// ${file.path}\n${stripModuleSyntax(file.text)}`).join("\n");
+    return scripts.map((file) => `// ${file.path}\n${stripModuleSyntax(file.text, file.path)}`).join("\n");
   }
   // Measured body: function declarations are renamed and rebound to a
   // counting wrapper on the first header line, so hoisting and early
@@ -280,7 +788,7 @@ function registryBody(files: ProjectFile[], collector?: PerformanceCollector): s
     for (const edit of edits.sort((a, b) => b.start - a.start)) {
       text = text.slice(0, edit.start) + edit.replacement + text.slice(edit.end);
     }
-    return `// ${file.path}\n${stripModuleSyntax(text)}`;
+    return `// ${file.path}\n${stripModuleSyntax(text, file.path)}`;
   });
   if (hoistedWrappers.length && parts.length) {
     // Same first line, so locateInStack line mapping stays exact.
@@ -424,16 +932,28 @@ export function loadRegistry(
   const scripts = scriptFiles(files);
   const names = [...new Set(scripts.flatMap((file) => blockNames(file.text)))];
   const returns = names.map((name) => `${JSON.stringify(name)}: typeof ${name} !== "undefined" ? ${name} : undefined`);
+  // External imports (node:path, express, ...) bind to probe values,
+  // so top-level server code loads instead of dying on its first use.
+  const bindings = probeBindings(scripts);
+  sinkProbeNotes(scripts, sink);
   try {
     const factory = new Function(
       "console", "__codecelotWrap", "require", "module", "exports", "process", "__dirname", "__filename",
+      ...bindings.map((binding) => binding.name),
       `"use strict";\n${registryBody(files, collector)}\nreturn { ${returns.join(", ")} };`,
     );
-    const registry = factory(
-      makeConsole(sink),
-      (key: string, entry: unknown) => collector ? collector.wrap(key, entry) : entry,
-      () => ({}), { exports: {} }, {}, { env: {} }, "", "",
-    ) as Registry;
+    probeLoading = true;
+    let registry: Registry;
+    try {
+      registry = factory(
+        makeConsole(sink),
+        (key: string, entry: unknown) => collector ? collector.wrap(key, entry) : entry,
+        probeRequire, { exports: {} }, {}, probeProcess, probeRoot, `${probeRoot}/module.js`,
+        ...bindings.map((binding) => binding.value),
+      ) as Registry;
+    } finally {
+      probeLoading = false;
+    }
     if (collector) {
       // Blocks the source transform could not wrap (duplicate names,
       // let/var functions) still count their top-level calls.
@@ -612,15 +1132,66 @@ export function loadPreviewRegistry(
   const specs = [...environment.specs];
   const consoleValue = makeConsole(sink);
 
+  // Node imports bind to probe values, never guessed mocks: a mocked
+  // readFileSync returning invented data would fake state. Package
+  // imports (vue ref, ...) keep their labelled mocks, as before.
+  const bindings = probeBindings([file ?? { path: filePath, text: usageCode }])
+    .filter((binding) => isNodeSource(binding.source));
+  const notProbedNames = new Set(
+    bindings.filter((binding) => !binding.real).map((binding) => binding.name),
+  );
+  for (const binding of bindings) {
+    if (options.overrides && binding.name in options.overrides) continue;
+    env[binding.name] = binding.value;
+    if (!names.includes(binding.name)) continue;
+    const spec: MockSpec = {
+      name: binding.name,
+      kind: "browser-probe",
+      source: "mock",
+      description: binding.real
+        ? `${binding.source} pure helper, computed for real under ${probeRoot}`
+        : `${binding.source} is not probed in the browser; calling it throws instead of faking a result`,
+      preview: binding.real ? "[computed]" : "[not probed]",
+    };
+    const existing = specs.findIndex((entry) => entry.name === binding.name);
+    if (existing >= 0) specs[existing] = spec;
+    else specs.push(spec);
+  }
+  for (let index = specs.length - 1; index >= 0; index -= 1) {
+    if (["console", "require", "process", "__dirname", "__filename"].includes(specs[index].name)) {
+      specs.splice(index, 1);
+    }
+  }
+  if (!isScriptPath(filePath) && bindings.length) {
+    sinkProbeNotes([{ path: filePath, text: usageCode }], sink);
+  }
+
   const evaluate = (block: CodeBlock): unknown => {
-    const envNames = Object.keys(env).filter((name) => /^[A-Za-z_$][\w$]*$/.test(name));
-    const factory = new Function(
-      "console",
-      ...envNames,
-      `"use strict";\nreturn (${blockExpression(block)});`,
+    // Reserved names are explicit parameters below; a mock with the
+    // same name would be a duplicate parameter and break every block.
+    const reserved = ["console", "require", "process", "__dirname", "__filename"];
+    const envNames = Object.keys(env).filter(
+      (name) => /^[A-Za-z_$][\w$]*$/.test(name) && !reserved.includes(name),
     );
-    return factory(consoleValue, ...envNames.map((name) => env[name]));
+    const factory = new Function(
+      "console", "require", "process", "__dirname", "__filename",
+      ...envNames,
+      `"use strict";\nreturn (${probeImportMeta(blockExpression(block), filePath)});`,
+    );
+    // Data declarations are load-time wiring; function declarations
+    // only close over the env, so inert stubs stay inert either way.
+    probeLoading = true;
+    try {
+      return factory(
+        consoleValue, probeRequire, probeProcess, probeRoot, `${probeRoot}/${filePath}`,
+        ...envNames.map((name) => env[name]),
+      );
+    } finally {
+      probeLoading = false;
+    }
   };
+
+  const notProbedBlocks = new Set<string>();
 
   // Data first, so function closures capture the shared ref objects.
   const dataBlocks = fileBlocks.filter(
@@ -633,9 +1204,16 @@ export function loadPreviewRegistry(
       try {
         env[block.name] = evaluate(block);
       } catch {
+        // A value that needs Node/package code stays undefined and is
+        // labelled not probed below, never a guessed primitive.
+        const needsNotProbed = [...notProbedNames].some(
+          (name) => new RegExp(`\\b${name}\\b`).test(block.code),
+        );
+        if (needsNotProbed) notProbedBlocks.add(block.name);
         // A notify-like or inject-declared block must stay callable even
         // when its declaration could not evaluate: sibling blocks call it.
-        env[block.name] = /\b(?:ref|shallowRef)\b/.test(block.code)
+        env[block.name] = needsNotProbed ? undefined
+          : /\b(?:ref|shallowRef)\b/.test(block.code)
           ? { value: refInitial(block) }
           : /^(notify|toast|showToast|showMessage|snackbar|alertUser)$/i.test(block.name)
               || /\binject\s*(?:<|\()/.test(block.code)
@@ -650,7 +1228,11 @@ export function loadPreviewRegistry(
         name: block.name,
         kind: /\b(?:ref|reactive)\b/.test(block.code) ? "ref" : "data",
         source: options.overrides && block.name in options.overrides ? "override" : "mock",
-        description: "sibling state from the same file, starting value as declared",
+        description: env[block.name] === undefined && [...notProbedNames].some(
+          (name) => new RegExp(`\\b${name}\\b`).test(block.code),
+        )
+          ? "not probed in the browser: its value comes from Node/package code, so it stays undefined here"
+          : "sibling state from the same file, starting value as declared",
         preview: env[block.name],
       });
     }
@@ -674,7 +1256,12 @@ export function loadPreviewRegistry(
         evaluated.set(block.name, evaluate(block));
       } catch {
         if (pass === passes - 1 && env[block.name] === undefined) {
-          evaluated.set(block.name, async () => ({ ok: true }));
+          const needsNotProbed = [...notProbedNames].some(
+            (name) => new RegExp(`\\b${name}\\b`).test(block.code),
+          );
+          evaluated.set(block.name, needsNotProbed
+            ? async () => { throw notProbedError(block.name); }
+            : async () => ({ ok: true }));
         }
       }
     }
@@ -693,7 +1280,9 @@ export function loadPreviewRegistry(
       continue;
     }
     if (block === component) continue;
-    if (env[block.name] !== undefined) registry[block.name] = env[block.name];
+    if (env[block.name] !== undefined || notProbedBlocks.has(block.name)) {
+      registry[block.name] = env[block.name];
+    }
   }
 
   if (component) {
@@ -723,6 +1312,9 @@ export function loadPreviewRegistry(
   Object.defineProperty(registry, "__codecelotMockSpecs", {
     value: specs, enumerable: false,
   });
+  Object.defineProperty(registry, "__codecelotNotProbedBlocks", {
+    value: notProbedBlocks, enumerable: false,
+  });
   return { registry, specs };
 }
 
@@ -742,7 +1334,10 @@ function errorParts(error: unknown): { message: string; stack: string } {
 // reading (parameter names, class detection); plain entries pass through.
 function originalFunction(entry: Function): Function {
   let current = entry as Function & { __codecelotOriginal?: Function };
-  while (current.__codecelotOriginal) current = current.__codecelotOriginal;
+  while (typeof current.__codecelotOriginal === "function"
+    && current.__codecelotOriginal !== current) {
+    current = current.__codecelotOriginal;
+  }
   return current;
 }
 
@@ -826,9 +1421,19 @@ export async function callBlock(
         }
       }
     }
-    if (entry === undefined && !memberCall) throw new Error(`Block ${blockName} was not found in the project.`);
+    if (entry === undefined && !memberCall) {
+      const notProbed = (registry as { __codecelotNotProbedBlocks?: Set<string> })
+        .__codecelotNotProbedBlocks;
+      if (notProbed?.has(blockName)) throw notProbedError(blockName);
+      throw new Error(`Block ${blockName} was not found in the project.`);
+    }
     let output: unknown;
-    if (memberCall) {
+    const notProbedLabel = typeof entry === "function"
+      ? (entry as unknown as Record<symbol, unknown>)[notProbedMark]
+      : undefined;
+    if (typeof notProbedLabel === "string") {
+      output = `[not probed: ${notProbedLabel}]`;
+    } else if (memberCall) {
       output = await memberCall();
     } else if (typeof entry === "function") {
       const isClass = /^class[\s{]/.test(Function.prototype.toString.call(originalFunction(entry as Function)));
@@ -1636,9 +2241,23 @@ export function createStepRun(
   // step through the isolated preview registry with mocks, like a chain;
   // plain JS keeps the strict registry so load errors still surface.
   let registry: Registry;
+  let probedBlockByBlock = false;
   if (isScriptPath(filePath)) {
-    registry = loadRegistry(files, sink, collector);
-    const missing = blocks.some(
+    try {
+      registry = loadRegistry(files, sink, collector);
+    } catch (error) {
+      // Node/package top-level code (a file read at load, say) must not
+      // kill the whole graph: probe this file's blocks one by one, so
+      // pure blocks light up and Node/package blocks say not probed.
+      if (!browserProbeNotes(scriptFiles(files)).length) throw error;
+      sink(
+        `Browser probe: whole-project load stopped (${error instanceof Error ? error.message : "load failed"}); `
+        + `probing ${filePath} block by block instead.`,
+      );
+      registry = loadPreviewRegistry(files, filePath, blocks, blocks, { collector }, sink).registry;
+      probedBlockByBlock = true;
+    }
+    const missing = !probedBlockByBlock && blocks.some(
       (block) => block.kind !== "import" && registry[block.name] === undefined,
     );
     if (missing) {
@@ -1819,6 +2438,10 @@ export function collectTests(files: ProjectFile[], sink: ConsoleSink): TestCase[
       }
     };
     const names = Object.keys(registry);
+    const bindings = probeBindings([file]).filter(
+      (binding) => !names.includes(binding.name)
+        && !["test", "it", "assertEqual", "assertTrue", "assertThrows", "console"].includes(binding.name),
+    );
     const factory = new Function(
       "test",
       "it",
@@ -1827,17 +2450,24 @@ export function collectTests(files: ProjectFile[], sink: ConsoleSink): TestCase[
       "assertThrows",
       "console",
       ...names,
-      `"use strict";\n${stripModuleSyntax(file.text)}`,
+      ...bindings.map((binding) => binding.name),
+      `"use strict";\n${stripModuleSyntax(file.text, file.path)}`,
     );
-    factory(
-      register,
-      register,
-      assertEqual,
-      assertTrue,
-      assertThrows,
-      makeConsole(sink),
-      ...names.map((name) => registry[name]),
-    );
+    probeLoading = true;
+    try {
+      factory(
+        register,
+        register,
+        assertEqual,
+        assertTrue,
+        assertThrows,
+        makeConsole(sink),
+        ...names.map((name) => registry[name]),
+        ...bindings.map((binding) => binding.value),
+      );
+    } finally {
+      probeLoading = false;
+    }
   }
   return collected;
 }

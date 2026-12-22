@@ -12,7 +12,7 @@ import {
   type PermissionsData, type ToolEvent, type ToolJob,
 } from "./agentTools.ts";
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
-import { buildScopeGraph, graphScopes, scopeDown, scopeUp, type GraphScope, type ScopeNode } from "./graphScopes.ts";
+import { buildScopeGraph, graphScopes, scopeDown, scopeNodeHasError, scopeUp, type GraphScope, type ScopeNode } from "./graphScopes.ts";
 import {
   automationDefinitions, automationGroups, defaultAutomation, sanitizeAutomation,
   type AutomationId, type AutomationMode, type AutomationSettings,
@@ -3727,6 +3727,10 @@ export function App() {
     } catch (error) {
       const message = error instanceof Error ? error.message : "graph run failed";
       log(message);
+      // File-level failure (no block ran): annotate the file so the
+      // error highlights at every graph scope, not only in this note.
+      setFailedBlockId("");
+      setErrorAnnotation({ file: currentFile, blockName: "", message, source: "run" });
       setDebuggerRunNote({ ok: false, text: `Run graph failed before finishing: ${message}` });
     } finally {
       setBusy("");
@@ -3751,6 +3755,7 @@ export function App() {
       } catch (error) {
         const message = error instanceof Error ? error.message : "step run could not start";
         log(message);
+        setErrorAnnotation({ file: currentFile, blockName: "", message, source: "run" });
         setDebuggerRunNote({ ok: false, text: `Step could not start: ${message}` });
         return;
       }
@@ -9892,6 +9897,17 @@ export function App() {
     () => treeSourceFiles.map((file) => ({ file: file.path, blocks: parseBlocks(file.text, file.path) })),
     [treeSourceFiles],
   );
+  // Files with a current error: the annotated failure plus live
+  // error hits. Scope boxes containing one highlight red at every
+  // level, so zooming out never hides where the error lives.
+  const graphErrorFiles = useMemo(() => {
+    const files = new Set<string>();
+    if (errorAnnotation?.file) files.add(errorAnnotation.file);
+    for (const [key, hit] of Object.entries(liveHits)) {
+      if (!hit.ok) files.add(key.split("::")[0]);
+    }
+    return files;
+  }, [errorAnnotation, liveHits]);
   const scopeGraph = useMemo(
     () => graphScope === "block" ? { nodes: [], wires: [] }
       : buildScopeGraph(graphScope, treeSourceFiles.map((file) => ({
@@ -12376,6 +12392,11 @@ export function App() {
                 <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" /> {entry.name}: runs {entry.winner}
               </span>
             ))}
+            {errorAnnotation && graphScope === "block" ? (
+              <span className="liveChip liveChipError" title={`Error in ${errorAnnotation.file}${errorAnnotation.blockName ? ` (${errorAnnotation.blockName})` : ""}: ${errorAnnotation.message}`}>
+                <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" /> {errorAnnotation.file}{errorAnnotation.blockName ? ` · ${errorAnnotation.blockName}` : ""}: {errorAnnotation.message}
+              </span>
+            ) : null}
             {lastLive ? (
               <span
                 className={isLiveEventError(lastLive.event) ? "liveChip liveChipError" : "liveChip"}
@@ -12465,10 +12486,12 @@ export function App() {
                       );
                     })}
                   </svg>
-                  {scopeGraph.nodes.map((node) => (
+                  {scopeGraph.nodes.map((node) => {
+                    const nodeError = scopeNodeHasError(node, graphErrorFiles);
+                    return (
                     <article
                       key={node.id}
-                      className={node.id === selectedScopeNode ? "block scopeNode selected" : "block scopeNode"}
+                      className={["block scopeNode", node.id === selectedScopeNode ? "selected" : "", nodeError ? "failed" : ""].filter(Boolean).join(" ")}
                       style={{ left: node.x, top: node.y, width: 320 }}
                       title={`${node.detail}${node.drillScope ? " — double-click to drill down" : ""}`}
                       onPointerDown={(event) => { event.stopPropagation(); setSelectedScopeNode(node.id); }}
@@ -12480,8 +12503,16 @@ export function App() {
                         <span>{node.files.length} files · {node.blockCount} blocks</span>
                         <span>{node.drillScope ? "double-click to drill down" : "outside the project"}</span>
                       </div>
+                      {nodeError ? (
+                        <div className="blockStatus scopeNodeError">
+                          <span>✕ error{errorAnnotation && node.files.includes(errorAnnotation.file)
+                            ? ` in ${errorAnnotation.file}: ${errorAnnotation.message}`
+                            : " in this part — drill down to see it"}</span>
+                        </div>
+                      ) : null}
                     </article>
-                  ))}
+                    );
+                  })}
                   {scopeGraph.nodes.length === 0 ? <p className="graphEmpty">No code files found for this scope yet.</p> : null}
                 </>
               ) : (<>
