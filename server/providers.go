@@ -1298,8 +1298,46 @@ func parseDSMLToolCalls(content string) (map[string]any, []chatToolCall) {
 			"function": map[string]any{"name": match[1], "arguments": string(encoded)},
 		})
 	}
-	prefix := strings.TrimSpace(content[:strings.Index(content, matches[0][0])])
+	prefix, _ := stripDSMLText(content)
 	return map[string]any{"role": "assistant", "content": prefix, "tool_calls": rawCalls}, calls
+}
+
+var dsmlCallsPattern = regexp.MustCompile(`(?s)<\s*[|｜]\s*DSML\s*[|｜]\s*calls\s*>.*?</\s*[|｜]\s*DSML\s*[|｜]\s*calls\s*>`)
+var dsmlMarkerPattern = regexp.MustCompile(`<\s*[|｜]\s*DSML\b`)
+
+// stripDSMLText removes leaked DSML tool markup from text meant for
+// the user: complete calls blocks anywhere, and a truncated block
+// (tool limit, cut-off reply) from its marker to the end. The bool
+// reports whether anything was removed, so callers can mark the
+// turn incomplete instead of silently dropping a tool call.
+func stripDSMLText(content string) (string, bool) {
+	stripped := dsmlCallsPattern.ReplaceAllString(content, "")
+	if index := dsmlMarkerPattern.FindStringIndex(stripped); index != nil {
+		stripped = stripped[:index[0]]
+	}
+	if stripped == content {
+		return content, false
+	}
+	return strings.TrimSpace(stripped), true
+}
+
+// dsmlTextIndex is where leaked DSML starts in streamed text, or -1.
+// A trailing partial marker ("<｜DSM") also counts, so it is held
+// back until the next chunk proves it ordinary text.
+func dsmlTextIndex(text string) int {
+	if index := dsmlMarkerPattern.FindStringIndex(text); index != nil {
+		return index[0]
+	}
+	runes := []rune(text)
+	for _, marker := range []string{"<｜DSML", "<|DSML"} {
+		markerRunes := []rune(marker)
+		for length := len(markerRunes) - 1; length > 0; length-- {
+			if len(runes) >= length && string(runes[len(runes)-length:]) == string(markerRunes[:length]) {
+				return len(string(runes[:len(runes)-length]))
+			}
+		}
+	}
+	return -1
 }
 
 // compactToolDescription caps direct-route tool descriptions. The
@@ -2116,6 +2154,11 @@ candidateLoop:
 				// unverified edit, a failed check, or a done claim with
 				// no work sends the model back with the gaps named.
 				replyText, _ := providerReplyText(current, data)
+				// Complete DSML already became tool calls above; any
+				// DSML left here is truncated or malformed, so the
+				// intended call never ran. Strip it from view and
+				// bounce instead of treating it as a final answer.
+				replyText, dsmlDropped := stripDSMLText(replyText)
 				problems := gateProblems(body.Project, replyText, len(toolProposals), taskLikeRequest(body.Messages), lastToolFailed, body.TeacherMode)
 				if len(problems) > 0 && onlyVerifyOpen(body.Project) {
 					// Only proof remains: run verify_app server-side
@@ -2134,6 +2177,9 @@ candidateLoop:
 							problems = gateProblems(body.Project, replyText, len(toolProposals), taskLikeRequest(body.Messages), false, body.TeacherMode)
 						}
 					}
+				}
+				if dsmlDropped {
+					problems = append(problems, "a tool call in your reply was malformed and did not run; call the tool again properly or finish without it")
 				}
 				if replyCutOff(data) {
 					problems = append([]string{"your reply was cut off by output limits; continue from where it stopped"}, problems...)
@@ -2470,6 +2516,11 @@ candidateLoop:
 		if len(proposals) == 0 && body.ExpectedProposal != nil {
 			cleanReply, proposals = recoverDraftProposal(reply, *body.ExpectedProposal)
 		}
+		// At the tool limit the last answer is requested without
+		// tools, and DeepSeek sometimes answers with DSML tool
+		// markup anyway. Never show it; the dropped call is named
+		// in the incomplete reasons below.
+		cleanReply, dsmlDropped := stripDSMLText(cleanReply)
 		proposals = applyExpectedProposal(proposals, body.ExpectedProposal)
 		// Proposals the model made with propose_change join the reply's
 		// cards; Accept is still the user's call.
@@ -2484,6 +2535,9 @@ candidateLoop:
 			problems = gateProblems(body.Project, cleanReply, len(proposals), taskLikeRequest(body.Messages), lastToolFailed, body.TeacherMode)
 			if limitHit && !(report.Verified && len(report.OpenItems) == 0) {
 				problems = append(problems, "tool limit for this turn was reached")
+			}
+			if dsmlDropped && !(report.Verified && len(report.OpenItems) == 0) {
+				problems = append(problems, "the model tried another tool call that could not be run")
 			}
 			if len(problems) > 0 {
 				incomplete = true

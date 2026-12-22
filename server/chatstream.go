@@ -81,6 +81,11 @@ func (filter *streamDisplayFilter) flush() string {
 		return ""
 	}
 	display := filter.raw
+	// Full marker only here: a trailing partial marker at flush
+	// time is ordinary text and gets released.
+	if index := dsmlMarkerPattern.FindStringIndex(display); index != nil {
+		display = display[:index[0]]
+	}
 	if index := proposalFenceIndex(display); index >= 0 {
 		display = display[:index]
 	}
@@ -95,9 +100,18 @@ func (filter *streamDisplayFilter) flush() string {
 
 func (filter *streamDisplayFilter) displayable() string {
 	if filter.structured {
-		return structuredReplyPrefix(filter.raw)
+		text := structuredReplyPrefix(filter.raw)
+		if index := dsmlTextIndex(text); index >= 0 {
+			return strings.TrimRight(text[:index], " \t\r\n")
+		}
+		return text
 	}
 	text := filter.raw
+	// Leaked DSML tool markup is never chat text; cut it live,
+	// including a trailing partial marker still arriving.
+	if index := dsmlTextIndex(text); index >= 0 {
+		return strings.TrimRight(text[:index], " \t\r\n")
+	}
 	if index := proposalFenceIndex(text); index >= 0 {
 		return strings.TrimRight(text[:index], " \t\r\n")
 	}
