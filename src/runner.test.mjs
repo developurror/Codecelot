@@ -841,12 +841,12 @@ test("ESM Node server file: pure blocks run, Node calls say not probed", async (
   const byName = Object.fromEntries(results.map((result) => [result.blockName, result]));
   assert.equal(byName.validateTitle.ok, true);
   assert.deepEqual(byName.validateTitle.output, { title: "milk" });
-  // File blocks fail honestly, never with invented data or a save.
-  assert.equal(byName.loadTodos.ok, false);
-  assert.match(byName.loadTodos.error, /node:fs readFileSync is not probed in the browser/);
-  assert.doesNotMatch(byName.loadTodos.error, /is not defined/);
-  assert.equal(byName.saveTodos.ok, false);
-  assert.match(byName.saveTodos.error, /node:fs writeFileSync is not probed/);
+  // File blocks skip honestly, never with invented data or a save.
+  assert.equal(byName.loadTodos.ok, true);
+  assert.match(byName.loadTodos.skipped, /node:fs readFileSync is not probed in the browser/);
+  assert.doesNotMatch(byName.loadTodos.skipped, /is not defined/);
+  assert.equal(byName.saveTodos.ok, true);
+  assert.match(byName.saveTodos.skipped, /node:fs writeFileSync is not probed/);
 });
 
 test("top-level Node file read: graph probes block by block, pure still runs", async () => {
@@ -864,8 +864,8 @@ test("top-level Node file read: graph probes block by block, pure still runs", a
   const byName = Object.fromEntries(results.map((result) => [result.blockName, result]));
   assert.equal(byName.countTodos.ok, true);
   assert.equal(byName.countTodos.output, 2);
-  assert.equal(byName.todos.ok, false);
-  assert.match(byName.todos.error, /not probed in the browser/);
+  assert.equal(byName.todos.ok, true);
+  assert.match(byName.todos.skipped, /not probed in the browser/);
   assert.ok(lines.some((line) => line.includes("probing esm-top-level-read.js block by block")));
 });
 
@@ -883,8 +883,8 @@ test("package server wiring loads inert; package call in a block is not probed",
   const results = await runGraph(files, files[0].path, parseBlocks(text), { title: " x " }, sink);
   const byName = Object.fromEntries(results.map((result) => [result.blockName, result]));
   assert.equal(byName.validateTitle.ok, true);
-  assert.equal(byName.startAgain.ok, false);
-  assert.match(byName.startAgain.error, /not probed in the browser/);
+  assert.equal(byName.startAgain.ok, true);
+  assert.match(byName.startAgain.skipped, /not probed in the browser/);
 });
 
 test("preview registry labels Node imports instead of mocking them", async () => {

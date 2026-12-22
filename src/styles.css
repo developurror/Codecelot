@@ -1230,6 +1230,9 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 /* Debugger graph chain selection and run */
 .block.inChain { border-color: var(--amber); box-shadow: 0 0 0 1px var(--amber); }
 .block.chainCandidate { border-color: var(--okGreen); box-shadow: 0 0 0 2px rgba(87, 201, 138, 0.55); }
+/* Entry-point candidates waiting for a pick: green dashed, pulsing. */
+.block.entryPick { border-color: var(--okGreen); border-style: dashed; box-shadow: 0 0 0 2px rgba(87, 201, 138, 0.55), 0 0 18px rgba(87, 201, 138, 0.35); }
+.block.notProbed { border-color: var(--amber); box-shadow: 0 0 0 1px rgba(224, 176, 92, 0.6); }
 .wire.chainWire { stroke: var(--amber); stroke-width: 3.5; opacity: 1; }
 .wire.chainCandidateWire { stroke: var(--okGreen); stroke-width: 3.5; opacity: 1; stroke-dasharray: 7 5; }
 /* Live hit wins over selected/chain borders while it pulses (3s), so a

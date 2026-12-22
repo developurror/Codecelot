@@ -191,7 +191,7 @@ test("adapted run input: real fields win, missing block fields guessed", () => {
   );
   const adapted = adaptedRunInput(blocks, { title: "Buy milk", todos: [], id: 1 },
     { todos: [{ id: 7, title: "Real", done: true }] });
-  assert.equal(adapted.input.title, "Buy milk");
+  assert.equal(adapted.input.title, undefined, "sample fields no block asks for are not forced in");
   assert.equal(adapted.input.todos[0].title, "Real");
   assert.equal(adapted.input.message, "mock-message");
   assert.equal(adapted.input.done, false);
