@@ -9,6 +9,7 @@
 import type { CodeBlock } from "./blocks.ts";
 
 export interface EntryPoint {
+  file: string;
   blockId: string;
   blockName: string;
   label: string; // "GET /api/todos", "exported", "called at top level"
@@ -87,22 +88,22 @@ export function findEntryPoints(
     const wiredAtTop = new RegExp(`\\b${escaped}\\s*\\(`).test(topLevel);
     if (labels.length) {
       external.push({
-        blockId: block.id, blockName: block.name,
+        file: filePath, blockId: block.id, blockName: block.name,
         label: labels.join(", "), reason: `route handler for ${labels.join(", ")}`,
       });
     } else if (calledOutside) {
       external.push({
-        blockId: block.id, blockName: block.name,
+        file: filePath, blockId: block.id, blockName: block.name,
         label: "called from another file", reason: "external caller in another file",
       });
     } else if (block.exported) {
       external.push({
-        blockId: block.id, blockName: block.name,
+        file: filePath, blockId: block.id, blockName: block.name,
         label: "exported", reason: "exported for callers outside this file",
       });
     } else if (wiredAtTop) {
       external.push({
-        blockId: block.id, blockName: block.name,
+        file: filePath, blockId: block.id, blockName: block.name,
         label: "top-level wiring", reason: "called by top-level code or an event listener in this file",
       });
     }
@@ -113,7 +114,7 @@ export function findEntryPoints(
   return runnable
     .filter((block) => !calledInFile.has(block.name))
     .map((block) => ({
-      blockId: block.id, blockName: block.name,
+      file: filePath, blockId: block.id, blockName: block.name,
       label: "starting point", reason: "nothing in this file calls it",
     }));
 }

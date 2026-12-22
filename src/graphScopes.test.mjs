@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseBlocks } from "./blocks.ts";
-import { appGroupOf, buildScopeGraph, categoryOf, scopeDown, scopeNodeHasError, scopeUp } from "./graphScopes.ts";
+import { appGroupOf, buildScopeGraph, categoryOf, pushScopeTrail, scopeDown, scopeNodeEntryPoints, scopeNodeHasError, scopeUp } from "./graphScopes.ts";
+import { findEntryPoints } from "./entryPoints.ts";
 
 const file = (path, text) => ({ path, text, blocks: parseBlocks(text, path) });
 const project = [
@@ -78,4 +79,31 @@ test("error file highlights its box at every scope level", () => {
     assert.equal(graph.nodes.filter((node) => scopeNodeHasError(node, ["nope.js"])).length, 0, scope);
     assert.equal(graph.nodes.filter((node) => scopeNodeHasError(node, [])).length, 0, scope);
   }
+});
+
+test("entry points highlight their box at every scope level", () => {
+  const entries = project.flatMap((entry) =>
+    findEntryPoints(entry.blocks, project, entry.path));
+  assert.ok(entries.length > 0);
+  assert.ok(entries.every((entry) => entry.file));
+  for (const scope of ["component", "app", "architecture"]) {
+    const graph = buildScopeGraph(scope, project);
+    const bearing = graph.nodes.filter((node) => scopeNodeEntryPoints(node, entries).length > 0);
+    assert.ok(bearing.length > 0, scope);
+    const covered = bearing.flatMap((node) => scopeNodeEntryPoints(node, entries));
+    assert.equal(covered.length, entries.length, scope);
+  }
+});
+
+test("delve trail records down-steps, dedupes top, caps length", () => {
+  let trail = [];
+  trail = pushScopeTrail(trail, { scope: "architecture", focus: "", selectedNode: "arch:Frontend", file: "client/src/App.vue" });
+  trail = pushScopeTrail(trail, { scope: "architecture", focus: "", selectedNode: "arch:Frontend", file: "client/src/App.vue" });
+  assert.equal(trail.length, 1);
+  trail = pushScopeTrail(trail, { scope: "app", focus: "client", selectedNode: "app:client", file: "client/src/App.vue" });
+  assert.deepEqual(trail.map((step) => step.scope), ["architecture", "app"]);
+  for (let i = 0; i < 30; i += 1) {
+    trail = pushScopeTrail(trail, { scope: "component", focus: `g${i}`, selectedNode: "", file: "" });
+  }
+  assert.equal(trail.length, 20);
 });
