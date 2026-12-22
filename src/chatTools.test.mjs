@@ -12,6 +12,7 @@ import {
   parseChatStreamChunk,
   partsToText,
   segmentsFromText,
+  stripDSML,
   summarizeToolCalls,
   toolCallDetail,
   toolCallDiagnostics,
@@ -189,6 +190,13 @@ test("draft bubbles show the friendly request, not the agent template", () => {
     "Draft a project-wide rule: no console.log",
   );
   assert.equal(chatDisplayText({ text: "hello there" }), "hello there");
+});
+
+test("spaced DSML variant is stripped from chat and stored display text", () => {
+  const spaced =
+    'Checking.\n< | DSML | calls> < | DSML | invoke name="read_file"> < | DSML | parameter name="path" string="true">public/app.js</ | DSML | parameter> </ | DSML | invoke> </ | DSML | calls>';
+  assert.equal(stripDSML(spaced), "Checking.");
+  assert.equal(chatDisplayText({ text: spaced, displayText: spaced }), "Checking.");
 });
 
 test("draft requests drop a redundant lead naming the wrong target", () => {

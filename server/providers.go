@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // providerRequestTimeout caps one provider call so chat cannot hang forever.
@@ -1261,8 +1262,13 @@ func parseChatToolCalls(data []byte) (map[string]any, []chatToolCall) {
 	return message, calls
 }
 
-var dsmlInvokePattern = regexp.MustCompile(`(?s)<\s*[|｜]\s*DSML\s*[|｜]\s*invoke\s+name="([^"]+)"\s*>(.*?)<\s*/\s*[|｜]\s*DSML\s*[|｜]\s*invoke\s*>`)
-var dsmlParameterPattern = regexp.MustCompile(`(?s)<\s*[|｜]\s*DSML\s*[|｜]\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>(.*?)<\s*/\s*[|｜]\s*DSML\s*[|｜]\s*parameter\s*>`)
+// dsmlSpace matches ASCII and Unicode spaces: DeepSeek sometimes
+// leaks the spaced variant "< | DSML | invoke ...> ... </ | DSML |
+// invoke>", and the spaces are not always plain ASCII.
+const dsmlSpace = `[\s\p{Z}]`
+
+var dsmlInvokePattern = regexp.MustCompile(`(?s)<` + dsmlSpace + `*[|｜]` + dsmlSpace + `*DSML` + dsmlSpace + `*[|｜]` + dsmlSpace + `*invoke` + dsmlSpace + `+name` + dsmlSpace + `*=` + dsmlSpace + `*"([^"]+)"` + dsmlSpace + `*>(.*?)<` + dsmlSpace + `*/` + dsmlSpace + `*[|｜]` + dsmlSpace + `*DSML` + dsmlSpace + `*[|｜]` + dsmlSpace + `*invoke` + dsmlSpace + `*>`)
+var dsmlParameterPattern = regexp.MustCompile(`(?s)<` + dsmlSpace + `*[|｜]` + dsmlSpace + `*DSML` + dsmlSpace + `*[|｜]` + dsmlSpace + `*parameter` + dsmlSpace + `+name` + dsmlSpace + `*=` + dsmlSpace + `*"([^"]+)"(?:` + dsmlSpace + `+string` + dsmlSpace + `*=` + dsmlSpace + `*"(true|false)")?` + dsmlSpace + `*>(.*?)<` + dsmlSpace + `*/` + dsmlSpace + `*[|｜]` + dsmlSpace + `*DSML` + dsmlSpace + `*[|｜]` + dsmlSpace + `*parameter` + dsmlSpace + `*>`)
 
 // parseDSMLToolCalls handles DeepSeek-style tool markup leaked into
 // message content by some OpenAI-compatible gateways. It returns a
@@ -1302,8 +1308,8 @@ func parseDSMLToolCalls(content string) (map[string]any, []chatToolCall) {
 	return map[string]any{"role": "assistant", "content": prefix, "tool_calls": rawCalls}, calls
 }
 
-var dsmlCallsPattern = regexp.MustCompile(`(?s)<\s*[|｜]\s*DSML\s*[|｜]\s*calls\s*>.*?</\s*[|｜]\s*DSML\s*[|｜]\s*calls\s*>`)
-var dsmlMarkerPattern = regexp.MustCompile(`<\s*[|｜]\s*DSML\b`)
+var dsmlCallsPattern = regexp.MustCompile(`(?s)<` + dsmlSpace + `*[|｜]` + dsmlSpace + `*DSML` + dsmlSpace + `*[|｜]` + dsmlSpace + `*calls` + dsmlSpace + `*>.*?<` + dsmlSpace + `*/` + dsmlSpace + `*[|｜]` + dsmlSpace + `*DSML` + dsmlSpace + `*[|｜]` + dsmlSpace + `*calls` + dsmlSpace + `*>`)
+var dsmlMarkerPattern = regexp.MustCompile(`<` + dsmlSpace + `*/?` + dsmlSpace + `*[|｜]` + dsmlSpace + `*DSML\b`)
 
 // stripDSMLText removes leaked DSML tool markup from text meant for
 // the user: complete calls blocks anywhere, and a truncated block
@@ -1322,19 +1328,33 @@ func stripDSMLText(content string) (string, bool) {
 }
 
 // dsmlTextIndex is where leaked DSML starts in streamed text, or -1.
-// A trailing partial marker ("<｜DSM") also counts, so it is held
-// back until the next chunk proves it ordinary text.
+// A trailing partial marker also counts, so it is held back until the
+// next chunk proves it ordinary text. Partial includes the spaced
+// variant split across chunks ("< | DSM" + "L | calls>"): without
+// holding it, the first chunk is shown and can never be un-shown.
 func dsmlTextIndex(text string) int {
 	if index := dsmlMarkerPattern.FindStringIndex(text); index != nil {
 		return index[0]
 	}
-	runes := []rune(text)
-	for _, marker := range []string{"<｜DSML", "<|DSML"} {
-		markerRunes := []rune(marker)
-		for length := len(markerRunes) - 1; length > 0; length-- {
-			if len(runes) >= length && string(runes[len(runes)-length:]) == string(markerRunes[:length]) {
-				return len(string(runes[:len(runes)-length]))
-			}
+	// Check the last "<..." tail: if removing spaces leaves a prefix
+	// of a DSML marker, it may still become one.
+	last := strings.LastIndex(text, "<")
+	if last < 0 {
+		return -1
+	}
+	tail := text[last:]
+	if len([]rune(tail)) > 24 || strings.Contains(tail, ">") {
+		return -1
+	}
+	compact := strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, tail)
+	for _, marker := range []string{"<|DSML", "<｜DSML", "</|DSML", "</｜DSML"} {
+		if strings.HasPrefix(marker, compact) {
+			return last
 		}
 	}
 	return -1

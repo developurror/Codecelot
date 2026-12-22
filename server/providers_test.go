@@ -793,6 +793,18 @@ func TestParseDSMLToolCalls(t *testing.T) {
 	}
 }
 
+func TestParseSpacedDSMLToolCalls(t *testing.T) {
+	// Exact spaced variant leaked live at the tool limit.
+	content := "Checking.\n< | DSML | calls> < | DSML | invoke name=\"read_file\"> < | DSML | parameter name=\"endLine\" string=\"false\">60</ | DSML | parameter> < | DSML | parameter name=\"path\" string=\"true\">public/app.js</ | DSML | parameter> < | DSML | parameter name=\"startLine\" string=\"false\">27</ | DSML | parameter> </ | DSML | invoke> </ | DSML | calls>"
+	message, calls := parseDSMLToolCalls(content)
+	if len(calls) != 1 || calls[0].Name != "read_file" || calls[0].Arguments != `{"endLine":60,"path":"public/app.js","startLine":27}` {
+		t.Fatalf("calls %+v", calls)
+	}
+	if message["content"] != "Checking." {
+		t.Fatalf("message %+v", message)
+	}
+}
+
 func TestStripDSMLText(t *testing.T) {
 	cases := []struct {
 		in      string
@@ -803,6 +815,8 @@ func TestStripDSMLText(t *testing.T) {
 		{"Done.\n<｜DSML｜calls><｜DSML｜invoke name=\"read_file\"></｜DSML｜invoke></｜DSML｜calls>", "Done.", true},
 		{"Working.\n<｜DSML｜invoke name=\"edit_file\"><｜DSML｜parameter name=\"path\"", "Working.", true},
 		{"<|DSML|calls><|DSML|invoke name=\"read_file\"></|DSML|invoke></|DSML|calls>\nAfter.", "After.", true},
+		{"Done.\n< | DSML | calls> < | DSML | invoke name=\"read_file\"> </ | DSML | invoke> </ | DSML | calls>", "Done.", true},
+		{"Working.\n< | DSML | invoke name=\"read_file\"> < | DSML | parameter name=\"path\"", "Working.", true},
 	}
 	for _, tc := range cases {
 		got, dropped := stripDSMLText(tc.in)

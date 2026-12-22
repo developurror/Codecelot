@@ -170,6 +170,11 @@ func TestStreamDisplayFilterStructuredAndProposalFence(t *testing.T) {
 	if shown != "Reading first." {
 		t.Fatalf("dsml display %q", shown)
 	}
+	spaced := &streamDisplayFilter{}
+	shown = spaced.push("Reading first.\n< | DSM") + spaced.push("L | calls> < | DSML | invoke name=\"read_file\">") + spaced.flush()
+	if shown != "Reading first." {
+		t.Fatalf("spaced dsml display %q", shown)
+	}
 }
 
 // Responses-style streaming: output_text deltas live, completed
