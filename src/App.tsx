@@ -63,6 +63,7 @@ import {
   chatDisplayText,
   checkpointIdOf,
   cleanDraftRequest,
+  agentPerformanceSummary,
   appendToolToParts,
   parseChatStreamChunk,
   partsToText,
@@ -575,7 +576,7 @@ const tabHelp: Record<InspectorTab, string> = {
   History: "Timeline snapshots of the open file (automatic on edit pauses, save, and around agent writes; restore or diff any of them) and Git: branch, stage, discard, commit, push, pull, log, diff. No credentials are stored; a remote that needs a login fails plainly.",
   "Chat with your agent": "Talk to your agent about the selected block. Direct API and Harness (OpenCode) share the same tools over MCP: read, write, and run checks, each allowed, asked, or denied in Settings ▸ Agent ▸ Tool permissions. Edits take a checkpoint first; proposals wait for your Accept.",
   "Agent logs": "Agent activity only: tool calls, checkpoints, failures, and notices. Chat stays conversation.",
-  "Agent performance": "Agent error rates, tool use, and token usage from this chat.",
+  "Agent performance": "Tool calls, failures, and estimated tokens per tool from this chat. Providers report tokens per turn, so each turn splits evenly across its calls.",
   Skills: "Four bundled skills, always listed and on by default, loading as-is with no file needed: CODECELOT.md (working in the editor), RULE.md (clean, safe, fast code and effective rules), TDD.md (agree minimum specs and limits, write tests and rules first), and TEACHER.md (teacher mode: teach while building, you try first; only loads on teacher/learn turns, so it costs nothing while off). Plus every agent skill file here: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. Load all skills switches every skill on or off; each skill also has its own switch. Writing a copy of a bundled skill creates an editable file you can use instead — only one version of each loads. Ask the agent to improve a written skill and it proposes a change for your Accept.",
   Console: "Output from runs, tests, rules, and Debugger, plus a real terminal shell in the agent container.",
   About: "What this version does, and where its settings and metadata live.",
@@ -11780,15 +11781,11 @@ export function App() {
                   )))}
               </div>
             ) : activeTab === "Agent performance" ? (() => {
-              const calls = chatEntries.flatMap((entry) => (entry.parts ?? []).filter((part) => part.kind === "tools").flatMap((part) => part.calls));
-              const failed = calls.filter((call) => call.status === "failed");
-              try { localStorage.setItem("codecelot-agent-metrics", JSON.stringify({ at: new Date().toISOString(), calls: calls.length, failed: failed.length })); } catch {}
-              const byTool = new Map<string, { total: number; failed: number }>();
-              calls.forEach((call) => { const row = byTool.get(call.name ?? call.title) ?? { total: 0, failed: 0 }; row.total++; if (call.status === "failed") row.failed++; byTool.set(call.name ?? call.title, row); });
-              return <div><div className="panelHeading stickyPanelHeader"><span>Agent performance</span></div>
-                <p className="panelText">Tool calls: {calls.length} · <span className="logBad">failed {failed.length} ({calls.length ? Math.round(failed.length / calls.length * 100) : 0}%)</span></p>
-                <ul>{[...byTool.entries()].sort((a,b)=>b[1].failed-a[1].failed || b[1].total-a[1].total).map(([name,row]) => <li key={name} className={row.failed ? "logBad" : "logOk"}>{name}: {row.total} calls, {row.failed} failed</li>)}</ul>
-                <p className="panelText">Token usage per request is in Agent ▸ Usage; this tab counts tool outcomes from the current chat.</p></div>;
+              const summary = agentPerformanceSummary(chatEntries);
+              try { localStorage.setItem("codecelot-agent-metrics", JSON.stringify({ at: new Date().toISOString(), calls: summary.calls, failed: summary.failed, tokens: summary.tokens, attributedTokens: summary.attributedTokens, byTool: summary.rows })); } catch {}
+              return <div><div className="panelHeading stickyPanelHeader"><span>Agent performance</span><span className="lightbulb" title={tabHelp["Agent performance"]}><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></div>
+                <p className="panelText">Tool calls: {summary.calls} · <span className="logBad">failed {summary.failed} ({summary.calls ? Math.round(summary.failed / summary.calls * 100) : 0}%)</span> · ~{summary.attributedTokens.toLocaleString()} tokens</p>
+                <ul>{summary.rows.map((row) => <li key={row.name} className={row.failed ? "logBad" : "logOk"}>{row.name}: {row.total} calls, {row.failed} failed, ~{row.tokens.toLocaleString()} tokens</li>)}</ul></div>;
             })(
 ) : activeTab === "History" ? (
               <>
