@@ -153,7 +153,7 @@ import {
 import { translateCodeBody } from "./codeProof.ts";
 import { adaptedRunInput, buildMockEnvironment, collectMockNames, mockInputForBlock, type MockSpec } from "./mocks.ts";
 import { findEntryPoints, reachableBlocks, type EntryPoint } from "./entryPoints.ts";
-import { callerTargetBlock, externalCallerDirection, externalCallerLayoutKey, externalCallerState, findExternalCallers, layoutExternalCallers, type ExternalCaller } from "./externalCallers.ts";
+import { callerTargetBlock, endpointTargetForCaller, externalCallerDirection, externalCallerLayoutKey, externalCallerState, findExternalCallers, layoutExternalCallers, type ExternalCaller } from "./externalCallers.ts";
 import {
   applyFileBasics,
   buildConnections,
@@ -10237,6 +10237,8 @@ export function App() {
       : [],
     [blocks, treeSourceFiles, currentFile],
   );
+  const selectedBlockParents = new Set(blocks.filter((b)=>selectedBlock && b.id!==selectedBlock.id && b.calls.includes(selectedBlock.name)).map((b)=>b.id));
+  const selectedBlockNext = new Set(blocks.filter((b)=>selectedBlock?.calls.includes(b.name)).map((b)=>b.id));
   const selectedExternalCaller = externalCallers.find(
     (caller) => caller.id === selectedExternalCallerId) ?? null;
   // Circle layout: incoming callers in a band above the file's
@@ -10267,6 +10269,17 @@ export function App() {
   function jumpToExternalCaller(caller: ExternalCaller) {
     if (!caller.callerFile) {
       setDebuggerRunNote({ ok: true, text: `${caller.label} calls ${caller.entryBlockName} from outside the project — no definition here to jump to.` });
+      return;
+    }
+    // Client wrapper call (api('/api/todos',{method:'POST'})):
+    // follow the fetch endpoint to the server handler method.
+    const endpoint = endpointTargetForCaller(caller, treeSourceFiles);
+    if (endpoint && endpoint.file !== currentFile) {
+      changeScope("block", "", "");
+      setPendingCallerJump({ file: endpoint.file, blockName: endpoint.blockName, line: endpoint.line });
+      void openFile(project, endpoint.file, "pin")
+        .catch((error) => { setPendingCallerJump(null); log(String(error)); });
+      setDebuggerRunNote({ ok: true, text: `${caller.label} → ${endpoint.label} handler ${endpoint.blockName || "dispatch"} in ${endpoint.file}:${endpoint.line}. Back on the scope bar returns.` });
       return;
     }
     changeScope("block", "", "");
@@ -13043,7 +13056,7 @@ export function App() {
                     <path
                       key={`wire-${caller.id}`}
                       d={`M ${startX} ${startY} C ${startX} ${startY + bend}, ${endX} ${endY - bend}, ${endX} ${endY}`}
-                      className={["wire externalWire", state === "live" ? "liveWire" : state === "error" ? "liveWireError" : state === "ran" ? "externalWireRan" : ""].filter(Boolean).join(" ")}
+                      className={["wire externalWire", caller.id === selectedExternalCallerId || caller.entryBlockId === selectedBlockId ? "externalWireSelected" : "", state === "live" ? "liveWire" : state === "error" ? "liveWireError" : state === "ran" ? "externalWireRan" : ""].filter(Boolean).join(" ")}
                     >
                       <title>{caller.label} → {caller.entryBlockName}: {caller.incoming}</title>
                     </path>
@@ -13129,6 +13142,9 @@ export function App() {
                     className={[
                       "block",
                       block.id === selectedBlockId ? "selected" : "",
+                      selectedExternalCaller?.entryBlockId === block.id ? "externalLinked" : "",
+                      selectedBlockParents.has(block.id) ? "chainParent" : "",
+                      selectedBlockNext.has(block.id) ? "chainNext" : "",
                       effectiveChainIds.includes(block.id) ? "inChain" : "",
                       entryPick.some((entry) => entry.blockId === block.id) ? "entryPick" : "",
                       chainCandidateIds.includes(block.id) ? "chainCandidate" : "",
@@ -13322,7 +13338,7 @@ export function App() {
                   <article
                     key={caller.id}
                     className={["externalCaller", `externalCaller-${state}`, `externalCaller-${position.direction}`,
-                      caller.id === selectedExternalCallerId ? "selected" : ""].filter(Boolean).join(" ")}
+                      caller.id === selectedExternalCallerId ? "selected" : "", caller.entryBlockId === selectedBlockId ? "linked" : ""].filter(Boolean).join(" ")}
                     style={{ left: position.x, top: position.y }}
                     title={`${position.direction === "incoming" ? "Incoming caller" : "Outgoing / export"} of ${caller.entryBlockName}: ${caller.label}${caller.callerFile ? ` (${caller.callerFile}:${caller.callerLine})` : ""}. Click for incoming/outgoing data. Drag to move it out of the way. Ctrl+click to jump to the caller.`}
                     onPointerDown={(event) => {

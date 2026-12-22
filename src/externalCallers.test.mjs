@@ -92,3 +92,21 @@ test("jump target: named caller, enclosing block, wiring null", () => {
   assert.equal(callerTargetBlock(blocks, { callerName: "", callerLine: guard.startLine }).name, "guard");
   assert.equal(callerTargetBlock(blocks, { callerName: "", callerLine: blocks.length + 100 }), null);
 });
+
+import { endpointTargetForCaller } from "./externalCallers.ts";
+test("endpoint jump follows api POST to server handler; layout slots never overlap", () => {
+  const files = [
+    { path: "public/app.js", text: appJs },
+    { path: "src/server.js", text: "export function handleApi(req,res){ if(req.method==='POST' && pathname==='/api/todos'){ sendJson(res,201,{}); } }" },
+  ];
+  const target = endpointTargetForCaller(
+    { incoming: "'/api/todos', { method: 'POST', body: JSON.stringify({ title }) }", callText: "await api('/api/todos', {", callerFile: "public/app.js" },
+    files,
+  );
+  assert.equal(target.file, "src/server.js");
+  assert.equal(target.blockName, "handleApi");
+  const many = Array.from({length:8},(_,i)=>({id:String(i),kind:"event",entryBlockId:"b1",entryBlockName:"api",label:"submit listener",callerFile:"public/app.js",incoming:`'/api/x${i}'`}));
+  const layout = layoutExternalCallers(many, { b1:{x:40,y:400} });
+  const spots = Object.values(layout).map(p=>`${p.x},${p.y}`);
+  assert.equal(new Set(spots).size, spots.length);
+});
