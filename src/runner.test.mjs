@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseBlocks } from "./blocks.ts";
 import {
+  browserProbeNotes,
   callBlock,
   checkRules,
   collectTests,
@@ -13,6 +14,7 @@ import {
   findDataConsumers,
   findImporters,
   isRuleSourcePath,
+  loadPreviewRegistry,
   loadRegistry,
   locateInStack,
   locateSyntaxError,
@@ -807,4 +809,115 @@ test("P1-5 clamp trio: exact model breaks buggy, range alone holds, mismatch not
   const [unchecked] = await checkRules(files, blocks, {}, [mismatch], null, sink);
   assert.equal(unchecked.ok, null);
   assert.equal(unchecked.label, "not checked yet");
+});
+
+test("ESM Node server file: pure blocks run, Node calls say not probed", async () => {
+  const text = [
+    "import { createServer } from 'node:http';",
+    "import { readFileSync, writeFileSync } from 'node:fs';",
+    "import { resolve, dirname } from 'node:path';",
+    "import { fileURLToPath } from 'node:url';",
+    "const dataFile = resolve(dirname(fileURLToPath(import.meta.url)), 'data.json');",
+    "function validateTitle(input) { return { title: input.title.trim() }; }",
+    "function loadTodos() { return JSON.parse(readFileSync(dataFile, 'utf8')); }",
+    "function saveTodos(todos) { writeFileSync(dataFile, JSON.stringify(todos)); return todos.length; }",
+    "const server = createServer((req, res) => res.end('ok'));",
+    "server.listen(3000);",
+  ].join("\n");
+  const files = [{ path: "esm-server-probe.js", text }];
+  const lines = [];
+  const collect = (line) => lines.push(line);
+  // No "resolve is not defined": path math is real under the probe root.
+  const registry = loadRegistry(files, collect);
+  assert.equal(registry.dataFile, "/browser-probe/data.json");
+  assert.equal(registry.server.listening, false);
+  // The honest note shows once, however often the registry reloads.
+  loadRegistry(files, collect);
+  assert.equal(lines.filter((line) => line.startsWith("Browser probe:")).length, 1);
+  assert.match(lines[0], /no server was started/);
+  assert.equal(browserProbeNotes(files).length, 1);
+
+  const results = await runGraph(files, files[0].path, parseBlocks(text), { title: " milk ", todos: [] }, collect);
+  const byName = Object.fromEntries(results.map((result) => [result.blockName, result]));
+  assert.equal(byName.validateTitle.ok, true);
+  assert.deepEqual(byName.validateTitle.output, { title: "milk" });
+  // File blocks fail honestly, never with invented data or a save.
+  assert.equal(byName.loadTodos.ok, false);
+  assert.match(byName.loadTodos.error, /node:fs readFileSync is not probed in the browser/);
+  assert.doesNotMatch(byName.loadTodos.error, /is not defined/);
+  assert.equal(byName.saveTodos.ok, false);
+  assert.match(byName.saveTodos.error, /node:fs writeFileSync is not probed/);
+});
+
+test("top-level Node file read: graph probes block by block, pure still runs", async () => {
+  const text = [
+    "import { readFileSync } from 'node:fs';",
+    "import { resolve } from 'node:path';",
+    "const todos = JSON.parse(readFileSync(resolve(process.cwd(), 'data.json'), 'utf8'));",
+    "function countTodos(input) { return input.todos.length; }",
+  ].join("\n");
+  const files = [{ path: "esm-top-level-read.js", text }];
+  const lines = [];
+  const results = await runGraph(
+    files, files[0].path, parseBlocks(text), { todos: [1, 2] }, (line) => lines.push(line),
+  );
+  const byName = Object.fromEntries(results.map((result) => [result.blockName, result]));
+  assert.equal(byName.countTodos.ok, true);
+  assert.equal(byName.countTodos.output, 2);
+  assert.equal(byName.todos.ok, false);
+  assert.match(byName.todos.error, /not probed in the browser/);
+  assert.ok(lines.some((line) => line.includes("probing esm-top-level-read.js block by block")));
+});
+
+test("package server wiring loads inert; package call in a block is not probed", async () => {
+  const text = [
+    "import express from 'express';",
+    "const app = express();",
+    "app.use(express.json());",
+    "app.get('/todos', (req, res) => res.json([]));",
+    "function validateTitle(input) { return input.title.trim(); }",
+    "function startAgain() { return app.listen(3001); }",
+    "app.listen(3000);",
+  ].join("\n");
+  const files = [{ path: "express-probe.js", text }];
+  const results = await runGraph(files, files[0].path, parseBlocks(text), { title: " x " }, sink);
+  const byName = Object.fromEntries(results.map((result) => [result.blockName, result]));
+  assert.equal(byName.validateTitle.ok, true);
+  assert.equal(byName.startAgain.ok, false);
+  assert.match(byName.startAgain.error, /not probed in the browser/);
+});
+
+test("preview registry labels Node imports instead of mocking them", async () => {
+  const text = [
+    "import { readFileSync } from 'node:fs';",
+    "import { resolve } from 'node:path';",
+    "function dataPath() { return resolve('data.json'); }",
+    "function loadTodos() { return readFileSync(dataPath(), 'utf8'); }",
+  ].join("\n");
+  const files = [{ path: "preview-node-probe.js", text }];
+  const blocks = parseBlocks(text);
+  const { registry, specs } = loadPreviewRegistry(files, files[0].path, blocks, blocks, {}, sink);
+  assert.match(specs.find((spec) => spec.name === "resolve").description, /computed for real/);
+  assert.match(specs.find((spec) => spec.name === "readFileSync").description, /not probed/);
+  assert.equal((await callBlock(registry, "dataPath", {})).output, "/browser-probe/data.json");
+  const loaded = await callBlock(registry, "loadTodos", {});
+  assert.equal(loaded.ok, false);
+  assert.match(loaded.error, /node:fs readFileSync is not probed/);
+});
+
+test("browser shape still probes exactly as before, with no probe note", async () => {
+  const text = [
+    "const palette = ['red', 'blue'];",
+    "function pickColor(input) { return palette[input.index % palette.length]; }",
+    "function labelColor(input) { return `color: ${pickColor(input)}`; }",
+  ].join("\n");
+  const files = [{ path: "palette-probe.js", text }];
+  const lines = [];
+  const results = await runGraph(
+    files, files[0].path, parseBlocks(text), { index: 3 }, (line) => lines.push(line),
+  );
+  assert.ok(results.every((result) => result.ok));
+  assert.equal(results.find((result) => result.blockName === "labelColor").output, "color: blue");
+  assert.deepEqual(browserProbeNotes(files), []);
+  assert.ok(!lines.some((line) => line.startsWith("Browser probe:")));
 });

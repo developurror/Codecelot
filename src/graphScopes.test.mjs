@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseBlocks } from "./blocks.ts";
-import { appGroupOf, buildScopeGraph, categoryOf, scopeDown, scopeUp } from "./graphScopes.ts";
+import { appGroupOf, buildScopeGraph, categoryOf, scopeDown, scopeNodeHasError, scopeUp } from "./graphScopes.ts";
 
 const file = (path, text) => ({ path, text, blocks: parseBlocks(text, path) });
 const project = [
@@ -68,4 +68,14 @@ test("architecture scope: system parts plus external packages", () => {
   assert.ok(labels.includes("External packages"));
   assert.ok(graph.wires.some((wire) => wire.to === "arch:External" && wire.kind === "external"));
   assert.ok(graph.wires.some((wire) => wire.from === "arch:Frontend" && wire.to === "arch:Backend / API"));
+});
+
+test("error file highlights its box at every scope level", () => {
+  for (const scope of ["component", "app", "architecture"]) {
+    const graph = buildScopeGraph(scope, project);
+    const hit = graph.nodes.filter((node) => scopeNodeHasError(node, ["server/src/index.js"]));
+    assert.equal(hit.length, 1, scope);
+    assert.equal(graph.nodes.filter((node) => scopeNodeHasError(node, ["nope.js"])).length, 0, scope);
+    assert.equal(graph.nodes.filter((node) => scopeNodeHasError(node, [])).length, 0, scope);
+  }
 });

@@ -270,3 +270,12 @@ export function scopeDown(scope: GraphScope): GraphScope | null {
   const index = scopeOrder.indexOf(scope);
   return index > 0 ? scopeOrder[index - 1] : null;
 }
+
+// scopeNodeHasError reports whether a scope box contains any file
+// with a current error, so a failure stays highlighted at every
+// scope level (Components, Apps / APIs, Architecture), not only on
+// the block that failed.
+export function scopeNodeHasError(node: ScopeNode, errorFiles: Iterable<string>): boolean {
+  const files = new Set(errorFiles);
+  return node.files.some((file) => files.has(file));
+}
