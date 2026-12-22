@@ -278,6 +278,17 @@ var verificationTools = map[string]bool{
 // resultAlreadyRunning reports a run_command that reused a live
 // process. That neither passes nor fails verification: the process
 // may serve code from before the last edit.
+// resultProcessRunning reports a run_command that started a
+// long-running process (server still up). Starting it succeeded;
+// it is neither verification pass nor failure.
+func resultProcessRunning(result readToolResult) bool {
+	data, _ := result.Data.(map[string]any)
+	process, _ := data["process"].(map[string]any)
+	status, _ := process["status"].(string)
+	finished, _ := data["finished"].(bool)
+	return !finished && (status == "running" || status == "stopping")
+}
+
 func resultAlreadyRunning(result readToolResult) bool {
 	data, _ := result.Data.(map[string]any)
 	already, _ := data["alreadyRunning"].(bool)
@@ -339,7 +350,7 @@ func checkPassed(name string, result readToolResult) (bool, string) {
 // check after the last edit counts as verification. It returns how
 // many times this check has now failed with no edit between.
 func recordAgentVerify(project, name string, result readToolResult) int {
-	if !verificationTools[name] || resultAlreadyRunning(result) {
+	if !verificationTools[name] || resultAlreadyRunning(result) || resultProcessRunning(result) {
 		return 0
 	}
 	passed, why := checkPassed(name, result)

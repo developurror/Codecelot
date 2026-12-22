@@ -5332,13 +5332,14 @@ export function App() {
     }
   }, [project]);
 
-  // Poll monitor health and agent processes while Build, Run, or the
-  // Performance Monitor is open.
+  // Poll agent processes whenever a project is open, so a server the
+  // agent left running is visible (and stoppable) in Run at once;
+  // monitor health only while Build/Run/Performance is open.
   useEffect(() => {
-    if (!["Build", "Run", "Performance"].includes(activeTab) || !project) return;
+    if (!project) return;
     let cancelled = false;
     const poll = async () => {
-      if (monitorUrl.trim()) {
+      if (monitorUrl.trim() && ["Build", "Run", "Performance"].includes(activeTab)) {
         try {
           const health = await apiJson<{ up: boolean; status?: number; latencyMs?: number; error?: string }>(
             `/api/project-health?url=${encodeURIComponent(monitorUrl.trim())}`,
@@ -5635,6 +5636,25 @@ export function App() {
           </>
         ) : (
           <>
+        {agentProcesses.some((entry) => entry.status === "running") ? (
+          <>
+            <div className="panelHeading"><span>Running now (agent container)</span></div>
+            {agentProcesses.filter((entry) => entry.status === "running").map((entry) => (
+              <div className="runConfig runConfig-running" key={entry.id}>
+                <div className="runConfigHead">
+                  <strong>{entry.dir ? `${entry.dir}/` : ""}{entry.command || `npm run ${entry.script}`}</strong>
+                  <span className="runConfigKind">process {entry.id} · running</span>
+                </div>
+                <p className="panelText runConfigDetail">Started by the agent or Run tab. Stop it to free its port.</p>
+                <div className="panelActions runConfigActions">
+                  <button type="button" disabled={processBusy} onClick={() => void stopAgentScript(entry.id)}>
+                    <i className="fa-solid fa-stop runStopIcon" aria-hidden="true" /> Stop process {entry.id}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </>
+        ) : null}
         <div className="panelHeading">
           <span>Run commands</span>
           <span className="lightbulb" title="Development commands first. Package and manual commands run in the agent container; compose and Dockerfile commands run on your host, Performance ▸ Monitor watches the localhost address."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
@@ -5663,7 +5683,11 @@ export function App() {
           <p className="panelText">No commands match. {hiddenCount} hidden by the filter.</p>
         ) : visibleConfigs.map((config) => {
           const latest = config.kind === "package"
-            ? latestProcess((entry) => entry.script === config.script && entry.dir === config.dir && !entry.command)
+            ? latestProcess((entry) => entry.dir === config.dir && (
+                entry.script === config.script ||
+                entry.command === `npm run ${config.script}` ||
+                (config.script === "start" && entry.command === "npm start") ||
+                entry.command === config.detail))
             : undefined;
           const running = latest?.status === "running" ? latest : undefined;
           const monitorUp = monitorUpFor(config.url);
