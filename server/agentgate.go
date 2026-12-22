@@ -70,6 +70,37 @@ func teacherHandsTurn(reply string) bool {
 	return strings.Contains(strings.ToLower(reply), "your turn")
 }
 
+// replyAcknowledgesBlocker reports a final answer naming the
+// blocker (or a blocked plan item whose evidence does). A denial
+// the model ignores while claiming done still bounces; one it
+// reports plainly is terminal.
+func replyAcknowledgesBlocker(reply string, report workReport) bool {
+	lower := strings.ToLower(reply)
+	for _, word := range []string{"blocked", "blocker", "denied", "permission"} {
+		if strings.Contains(lower, word) {
+			return true
+		}
+	}
+	for _, item := range report.Plan {
+		if item.Status != "blocked" {
+			continue
+		}
+		evidence := strings.ToLower(item.Evidence)
+		if strings.Contains(evidence, "denied") || strings.Contains(evidence, "permission") {
+			return true
+		}
+	}
+	return false
+}
+
+// permissionBlockedTerminal reports a recorded permission refusal
+// that the final answer acknowledges: the turn may end Blocked
+// instead of bouncing back to retry the refused operation.
+func permissionBlockedTerminal(project, reply string) bool {
+	report := agentWorkReport(project)
+	return report.PermissionDenied != "" && replyAcknowledgesBlocker(reply, report)
+}
+
 // gateProblems lists why a final answer may not end the turn yet.
 // In teacher mode a reply that hands the next step to the user may
 // end the turn with plan items still open — that pause is the
@@ -79,6 +110,23 @@ func teacherHandsTurn(reply string) bool {
 func gateProblems(project, reply string, proposals int, taskLike, lastToolFailed, teacher bool) []string {
 	report := agentWorkReport(project)
 	problems := []string{}
+	if report.PermissionDenied != "" && replyAcknowledgesBlocker(reply, report) {
+		// Blocked is terminal for the refused work. Independent
+		// items still open (todo/doing, not blocked) are the only
+		// reason to send the model back; unverified edits, the
+		// failed denied call, and done-claim wording about the
+		// parts that did finish must not bounce it into retrying
+		// what the user just refused. The final answer is
+		// labelled Blocked, never Verified.
+		for _, item := range report.OpenItems {
+			if item.Status != "blocked" {
+				problems = append(problems,
+					"plan item "+item.ID+" is "+item.Status+", not done: "+item.Text+
+						" (finish independent items, or mark it blocked with the blocker as evidence)")
+			}
+		}
+		return problems
+	}
 	if report.AlreadyDone && len(report.OpenItems) > 0 {
 		// Stuck after success: the work is verified, only plan
 		// bookkeeping remains. Say exactly that so the model closes

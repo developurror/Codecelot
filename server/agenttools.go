@@ -609,7 +609,10 @@ func (config serverConfig) checkPermission(ctx context.Context, project, tool, c
 		return nil
 	}
 	if mode == "deny" {
-		return fmt.Errorf("refused: %s tools are set to deny in Settings ▸ Agent ▸ Tool permissions, so %s did not run", class, tool)
+		recordPermissionDenied(project, class, tool+" ("+summary+")")
+		return fmt.Errorf("refused: %s tools are set to deny in Settings ▸ Agent ▸ Tool permissions, so %s did not run. "+
+			"This is terminal: do not retry it or find another route to the same result; "+
+			"mark the plan item blocked with this refusal as evidence, finish independent parts, and report the blocker", class, tool)
 	}
 	notify := approvalNotifierFromContext(ctx)
 	if config.headless {
@@ -619,6 +622,7 @@ func (config serverConfig) checkPermission(ctx context.Context, project, tool, c
 		discordCanAnswer := config.discord &&
 			(notify != nil || config.discordApprovalChannelID != "")
 		if !discordCanAnswer {
+			recordPermissionDenied(project, class, tool+" ("+summary+")")
 			return fmt.Errorf("refused: %s tools are set to ask, and headless mode has no UI to answer, so %s did not run. Set CODECELOT_HEADLESS_PERMISSIONS=%s=allow, CODECELOT_HEADLESS_ASK=allow to treat ask as allow, or run Discord mode with CODECELOT_DISCORD_APPROVAL_CHANNEL_ID so a human can approve there", class, tool, class)
 		}
 	}
@@ -681,16 +685,22 @@ func (config serverConfig) checkPermission(ctx context.Context, project, tool, c
 		agentToolState.mu.Unlock()
 		switch decision {
 		case "allow_once", "allow_session":
+			clearPermissionDenied(project, class)
 			return nil
 		default:
-			return fmt.Errorf("refused: the user denied %s (%s)", tool, summary)
+			recordPermissionDenied(project, class, tool+" ("+summary+")")
+			return fmt.Errorf("refused: the user denied %s (%s). "+
+				"This is terminal: do not retry it or find another route to the same result; "+
+				"mark the plan item blocked with this denial as evidence, finish independent parts, and report the blocker", tool, summary)
 		}
 	case <-ctx.Done():
 		leave()
 		return fmt.Errorf("%s was cancelled while waiting for permission", tool)
 	case <-time.After(approvalTimeout):
 		leave()
-		return fmt.Errorf("refused: nobody answered the permission prompt for %s in time, so it did not run", tool)
+		recordPermissionDenied(project, class, tool+" ("+summary+")")
+		return fmt.Errorf("refused: nobody answered the permission prompt for %s in time, so it did not run. "+
+			"Mark the plan item blocked with this as evidence and report the blocker instead of retrying", tool)
 	}
 }
 
@@ -2680,8 +2690,10 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 		// A proposal writes nothing; the user's Accept is the permission.
 		// Only a deny on writes stops proposals too.
 		if config.loadPermissionsFor(agentIDFromContext(ctx))["write"] == "deny" {
+			recordPermissionDenied(project, "write", name)
 			return finish(readToolResult{}, errors.New(
-				"refused: write tools are set to deny in Settings ▸ Agent ▸ Tool permissions, so no proposal was made"))
+				"refused: write tools are set to deny in Settings ▸ Agent ▸ Tool permissions, so no proposal was made. "+
+					"Mark the plan item blocked with this refusal as evidence and report the blocker instead of retrying"))
 		}
 		if name == "propose_skill_change" {
 			skillPath := cleanHistoryPath(argString(args, "path"))
