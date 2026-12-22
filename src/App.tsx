@@ -144,6 +144,7 @@ import {
 } from "./layoutSlots.ts";
 import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, captureStatusLabel, capturedBodyBytes, codeErrorForEvent, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, isRuntimeEvent, liveEventLabel, matchLiveEvent, mergeCapturedEvents, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type CaptureStatus, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
 import { displayValue, truncateDisplayText } from "./displayValue.ts";
+import { inputSourceAutoLabel, inputSourceNote, resolveInputSource, type InputSourceOverride } from "./inputSource.ts";
 import {
   formatRuleValidationIssues, parseDomain, proofObligation, ruleFromTemplate,
   ruleLanguageForPath, ruleLanguageLabel, ruleLanguages, ruleTemplates,
@@ -829,6 +830,9 @@ export function App() {
   const [busy, setBusy] = useState("");
   const [runInputText, setRunInputText] = useState('{ "title": "Buy milk", "todos": [], "id": 1 }');
   const [blockResults, setBlockResults] = useState<Record<string, RunResult>>({});
+  // When the last manual run landed, so its box output is not hidden
+  // behind an older live hit while the project is running.
+  const [blockResultsAt, setBlockResultsAt] = useState(0);
   const [failedBlockId, setFailedBlockId] = useState("");
   const [testResults, setTestResults] = useState<TestResult[]>([]);
   // Native test suite: detected runners, the user's saved choice
@@ -910,7 +914,13 @@ export function App() {
   // Isolated-run mocks: JSON overrides per mock name, and whether chain /
   // selected runs feed from mocks or the latest captured real input.
   const [mockOverrideTexts, setMockOverrideTexts] = useState<Record<string, string>>({});
-  const [inputSource, setInputSource] = useState<"mock" | "real">("mock");
+  // Null override = Auto: Real while the project runs, Mock when it
+  // does not. A manual pick wins until the project starts or stops.
+  const [inputSourceOverride, setInputSourceOverride] = useState<InputSourceOverride>(null);
+  const projectRunning = agentProcesses.some((entry) => entry.status === "running")
+    || agentPreview !== null;
+  const inputSource = resolveInputSource(inputSourceOverride, projectRunning);
+  const [debuggerRunNote, setDebuggerRunNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [capturedEvents, setCapturedEvents] = useState<LiveRequestEvent[]>([]);
   // Capture diagnostics: total preview events the sidecar has recorded
   // (its latest id) and the last poll error, so "none captured" is
@@ -3680,7 +3690,11 @@ export function App() {
   async function runGraphAction() {
     if (!currentFile || blocks.length === 0) return;
     const input = parsedRunInput();
-    if (input === null) return;
+    if (input === null) {
+      setDebuggerRunNote({ ok: false, text: "Run graph did not start: Sample input is not valid JSON." });
+      return;
+    }
+    setDebuggerRunNote({ ok: true, text: `Running graph (${inputSource} input)…` });
     setBusy("Running graph");
     setDebugSnapshots([]);
     setSelectedSnapshotId("");
@@ -3693,6 +3707,7 @@ export function App() {
         if (block) byId[block.id] = result;
       }
       setBlockResults(byId);
+      setBlockResultsAt(Date.now());
       const failed = results.find((result) => !result.ok);
       setFailedBlockId(failed ? (blocks.find((entry) => entry.name === failed.blockName)?.id ?? "") : "");
       const located = failed ? locateInStack(failed.stack, projectFiles) : null;
@@ -3702,12 +3717,17 @@ export function App() {
           : null,
       );
       log(failed ? `Run failed in ${failed.blockName}: ${failed.error}` : `Graph run finished: ${results.length} blocks.`);
+      setDebuggerRunNote(failed
+        ? { ok: false, text: `Run graph: ${results.filter((r) => r.ok).length}/${results.length} blocks ok — ${failed.blockName} failed: ${failed.error}` }
+        : { ok: true, text: `Run graph finished: ${results.length} blocks ran (${inputSource} input). Box output is on each block.` });
       if (failed) maybeAutoFix(`Graph run failed in ${failed.blockName}: ${failed.error}`);
       await recordPerformance("graph", collector, results.map((result) => ({
         key: metaKey(currentFile, result.blockName), durationMs: result.durationMs, ok: result.ok,
       })));
     } catch (error) {
-      log(error instanceof Error ? error.message : "graph run failed");
+      const message = error instanceof Error ? error.message : "graph run failed";
+      log(message);
+      setDebuggerRunNote({ ok: false, text: `Run graph failed before finishing: ${message}` });
     } finally {
       setBusy("");
     }
@@ -3719,14 +3739,19 @@ export function App() {
     if (!currentFile || blocks.length === 0 || debugPause) return;
     if (!stepRunRef.current) {
       const input = parsedRunInput();
-      if (input === null) return;
+      if (input === null) {
+        setDebuggerRunNote({ ok: false, text: "Step did not start: Sample input is not valid JSON." });
+        return;
+      }
       try {
         setDebugSnapshots([]);
         setSelectedSnapshotId("");
         stepCollectorRef.current = new PerformanceCollector();
         stepRunRef.current = createStepRun(projectFiles, currentFile, blocks, input, consoleSink, debugRunOptions(), stepCollectorRef.current);
       } catch (error) {
-        log(error instanceof Error ? error.message : "step run could not start");
+        const message = error instanceof Error ? error.message : "step run could not start";
+        log(message);
+        setDebuggerRunNote({ ok: false, text: `Step could not start: ${message}` });
         return;
       }
       setBlockResults({});
@@ -3734,6 +3759,7 @@ export function App() {
       setErrorAnnotation((previous) =>
         previous && (previous.source === "live" || previous.source === "type") ? previous : null);
       log(`Stepping ${stepRunRef.current.order.length} blocks in dependency order. Click Step for each one.`);
+      setDebuggerRunNote({ ok: true, text: `Stepping ${stepRunRef.current.order.length} blocks — click Step for each one.` });
     }
     const stepRun = stepRunRef.current;
     const result = await stepRun.next();
@@ -3741,11 +3767,13 @@ export function App() {
       stepRunRef.current = null;
       setStepState(null);
       log("Step run finished.");
+      setDebuggerRunNote({ ok: true, text: "Step run finished." });
       return;
     }
     const block = blocks.find((entry) => entry.name === result.blockName);
     if (block) {
       setBlockResults((previous) => ({ ...previous, [block.id]: result }));
+      setBlockResultsAt(Date.now());
       setHighlightBlockId(block.id);
     }
     setStepState({
@@ -3767,6 +3795,7 @@ export function App() {
         source: "run",
       });
       log(`Step failed in ${result.blockName}: ${result.error}`);
+      setDebuggerRunNote({ ok: false, text: `Step ${stepRun.results.length}/${stepRun.order.length}: ${result.blockName} failed: ${result.error}` });
     } else {
       // This block ran clean now: its old run annotation is stale.
       // Live/type annotations and other blocks' failures stay.
@@ -3776,6 +3805,9 @@ export function App() {
           ? null
           : previous);
       setFailedBlockId((previous) => (previous === block?.id ? "" : previous));
+    }
+    if (result.ok) {
+      setDebuggerRunNote({ ok: true, text: `Step ${stepRun.results.length}/${stepRun.order.length}: ${result.blockName} -> ${displayValue(result.output, 200)}` });
     }
     if (stepRun.results.length >= stepRun.order.length) {
       stepRunRef.current = null;
@@ -5009,6 +5041,7 @@ export function App() {
     setSelectedSnapshotId("");
     setChainNote("");
     setPreviewError(null);
+    setDebuggerRunNote({ ok: true, text: `Running chain (${inputSource} input)…` });
     setBusy("Debugger");
     try {
       const collector = new PerformanceCollector();
@@ -5030,6 +5063,7 @@ export function App() {
         async (step, index) => {
           setChainResults((previous) => [...previous, step]);
           setBlockResults((previous) => ({ ...previous, [step.block.id]: step.result }));
+          setBlockResultsAt(Date.now());
           setStepState({ index, total: chainBlocks.length, currentId: step.block.id });
           setPreviewOutput(step.result.ok ? displayValue(step.result.output, 2000) : "");
           log(step.result.ok
@@ -5061,6 +5095,9 @@ export function App() {
         key: metaKey(currentFile, step.block.name), durationMs: step.result.durationMs, ok: step.result.ok,
       })));
       const failed = steps.find((step) => !step.result.ok);
+      if (failed) {
+        setDebuggerRunNote({ ok: false, text: `Chain stopped at ${failed.result.label}: ${failed.result.error}` });
+      }
       if (!failed) {
         // A clean isolated chain does not fix a live/type error in
         // the running app; keep that annotation until it is fixed.
@@ -5068,9 +5105,13 @@ export function App() {
           previous && (previous.source === "live" || previous.source === "type") ? previous : null);
         setPreviewError(null);
         log(`Chain finished: ${steps.length}/${chainBlocks.length} blocks ran clean.`);
+        setDebuggerRunNote({ ok: true, text: `Chain finished: ${steps.length}/${chainBlocks.length} blocks ran clean (${inputSource} input).` });
       }
     } catch (error) {
-      log(error instanceof Error ? error.message : "chain run failed");
+      const message = error instanceof Error ? error.message : "chain run failed";
+      log(message);
+      setChainNote(message);
+      setDebuggerRunNote({ ok: false, text: `Chain run failed: ${message}` });
     } finally {
       setStepState(null);
       setBusy("");
@@ -6302,21 +6343,25 @@ export function App() {
             Input source{" "}
             <span
               className="lightbulb"
-              title="Mock: guessed. Real: latest captured body. Run the project and open the preview to connect."
+              title="Auto: Real while the project runs, Mock when it does not. Pick Mock or Real to override for an isolated chain; the override resets when the project starts or stops."
             >
               <i className="fa-solid fa-lightbulb" aria-hidden="true" />
             </span>
           </span>
           <select
-            value={inputSource}
-            onChange={(event) => setInputSource(event.target.value as "mock" | "real")}
+            value={inputSourceOverride ?? "auto"}
+            onChange={(event) => setInputSourceOverride(
+              event.target.value === "auto" ? null : event.target.value as "mock" | "real",
+            )}
           >
-            <option value="mock">Mock (guessed)</option>
-            <option value="real" disabled={!real}>
-              {real ? real.label : "Real (none captured yet)"}
+            <option value="auto">{inputSourceAutoLabel(projectRunning)}</option>
+            <option value="mock">Mock (guessed, manual)</option>
+            <option value="real" disabled={!real && inputSourceOverride !== "real"}>
+              {real ? `${real.label} (manual)` : "Real (none captured yet)"}
             </option>
           </select>
         </label>
+        <p className="panelText">{inputSourceNote(inputSourceOverride, projectRunning)}</p>
         {real ? (
           <p className="panelText">Matched: {real.matchReason}.</p>
         ) : (
@@ -6780,6 +6825,7 @@ export function App() {
     // Whole-graph run/step live here, not in the top bar: they are
     // Debugger actions. Unit tests and rules keep their own tab buttons.
     const graphRunControls = (
+      <>
       <div className="panelActions">
         <button type="button" disabled={Boolean(busy) || blocks.length === 0} onClick={() => void runGraphAction()}>
           {busy === "Running graph" ? <span className="spinner" /> : <i className="fa-solid fa-play" aria-hidden="true" />} Run graph
@@ -6802,6 +6848,10 @@ export function App() {
           <i className="fa-solid fa-rotate-left" aria-hidden="true" /> Reset
         </button>
       </div>
+      {debuggerRunNote ? (
+        <p className={debuggerRunNote.ok ? "runResultOk" : "runResultFailed"}>{debuggerRunNote.text}</p>
+      ) : null}
+      </>
     );
     if (chainBlocks.length === 0) {
       return (
@@ -10048,6 +10098,12 @@ export function App() {
     return [...ports].sort((a, b) => a - b);
   }
   const runningCapturePortsKey = runningCapturePorts().join(",");
+  // Starting or stopping the project (or switching project) clears a
+  // manual Mock/Real pick back to Auto, so live data is never hidden
+  // by a stale override from an earlier isolated chain run.
+  useEffect(() => {
+    setInputSourceOverride(null);
+  }, [project, projectRunning]);
   useEffect(() => {
     if (!project || !runningCapturePortsKey) {
       // App stopped: the next run asks again in Ask mode.
@@ -12521,6 +12577,11 @@ export function App() {
                 const position = positions[block.id] ?? { x: 40, y: 40 };
                 const saved = metadata.blocks[metaKey(currentFile, block.name)];
                 const liveHit = liveHits[`${currentFile}::${block.id}`];
+                // A manual run newer than the last live hit wins the
+                // box; otherwise Run graph looks like it did nothing
+                // while the project is running.
+                const showRunResult = Boolean(blockResults[block.id])
+                  && (!liveHit || blockResultsAt >= liveHit.at);
                 const blockDiagnostics = lspByBlock.get(block.id) ?? [];
                 const blockWorst = worstSeverity(blockDiagnostics);
                 const perfRow = perfRowByKey.get(metaKey(currentFile, block.name));
@@ -12660,9 +12721,9 @@ export function App() {
                     ) : null}
                     <div
                       className="blockStatus"
-                      key={liveHit ? `${liveHit.at}-${liveHit.ok}` : (blockResults[block.id] ? `${blockResults[block.id].durationMs}-${blockResults[block.id].ok}` : "idle")}
+                      key={showRunResult ? `run-${blockResultsAt}-${blockResults[block.id].ok}` : (liveHit ? `${liveHit.at}-${liveHit.ok}` : "idle")}
                     >
-                      {liveHit ? (
+                      {liveHit && !showRunResult ? (
                         <>
                           <span className={liveHit.ok ? "liveStatusLine" : "liveStatusLine liveStatusLineError"}>
                             {liveHit.ok ? "● live:" : "✕ live error:"} {liveHit.label}
@@ -12670,7 +12731,7 @@ export function App() {
                           <span>{block.calls.length ? `calls ${block.calls.join(", ")}` : liveHit.ok ? "served this request" : "failed this request"}</span>
                           <span>lines {block.startLine}–{block.endLine}</span>
                         </>
-                      ) : blockResults[block.id] ? (
+                      ) : showRunResult ? (
                         <>
                           <span>{displayValue(blockResults[block.id].input, 500)}</span>
                           <span>
