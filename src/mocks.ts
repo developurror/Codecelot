@@ -169,6 +169,38 @@ export function primitiveFor(name: string): unknown {
   return `mock-${name}`;
 }
 
+// adaptedRunInput merges Sample input, captured real fields, then a
+// guessed value for every block parameter still missing (showError's
+// message, render's todos), so one static sample cannot fail blocks it
+// was never shaped for. Real fields win over the sample; guessed field
+// names come back so the UI can label them as mocks, not real data.
+export function adaptedRunInput(
+  blocks: CodeBlock[],
+  sample: unknown,
+  realFields: Record<string, unknown> = {},
+): { input: Record<string, unknown>; guessedFields: string[]; realFields: string[] } {
+  const input: Record<string, unknown> = {
+    ...(sample && typeof sample === "object" && !Array.isArray(sample)
+      ? sample as Record<string, unknown> : {}),
+  };
+  const realNames: string[] = [];
+  for (const [name, value] of Object.entries(realFields)) {
+    if (value === undefined) continue;
+    input[name] = value;
+    realNames.push(name);
+  }
+  const guessedFields: string[] = [];
+  for (const block of blocks) {
+    for (const name of [...block.inputs, ...block.memberBlocks.flatMap((member) => member.inputs)]) {
+      if (!name || ["input", "data", "options", "props"].includes(name)) continue;
+      if (name in input) continue;
+      input[name] = primitiveFor(name);
+      guessedFields.push(name);
+    }
+  }
+  return { input, guessedFields, realFields: realNames };
+}
+
 // accessedFields finds response fields read after an awaited call:
 // const feedResponse = await api.feed(...); feedResponse.posts/.total.
 function accessedFields(code: string, callPattern: RegExp): string[] {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseBlocks } from "./blocks.ts";
-import { buildMockEnvironment, collectMockNames, mockForName, primitiveFor } from "./mocks.ts";
+import { adaptedRunInput, buildMockEnvironment, collectMockNames, mockForName, primitiveFor } from "./mocks.ts";
 import { createStepRun, loadPreviewRegistry, runChain, stripTypes } from "./runner.ts";
 
 const feedVue = `<template><div>{{ posts.length }}</div></template>
@@ -182,4 +182,19 @@ test("api mock flags an HTML error body instead of returning it as data", async 
     () => environment.values.api.search("x"),
     /api\.search\(\) returned an HTML error page instead of JSON/,
   );
+});
+
+test("adapted run input: real fields win, missing block fields guessed", () => {
+  const blocks = parseBlocks(
+    "function showError(message) { return message; }\nfunction render(todos) { return todos.length; }\nfunction toggleDone(id, done) { return [id, done]; }",
+    "public/app.js",
+  );
+  const adapted = adaptedRunInput(blocks, { title: "Buy milk", todos: [], id: 1 },
+    { todos: [{ id: 7, title: "Real", done: true }] });
+  assert.equal(adapted.input.title, "Buy milk");
+  assert.equal(adapted.input.todos[0].title, "Real");
+  assert.equal(adapted.input.message, "mock-message");
+  assert.equal(adapted.input.done, false);
+  assert.deepEqual(adapted.guessedFields.sort(), ["done", "message"]);
+  assert.deepEqual(adapted.realFields, ["todos"]);
 });
