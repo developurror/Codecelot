@@ -169,20 +169,139 @@ export function primitiveFor(name: string): unknown {
   return `mock-${name}`;
 }
 
-// adaptedRunInput merges Sample input, captured real fields, then a
-// guessed value for every block parameter still missing (showError's
-// message, render's todos), so one static sample cannot fail blocks it
-// was never shaped for. Real fields win over the sample; guessed field
-// names come back so the UI can label them as mocks, not real data.
+// mockForParameter builds one parameter's mock from how the block uses
+// it: type annotation first (message: string, todos: Todo[]), then usage
+// structure (todos.filter(t => t.done) -> list of {done, ...} rows,
+// todo.title -> object, title.trim() -> string, count * 2 -> number),
+// then the name guess. Procedural, per node, never one static sample.
+export function mockForParameter(block: CodeBlock, name: string, fileText = ""): unknown {
+  const code = blankNoise(block.code);
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const annotation = block.code.match(
+    new RegExp(`\\b${escaped}\\s*\\??\\s*:\\s*([A-Za-z_$][\\w$]*(?:<[^>]*>)?(?:\\[\\])?)`),
+  )?.[1];
+  const fromType = (type: string): unknown => {
+    if (type.endsWith("[]") || /^Array<|^ReadonlyArray</.test(type)) {
+      const itemType = type.replace(/\[\]$/, "").replace(/^Array<|>$/g, "");
+      return [fromType(itemType)];
+    }
+    if (type === "string") return `mock-${name}`;
+    if (type === "number" || type === "bigint") return 1;
+    if (type === "boolean") return false;
+    if (type === "Date") return "2026-01-01T00:00:00.000Z";
+    // Interface/type alias in the same file: fields with their types.
+    const shape = fileText.match(
+      new RegExp(`\\b(?:interface|type)\\s+${type}\\b[^{]*\\{([^}]*)\\}`),
+    )?.[1];
+    if (shape) {
+      const object: Record<string, unknown> = {};
+      for (const field of shape.matchAll(/([A-Za-z_$][\w$]*)\s*\??\s*:\s*([A-Za-z_$][\w$]*(?:\[\])?)/g)) {
+        object[field[1]] = fromType(field[2]);
+      }
+      if (Object.keys(object).length) return object;
+    }
+    return undefined;
+  };
+  if (annotation) {
+    const typed = fromType(annotation);
+    if (typed !== undefined) return typed;
+  }
+
+  // List usage: filter/map/find/forEach/some/every, length, index,
+  // spread, for..of. Item fields come from the callback parameter.
+  const listUse = new RegExp(
+    `\\b${escaped}\\s*\\.\\s*(?:filter|map|forEach|find|findIndex|some|every|reduce|slice|sort|length)\\b`
+    + `|\\b${escaped}\\s*\\[|\\.\\.\\.\\s*${escaped}\\b|\\bof\\s+${escaped}\\b`,
+  ).test(code);
+  if (listUse) {
+    const item: Record<string, unknown> = { ...sampleItem(name.replace(/s$/, "")) };
+    for (const match of code.matchAll(
+      new RegExp(`\\b${escaped}\\s*\\.\\s*(?:filter|map|forEach|find|some|every)\\s*\\(\\s*\\(?\\s*([A-Za-z_$][\\w$]*)`, "g"),
+    )) {
+      const param = match[1];
+      for (const use of code.matchAll(new RegExp(`\\b${param}\\s*\\.\\s*([A-Za-z_$][\\w$]*)`, "g"))) {
+        if (!(use[1] in item)) item[use[1]] = primitiveFor(use[1]);
+      }
+    }
+    for (const use of code.matchAll(new RegExp(`\\b${escaped}\\s*\\[[^\\]]*\\]\\s*\\.\\s*([A-Za-z_$][\\w$]*)`, "g"))) {
+      if (!(use[1] in item)) item[use[1]] = primitiveFor(use[1]);
+    }
+    return [item];
+  }
+
+  // Destructured or field-read object: const { title } = todo, todo.done.
+  const fields = new Set<string>();
+  for (const use of code.matchAll(new RegExp(`\\b${escaped}\\s*\\.\\s*([A-Za-z_$][\\w$]*)`, "g"))) {
+    if (!["length", "trim", "toLowerCase", "toUpperCase", "includes", "split", "replace", "startsWith", "endsWith"].includes(use[1])) {
+      fields.add(use[1]);
+    }
+  }
+  const destructured = code.match(new RegExp(`\\{([^}]*)\\}\\s*=\\s*${escaped}\\b`))?.[1];
+  if (destructured) {
+    for (const part of destructured.split(",")) {
+      const field = part.trim().split(":")[0].trim();
+      if (/^[A-Za-z_$][\w$]*$/.test(field)) fields.add(field);
+    }
+  }
+  if (fields.size) {
+    const object: Record<string, unknown> = {};
+    for (const field of fields) object[field] = primitiveFor(field);
+    return object;
+  }
+
+  if (new RegExp(`\\b${escaped}\\s*\\.\\s*(?:trim|toLowerCase|toUpperCase|includes|split|replace|startsWith|endsWith)\\b`).test(code)
+    || new RegExp(`\\$\\{\\s*${escaped}\\s*\\}`).test(block.code)) {
+    return `mock-${name}`;
+  }
+  if (new RegExp(`\\b${escaped}\\s*(?:\\*|/|%|[-+]=?\\s*\\d)|\\bNumber\\s*\\(\\s*${escaped}\\b|\\b${escaped}\\s*(?:>|<|>=|<=)\\s*\\d`).test(code)) {
+    return 1;
+  }
+  if (new RegExp(`\\btypeof\\s+${escaped}\\s*===?\\s*["']string["']`).test(code)) return `mock-${name}`;
+  if (new RegExp(`\\btypeof\\s+${escaped}\\s*===?\\s*["']number["']`).test(code)) return 1;
+  if (new RegExp(`\\btypeof\\s+${escaped}\\s*===?\\s*["']boolean["']`).test(code)) return false;
+  // Callable parameter (guard(fn)): an async stub, labelled guessed.
+  if (new RegExp(`\\b${escaped}\\s*\\(`).test(code)) {
+    return async () => ({ ok: true });
+  }
+  return primitiveFor(name);
+}
+
+// mockInputForBlock is the editable starting mock for one node: one
+// procedurally guessed value per parameter, from its type/structure.
+export function mockInputForBlock(
+  block: CodeBlock,
+  fileText = "",
+): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
+  for (const name of block.inputs) {
+    if (!name) continue;
+    values[name] = mockForParameter(block, name, fileText);
+  }
+  return values;
+}
+
+// adaptedRunInput merges captured real fields, matching Sample fields,
+// then a per-parameter guessed mock for anything still missing
+// (showError's message, render's todos), so one static sample cannot
+// fail blocks it was never shaped for. Sample fields no block asks for
+// are dropped, not forced in. Real fields win; guessed names come back
+// so the UI can label them as mocks, not real data.
 export function adaptedRunInput(
   blocks: CodeBlock[],
   sample: unknown,
   realFields: Record<string, unknown> = {},
+  fileText = "",
 ): { input: Record<string, unknown>; guessedFields: string[]; realFields: string[] } {
-  const input: Record<string, unknown> = {
-    ...(sample && typeof sample === "object" && !Array.isArray(sample)
-      ? sample as Record<string, unknown> : {}),
-  };
+  const wanted = new Set(blocks.flatMap((block) => [
+    ...block.inputs,
+    ...block.memberBlocks.flatMap((member) => member.inputs),
+  ]));
+  const input: Record<string, unknown> = {};
+  if (sample && typeof sample === "object" && !Array.isArray(sample)) {
+    for (const [name, value] of Object.entries(sample as Record<string, unknown>)) {
+      if (wanted.has(name)) input[name] = value;
+    }
+  }
   const realNames: string[] = [];
   for (const [name, value] of Object.entries(realFields)) {
     if (value === undefined) continue;
@@ -192,9 +311,12 @@ export function adaptedRunInput(
   const guessedFields: string[] = [];
   for (const block of blocks) {
     for (const name of [...block.inputs, ...block.memberBlocks.flatMap((member) => member.inputs)]) {
-      if (!name || ["input", "data", "options", "props"].includes(name)) continue;
+      if (!name) continue;
+      // A lone generic parameter receives the whole input; beside
+      // other parameters (api(path, options)) it gets its own guess.
+      if (["input", "data", "options", "props"].includes(name) && block.inputs.length <= 1) continue;
       if (name in input) continue;
-      input[name] = primitiveFor(name);
+      input[name] = mockForParameter(block, name, fileText);
       guessedFields.push(name);
     }
   }

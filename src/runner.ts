@@ -32,6 +32,7 @@ import {
 } from "./mocks.ts";
 
 export type { MockSpec } from "./mocks.ts";
+import { domBlockReason } from "./entryPoints.ts";
 
 export interface ProjectFile {
   path: string;
@@ -49,6 +50,7 @@ export interface RunResult {
   durationMs: number;
   mocksUsed?: MockSpec[]; // isolated-run mocks this block touched
   unavailable?: string; // pure adapter could not run it: not checked, not broken
+  skipped?: string; // not probed (DOM/Node): honest skip, never a failure
 }
 
 // PureBlockExecutor runs one TS/Vue block on a batch of adapted JSON
@@ -1088,6 +1090,32 @@ export interface PreviewRegistry {
   specs: MockSpec[];
 }
 
+// inertElementStub absorbs DOM writes (textContent, classList,
+// appendChild, listeners) for an element only the running page has.
+// It invents no data: reads come back empty, and the owning block is
+// labelled not probed wherever results are shown.
+function inertElementStub(name: string): Record<string, unknown> {
+  const stub: Record<string, unknown> = {
+    __codecelotDomStub: name,
+    textContent: "", innerHTML: "", value: "", hidden: false,
+    dataset: {}, style: {},
+    classList: { add: () => undefined, remove: () => undefined, toggle: () => false, contains: () => false },
+    appendChild: (child: unknown) => child,
+    append: () => undefined,
+    remove: () => undefined,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    setAttribute: () => undefined,
+    getAttribute: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    focus: () => undefined,
+    select: () => undefined,
+    click: () => undefined,
+  };
+  return stub;
+}
+
 // loadPreviewRegistry builds the isolated-run registry for Debugger: real
 // JS blocks from loadRegistry when they load, overlaid with the open
 // file's blocks evaluated against generated mocks. That is what lets a
@@ -1200,6 +1228,12 @@ export function loadPreviewRegistry(
   for (const block of dataBlocks) {
     if (options.overrides && block.name in options.overrides) {
       env[block.name] = options.overrides[block.name];
+    } else if (domBlockReason(block, fileBlocks)) {
+      // DOM element from the running page: the editor page has no such
+      // element, so an inert absorber stands in and the block itself
+      // is reported not probed. Sibling logic can still run instead
+      // of dying on a null element that exists in the real app.
+      env[block.name] = inertElementStub(block.name);
     } else {
       try {
         env[block.name] = evaluate(block);
@@ -1228,11 +1262,13 @@ export function loadPreviewRegistry(
         name: block.name,
         kind: /\b(?:ref|reactive)\b/.test(block.code) ? "ref" : "data",
         source: options.overrides && block.name in options.overrides ? "override" : "mock",
-        description: env[block.name] === undefined && [...notProbedNames].some(
-          (name) => new RegExp(`\\b${name}\\b`).test(block.code),
-        )
-          ? "not probed in the browser: its value comes from Node/package code, so it stays undefined here"
-          : "sibling state from the same file, starting value as declared",
+        description: domBlockReason(block, fileBlocks)
+          ? "not probed: DOM element from the running page; writes are absorbed, live events show the real run"
+          : env[block.name] === undefined && [...notProbedNames].some(
+            (name) => new RegExp(`\\b${name}\\b`).test(block.code),
+          )
+            ? "not probed in the browser: its value comes from Node/package code, so it stays undefined here"
+            : "sibling state from the same file, starting value as declared",
         preview: env[block.name],
       });
     }
@@ -1246,7 +1282,10 @@ export function loadPreviewRegistry(
   const callableBlocks = fileBlocks.filter(
     (block) => block.kind === "function" || block.kind === "class",
   );
-  const passes = options.collector ? 3 : 2;
+  // Each pass lets closures see one more level of siblings
+  // (deleteTodo -> guard -> showError needs three), so pass until the
+  // deepest call chain in the file is covered, capped for big files.
+  const passes = Math.min(callableBlocks.length + 1, 12) + (options.collector ? 1 : 0);
   for (let pass = 0; pass < passes; pass += 1) {
     // Evaluate against the previous pass first, then assign: assigning
     // as we go would hand later blocks this pass's unwrapped siblings.
@@ -1510,6 +1549,7 @@ export async function runExample(
   block: CodeBlock,
   choice: { methodName?: string; values: Record<string, unknown>; methodValues?: Record<string, unknown> },
   file = "",
+  fileBlocks: CodeBlock[] = [],
 ): Promise<ExampleRunResult> {
   const started = performance.now();
   const methodName = block.kind === "class" && choice.methodName && choice.methodName !== "constructor"
@@ -1517,6 +1557,13 @@ export async function runExample(
     : "";
   const label = methodName ? `${block.name}.${methodName}` : block.name;
   const base = { blockName: block.name, file, input: choice.values, output: undefined as unknown, error: "", stack: "", label, mocksUsed: mocksUsedBy(block, registryMockSpecs(registry)) };
+  const domReason = domBlockReason(block, fileBlocks);
+  if (domReason) {
+    return {
+      ...base, ok: true, output: `[not probed: ${domReason}]`,
+      durationMs: 0, skipped: domReason,
+    };
+  }
   try {
     const entry = registry[block.name];
     if (entry === undefined) throw new Error(`Block ${block.name} was not found in the project.`);
@@ -1549,6 +1596,12 @@ export async function runExample(
     return { ...base, ok: true, output, durationMs: performance.now() - started };
   } catch (error) {
     const parts = errorParts(error);
+    if (/is not probed in the browser/.test(parts.message)) {
+      return {
+        ...base, ok: true, output: `[not probed: ${parts.message.split(":")[0]}]`,
+        durationMs: performance.now() - started, skipped: parts.message,
+      };
+    }
     return { ...base, ok: false, error: parts.message, stack: parts.stack, durationMs: performance.now() - started };
   }
 }
@@ -1592,6 +1645,7 @@ export interface RunChainOptions {
   firstMethodValues?: Record<string, unknown>;
   debug?: DebugRunOptions;
   blockFiles?: string[]; // per-block file, agent chains across files
+  fileBlocks?: CodeBlock[]; // open file's blocks, for DOM skip detection
 }
 
 export async function runChain(
@@ -1653,7 +1707,7 @@ export async function runChain(
       values,
       methodName: index === 0 ? options.firstMethodName : undefined,
       methodValues: index === 0 ? options.firstMethodValues : undefined,
-    }, blockFile);
+    }, blockFile, options.fileBlocks ?? blocks);
     const stackPath = result.ok ? [] : callPathFromStack(
       result.stack, blocks.map((entry, entryIndex) => ({ file: options.blockFiles?.[entryIndex] || file, block: entry })),
     );
@@ -2249,7 +2303,10 @@ export function createStepRun(
       // Node/package top-level code (a file read at load, say) must not
       // kill the whole graph: probe this file's blocks one by one, so
       // pure blocks light up and Node/package blocks say not probed.
-      if (!browserProbeNotes(scriptFiles(files)).length) throw error;
+      // DOM top-level code (document.getElementById) gets the same
+      // treatment: element blocks skip, pure blocks still run.
+      const hasDom = blocks.some((block) => domBlockReason(block, blocks));
+      if (!hasDom && !browserProbeNotes(scriptFiles(files)).length) throw error;
       sink(
         `Browser probe: whole-project load stopped (${error instanceof Error ? error.message : "load failed"}); `
         + `probing ${filePath} block by block instead.`,
@@ -2260,7 +2317,10 @@ export function createStepRun(
     const missing = !probedBlockByBlock && blocks.some(
       (block) => block.kind !== "import" && registry[block.name] === undefined,
     );
-    if (missing) {
+    // DOM files probe through the preview registry: element data gets
+    // inert absorbers there, instead of null from the editor page.
+    const hasDom = blocks.some((block) => domBlockReason(block, blocks));
+    if (missing || hasDom) {
       registry = loadPreviewRegistry(files, filePath, blocks, blocks, { collector }, sink).registry;
     }
   } else {
@@ -2326,7 +2386,24 @@ export function createStepRun(
         }
       }
       index += 1;
-      const result = await callBlock(registry, block.name, adaptInput(block, input), filePath);
+      // DOM and Node/package blocks are honestly not probed here:
+      // skipped with the reason, never failed on a null element or a
+      // faked file/server call. Live events show their real runs.
+      const domReason = domBlockReason(block, blocks);
+      let result: RunResult = domReason
+        ? {
+          blockName: block.name, file: filePath, ok: true, input,
+          output: `[not probed: ${domReason}]`, error: "", stack: "",
+          durationMs: 0, skipped: domReason,
+        }
+        : await callBlock(registry, block.name, adaptInput(block, input), filePath);
+      if (!result.ok && /is not probed in the browser/.test(result.error)) {
+        result = {
+          ...result, ok: true, error: "", stack: "",
+          output: `[not probed: ${result.error.split(":")[0]}]`,
+          skipped: result.error,
+        };
+      }
       results.push(result);
       if (result.ok) outputs.set(block.name, result.output);
       const stackPath = result.ok ? [] : callPathFromStack(

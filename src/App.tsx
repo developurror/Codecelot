@@ -151,7 +151,8 @@ import {
   ruleValidationErrors, validateRuleDefinition, type RuleValidationIssue,
 } from "./proof.ts";
 import { translateCodeBody } from "./codeProof.ts";
-import { adaptedRunInput, buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
+import { adaptedRunInput, buildMockEnvironment, collectMockNames, mockInputForBlock, type MockSpec } from "./mocks.ts";
+import { findEntryPoints, reachableBlocks, type EntryPoint } from "./entryPoints.ts";
 import {
   applyFileBasics,
   buildConnections,
@@ -921,6 +922,9 @@ export function App() {
     || agentPreview !== null;
   const inputSource = resolveInputSource(inputSourceOverride, projectRunning);
   const [debuggerRunNote, setDebuggerRunNote] = useState<{ ok: boolean; text: string } | null>(null);
+  // Entry-point pick: when a file has several starting points, Run
+  // graph highlights them and waits for the user to click one.
+  const [entryPick, setEntryPick] = useState<EntryPoint[]>([]);
   const [capturedEvents, setCapturedEvents] = useState<LiveRequestEvent[]>([]);
   // Capture diagnostics: total preview events the sidecar has recorded
   // (its latest id) and the last poll error, so "none captured" is
@@ -3660,17 +3664,52 @@ export function App() {
     }
   }
 
-  // graphRunInput is what Run graph / Step actually feed blocks: Auto
-  // Real (project running) merges the newest captured real fields over
-  // Sample input, then any block parameter still missing gets a
-  // labelled guessed mock value instead of failing the block.
-  function graphRunInput(): { input: Record<string, unknown>; label: string } | null {
-    const sample = parsedRunInput();
+  // resolveEntryForRun picks the one starting point a graph run begins
+  // at: the highlighted block the user just clicked, else the file's
+  // only entry point. Several (or none) highlights the candidates and
+  // asks, instead of forcing one sample through every block.
+  function resolveEntryForRun(): CodeBlock | null {
+    const picked = entryPick.find((entry) => entry.blockId === selectedBlockId)
+      ?? entryPick.find((entry) => entry.blockId === chainIds[0]);
+    if (picked) {
+      setEntryPick([]);
+      return blocks.find((block) => block.id === picked.blockId) ?? null;
+    }
+    const entries = findEntryPoints(blocks, projectFiles, currentFile);
+    if (entries.length === 1) {
+      setEntryPick([]);
+      return blocks.find((block) => block.id === entries[0].blockId) ?? null;
+    }
+    const candidates = entries.length
+      ? entries
+      : blocks
+        .filter((block) => block.kind === "function" || block.kind === "class")
+        .map((block) => ({
+          blockId: block.id, blockName: block.name,
+          label: "starting point", reason: "no clear starting point found",
+        }));
+    setEntryPick(candidates);
+    setDebuggerRunNote({
+      ok: true,
+      text: entries.length
+        ? `This file has ${entries.length} starting points (${entries.map((entry) => `${entry.blockName} — ${entry.label}`).join("; ")}). Pick one of the highlighted nodes, then hit Run graph again.`
+        : "No clear starting point in this file. Pick one of the highlighted nodes, then hit Run graph again.",
+    });
+    return null;
+  }
+
+  // graphRunInput is what Run graph / Step feed the entry chain: Real
+  // (project running, Auto) uses the newest captured real fields;
+  // anything still missing gets a per-parameter guessed mock, labelled.
+  // Sample fields only fill parameters a block actually asks for, and
+  // only on a manual Mock pick — never forced over real data.
+  function graphRunInput(subset: CodeBlock[]): { input: Record<string, unknown>; label: string } | null {
+    const sample = inputSourceOverride === "mock" ? parsedRunInput() : {};
     if (sample === null) return null;
     let realFields: Record<string, unknown> = {};
     let realLabel = "";
     if (inputSource === "real") {
-      const choice = realDiagnosisFor(blocks).choice;
+      const choice = realDiagnosisFor(subset).choice;
       if (choice) {
         realFields = {
           ...(choice.body && typeof choice.body === "object" && !Array.isArray(choice.body)
@@ -3680,10 +3719,10 @@ export function App() {
         realLabel = choice.label;
       }
     }
-    const adapted = adaptedRunInput(blocks, sample, realFields);
+    const adapted = adaptedRunInput(subset, sample, realFields, fileText);
     const parts = [inputSource === "real"
-      ? (realLabel ? `real input (${realLabel})` : "real requested, no captured body yet — Sample input")
-      : "mock Sample input"];
+      ? (realLabel ? `real input (${realLabel})` : "real requested, no captured body yet")
+      : "mock input"];
     if (adapted.guessedFields.length) {
       parts.push(`guessed mock fields: ${adapted.guessedFields.join(", ")}`);
     }
@@ -3719,19 +3758,22 @@ export function App() {
 
   async function runGraphAction() {
     if (!currentFile || blocks.length === 0) return;
-    const prepared = graphRunInput();
+    const entry = resolveEntryForRun();
+    if (!entry) return; // candidates highlighted; user picks one first
+    const subset = reachableBlocks(entry, blocks);
+    const prepared = graphRunInput(subset);
     if (!prepared) {
       setDebuggerRunNote({ ok: false, text: "Run graph did not start: Sample input is not valid JSON." });
       return;
     }
     const input = prepared.input;
-    setDebuggerRunNote({ ok: true, text: `Running graph (${prepared.label})…` });
+    setDebuggerRunNote({ ok: true, text: `Running graph from ${entry.name} (${prepared.label})…` });
     setBusy("Running graph");
     setDebugSnapshots([]);
     setSelectedSnapshotId("");
     try {
       const collector = new PerformanceCollector();
-      const results = await runGraph(projectFiles, currentFile, blocks, input, consoleSink, debugRunOptions(), collector);
+      const results = await runGraph(projectFiles, currentFile, subset, input, consoleSink, debugRunOptions(), collector);
       const byId: Record<string, RunResult> = {};
       for (const result of results) {
         const block = blocks.find((entry) => entry.name === result.blockName);
@@ -3747,10 +3789,12 @@ export function App() {
           ? { file: located?.file ?? currentFile, blockName: failed.blockName, message: failed.error, line: located?.line }
           : null,
       );
+      const skipped = results.filter((result) => result.skipped);
+      const ranOk = results.filter((result) => result.ok && !result.skipped).length;
       log(failed ? `Run failed in ${failed.blockName}: ${failed.error}` : `Graph run finished: ${results.length} blocks.`);
       setDebuggerRunNote(failed
-        ? { ok: false, text: `Run graph: ${results.filter((r) => r.ok).length}/${results.length} blocks ok — ${failed.blockName} failed: ${failed.error}` }
-        : { ok: true, text: `Run graph finished: ${results.length} blocks ran (${prepared.label}). Box output is on each block.` });
+        ? { ok: false, text: `Run graph from ${entry.name}: ${ranOk} ok${skipped.length ? `, ${skipped.length} not probed (${skipped.map((r) => r.blockName).join(", ")})` : ""} — ${failed.blockName} failed: ${failed.error}` }
+        : { ok: true, text: `Run graph from ${entry.name} finished: ${ranOk} blocks ok${skipped.length ? `, ${skipped.length} not probed (${skipped.map((r) => r.blockName).join(", ")})` : ""} (${prepared.label}). Box output is on each block.` });
       if (failed) maybeAutoFix(`Graph run failed in ${failed.blockName}: ${failed.error}`);
       await recordPerformance("graph", collector, results.map((result) => ({
         key: metaKey(currentFile, result.blockName), durationMs: result.durationMs, ok: result.ok,
@@ -3773,7 +3817,10 @@ export function App() {
   async function stepGraphAction() {
     if (!currentFile || blocks.length === 0 || debugPause) return;
     if (!stepRunRef.current) {
-      const prepared = graphRunInput();
+      const entry = resolveEntryForRun();
+      if (!entry) return; // candidates highlighted; user picks one first
+      const subset = reachableBlocks(entry, blocks);
+      const prepared = graphRunInput(subset);
       if (!prepared) {
         setDebuggerRunNote({ ok: false, text: "Step did not start: Sample input is not valid JSON." });
         return;
@@ -3783,7 +3830,7 @@ export function App() {
         setDebugSnapshots([]);
         setSelectedSnapshotId("");
         stepCollectorRef.current = new PerformanceCollector();
-        stepRunRef.current = createStepRun(projectFiles, currentFile, blocks, input, consoleSink, debugRunOptions(), stepCollectorRef.current);
+        stepRunRef.current = createStepRun(projectFiles, currentFile, subset, input, consoleSink, debugRunOptions(), stepCollectorRef.current);
       } catch (error) {
         const message = error instanceof Error ? error.message : "step run could not start";
         log(message);
@@ -3844,7 +3891,9 @@ export function App() {
       setFailedBlockId((previous) => (previous === block?.id ? "" : previous));
     }
     if (result.ok) {
-      setDebuggerRunNote({ ok: true, text: `Step ${stepRun.results.length}/${stepRun.order.length}: ${result.blockName} -> ${displayValue(result.output, 200)}` });
+      setDebuggerRunNote({ ok: true, text: result.skipped
+        ? `Step ${stepRun.results.length}/${stepRun.order.length}: ${result.blockName} not probed — ${result.skipped}`
+        : `Step ${stepRun.results.length}/${stepRun.order.length}: ${result.blockName} -> ${displayValue(result.output, 200)}` });
     }
     if (stepRun.results.length >= stepRun.order.length) {
       stepRunRef.current = null;
@@ -3860,6 +3909,7 @@ export function App() {
 
   function resetStepRun() {
     if (debugResumeRef.current) resumeDebug("stop");
+    setEntryPick([]);
     stepRunRef.current = null;
     stepCollectorRef.current = null;
     setStepState(null);
@@ -4715,7 +4765,18 @@ export function App() {
     } catch {
       sample = undefined;
     }
-    setChainFieldTexts(exampleFieldTexts(first.inputs, sample));
+    // Prefill per parameter: Sample value when it matches, else a
+    // mock guessed from the parameter's type/structure. Editable
+    // before running; clearing a field re-guesses it at run time.
+    const texts = exampleFieldTexts(first.inputs, sample);
+    const guessed = mockInputForBlock(first, fileText);
+    for (const name of first.inputs) {
+      if (!texts[name] && guessed[name] !== undefined
+        && typeof guessed[name] !== "function") {
+        texts[name] = JSON.stringify(guessed[name]);
+      }
+    }
+    setChainFieldTexts(texts);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chainIds, selectedBlockId, currentFile]);
 
@@ -5089,12 +5150,24 @@ export function App() {
       const { registry, real } = previewRegistryFor(
         chainBlocks, chainBlocks[0], currentFile, blocks, fileText, projectFiles, collector,
       );
+      // Empty fields are guessed from the parameter's type/structure,
+      // labelled below; Real captured values win while running.
+      const guessed = mockInputForBlock(chainBlocks[0], fileText);
+      const guessedNames: string[] = [];
+      const filled = Object.fromEntries(Object.entries(fields.values).map(([name, value]) => {
+        if (value === undefined && guessed[name] !== undefined) {
+          guessedNames.push(name);
+          return [name, guessed[name]];
+        }
+        return [name, value];
+      }));
       const firstValues = real
-        ? Object.fromEntries(Object.entries(fields.values).map(([name, value]) => [
+        ? Object.fromEntries(Object.entries(filled).map(([name, value]) => [
             name, real.values[name] !== undefined ? real.values[name] : value,
           ]))
-        : fields.values;
+        : filled;
       log(real ? `Chain input source: ${real.label}` : "Chain input source: mock");
+      if (guessedNames.length) log(`Guessed mock fields: ${guessedNames.join(", ")}`);
       const steps = await runChain(
         registry,
         chainBlocks,
@@ -5130,6 +5203,7 @@ export function App() {
           firstMethodName: firstChainBlock?.kind === "class" ? runMethod : "",
           firstMethodValues: methodFields.values,
           debug: debugRunOptions(),
+          fileBlocks: blocks,
         },
       );
       await recordPerformance("chain", collector, steps.map((step) => ({
@@ -12659,9 +12733,11 @@ export function App() {
                       "block",
                       block.id === selectedBlockId ? "selected" : "",
                       effectiveChainIds.includes(block.id) ? "inChain" : "",
+                      entryPick.some((entry) => entry.blockId === block.id) ? "entryPick" : "",
                       chainCandidateIds.includes(block.id) ? "chainCandidate" : "",
                       block.id === highlightBlockId ? "highlighted" : "",
                       block.id === failedBlockId || (showRunResult && blockResults[block.id] && !blockResults[block.id].ok) ? "failed" : "",
+                      showRunResult && blockResults[block.id]?.skipped ? "notProbed" : "",
                       blockWorst === 1 ? "hasDiagnostics" : blockWorst === 2 ? "hasWarnings" : "",
                       liveHit ? "liveHit" : "",
                       liveHit && !liveHit.ok ? "liveHitError" : "",
@@ -12802,11 +12878,19 @@ export function App() {
                         <>
                           <span>{displayValue(blockResults[block.id].input, 500)}</span>
                           <span>
-                            {blockResults[block.id].ok
-                              ? `-> ${displayValue(blockResults[block.id].output, 500)}`
-                              : `✕ failed: ${blockResults[block.id].error}`}
+                            {blockResults[block.id].skipped
+                              ? `◌ not probed: ${blockResults[block.id].skipped}`
+                              : blockResults[block.id].ok
+                                ? `-> ${displayValue(blockResults[block.id].output, 500)}`
+                                : `✕ failed: ${blockResults[block.id].error}`}
                           </span>
                           <span>{blockResults[block.id].durationMs.toFixed(2)} ms</span>
+                        </>
+                      ) : entryPick.some((entry) => entry.blockId === block.id) ? (
+                        <>
+                          <span>▶ starting point — {entryPick.find((entry) => entry.blockId === block.id)?.label}</span>
+                          <span>click this node, then Run graph again</span>
+                          <span>lines {block.startLine}–{block.endLine}</span>
                         </>
                       ) : (
                         <>
