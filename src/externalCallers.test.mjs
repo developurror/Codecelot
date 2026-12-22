@@ -58,3 +58,27 @@ test("circle state follows its entry block live/run result", () => {
   assert.equal(externalCallerState(caller, undefined, { ok: true }), "ran");
   assert.equal(externalCallerState(caller, undefined, { ok: false }), "error");
 });
+
+import { externalCallerDirection, externalCallerLayoutKey, layoutExternalCallers } from "./externalCallers.ts";
+
+test("layout: incoming above, outgoing below, saved drag wins", () => {
+  const caller = (id, kind, entryBlockId, entryBlockName, label) => ({
+    id, kind, entryBlockId, entryBlockName, label, callerFile: "src/main.js",
+  });
+  const callers = [
+    caller("a", "route", "b1", "createTodo", "POST /api/todos"),
+    caller("b", "event", "b2", "guard", "submit listener"),
+    caller("c", "outside", "b3", "orphan", "outside the project"),
+  ];
+  const positions = { b1: { x: 40, y: 40 }, b2: { x: 380, y: 40 }, b3: { x: 40, y: 340 } };
+  const layout = layoutExternalCallers(callers, positions);
+  assert.equal(externalCallerDirection(callers[0]), "incoming");
+  assert.equal(externalCallerDirection(callers[2]), "outgoing");
+  assert.ok(layout.a.y < 40 && layout.b.y < 40, JSON.stringify(layout));
+  assert.ok(layout.c.y > 340 + 280, JSON.stringify(layout));
+  assert.ok(layout.a.x < layout.b.x, "sorted by entry box");
+  const saved = { [externalCallerLayoutKey(callers[0])]: { x: 900, y: 900 } };
+  assert.deepEqual(layoutExternalCallers(callers, positions, saved).a,
+    { x: 900, y: 900, direction: "incoming" });
+  assert.ok(!externalCallerLayoutKey(callers[0]).includes(":" + "1"), "no line numbers in key");
+});

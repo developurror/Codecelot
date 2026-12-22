@@ -153,7 +153,7 @@ import {
 import { translateCodeBody } from "./codeProof.ts";
 import { adaptedRunInput, buildMockEnvironment, collectMockNames, mockInputForBlock, type MockSpec } from "./mocks.ts";
 import { findEntryPoints, reachableBlocks, type EntryPoint } from "./entryPoints.ts";
-import { externalCallerState, findExternalCallers, type ExternalCaller } from "./externalCallers.ts";
+import { externalCallerDirection, externalCallerLayoutKey, externalCallerState, findExternalCallers, layoutExternalCallers, type ExternalCaller } from "./externalCallers.ts";
 import {
   applyFileBasics,
   buildConnections,
@@ -941,6 +941,9 @@ export function App() {
   // incoming/outgoing data in the Debugger panel; Ctrl+click jumps
   // to the caller's definition/file like peek definition.
   const [selectedExternalCallerId, setSelectedExternalCallerId] = useState("");
+  // Dragged external-caller circle positions (metaKey -> point);
+  // persisted into project metadata on drag end, like block boxes.
+  const [externalPositions, setExternalPositions] = useState<Record<string, { x: number; y: number }>>({});
   const [capturedEvents, setCapturedEvents] = useState<LiveRequestEvent[]>([]);
   // Capture diagnostics: total preview events the sidecar has recorded
   // (its latest id) and the last poll error, so "none captured" is
@@ -1133,6 +1136,9 @@ export function App() {
   const stashDraftRef = useRef(() => {});
 
   const graphRef = useRef<HTMLDivElement>(null);
+  // Latest external-caller layout for fitView (defined before the
+  // layout memo); updated by an effect below.
+  const externalLayoutRef = useRef<Record<string, { x: number; y: number }>>({});
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const consoleRef = useRef<HTMLDivElement>(null);
@@ -1141,6 +1147,7 @@ export function App() {
     | { kind: "pan"; button: number; moved: boolean; deselectOnClick: boolean; startX: number; startY: number; originX: number; originY: number }
     | { kind: "slotResize"; slot: SlotId; startX: number; startY: number; originSize: number }
     | { kind: "group"; groupId: string; startX: number; startY: number; origins: Record<string, { x: number; y: number }> }
+    | { kind: "external"; callerId: string; metaKey: string; moved: boolean; startX: number; startY: number; originX: number; originY: number }
     | { kind: "title"; startX: number; originSlide: number }
     | null
   >(null);
@@ -3378,10 +3385,13 @@ export function App() {
     const graph = graphRef.current;
     if (!graph || blocks.length === 0) return;
     const points = blocks.map((block) => positions[block.id] ?? { x: 40, y: 40 });
-    const minX = Math.min(...points.map((point) => point.x)) - 24 - (blocks.some((block) => entryPick.some((entry) => entry.blockId === block.id)) ? 0 : 215);
-    const minY = Math.min(...points.map((point) => point.y)) - 24;
-    const maxX = Math.max(...points.map((point) => point.x + 300));
-    const maxY = Math.max(...points.map((point) => point.y + 280));
+    // Include the external-caller bands (incoming above, outgoing
+    // below) so Fit view never crops the circles.
+    const bandPoints = Object.values(externalLayoutRef.current);
+    const minX = Math.min(...points.map((point) => point.x), ...bandPoints.map((point) => point.x)) - 24;
+    const minY = Math.min(...points.map((point) => point.y), ...bandPoints.map((point) => point.y)) - 24;
+    const maxX = Math.max(...points.map((point) => point.x + 300), ...bandPoints.map((point) => point.x + 185));
+    const maxY = Math.max(...points.map((point) => point.y + 280), ...bandPoints.map((point) => point.y + 150));
     const scale = Math.min(
       graph.clientWidth / Math.max(1, maxX - minX),
       graph.clientHeight / Math.max(1, maxY - minY),
@@ -3432,6 +3442,15 @@ export function App() {
           }
           return next;
         });
+      } else if (drag.kind === "external") {
+        if (Math.abs(event.clientX - drag.startX) + Math.abs(event.clientY - drag.startY) > 3) drag.moved = true;
+        setExternalPositions((previous) => ({
+          ...previous,
+          [drag.metaKey]: {
+            x: drag.originX + (event.clientX - drag.startX) / zoom,
+            y: drag.originY + (event.clientY - drag.startY) / zoom,
+          },
+        }));
       } else if (drag.kind === "title") {
         setTitleSlide(Math.max(-320, Math.min(0, drag.originSlide + event.clientX - drag.startX)));
       } else if (drag.kind === "slotResize") {
@@ -3453,6 +3472,18 @@ export function App() {
         setChainNote("");
         showWholeFile();
       }
+      if (drag?.kind === "external" && drag.moved) {
+        const position = externalPositions[drag.metaKey];
+        if (position) {
+          void saveMetadata({
+            ...metadata,
+            blocks: {
+              ...metadata.blocks,
+              [drag.metaKey]: { ...metadata.blocks[drag.metaKey], x: Math.round(position.x), y: Math.round(position.y) },
+            },
+          });
+        }
+      }
       if (drag?.kind === "box" || drag?.kind === "group") {
         const movedIds = drag.kind === "box" ? [drag.blockId] : Object.keys(drag.origins);
         const nextBlocks = { ...metadata.blocks };
@@ -3473,7 +3504,7 @@ export function App() {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
-  }, [zoom, blocks, positions, currentFile, metadata, saveMetadata, showWholeFile]);
+  }, [zoom, blocks, positions, externalPositions, currentFile, metadata, saveMetadata, showWholeFile]);
 
   // closeOpenTab closes one file tab; unsaved drafts stay stashed, so
   // closing never loses work, it just leaves the tab bar.
@@ -10206,13 +10237,23 @@ export function App() {
   );
   const selectedExternalCaller = externalCallers.find(
     (caller) => caller.id === selectedExternalCallerId) ?? null;
-  // Circle position: left of its entry box, stacked per entry.
+  // Circle layout: incoming callers in a band above the file's
+  // nodes, outgoing/exports below; a dragged position (this session
+  // or saved in metadata) wins over the band slot.
+  const externalLayout = useMemo(() => {
+    const saved: Record<string, { x: number; y: number }> = {};
+    for (const caller of externalCallers) {
+      const key = metaKey(currentFile, externalCallerLayoutKey(caller));
+      const kept = externalPositions[key] ?? metadata.blocks[key];
+      if (kept && typeof kept.x === "number" && typeof kept.y === "number") {
+        saved[externalCallerLayoutKey(caller)] = { x: kept.x, y: kept.y };
+      }
+    }
+    return layoutExternalCallers(externalCallers, positions, saved);
+  }, [externalCallers, positions, externalPositions, metadata, currentFile]);
+  useEffect(() => { externalLayoutRef.current = externalLayout; }, [externalLayout]);
   function externalCallerPosition(caller: ExternalCaller) {
-    const entryPosition = positions[caller.entryBlockId] ?? { x: 40, y: 40 };
-    const index = externalCallers
-      .filter((entry) => entry.entryBlockId === caller.entryBlockId)
-      .indexOf(caller);
-    return { x: entryPosition.x - 215, y: entryPosition.y + 10 + index * 118 };
+    return externalLayout[caller.id] ?? { x: 40, y: -150, direction: externalCallerDirection(caller) };
   }
   // Ctrl+click a circle: navigate to the caller's file/line and its
   // graph (block scope), like peek definition's Jump. Plain click
@@ -12945,13 +12986,19 @@ export function App() {
                   const state = externalCallerState(
                     caller, liveHits[`${currentFile}::${caller.entryBlockId}`],
                     blockResults[caller.entryBlockId]);
-                  const startX = from.x + 92; const startY = from.y + 46;
-                  const endX = to.x; const endY = to.y + 90;
-                  const bend = Math.max(40, Math.abs(endX - startX) / 2);
+                  // Incoming drops from the circle into the entry
+                  // top; outgoing leaves the entry bottom to the
+                  // circle below. Vertical bends either way.
+                  const incoming = from.direction === "incoming";
+                  const startX = incoming ? from.x + 92 : to.x + 150;
+                  const startY = incoming ? from.y + 120 : to.y + 250;
+                  const endX = incoming ? to.x + 150 : from.x + 92;
+                  const endY = incoming ? to.y : from.y + 10;
+                  const bend = Math.max(40, Math.abs(endY - startY) / 2);
                   return (
                     <path
                       key={`wire-${caller.id}`}
-                      d={`M ${startX} ${startY} C ${startX + bend} ${startY}, ${endX - bend} ${endY}, ${endX} ${endY}`}
+                      d={`M ${startX} ${startY} C ${startX} ${startY + bend}, ${endX} ${endY - bend}, ${endX} ${endY}`}
                       className={["wire externalWire", state === "live" ? "liveWire" : state === "error" ? "liveWireError" : state === "ran" ? "externalWireRan" : ""].filter(Boolean).join(" ")}
                     >
                       <title>{caller.label} → {caller.entryBlockName}: {caller.incoming}</title>
@@ -13210,6 +13257,18 @@ export function App() {
                   </article>
                 );
               })}
+              {externalCallers.some((caller) => externalCallerDirection(caller) === "incoming") ? (
+                <div className="externalBandLabel" style={{
+                  left: Math.min(...blocks.map((block) => (positions[block.id] ?? { x: 40 }).x)),
+                  top: Math.min(...blocks.map((block) => (positions[block.id] ?? { y: 40 }).y)) - 215,
+                }}>↓ incoming callers</div>
+              ) : null}
+              {externalCallers.some((caller) => externalCallerDirection(caller) === "outgoing") ? (
+                <div className="externalBandLabel" style={{
+                  left: Math.min(...blocks.map((block) => (positions[block.id] ?? { x: 40 }).x)),
+                  top: Math.max(...blocks.map((block) => (positions[block.id] ?? { y: 40 }).y)) + 300,
+                }}>↓ outgoing / exports</div>
+              ) : null}
               {externalCallers.map((caller) => {
                 const position = externalCallerPosition(caller);
                 const state = externalCallerState(
@@ -13218,20 +13277,26 @@ export function App() {
                 return (
                   <article
                     key={caller.id}
-                    className={["externalCaller", `externalCaller-${state}`,
+                    className={["externalCaller", `externalCaller-${state}`, `externalCaller-${position.direction}`,
                       caller.id === selectedExternalCallerId ? "selected" : ""].filter(Boolean).join(" ")}
                     style={{ left: position.x, top: position.y }}
-                    title={`External caller of ${caller.entryBlockName}: ${caller.label}${caller.callerFile ? ` (${caller.callerFile}:${caller.callerLine})` : ""}. Click for incoming/outgoing data. Ctrl+click to jump to the caller.`}
+                    title={`${position.direction === "incoming" ? "Incoming caller" : "Outgoing / export"} of ${caller.entryBlockName}: ${caller.label}${caller.callerFile ? ` (${caller.callerFile}:${caller.callerLine})` : ""}. Click for incoming/outgoing data. Drag to move it out of the way. Ctrl+click to jump to the caller.`}
                     onPointerDown={(event) => {
                       if (event.button !== 0) return;
                       event.stopPropagation();
                       setSelectedExternalCallerId(caller.id);
-                      if (event.ctrlKey || event.metaKey) jumpToExternalCaller(caller);
+                      if (event.ctrlKey || event.metaKey) { jumpToExternalCaller(caller); return; }
+                      dragRef.current = {
+                        kind: "external", callerId: caller.id,
+                        metaKey: metaKey(currentFile, externalCallerLayoutKey(caller)),
+                        moved: false, startX: event.clientX, startY: event.clientY,
+                        originX: position.x, originY: position.y,
+                      };
                     }}
                   >
                     <span className="externalCallerRing" aria-hidden="true" />
                     <span className="externalCallerLabel">{caller.label}</span>
-                    <span className="externalCallerKind">{caller.kind} caller → {caller.entryBlockName}</span>
+                    <span className="externalCallerKind">{position.direction === "incoming" ? `↓ ${caller.kind} caller → ${caller.entryBlockName}` : `${caller.entryBlockName} → export ↓`}</span>
                     <span className="externalCallerData">{state === "live" ? "● data passing" : state === "error" ? "✕ error" : state === "ran" ? "✓ ran" : caller.incoming}</span>
                   </article>
                 );
@@ -13267,7 +13332,7 @@ export function App() {
               </button>
               {popOutButton("graph", "the Graph view")}
             </div>
-            <span className="graphHint">Click a block · ◯ external caller circles: click for data in/out, Ctrl+click jumps to caller · Shift-click chains · drag pans · Shift+scroll zooms</span>
+            <span className="graphHint">Click a block · ◯ external circles: incoming above, exports below · click for data, drag to move, Ctrl+click jumps to caller · Shift-click chains · drag pans · Shift+scroll zooms</span>
           </div>
         </section>
         ) : null}
