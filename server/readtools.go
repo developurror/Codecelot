@@ -91,7 +91,7 @@ func readToolDefinitions() []readToolDef {
 	defs := []readToolDef{
 		{Name: "list_files", Description: "List project files and folders (Project tree). Optional folder path and limit.",
 			InputSchema: toolSchema(map[string]any{"path": stringArg("Project-relative folder, empty for root"), "limit": intArg("Max entries, default 200")})},
-		{Name: "read_file", Description: "Read one project file, optionally a line range. Secret files (.env, keys) are refused.",
+		{Name: "read_file", Description: "Read one project file once, whole when it fits: numbered lines, hash, totalLines, complete flag. Optional line range for large files. Latest reads stay in context — trust them, do not re-read unchanged ranges or print files via terminal. Secret files (.env, keys) are refused.",
 			InputSchema: toolSchema(map[string]any{"path": stringArg("Project-relative file path"), "startLine": intArg("First line, 1-based"), "endLine": intArg("Last line, inclusive")}, "path")},
 		{Name: "search_code", Description: "Search project code for literal text; returns file, line, and the matching line.",
 			InputSchema: toolSchema(map[string]any{"query": stringArg("Literal text to find"), "path": stringArg("Optional folder to search under"), "limit": intArg("Max matches, default 50")}, "query")},
@@ -639,15 +639,24 @@ func (config serverConfig) executeReadTool(ctx context.Context, project, name st
 			end = start + 399
 			result.Truncated = true
 		}
-		kept := strings.Join(lines[start-1:end], "\n")
-		if len(kept) > 16000 {
-			kept = kept[:16000]
+		numbered := make([]string, 0, end-start+1)
+		for i := start; i <= end; i++ {
+			numbered = append(numbered, fmt.Sprintf("%d| %s", i, lines[i-1]))
+		}
+		kept := strings.Join(numbered, "\n")
+		if len(kept) > 24000 {
+			kept = kept[:24000]
 			result.Truncated = true
 		}
+		complete := !result.Truncated && start == 1 && end >= len(lines)
 		result.Summary = fmt.Sprintf("%s lines %d-%d of %d", path, start, end, len(lines))
 		result.Files = []string{path}
 		hash := sha256.Sum256([]byte(text))
-		result.Data = map[string]any{"path": path, "startLine": start, "endLine": end, "totalLines": len(lines), "text": kept, "hash": hex.EncodeToString(hash[:])[:12], "truncated": result.Truncated, "note": fmt.Sprintf("Showing lines %d-%d of %d. Do not re-read this range while hash is unchanged.", start, end, len(lines))}
+		data := map[string]any{"path": path, "startLine": start, "endLine": end, "totalLines": len(lines), "text": kept, "hash": hex.EncodeToString(hash[:])[:12], "truncated": result.Truncated, "complete": complete, "note": fmt.Sprintf("Numbered lines %d-%d of %d, complete=%v. This read stays in context; do not re-read while hash is unchanged.", start, end, len(lines), complete)}
+		if end < len(lines) {
+			data["nextStartLine"] = end + 1
+		}
+		result.Data = data
 
 	case "search_code":
 		query := argString(args, "query")

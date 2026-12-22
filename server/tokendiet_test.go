@@ -362,3 +362,29 @@ func TestLazyToolDiscoveryInLoop(t *testing.T) {
 		t.Fatalf("unoffered list_blocks should auto-enable and run: %s", bodies[2][:min(600, len(bodies[2]))])
 	}
 }
+
+// Latest non-covered reads never trim; different ranges of same file
+// both survive; covered earlier read stubs with identity.
+func TestCompactProtectsLatestReadsByRange(t *testing.T) {
+	big := strings.Repeat("x", 8000)
+	mk := func(id, args string) []map[string]any {
+		return []map[string]any{
+			{"role": "assistant", "tool_calls": []any{map[string]any{"id": id, "type": "function",
+				"function": map[string]any{"name": "read_file", "arguments": args}}}},
+			{"role": "tool", "tool_call_id": id, "name": "read_file",
+				"content": toolResultJSON("read_file", "read "+id, big)},
+		}
+	}
+	messages := []map[string]any{{"role": "user", "content": "fix"}}
+	messages = append(messages, mk("a", `{"path":"app.js","startLine":1,"endLine":60}`)...)
+	messages = append(messages, mk("b", `{"path":"app.js","startLine":61,"endLine":120}`)...)
+	for i := 0; i < 10; i++ {
+		messages = append(messages, map[string]any{"role": "tool",
+			"tool_call_id": fmt.Sprintf("x%d", i), "name": "run_command",
+			"content": toolResultJSON("run_command", "ran", big)})
+	}
+	out := compactToolMessages(messages)
+	if len(out[2]["content"].(string)) < 8000 || len(out[4]["content"].(string)) < 8000 {
+		t.Fatal("non-covered range reads must stay verbatim")
+	}
+}

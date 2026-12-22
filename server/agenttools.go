@@ -203,7 +203,7 @@ func agentToolDefinitions() []readToolDef {
 				"waitSeconds": intArg("Seconds to wait for completion, default 120, max 540"),
 			})},
 		readToolDef{Name: "run_command", Annotations: runAnnotations,
-			Description: "Run a project command in the agent container: a package script (script, optional dir), a manual command line (command), or an argv list (argv, no shell). A checkpoint is made first. Scripts and manual commands keep running unless waitSeconds waits for exit. Destructive commands (rm, git clean, truncating redirection, and similar) are classed destructive and ask first; delete files with delete_file instead.",
+			Description: "Run a project command in the agent container: a package script (script, optional dir), a manual command line (command), or an argv list (argv, no shell). A checkpoint is made first. Scripts and manual commands keep running unless waitSeconds waits for exit. Destructive commands (rm, git clean, truncating redirection, and similar) are classed destructive and ask first; delete files with delete_file instead. Never print/search files here (cat, grep, node -e readFileSync slices are refused): use read_file/search_code.",
 			InputSchema: toolSchema(map[string]any{
 				"script":         stringArg("package.json script name"),
 				"command":        stringArg("Manual command line"),
@@ -2068,7 +2068,12 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 		if script != "" && command != "" {
 			return preparedTool{}, errors.New("give either script or command, not both")
 		}
-		waitSeconds := argInt(args, "waitSeconds", 0, 0, 540)
+		if command != "" {
+		if reason := terminalFilePrintReason(nil, command); reason != "" {
+			return preparedTool{}, fmt.Errorf(filePrintRedirect, reason)
+		}
+	}
+	waitSeconds := argInt(args, "waitSeconds", 0, 0, 540)
 		label := command
 		if script != "" {
 			label = "npm run " + script
@@ -2580,6 +2585,7 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 		result.Tool = name
 		if result.Edited {
 			recordAgentEdit(project)
+			clearReadCache(project)
 		}
 		if verificationTools[name] && !resultAlreadyRunning(result) {
 			if passed, why := checkPassed(name, result); passed {
@@ -2683,7 +2689,25 @@ func (config serverConfig) executeAgentTool(ctx context.Context, project, name s
 		if err := config.checkPermission(ctx, project, name, class, "Read with "+name, "", ""); err != nil {
 			return finish(readToolResult{}, err)
 		}
+		if name == "read_file" {
+			if entry, ok := lookupReadCache(project, args); ok {
+				// Revalidate hash server-side (free); unchanged
+				// repeat returns cached, never a counted failure.
+				if fresh, err := config.executeReadTool(ctx, project, name, args); err == nil {
+					if data, _ := fresh.Data.(map[string]any); data["hash"] == entry.hash {
+						cached := entry.result
+						cached.Summary += " (cached, hash unchanged — trust this read, do not re-read)"
+						return finish(cached, nil)
+					}
+					storeReadCache(project, args, fresh)
+					return finish(fresh, nil)
+				}
+			}
+		}
 		result, err := config.executeReadTool(ctx, project, name, args)
+		if err == nil && name == "read_file" {
+			storeReadCache(project, args, result)
+		}
 		return finish(result, err)
 	}
 	if name == "propose_change" || name == "propose_skill_change" {
