@@ -151,7 +151,7 @@ import {
   ruleValidationErrors, validateRuleDefinition, type RuleValidationIssue,
 } from "./proof.ts";
 import { translateCodeBody } from "./codeProof.ts";
-import { buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
+import { adaptedRunInput, buildMockEnvironment, collectMockNames, type MockSpec } from "./mocks.ts";
 import {
   applyFileBasics,
   buildConnections,
@@ -3660,6 +3660,36 @@ export function App() {
     }
   }
 
+  // graphRunInput is what Run graph / Step actually feed blocks: Auto
+  // Real (project running) merges the newest captured real fields over
+  // Sample input, then any block parameter still missing gets a
+  // labelled guessed mock value instead of failing the block.
+  function graphRunInput(): { input: Record<string, unknown>; label: string } | null {
+    const sample = parsedRunInput();
+    if (sample === null) return null;
+    let realFields: Record<string, unknown> = {};
+    let realLabel = "";
+    if (inputSource === "real") {
+      const choice = realDiagnosisFor(blocks).choice;
+      if (choice) {
+        realFields = {
+          ...(choice.body && typeof choice.body === "object" && !Array.isArray(choice.body)
+            ? choice.body as Record<string, unknown> : {}),
+          ...choice.values,
+        };
+        realLabel = choice.label;
+      }
+    }
+    const adapted = adaptedRunInput(blocks, sample, realFields);
+    const parts = [inputSource === "real"
+      ? (realLabel ? `real input (${realLabel})` : "real requested, no captured body yet — Sample input")
+      : "mock Sample input"];
+    if (adapted.guessedFields.length) {
+      parts.push(`guessed mock fields: ${adapted.guessedFields.join(", ")}`);
+    }
+    return { input: adapted.input, label: parts.join("; ") };
+  }
+
   // recordPerformance appends one measured run to metadata history
   // (cap 50). Fallback entries cover data/component results the
   // collector could not wrap; wrapped blocks are never double-counted.
@@ -3689,12 +3719,13 @@ export function App() {
 
   async function runGraphAction() {
     if (!currentFile || blocks.length === 0) return;
-    const input = parsedRunInput();
-    if (input === null) {
+    const prepared = graphRunInput();
+    if (!prepared) {
       setDebuggerRunNote({ ok: false, text: "Run graph did not start: Sample input is not valid JSON." });
       return;
     }
-    setDebuggerRunNote({ ok: true, text: `Running graph (${inputSource} input)…` });
+    const input = prepared.input;
+    setDebuggerRunNote({ ok: true, text: `Running graph (${prepared.label})…` });
     setBusy("Running graph");
     setDebugSnapshots([]);
     setSelectedSnapshotId("");
@@ -3719,7 +3750,7 @@ export function App() {
       log(failed ? `Run failed in ${failed.blockName}: ${failed.error}` : `Graph run finished: ${results.length} blocks.`);
       setDebuggerRunNote(failed
         ? { ok: false, text: `Run graph: ${results.filter((r) => r.ok).length}/${results.length} blocks ok — ${failed.blockName} failed: ${failed.error}` }
-        : { ok: true, text: `Run graph finished: ${results.length} blocks ran (${inputSource} input). Box output is on each block.` });
+        : { ok: true, text: `Run graph finished: ${results.length} blocks ran (${prepared.label}). Box output is on each block.` });
       if (failed) maybeAutoFix(`Graph run failed in ${failed.blockName}: ${failed.error}`);
       await recordPerformance("graph", collector, results.map((result) => ({
         key: metaKey(currentFile, result.blockName), durationMs: result.durationMs, ok: result.ok,
@@ -3742,11 +3773,12 @@ export function App() {
   async function stepGraphAction() {
     if (!currentFile || blocks.length === 0 || debugPause) return;
     if (!stepRunRef.current) {
-      const input = parsedRunInput();
-      if (input === null) {
+      const prepared = graphRunInput();
+      if (!prepared) {
         setDebuggerRunNote({ ok: false, text: "Step did not start: Sample input is not valid JSON." });
         return;
       }
+      const input = prepared.input;
       try {
         setDebugSnapshots([]);
         setSelectedSnapshotId("");
@@ -3833,9 +3865,13 @@ export function App() {
     setStepState(null);
     setHighlightBlockId("");
     setFailedBlockId("");
+    setBlockResults({});
+    setDebuggerRunNote(null);
+    setDebugSnapshots([]);
+    setSelectedSnapshotId("");
     setErrorAnnotation((previous) =>
       previous && previous.source !== "live" && previous.source !== "type" ? null : previous);
-    log("Step run reset.");
+    log("Graph run reset.");
   }
 
   // Tests grouped per block, with selected/file/all run scopes like Space.
@@ -6846,8 +6882,8 @@ export function App() {
         </button>
         <button
           type="button"
-          disabled={!stepState}
-          title="Stop stepping and start over next time."
+          disabled={Boolean(busy)}
+          title="Clear run results, errors, and stepping so you can fix the input and run again."
           onClick={resetStepRun}
         >
           <i className="fa-solid fa-rotate-left" aria-hidden="true" /> Reset
@@ -12533,7 +12569,7 @@ export function App() {
                       d={`M ${startX} ${startY} C ${startX + bend} ${startY}, ${endX - bend} ${endY}, ${endX} ${endY}`}
                       className={[
                         "wire",
-                        wire.from.id === failedBlockId || wire.to.id === failedBlockId ? "failedWire" : "",
+                        wire.from.id === failedBlockId || wire.to.id === failedBlockId || (blockResults[wire.from.id] && !blockResults[wire.from.id].ok) || (blockResults[wire.to.id] && !blockResults[wire.to.id].ok) ? "failedWire" : "",
                         chainWireKeys.has(`${wire.from.id}->${wire.to.id}`) ? "chainWire" : "",
                         callPathWireKeys.has(`${wire.from.id}->${wire.to.id}`) ? "callPathWire" : "",
                         shiftHeld && effectiveChainIds[effectiveChainIds.length - 1] === wire.from.id && chainCandidateIds.includes(wire.to.id) ? "chainCandidateWire" : "",
@@ -12625,7 +12661,7 @@ export function App() {
                       effectiveChainIds.includes(block.id) ? "inChain" : "",
                       chainCandidateIds.includes(block.id) ? "chainCandidate" : "",
                       block.id === highlightBlockId ? "highlighted" : "",
-                      block.id === failedBlockId ? "failed" : "",
+                      block.id === failedBlockId || (showRunResult && blockResults[block.id] && !blockResults[block.id].ok) ? "failed" : "",
                       blockWorst === 1 ? "hasDiagnostics" : blockWorst === 2 ? "hasWarnings" : "",
                       liveHit ? "liveHit" : "",
                       liveHit && !liveHit.ok ? "liveHitError" : "",
