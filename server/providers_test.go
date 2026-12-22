@@ -792,3 +792,22 @@ func TestParseDSMLToolCalls(t *testing.T) {
 		t.Fatalf("message %+v", message)
 	}
 }
+
+func TestStripDSMLText(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		dropped bool
+	}{
+		{"Plain answer.", "Plain answer.", false},
+		{"Done.\n<｜DSML｜calls><｜DSML｜invoke name=\"read_file\"></｜DSML｜invoke></｜DSML｜calls>", "Done.", true},
+		{"Working.\n<｜DSML｜invoke name=\"edit_file\"><｜DSML｜parameter name=\"path\"", "Working.", true},
+		{"<|DSML|calls><|DSML|invoke name=\"read_file\"></|DSML|invoke></|DSML|calls>\nAfter.", "After.", true},
+	}
+	for _, tc := range cases {
+		got, dropped := stripDSMLText(tc.in)
+		if got != tc.want || dropped != tc.dropped {
+			t.Fatalf("stripDSMLText(%q) = %q, %v; want %q, %v", tc.in, got, dropped, tc.want, tc.dropped)
+		}
+	}
+}

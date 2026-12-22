@@ -165,6 +165,11 @@ func TestStreamDisplayFilterStructuredAndProposalFence(t *testing.T) {
 	if shown != "Example:\n```js\nconst x = 1;\n```" {
 		t.Fatalf("code fence display %q", shown)
 	}
+	dsml := &streamDisplayFilter{}
+	shown = dsml.push("Reading first.\n<｜DSM") + dsml.push("L｜calls><｜DSML｜invoke name=\"read_file\">") + dsml.flush()
+	if shown != "Reading first." {
+		t.Fatalf("dsml display %q", shown)
+	}
 }
 
 // Responses-style streaming: output_text deltas live, completed

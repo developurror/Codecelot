@@ -659,31 +659,9 @@ async function startProcess(project, dir, script, command) {
     if (!manifest.scripts?.[script]) throw new Error(`package.json has no "${script}" script`);
   }
   const label = script ? `npm run ${script}` : manualCommand;
-  // Same server, different spelling: script "start", command
-  // "npm run start"/"npm start", and the script body ("node main.js")
-  // are one process. Match on any shared canonical form.
-  const norm = (text) => String(text || "").trim().replace(/\s+/g, " ");
-  let scripts = {};
-  try { scripts = JSON.parse(await readFile(path.join(cwd, "package.json"), "utf8")).scripts || {}; } catch { /* no manifest */ }
-  const forms = new Set();
-  if (script) {
-    forms.add(`npm run ${script}`);
-    if (script === "start" || script === "test") forms.add(`npm ${script}`);
-    if (scripts[script]) forms.add(norm(scripts[script]));
-  } else {
-    forms.add(norm(manualCommand));
-    const viaNpm = norm(manualCommand).match(/^npm (?:run )?([\w:.-]+)$/);
-    if (viaNpm && scripts[viaNpm[1]]) forms.add(norm(scripts[viaNpm[1]]));
-    for (const [name, body] of Object.entries(scripts)) {
-      if (norm(body) === norm(manualCommand)) forms.add(`npm run ${name}`);
-    }
-  }
-  const normDir = (value) => (value === "." ? "" : value || "");
   const running = [...processes.values()].filter((entry) => entry.status === "running");
-  const existing = running.find((entry) => entry.project === project &&
-      normDir(entry.dir) === normDir(dir) &&
-      (entry.forms ? [...forms].some((form) => entry.forms.includes(form))
-        : entry.script === script && entry.command === manualCommand));
+  const existing = running.find((entry) => entry.project === project && entry.dir === dir &&
+      entry.script === script && entry.command === manualCommand);
   // Starting what is already running is not an error: hand back the
   // live process so the caller reuses it (no new checkpoint either).
   if (existing) return { entry: existing, alreadyRunning: true };
@@ -704,7 +682,6 @@ async function startProcess(project, dir, script, command) {
     logs: "",
     child,
     checkpoint,
-    forms: [...forms],
   };
   const appendLog = (chunk) => {
     entry.logs = (entry.logs + chunk).slice(-maxOutputBytes);

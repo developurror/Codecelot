@@ -317,10 +317,6 @@ test("package script process starts, logs, and stops", async () => {
     assert.equal(duplicate.body.alreadyRunning, true);
     assert.equal(duplicate.body.process.id, started.body.process.id);
     assert.equal(duplicate.body.checkpoint.id, started.body.checkpoint.id);
-    // Same server, other spelling: command form reuses script form.
-    const variant = await call("POST", "/process/start", { project: "demo", command: "npm run dev" });
-    assert.equal(variant.body.alreadyRunning, true);
-    assert.equal(variant.body.process.id, started.body.process.id);
     let logs = "";
     for (let attempt = 0; attempt < 50 && !logs.includes("dev up"); attempt++) {
       const listed = await call("GET", "/process?project=demo");
