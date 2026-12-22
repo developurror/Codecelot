@@ -983,3 +983,20 @@ test("graph scope levels selector and drill down are wired", () => {
   const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
   assert.match(styles, /\.graphPane\.collapsed \.graphScopeBar/);
 });
+
+test("starting points list: title, snapshot rows, list/graph selection sync", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  // Title replaces the old paragraph note listing every method inline.
+  assert.match(app, /file exposes \$\{entryPick\.length\} method/);
+  assert.match(app, /pick one, then hit Run graph/);
+  assert.doesNotMatch(app, /This file has \$\{entries\.length\} starting points/);
+  // Snapshot-style rows, method name only, selectable from the list.
+  assert.match(app, /className="snapshotList entryPickList" aria-label="Starting points"/);
+  assert.match(app, /onClick=\{\(\) => pickEntryPoint\(entry\)\}/);
+  assert.match(app, /<strong>\{entry\.blockName\}<\/strong>/);
+  // List pick selects like a graph click (chain head + selected block);
+  // graph click clears the list pick so the list follows the graph.
+  assert.match(app, /function pickEntryPoint\(entry: EntryPoint\) \{[\s\S]*?setChainIds\(\[entry\.blockId\]\);[\s\S]*?selectBlock\(block\);/);
+  assert.match(app, /setEntryPickSelection\(""\);\n\s+selectBlock\(block\);/);
+  assert.match(app, /selectedBlockId === entry\.blockId \|\| chainIds\[0\] === entry\.blockId/);
+});
