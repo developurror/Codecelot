@@ -2178,10 +2178,10 @@ candidateLoop:
 						}
 					}
 				}
-				if dsmlDropped {
+				if dsmlDropped && !permissionBlockedTerminal(body.Project, replyText) {
 					problems = append(problems, "a tool call in your reply was malformed and did not run; call the tool again properly or finish without it")
 				}
-				if replyCutOff(data) {
+				if replyCutOff(data) && !permissionBlockedTerminal(body.Project, replyText) {
 					problems = append([]string{"your reply was cut off by output limits; continue from where it stopped"}, problems...)
 				}
 				if len(problems) > 0 && gateBounces < 3 && toolRounds < maxToolRounds {
@@ -2530,19 +2530,27 @@ candidateLoop:
 		// when the reply says done.
 		report := agentWorkReport(body.Project)
 		incomplete := false
+		blocked := false
 		var problems []string
 		if toolsEnabled && (report.Edits > 0 || len(report.Plan) > 0 || taskLikeRequest(body.Messages)) {
 			problems = gateProblems(body.Project, cleanReply, len(proposals), taskLikeRequest(body.Messages), lastToolFailed, body.TeacherMode)
-			if limitHit && !(report.Verified && len(report.OpenItems) == 0) {
+			// A permission denial the answer acknowledges ends the
+			// turn Blocked: not Incomplete (Continue would retry
+			// what the user refused) and never Verified.
+			blocked = len(problems) == 0 && permissionBlockedTerminal(body.Project, cleanReply)
+			if limitHit && !blocked && !(report.Verified && len(report.OpenItems) == 0) {
 				problems = append(problems, "tool limit for this turn was reached")
 			}
-			if dsmlDropped && !(report.Verified && len(report.OpenItems) == 0) {
+			if dsmlDropped && !blocked && !(report.Verified && len(report.OpenItems) == 0) {
 				problems = append(problems, "the model tried another tool call that could not be run")
 			}
 			if len(problems) > 0 {
 				incomplete = true
 				cleanReply += "\n\nIncomplete — not verified finished: " + strings.Join(problems, "; ") +
 					". " + planSummaryLine(body.Project) + " Send Continue to resume."
+			} else if blocked {
+				cleanReply += "\n\nBlocked: permission denied for " + report.PermissionDenied +
+					". That part did not run and was not retried. " + planSummaryLine(body.Project)
 			} else if report.VerifySummary != "" {
 				cleanReply += "\n\nVerified: " + report.VerifySummary + ". " + planSummaryLine(body.Project)
 			}
@@ -2582,7 +2590,7 @@ candidateLoop:
 			"structured":    structuredUsed, "structuredFallback": structuredFallback,
 			"toolEvents": toolEvents, "toolsFallback": toolsFallback,
 			"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
-			"incomplete": incomplete, "incompleteReason": incompleteReason(problems), "workReport": report,
+			"incomplete": incomplete, "incompleteReason": incompleteReason(problems), "blocked": blocked, "blockedReason": report.PermissionDenied, "workReport": report,
 		})
 		stream.done(response, map[string]any{
 			"reply": cleanReply, "proposals": proposals, "events": events,
@@ -2595,7 +2603,7 @@ candidateLoop:
 			"structured":    structuredUsed, "structuredFallback": structuredFallback,
 			"toolEvents": toolEvents, "toolsFallback": toolsFallback,
 			"skillFiles": skills.Files, "skillsTruncated": skills.Truncated,
-			"incomplete": incomplete, "incompleteReason": incompleteReason(problems), "workReport": report,
+			"incomplete": incomplete, "incompleteReason": incompleteReason(problems), "blocked": blocked, "blockedReason": report.PermissionDenied, "workReport": report,
 		})
 		return
 	}

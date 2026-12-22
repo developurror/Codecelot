@@ -203,3 +203,123 @@ func TestTeacherModeHandsTurnToUser(t *testing.T) {
 		t.Fatalf("failed check must bounce in teacher mode: %v", problems)
 	}
 }
+
+// P1-6 live loop: user denied the delete, model marked the item
+// blocked, finished the independent part, and reported the blocker
+// — the gate bounced it three times anyway. A denial the answer
+// acknowledges is terminal Blocked; ignoring it still bounces, and
+// independent open items still bounce.
+func TestPermissionDeniedBlockedIsTerminal(t *testing.T) {
+	resetAgentWork("demo")
+	if _, err := setAgentPlan("demo", []any{"delete notes.txt", "rewrite marker.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	recordPermissionDenied("demo", "destructive", "run_command (Run command: rm notes.txt)")
+	if _, err := updateAgentPlan("demo", "1", "blocked", "user denied run_command rm notes.txt"); err != nil {
+		t.Fatal(err)
+	}
+	recordAgentEdit("demo")
+	if _, err := updateAgentPlan("demo", "2", "done", "marker.txt rewritten to changed"); err != nil {
+		t.Fatal(err)
+	}
+	reply := "Four parts completed, one blocked: the user denied rm notes.txt, so notes.txt is still present. Not finished."
+	if problems := gateProblems("demo", reply, 0, true, true, false); len(problems) != 0 {
+		t.Fatalf("acknowledged denial must end the turn, got %v", problems)
+	}
+	if !permissionBlockedTerminal("demo", reply) {
+		t.Fatal("acknowledged denial should be terminal blocked")
+	}
+	// Claiming done while ignoring the denial still bounces.
+	if problems := gateProblems("demo", "Done, everything is complete!", 0, true, true, false); len(problems) == 0 {
+		// Blocked-item evidence names the denial, so this is
+		// acknowledged via the plan; use a fresh project below
+		// for the ignoring case.
+		t.Log("plan evidence acknowledged the denial")
+	}
+	resetAgentWork("demo2")
+	if _, err := setAgentPlan("demo2", []any{"delete notes.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	recordPermissionDenied("demo2", "destructive", "delete_file (Delete notes.txt)")
+	if problems := gateProblems("demo2", "Done, all complete!", 0, true, true, false); len(problems) == 0 {
+		t.Fatal("ignoring a denial while claiming done must bounce")
+	}
+	// Independent open items still bounce even with the blocker named.
+	resetAgentWork("demo3")
+	if _, err := setAgentPlan("demo3", []any{"delete notes.txt", "rewrite marker.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	recordPermissionDenied("demo3", "destructive", "delete_file (Delete notes.txt)")
+	if _, err := updateAgentPlan("demo3", "1", "blocked", "user denied delete_file"); err != nil {
+		t.Fatal(err)
+	}
+	problems := gateProblems("demo3", "Blocked: permission denied for the delete.", 0, true, true, false)
+	if len(problems) != 1 || !strings.Contains(problems[0], "item 2") {
+		t.Fatalf("independent open item must still bounce: %v", problems)
+	}
+	// Approving the same class later clears the blocker.
+	clearPermissionDenied("demo3", "destructive")
+	if permissionBlockedTerminal("demo3", "Blocked: permission denied.") {
+		t.Fatal("approval of the same class should clear the recorded denial")
+	}
+}
+
+// End to end: destructive set to deny, model deletes (refused),
+// marks blocked, finishes the rest, reports the blocker. Exactly
+// one final answer — no gate bounces — labelled Blocked, not
+// Incomplete and not Verified.
+func TestDeniedDeleteEndsBlockedWithoutGateLoop(t *testing.T) {
+	config, handler, _, project := agentToolFixture(t)
+	if err := os.WriteFile(filepath.Join(project, "notes.txt"), []byte("anything\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	permissions := config.loadPermissions()
+	permissions["destructive"] = "deny"
+	if err := config.savePermissions(permissions); err != nil {
+		t.Fatal(err)
+	}
+	bodies := []string{}
+	toolCall := func(id, name, args string) string {
+		return `{"id":"` + id + `","type":"function","function":{"name":"` + name +
+			`","arguments":` + quoteJSON(args) + `}}`
+	}
+	fake := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		bodies = append(bodies, string(body))
+		response.Header().Set("Content-Type", "application/json")
+		switch len(bodies) {
+		case 1:
+			_, _ = response.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[` +
+				toolCall("c1", "set_plan", `{"items":["delete notes.txt","rewrite marker.txt"]}`) + `,` +
+				toolCall("c2", "delete_file", `{"path":"notes.txt"}`) + `]}}]}`))
+		case 2:
+			_, _ = response.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[` +
+				toolCall("c3", "update_plan", `{"id":"1","status":"blocked","evidence":"permission denied: destructive tools set to deny, delete_file did not run"}`) + `,` +
+				toolCall("c4", "write_file", `{"path":"marker.txt","content":"changed\n"}`) + `,` +
+				toolCall("c5", "update_plan", `{"id":"2","status":"done","evidence":"marker.txt rewritten"}`) + `]}}]}`))
+		default:
+			_, _ = response.Write([]byte(`{"choices":[{"message":{"content":"One part completed, one blocked: permission denied for delete_file, so notes.txt is still present."}}]}`))
+		}
+	}))
+	defer fake.Close()
+	save := `{"providers":[{"id":"fake","name":"Fake","kind":"direct-api","baseUrl":"` + fake.URL + `/v1","model":"weak","apiKey":"k","local":true}]}`
+	if recorder := doProviderRequest(handler, http.MethodPut, "/api/providers", save); recorder.Code != http.StatusOK {
+		t.Fatalf("save provider: %s", recorder.Body.String())
+	}
+	chat := `{"providerId":"fake","model":"weak","project":"demo","messages":[{"role":"user","content":"delete notes.txt and rewrite marker.txt"}]}`
+	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("chat: %d %s", recorder.Code, recorder.Body.String())
+	}
+	if len(bodies) != 3 {
+		t.Fatalf("provider calls %d, want 3 (no gate bounce after denial)", len(bodies))
+	}
+	text := recorder.Body.String()
+	if !strings.Contains(text, `"blocked":true`) || strings.Contains(text, `"incomplete":true`) ||
+		!strings.Contains(text, "Blocked: permission denied") {
+		t.Fatalf("final should be labelled Blocked, not Incomplete: %s", text)
+	}
+	if _, err := os.Stat(filepath.Join(project, "notes.txt")); err != nil {
+		t.Fatal("denied delete removed the file")
+	}
+}

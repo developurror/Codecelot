@@ -44,6 +44,13 @@ type agentWorkState struct {
 	// edit sequence; a new edit re-arms it, an unchanged repeat
 	// would be the thrash it exists to stop.
 	autoVerifyEdits int
+	// permissionDenied is the server-recorded refusal (user denied
+	// an Ask prompt, or the table denies the class). It makes the
+	// blocked item terminal: the gate must not bounce a final
+	// answer that names the blocker back for another try at the
+	// refused operation.
+	permissionDenied      string
+	permissionDeniedClass string
 }
 
 var agentWork = struct {
@@ -68,6 +75,31 @@ func resetAgentWork(project string) {
 	agentWork.Lock()
 	defer agentWork.Unlock()
 	delete(agentWork.byProject, project)
+}
+
+// recordPermissionDenied remembers a permission refusal for the gate.
+func recordPermissionDenied(project, class, detail string) {
+	if project == "" {
+		return
+	}
+	state := workState(project)
+	agentWork.Lock()
+	state.permissionDenied = detail
+	state.permissionDeniedClass = class
+	agentWork.Unlock()
+}
+
+// clearPermissionDenied drops the recorded refusal when the user
+// later approves the same class: the blocker is gone, so the gate
+// treats open items normally again.
+func clearPermissionDenied(project, class string) {
+	state := workState(project)
+	agentWork.Lock()
+	if state.permissionDeniedClass == class {
+		state.permissionDenied = ""
+		state.permissionDeniedClass = ""
+	}
+	agentWork.Unlock()
 }
 
 // setAgentPlan replaces the plan. Items arrive as strings or
@@ -395,6 +427,7 @@ type workReport struct {
 	VerifyFailed   string     `json:"verifyFailed,omitempty"`
 	AlreadyDone    bool       `json:"alreadyDone,omitempty"`
 	AlreadyDoneWhy string     `json:"alreadyDoneWhy,omitempty"`
+	PermissionDenied string   `json:"permissionDenied,omitempty"`
 	Problems       []string   `json:"problems,omitempty"`
 }
 
@@ -404,6 +437,7 @@ func agentWorkReport(project string) workReport {
 	report := workReport{
 		Plan: append([]planItem{}, state.plan...), Edits: state.edits,
 		VerifySummary: state.verifySummary, VerifyFailed: state.verifyFailed,
+		PermissionDenied: state.permissionDenied,
 	}
 	verified := state.edits == 0 || state.lastVerifySeq > state.lastEditSeq
 	agentWork.Unlock()
@@ -418,6 +452,9 @@ func agentWorkReport(project string) workReport {
 			"no plan was set: call set_plan with one item per part of the request, then update_plan each item done with evidence")
 	}
 	for _, item := range report.OpenItems {
+		if item.Status == "blocked" && report.PermissionDenied != "" {
+			continue // refused by the user; retrying is not finishing
+		}
 		report.Problems = append(report.Problems,
 			fmt.Sprintf("plan item %s is %s, not done: %s", item.ID, item.Status, item.Text))
 	}
@@ -447,6 +484,10 @@ func planSummaryLine(project string) string {
 	if len(report.OpenItems) > 0 {
 		next := report.OpenItems[0]
 		line += fmt.Sprintf(" Next open: %s. %s", next.ID, next.Text)
+	}
+	if report.PermissionDenied != "" {
+		line += " Blocked by permission denial: " + report.PermissionDenied +
+			" — do not retry it or find another route; report the blocker."
 	}
 	if report.Edits > 0 && !report.Verified {
 		line += " Not verified yet: a passing check must run after the last edit before you finish."
