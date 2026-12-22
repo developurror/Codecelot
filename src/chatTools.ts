@@ -21,6 +21,11 @@ export interface ToolCall {
   blocks?: { file: string; name: string }[];
   files?: string[];
   checkpoint?: string | { id?: string };
+  // Failure diagnostics from the direct loop: redacted compact
+  // arguments, wall time, and identical-call attempt number.
+  argsSummary?: string;
+  durationMs?: number;
+  attempt?: number;
   diff?: string;
   proposal?: unknown;
 }
@@ -73,6 +78,9 @@ function mergeToolCall(previous: ToolCall, next: ToolCall): ToolCall {
     blocks: next.blocks?.length ? next.blocks : previous.blocks,
     files: next.files?.length ? next.files : previous.files,
     checkpoint: next.checkpoint || previous.checkpoint,
+    argsSummary: next.argsSummary || previous.argsSummary,
+    durationMs: next.durationMs ?? previous.durationMs,
+    attempt: next.attempt ?? previous.attempt,
     diff: next.diff || previous.diff,
     proposal: next.proposal ?? previous.proposal,
   };
@@ -174,6 +182,21 @@ export function toolCallDetail(call: ToolCall): string {
   const detailText = call.detail || call.summary;
   const detail = detailText ? ` — ${detailText}` : "";
   return `${toolCallLabel(call)}${status}${detail}${locations}`;
+}
+
+// toolCallDiagnostics is the expandable detail under a failed log
+// entry: what was asked, how long it took, and whether it was a
+// repeat of an identical earlier call this turn.
+export function toolCallDiagnostics(call: ToolCall): string[] {
+  const lines: string[] = [];
+  if (call.argsSummary) lines.push(`arguments: ${call.argsSummary}`);
+  if (call.durationMs !== undefined) {
+    lines.push(`duration: ${call.durationMs >= 1000 ? `${(call.durationMs / 1000).toFixed(1)}s` : `${Math.round(call.durationMs)}ms`}`);
+  }
+  if (call.attempt && call.attempt > 1) {
+    lines.push(`attempt ${call.attempt} — identical to an earlier call this turn`);
+  }
+  return lines;
 }
 
 export interface AgentToolPerformanceRow {
