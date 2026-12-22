@@ -99,20 +99,49 @@ func boolPointer(value bool) *bool { return &value }
 
 // normalizeRuleProposal validates one structured rule, filling the
 // plain text from the fallback and counts with the Rules tab limits.
+var reasoningMarkers = []string{
+	"wait —", "wait -", "hmm", "i should", "i need to", "final json",
+	"the junk", "description must be", "expected shape", "this is a rule draft",
+	"run check_rules", "i cannot", "let me ",
+}
+
+// cleanRuleText keeps one plain sentence; leaked agent reasoning in a
+// rule text is dropped, never stored or displayed.
+func cleanRuleText(text string) string {
+	clean := strings.Join(strings.Fields(text), " ")
+	for _, sentence := range splitSentences(clean) {
+		lower := strings.ToLower(sentence)
+		if sentence == "" || len(sentence) > 220 {
+			continue
+		}
+		leaked := false
+		for _, marker := range append(reasoningMarkers, promptLeakMarkers...) {
+			if strings.Contains(lower, marker) {
+				leaked = true
+				break
+			}
+		}
+		if !leaked {
+			return sentence
+		}
+	}
+	return ""
+}
+
 func normalizeRuleProposal(rule *ruleProposal, fallbackText string) *ruleProposal {
 	if rule == nil {
 		return inferRuleProposal(fallbackText)
 	}
 	out := *rule
-	out.Text = strings.TrimSpace(out.Text)
+	out.Text = cleanRuleText(out.Text)
 	if out.Text == "" {
-		out.Text = strings.TrimSpace(out.Title)
+		out.Text = cleanRuleText(out.Title)
 	}
 	if out.Text == "" {
-		out.Text = strings.TrimSpace(out.Description)
+		out.Text = cleanRuleText(out.Description)
 	}
 	if out.Text == "" {
-		out.Text = strings.TrimSpace(fallbackText)
+		out.Text = cleanRuleText(fallbackText)
 	}
 	out.Title = ""
 	out.Description = ""

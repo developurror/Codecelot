@@ -785,3 +785,26 @@ test("checkRules: static project rule does not load Node top-level code", async 
   );
   assert.equal(results[0].ok, true);
 });
+
+test("P1-5 clamp trio: exact model breaks buggy, range alone holds, mismatch not checked", async () => {
+  const source = [
+    "export function clampGood(value) { if (value < 0) return 0; if (value > 100) return 100; return value; }",
+    "export function clampBuggy(value) { if (value < 0) return 0; if (value > 100) return 99; return value; }",
+    "export function clampUnsupported(values) { let t = 0; for (const v of values) t += v; return t; }",
+  ].join("\n");
+  const files = [{ path: "main.js", text: source }];
+  const blocks = [{ file: "main.js", blocks: parseBlocks(source) }];
+  const exact = { text: "Clamp result is exact.", kind: "contract-generated",
+    post: "result >= 0 && result <= 100", domain: '{"value":{"min":-200,"max":300}}',
+    model: "result == min(100, max(0, value))", cases: 100, seed: 1, enabled: true };
+  const [broken] = await checkRules(files, blocks, {}, [exact], null, sink);
+  assert.equal(broken.ok, false);
+  assert.match(broken.detail, /clampBuggy/);
+  const rangeOnly = { ...exact, text: "Every function must return a number between 0 and 100.", model: "" };
+  const [held] = await checkRules(files, blocks, {}, [rangeOnly], null, sink);
+  assert.equal(held.ok, true); // 99 is inside 0..100; range alone cannot catch it
+  const mismatch = { ...exact, pre: "score >= 0", model: "result == min(100, max(0, score))" };
+  const [unchecked] = await checkRules(files, blocks, {}, [mismatch], null, sink);
+  assert.equal(unchecked.ok, null);
+  assert.equal(unchecked.label, "not checked yet");
+});

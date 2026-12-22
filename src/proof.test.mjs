@@ -306,7 +306,7 @@ test("validateRuleDefinition catches shape, type, and bound mistakes", () => {
     .some((line) => /can never hold/.test(line)));
   assert.ok(fields({ text: "x", kind: "contract-generated", post: "result >= 0",
     domain: { user: { min: 0, max: 10 } } })
-    .some((line) => line.startsWith("warning:domain:") && /not used/.test(line)));
+    .some((line) => line.startsWith("warning:domain:") && /not named by any clause/.test(line)));
 });
 
 test("language applicability: uint and foreign APIs flag per language", () => {

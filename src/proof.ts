@@ -1290,8 +1290,8 @@ export function validateRuleDefinition(
   if (scope === "project") {
     for (const name of domainKeys.filter((key) => !referenced.has(key))) {
       validationIssue(issues, "warning", "domain",
-        `Domain input ${name} is not used by any clause or model, but it still narrows project matching to blocks taking ${name}.`,
-        `Remove ${name} from the domain unless the rule really promises about blocks taking ${name}.`);
+        `Domain input ${name} is not named by any clause or model; it still drives generated cases and narrows project matching to blocks taking ${name}.`,
+        `Keep ${name} if generated cases should exercise it; rename it to the clause variable if clauses use another name (for example score), or remove it.`);
     }
   }
 
@@ -1347,6 +1347,13 @@ export function validateRuleDefinition(
         `Model can return ${modelRange}, but the promise requires ${promise}.`,
         "Align the model clamp bounds with the postcondition, or fix the postcondition if the model is the real promise. Checking will show the counterexample.");
     }
+  }
+  if (/\bclamp/i.test(rule.text ?? "") && !rule.model?.trim()
+    && resultBounds.low !== undefined && resultBounds.high !== undefined) {
+    const input = domainKeys[0] ?? "value";
+    validationIssue(issues, "warning", "model",
+      `A result range alone does not check exact clamping: returning ${resultBounds.high - 1} above the range would still hold.`,
+      `Add model result == min(${resultBounds.high}, max(${resultBounds.low}, ${input})) if exact clamp behaviour is the promise.`);
   }
   if (rule.savedCounterexamples?.length) {
     const stale = rule.savedCounterexamples.filter((saved) => {

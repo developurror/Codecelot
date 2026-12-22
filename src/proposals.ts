@@ -70,6 +70,27 @@ function ruleTextValue(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
+const reasoningMarkers = [
+  "wait —", "wait -", "hmm", "i should", "i need to", "final json",
+  "the junk", "description must be", "expected shape", "this is a rule draft",
+  "run check_rules", "i cannot", "i can't unemit", "let me ",
+];
+
+// cleanRuleText keeps one plain sentence; leaked agent reasoning in a
+// rule text/description is dropped, never stored or displayed.
+export function cleanRuleText(text: string, fallback = ""): string {
+  const sentences = text.replace(/\s+/g, " ").split(/(?<=[.!?])\s+/);
+  for (const sentence of sentences) {
+    const clean = sentence.trim();
+    const lower = clean.toLowerCase();
+    if (!clean || clean.length > 220) continue;
+    if (reasoningMarkers.some((marker) => lower.includes(marker))) continue;
+    if (promptLeakMarkers.some((marker) => lower.includes(marker))) continue;
+    return clean;
+  }
+  return fallback;
+}
+
 function ruleNumberValue(value: unknown, fallback: number, min: number, max: number): number {
   const number = typeof value === "number" ? value
     : typeof value === "string" && value.trim() ? Number(value) : NaN;
@@ -213,11 +234,13 @@ function inferRuleFromText(text: string): Rule {
 export function normalizeRule(raw: unknown, fallbackText = ""): Rule | null {
   const entry = parsedRuleObject(raw) ?? parsedRuleObject(fallbackText);
   if (!entry) {
-    const text = ruleTextValue(raw) || fallbackText.trim();
+    const text = cleanRuleText(ruleTextValue(raw)) || cleanRuleText(fallbackText);
     return text ? inferRuleFromText(text) : null;
   }
-  const text = ruleTextValue(entry.text) || ruleTextValue(entry.title)
-    || ruleTextValue(entry.description) || fallbackText.trim();
+  const text = cleanRuleText(ruleTextValue(entry.text))
+    || cleanRuleText(ruleTextValue(entry.title))
+    || cleanRuleText(ruleTextValue(entry.description))
+    || cleanRuleText(fallbackText);
   if (!text) return null;
   const rawKind = ruleTextValue(entry.kind).toLowerCase();
   const kind = ruleKinds.includes(rawKind as RuleKind)
@@ -397,7 +420,8 @@ export function stripEchoedInstructions(text: string): string {
 export function proposalSummary(text: string, fallback = "", limit = 160): string {
   let clean = text.trim().replace(/\s+/g, " ");
   const lower = clean.toLowerCase();
-  if (!clean || promptLeakMarkers.some((marker) => lower.includes(marker))) {
+  if (!clean || promptLeakMarkers.some((marker) => lower.includes(marker))
+    || reasoningMarkers.some((marker) => lower.includes(marker))) {
     return fallback;
   }
   const end = clean.search(/[.!?](\s|$)/);
