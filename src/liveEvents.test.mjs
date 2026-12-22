@@ -138,6 +138,88 @@ test("browser-reported api calls map like proxied ones", () => {
   );
 });
 
+test("generic api(path, { method }) wrapper and req.method dispatch light by method", () => {
+  // DeepSeek todo shape: public/app.js talks through one api() wrapper,
+  // the create call sits in an anonymous submit handler (not a block),
+  // and the server is hand-written node:http dispatch, no router.
+  const project = [
+    {
+      file: "public/app.js",
+      text: [
+        "async function api(path, options = {}) {",
+        "  const res = await fetch(path, { headers: {}, ...options });",
+        "  return res.json();",
+        "}",
+        "async function refresh() { const data = await api('/api/todos'); render(data.todos); }",
+        "async function toggleDone(id, done) {",
+        "  await api(`/api/todos/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ done }) });",
+        "  await refresh();",
+        "}",
+        "async function saveEdit(id, title) {",
+        "  await api(`/api/todos/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ title }) });",
+        "}",
+        "async function deleteTodo(id) { await api(`/api/todos/${encodeURIComponent(id)}`, { method: 'DELETE' }); }",
+        "formEl.addEventListener('submit', async (event) => {",
+        "  event.preventDefault();",
+        "  await api('/api/todos', { method: 'POST', body: JSON.stringify({ title }) });",
+        "});",
+      ].join("\n"),
+    },
+    {
+      file: "src/server.js",
+      text: [
+        "import { createServer } from 'node:http';",
+        "export function createApp(store) {",
+        "  return createServer(async (req, res) => {",
+        "    const pathname = new URL(req.url, 'http://x').pathname;",
+        "    const todoMatch = pathname.match(/^\\/api\\/todos\\/([^/]+)$/);",
+        "    if (req.method === 'GET' && pathname === '/api/todos') return send(res, store.list());",
+        "    if (req.method === 'POST' && pathname === '/api/todos') return send(res, store.create());",
+        "    if (req.method === 'PATCH' && todoMatch) return send(res, store.update(todoMatch[1]));",
+        "    if (req.method === 'DELETE' && todoMatch) return send(res, store.remove(todoMatch[1]));",
+        "  });",
+        "}",
+      ].join("\n"),
+    },
+  ].map((entry) => ({ ...entry, blocks: parseBlocks(entry.text, entry.file) }));
+  const match = (method, path, extra = {}) =>
+    matchLiveEvent({ ...event(method, path), ...extra }, project).map((entry) => entry.blockName);
+  assert.deepEqual(match("GET", "/api/todos"), ["createApp", "refresh"]);
+  // Anonymous submit handler is not a block: the api() wrapper lights.
+  assert.deepEqual(match("POST", "/api/todos"), ["createApp", "api"]);
+  assert.deepEqual(match("PATCH", "/api/todos/42"), ["createApp", "toggleDone", "saveEdit"]);
+  // Captured body keys pick the exact PATCH caller.
+  assert.deepEqual(match("PATCH", "/api/todos/42", { requestBody: { done: true } }), ["createApp", "toggleDone"]);
+  assert.deepEqual(match("PATCH", "/api/todos/42", { requestBody: { title: "x" } }), ["createApp", "saveEdit"]);
+  assert.deepEqual(match("DELETE", "/api/todos/42"), ["createApp", "deleteTodo"]);
+  // No such route or caller: stays dark.
+  assert.deepEqual(match("POST", "/api/todos/42"), []);
+  assert.deepEqual(match("PUT", "/api/todos"), []);
+});
+
+test("inline express handler lights its enclosing block, fetch method is respected", () => {
+  const project = [
+    {
+      file: "src/server.js",
+      text: [
+        "export function createApp(app, store) {",
+        "  app.post('/api/todos', async (req, res) => { res.json(store.create(req.body)); });",
+        "  app.get('/api/todos', async (req, res) => { res.json(store.list()); });",
+        "}",
+      ].join("\n"),
+    },
+    {
+      file: "public/app.js",
+      text: "async function createTodo(title) { return fetch('/api/todos', { method: 'POST', body: JSON.stringify({ title }) }); }",
+    },
+  ].map((entry) => ({ ...entry, blocks: parseBlocks(entry.text, entry.file) }));
+  const match = (method, path) =>
+    matchLiveEvent(event(method, path), project).map((entry) => entry.blockName);
+  assert.deepEqual(match("POST", "/api/todos"), ["createApp", "createTodo"]);
+  // The POST fetch caller must not light for a GET.
+  assert.deepEqual(match("GET", "/api/todos"), ["createApp"]);
+});
+
 test("pino json, arrow, and status-first log lines parse", () => {
   const logs = [
     JSON.stringify({ level: 30, req: { method: "POST", url: "/api/posts" }, res: { statusCode: 201 }, responseTime: 7.5 }),

@@ -102,6 +102,7 @@ export interface LiveMatch {
   blockId: string; // "" when the file matched but has no parsed blocks
   blockName: string;
   reason: string;
+  line?: number; // exact call/dispatch line when the matcher found one
 }
 
 // Extensions that are never a code block: assets, fonts, sourcemaps.
@@ -178,6 +179,7 @@ interface Registration {
   method: string;
   route: string;
   handlers: string[];
+  index: number; // offset in file text, for enclosing-block lighting
 }
 
 // balancedArgs returns the inside of the paren pair opening at openIndex.
@@ -240,7 +242,7 @@ function routeRegistrations(text: string): Registration[] {
     if (match[2] !== "route") {
       registrations.push({
         method: match[2].toUpperCase(), route,
-        handlers: handlerNames(args),
+        handlers: handlerNames(args), index: match.index,
       });
       continue;
     }
@@ -251,7 +253,7 @@ function routeRegistrations(text: string): Registration[] {
       const linkArgs = balancedArgs(chain, link.index + link[0].length - 1);
       registrations.push({
         method: link[1].toUpperCase(), route,
-        handlers: handlerNames(`'${route}', ${linkArgs}`),
+        handlers: handlerNames(`'${route}', ${linkArgs}`), index: match.index,
       });
     }
   }
@@ -291,6 +293,319 @@ function mountPrefixes(files: LiveFile[]): Map<string, string[]> {
   return mounts;
 }
 
+// enclosingBlock is the smallest parsed block containing an offset, so a
+// call inside loadFeed lights loadFeed, not the whole Feed component.
+function enclosingBlock(entry: LiveFile, offset: number): CodeBlock | null {
+  let best: CodeBlock | null = null;
+  for (const block of entry.blocks) {
+    if (block.kind === "import") continue;
+    if (offset < block.startOffset || offset >= block.endOffset) continue;
+    if (!best || block.endOffset - block.startOffset < best.endOffset - best.startOffset) best = block;
+  }
+  return best;
+}
+
+function lineAt(text: string, offset: number): number {
+  return text.slice(0, offset).split("\n").length;
+}
+
+// callPathPattern turns a literal/template call path into a route
+// pattern: /api/todos/${encodeURIComponent(id)} -> /api/todos/:param,
+// full URLs lose their origin, query strings drop.
+function callPathPattern(raw: string): string {
+  let path = raw.replace(/^https?:\/\/[^/]+/i, "");
+  path = path.split(/[?#]/)[0];
+  if (!path.startsWith("/") && !path.startsWith("${")) path = `/${path}`;
+  return path.split("/").map((part) =>
+    part.includes("${") ? ":param" : part).join("/");
+}
+
+// callPathMatches also accepts a base-URL interpolation up front
+// (`${API}/todos`): the known tail must match the path tail.
+function callPathMatches(pattern: string, path: string): boolean {
+  if (pathPatternMatches(pattern, path)) return true;
+  const wanted = segments(pattern);
+  const actual = segments(path);
+  if (wanted[0] !== ":param" || wanted.length < 2 || wanted.length > actual.length) return false;
+  const tail = wanted.slice(1);
+  return tail.every((part, index) =>
+    part.startsWith(":") || part === "*" || part === actual[actual.length - tail.length + index]);
+}
+
+// methodFromArgs reads { method: 'PATCH' } out of a call's arguments.
+function methodFromArgs(args: string): string | null {
+  return args.match(/\bmethod\s*:\s*["'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["'`]/i)?.[1].toUpperCase() ?? null;
+}
+
+// bodyKeysFromArgs reads the keys of body: JSON.stringify({ done }) so a
+// captured { done: true } body can pick toggleDone over saveEdit when
+// both PATCH the same route.
+function bodyKeysFromArgs(args: string): string[] {
+  const at = args.search(/JSON\.stringify\s*\(\s*\{/);
+  if (at < 0) return [];
+  const open = args.indexOf("{", at);
+  let depth = 0;
+  let end = args.length;
+  for (let index = open; index < args.length; index += 1) {
+    if (args[index] === "{") depth += 1;
+    else if (args[index] === "}") {
+      depth -= 1;
+      if (depth === 0) { end = index; break; }
+    }
+  }
+  const inner = args.slice(open + 1, end);
+  return [...inner.matchAll(/(?:^|[{,])\s*([A-Za-z_$][\w$]*)\s*(?::|,|$)/g)].map((match) => match[1]);
+}
+
+// fetchWrapperNames finds project functions that forward their first
+// argument to fetch/axios (async function api(path, options) { fetch(path,
+// ...) }), including wrappers around wrappers. Calls through them carry
+// the real path and method: api('/api/todos', { method: 'POST' }).
+function fetchWrapperNames(files: LiveFile[]): Set<string> {
+  const wrappers = new Set(["api", "apiFetch", "fetchJson", "httpRequest", "requestJson", "apiCall"]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const entry of files) {
+      if (isTestFile(entry.file)) continue;
+      for (const block of entry.blocks) {
+        if (block.kind === "import" || !block.code || wrappers.has(block.name)) continue;
+        const param = block.inputs[0];
+        if (!param) continue;
+        const escaped = param.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const forwards = new RegExp(
+          `\\b(?:fetch|axios(?:\\.\\w+)?|${[...wrappers].join("|")})\\s*\\(\\s*(?:${escaped}\\b|\`[^\`]*\\$\\{${escaped}\\})`,
+        );
+        if (forwards.test(block.code)) {
+          wrappers.add(block.name);
+          grew = true;
+        }
+      }
+    }
+  }
+  return wrappers;
+}
+
+interface CallSite {
+  offset: number;
+  callee: string;
+  method: string;
+  pattern: string;
+  bodyKeys: string[];
+}
+
+// callSites reads request call sites with a literal/template path from
+// file text: fetch/axios, generic wrappers api(path, { method }), and
+// member verbs client.post(path). Server registrations (app.post,
+// router.get) are not client calls and stay out.
+function callSites(text: string, wrappers: Set<string>): CallSite[] {
+  const sites: CallSite[] = [];
+  const literal = (quoteGroup: number) =>
+    "([\"'\\x60])((?:\\\\.|(?!\\" + quoteGroup + ")[\\s\\S])*?)\\" + quoteGroup;
+  const plain = new RegExp(
+    String.raw`\b(fetch|axios|${[...wrappers].join("|")})\s*\(\s*${literal(2)}`, "g");
+  const member = new RegExp(
+    String.raw`\b([A-Za-z_$][\w$]*)\.(get|post|put|patch|delete|head|options|request|fetch|call|api)\s*\(\s*${literal(3)}`, "g");
+  const collect = (callee: string, verb: string | null, rawPath: string, index: number, open: number) => {
+    const pattern = callPathPattern(rawPath);
+    if (!pattern.startsWith("/") && !pattern.startsWith(":param")) return;
+    if (pattern === "/" || /\.(?:css|png|jpe?g|svg|ico|woff2?)$/i.test(pattern)) return;
+    const args = balancedArgs(text, open);
+    sites.push({
+      offset: index, callee,
+      method: verb ?? methodFromArgs(args) ?? "GET",
+      pattern, bodyKeys: bodyKeysFromArgs(args),
+    });
+  };
+  for (const match of text.matchAll(plain)) {
+    if (match.index === undefined) continue;
+    // A definition (function api(path) ...) has no literal path, but a
+    // default parameter could; never count the definition itself.
+    if (/\bfunction\s*$/.test(text.slice(Math.max(0, match.index - 12), match.index))) continue;
+    collect(match[1], null, match[3], match.index,
+      match.index + match[1].length + text.slice(match.index + match[1].length).search(/\(/));
+  }
+  for (const match of text.matchAll(member)) {
+    if (match.index === undefined) continue;
+    const receiver = match[1];
+    if (/^(?:router|app|server|fastify|routes?)$/i.test(receiver) || /Router$/.test(receiver)) continue;
+    const verb = /^(?:get|post|put|patch|delete|head|options)$/.test(match[2])
+      ? match[2].toUpperCase() : null;
+    const clientish = /^(?:api|client|http|service|request)$/i.test(receiver)
+      || /(?:Api|Client|Service)$/.test(receiver) || wrappers.has(receiver);
+    if (!clientish && !match[4].startsWith("/api/")) continue;
+    const callee = `${receiver}.${match[2]}`;
+    collect(callee, verb, match[4], match.index,
+      match.index + callee.length + text.slice(match.index + callee.length).search(/\(/));
+  }
+  return sites.sort((left, right) => left.offset - right.offset);
+}
+
+// regexRoutePattern turns /^\/api\/todos\/([^/]+)$/ into /api/todos/:param.
+function regexRoutePattern(source: string): string | null {
+  const path = source
+    .replace(/^\^/, "").replace(/\$$/, "")
+    .replace(/\\\//g, "/")
+    .replace(/\((?:\?:)?[^)]*\)/g, ":param")
+    .replace(/\\d\+/g, ":param")
+    .replace(/\.\*/g, "*");
+  return path.startsWith("/") ? path : null;
+}
+
+// dispatchPathMatches: :param is one segment, a trailing * (from
+// startsWith('/api/todos/')) is one or more.
+function dispatchPathMatches(pattern: string, path: string): boolean {
+  const wanted = segments(pattern);
+  const actual = segments(path);
+  if (wanted[wanted.length - 1] === "*") {
+    const head = wanted.slice(0, -1);
+    return actual.length > head.length
+      && head.every((part, index) => part.startsWith(":") || part === actual[index]);
+  }
+  return pathPatternMatches(pattern, path);
+}
+
+interface Dispatch {
+  method: string;
+  pattern: string;
+  offset: number; // method check offset, for enclosing block + line
+  branchAt: number; // where the branch body starts, for handler names
+}
+
+// methodDispatches reads hand-written node:http routing: a method check
+// (req.method === 'POST', ['GET'].includes(req.method), switch case)
+// paired with a path check (pathname === '/api/todos', startsWith, a
+// regex match variable like todoMatch) in the same condition, nested
+// one level, or a { method, path } route-table row.
+function methodDispatches(text: string): Dispatch[] {
+  const dispatches: Dispatch[] = [];
+  // Regex route variables: const todoMatch = pathname.match(/^...$/).
+  const varPatterns = new Map<string, string>();
+  for (const match of text.matchAll(
+    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*[^;\n]*?(?:\.match\s*\(\s*|\.exec\s*\(\s*|\.test\s*\(\s*|=\s*)\/((?:\\.|[^/\\\n\[]|\[(?:\\.|[^\]\\\n])*\])+)\/[a-z]*/g)) {
+    const pattern = regexRoutePattern(match[2]);
+    if (pattern) varPatterns.set(match[1], pattern);
+  }
+  interface Check { offset: number; end: number; method?: string; pattern?: string }
+  const methodChecks: Check[] = [];
+  const pathChecks: Check[] = [];
+  const methodPattern = /(?:[A-Za-z_$][\w$]*\.)?method\s*===?\s*["'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["'`]|["'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["'`]\s*===?\s*(?:[A-Za-z_$][\w$]*\.)?method\b/g;
+  for (const match of text.matchAll(methodPattern)) {
+    if (match.index === undefined) continue;
+    methodChecks.push({ offset: match.index, end: match.index + match[0].length, method: match[1] ?? match[2] });
+  }
+  for (const match of text.matchAll(
+    /\[([^\]]*)\]\s*\.\s*includes\s*\(\s*(?:[A-Za-z_$][\w$]*\.)?method\s*\)/g)) {
+    if (match.index === undefined) continue;
+    for (const verb of match[1].matchAll(/["'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["'`]/g)) {
+      methodChecks.push({ offset: match.index, end: match.index + match[0].length, method: verb[1] });
+    }
+  }
+  const pathPattern = /(?:[A-Za-z_$][\w$]*\.)?(?:pathname|path|url)\s*===?\s*["'`](\/[^"'`]*)["'`]|["'`](\/[^"'`]*)["'`]\s*===?\s*(?:[A-Za-z_$][\w$]*\.)?(?:pathname|path|url)\b/g;
+  for (const match of text.matchAll(pathPattern)) {
+    if (match.index === undefined) continue;
+    pathChecks.push({ offset: match.index, end: match.index + match[0].length, pattern: cleanPath(match[1] ?? match[2]) });
+  }
+  for (const match of text.matchAll(
+    /(?:[A-Za-z_$][\w$]*\.)?(?:pathname|path|url)\s*\.\s*startsWith\s*\(\s*["'`](\/[^"'`]*)["'`]\s*\)/g)) {
+    if (match.index === undefined) continue;
+    const base = cleanPath(match[1]).replace(/\/$/, "");
+    pathChecks.push({ offset: match.index, end: match.index + match[0].length, pattern: `${base}/*` });
+  }
+  for (const match of text.matchAll(
+    /\/((?:\\.|[^/\\\n\[]|\[(?:\\.|[^\]\\\n])*\])+)\/[a-z]*\s*\.\s*test\s*\(\s*(?:[A-Za-z_$][\w$]*\.)?(?:pathname|path|url)\s*\)/g)) {
+    if (match.index === undefined) continue;
+    const pattern = regexRoutePattern(match[1]);
+    if (pattern) pathChecks.push({ offset: match.index, end: match.index + match[0].length, pattern });
+  }
+  // Same-condition pairing: no statement boundary between the checks.
+  const between = (left: Check, right: Check) => {
+    const [first, second] = left.offset < right.offset ? [left, right] : [right, left];
+    return text.slice(first.end, second.offset);
+  };
+  for (const methodCheck of methodChecks) {
+    let paired = false;
+    for (const pathCheck of pathChecks) {
+      const gap = between(methodCheck, pathCheck);
+      if (gap.length > 300 || /[;{}]/.test(gap)) continue;
+      dispatches.push({
+        method: methodCheck.method!, pattern: pathCheck.pattern!,
+        offset: methodCheck.offset,
+        branchAt: Math.max(methodCheck.end, pathCheck.end),
+      });
+      paired = true;
+    }
+    if (paired) continue;
+    // Route variable in the same condition: if (todoMatch && method...).
+    const windowStart = Math.max(
+      text.lastIndexOf(";", methodCheck.offset),
+      text.lastIndexOf("{", methodCheck.offset),
+      text.lastIndexOf("}", methodCheck.offset)) + 1;
+    const windowEnd = Math.min(
+      ...[";", "{"].map((mark) => {
+        const at = text.indexOf(mark, methodCheck.end);
+        return at < 0 ? text.length : at;
+      }));
+    const window = text.slice(windowStart, windowEnd);
+    for (const [name, pattern] of varPatterns) {
+      if (new RegExp(`\\b${name}\\b`).test(window)) {
+        dispatches.push({
+          method: methodCheck.method!, pattern,
+          offset: methodCheck.offset, branchAt: methodCheck.end,
+        });
+        paired = true;
+      }
+    }
+    if (paired) continue;
+    // Nested one level: if (pathname === '/api/todos') { if (method...) }
+    // or the reverse. The outer check sits before an unmatched brace.
+    const outer = [...pathChecks]
+      .filter((check) => check.offset < methodCheck.offset && methodCheck.offset - check.end < 600)
+      .sort((left, right) => right.offset - left.offset)[0];
+    if (outer) {
+      const gap = text.slice(outer.end, methodCheck.offset);
+      const opens = (gap.match(/\{/g) ?? []).length;
+      const closes = (gap.match(/\}/g) ?? []).length;
+      if (opens > closes) {
+        dispatches.push({
+          method: methodCheck.method!, pattern: outer.pattern!,
+          offset: methodCheck.offset, branchAt: methodCheck.end,
+        });
+      }
+    }
+  }
+  // switch (req.method) { case 'POST': if (pathname === ...) ... }
+  const switchAt = text.search(/\bswitch\s*\(\s*(?:[A-Za-z_$][\w$]*\.)?method\s*\)/);
+  if (switchAt >= 0) {
+    const cases = [...text.slice(switchAt).matchAll(
+      /\bcase\s+["'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["'`]\s*:/g)];
+    cases.forEach((match, index) => {
+      if (match.index === undefined) return;
+      const start = switchAt + match.index;
+      const end = index + 1 < cases.length
+        ? switchAt + (cases[index + 1].index ?? text.length) : text.length;
+      for (const pathCheck of pathChecks) {
+        if (pathCheck.offset > start && pathCheck.offset < end) {
+          dispatches.push({
+            method: match[1], pattern: pathCheck.pattern!,
+            offset: start, branchAt: pathCheck.end,
+          });
+        }
+      }
+    });
+  }
+  // Route-table rows: { method: 'POST', path: '/api/todos', handler }.
+  for (const match of text.matchAll(
+    /\{\s*(?:method\s*:\s*["'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["'`]\s*,\s*(?:path|route|url)\s*:\s*["'`](\/[^"'`]*)["'`]|(?:path|route|url)\s*:\s*["'`](\/[^"'`]*)["'`]\s*,\s*method\s*:\s*["'`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["'`])/g)) {
+    if (match.index === undefined) continue;
+    dispatches.push({
+      method: match[1] ?? match[4], pattern: cleanPath(match[2] ?? match[3]),
+      offset: match.index, branchAt: match.index + match[0].length,
+    });
+  }
+  return dispatches;
+}
+
 // apiMatches maps /api/posts to route handler blocks. A registration in
 // routes/posts.ts for '/' or '/posts' serves /api/posts once mounted;
 // handler names in the registration pick the exact block. When no
@@ -299,12 +614,13 @@ function mountPrefixes(files: LiveFile[]): Map<string, string[]> {
 function apiMatches(event: LiveRequestEvent, path: string, files: LiveFile[]): LiveMatch[] {
   const matches: LiveMatch[] = [];
   const seen = new Set<string>();
-  const add = (file: string, block: CodeBlock, reason: string) => {
+  const add = (file: string, block: CodeBlock, reason: string, line?: number) => {
     const key = `${file}::${block.id}`;
     if (seen.has(key)) return;
     seen.add(key);
-    matches.push({ file, blockId: block.id, blockName: block.name, reason });
+    matches.push({ file, blockId: block.id, blockName: block.name, reason, line });
   };
+  const eventMethod = event.method.toUpperCase();
 
   const mounts = mountPrefixes(files);
   for (const entry of files) {
@@ -330,12 +646,18 @@ function apiMatches(event: LiveRequestEvent, path: string, files: LiveFile[]): L
         (block) => block.kind !== "import" && registration.handlers.includes(block.name),
       );
       for (const block of named) add(entry.file, block, `${registration.method} ${registration.route} in ${entry.file}`);
-      // Inline handler: light the file's function blocks is too broad;
-      // the router/data block named like the file is the honest target.
+      // Inline handler: the block enclosing the registration (createApp
+      // wiring app.post('/api/todos', async (req, res) => ...)) is the
+      // honest target; then a block named like the file; then file-level.
       if (named.length === 0 && registration.method !== "USE") {
+        const enclosing = enclosingBlock(entry, registration.index);
         const routerBlock = entry.blocks.find((block) => singular(block.name.toLowerCase()) === singular(base.toLowerCase()));
-        if (routerBlock) add(entry.file, routerBlock, `${registration.method} ${registration.route} in ${entry.file}`);
-        else if (!matches.some((match) => match.file === entry.file)) {
+        if (enclosing) {
+          add(entry.file, enclosing, `${registration.method} ${registration.route} in ${entry.file}`,
+            lineAt(entry.text, registration.index));
+        } else if (routerBlock) {
+          add(entry.file, routerBlock, `${registration.method} ${registration.route} in ${entry.file}`);
+        } else if (!matches.some((match) => match.file === entry.file)) {
           // Inline handler with no named block: file-level match still
           // shows in the live chip, honestly without a guessed box.
           matches.push({ file: entry.file, blockId: "", blockName: base, reason: `${registration.method} ${registration.route} in ${entry.file}` });
@@ -343,23 +665,113 @@ function apiMatches(event: LiveRequestEvent, path: string, files: LiveFile[]): L
       }
     }
   }
+  // Hand-written dispatch: req.method === 'POST' && pathname === ...
+  // in a node:http handler, no router registration to read.
+  for (const entry of files) {
+    if (isTestFile(entry.file)) continue;
+    for (const dispatch of methodDispatches(entry.text)) {
+      if (dispatch.method !== eventMethod) continue;
+      if (!dispatchPathMatches(dispatch.pattern, path)) continue;
+      const reason = `${dispatch.method} ${dispatch.pattern} dispatch in ${entry.file}`;
+      const line = lineAt(entry.text, dispatch.offset);
+      // Handler blocks called in the branch win over the enclosing
+      // dispatch block, same as named route handlers. The branch is
+      // one statement or one { } block — never the code after it.
+      const rest = entry.text.slice(dispatch.branchAt, dispatch.branchAt + 600);
+      const blockOpen = rest.search(/\)\s*\{/);
+      const firstSemi = rest.indexOf(";");
+      let branch = rest.split(";")[0];
+      if (blockOpen >= 0 && blockOpen < 120 && (firstSemi < 0 || blockOpen < firstSemi)) {
+        const open = dispatch.branchAt + rest.indexOf("{", blockOpen);
+        let depth = 0;
+        let end = entry.text.length;
+        for (let index = open; index < entry.text.length; index += 1) {
+          if (entry.text[index] === "{") depth += 1;
+          else if (entry.text[index] === "}") {
+            depth -= 1;
+            if (depth === 0) { end = index; break; }
+          }
+        }
+        branch = entry.text.slice(open, end);
+      }
+      const handlers = entry.blocks.filter((block) => {
+        if (block.kind === "import") return false;
+        if (block === enclosingBlock(entry, dispatch.offset)) return false;
+        const name = block.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return new RegExp(`(?<![\\w$.])${name}\\s*\\(`).test(branch)
+          || new RegExp(`\\bhandler\\s*:\\s*${name}\\b`).test(rest.slice(0, 160));
+      });
+      if (handlers.length > 0) {
+        for (const block of handlers) add(entry.file, block, reason, line);
+        continue;
+      }
+      const enclosing = enclosingBlock(entry, dispatch.offset);
+      if (enclosing) add(entry.file, enclosing, reason, line);
+      else if (!matches.some((match) => match.file === entry.file)) {
+        const base = (entry.file.split("/").pop() ?? "").replace(/\.[^.]+$/, "");
+        matches.push({ file: entry.file, blockId: "", blockName: base, reason, line });
+      }
+    }
+  }
   // Client callers light too: loadFeed calling api.feed() is the block
   // the user is watching in Feed.vue, even though the server route
   // handler also matched. The component block in the same .vue file
-  // (Feed) lights with its caller. Literal fetch('/api/...') counts too.
+  // (Feed) lights with its caller. Literal fetch('/api/...') counts,
+  // and so does a generic wrapper: api('/api/todos', { method: 'POST' })
+  // or api(`/api/todos/${id}`, { method: 'PATCH' }) — method and
+  // template path come from the call, not the wrapper definition.
+  const wrappers = fetchWrapperNames(files);
+  const bodyKeys = event.requestBody && typeof event.requestBody === "object"
+    && !Array.isArray(event.requestBody)
+    ? Object.keys(event.requestBody as Record<string, unknown>) : [];
   for (const entry of files) {
     if (isTestFile(entry.file)) continue;
     const base = (entry.file.split("/").pop() ?? "").replace(/\.[^.]+$/, "");
+    interface Candidate {
+      offset: number; block: CodeBlock; reason: string; line?: number; keys: string[];
+    }
+    const candidates: Candidate[] = [];
+    for (const site of callSites(entry.text, wrappers)) {
+      if (site.method !== eventMethod) continue;
+      if (!callPathMatches(site.pattern, path)) continue;
+      let block = enclosingBlock(entry, site.offset);
+      // Anonymous handler (form submit) is not a block: the wrapper
+      // block itself is the client box that ran.
+      if (!block && wrappers.has(site.callee)) {
+        block = entry.blocks.find((candidate) => candidate.name === site.callee) ?? null;
+      }
+      if (!block) continue;
+      candidates.push({
+        offset: site.offset, block, keys: site.bodyKeys,
+        reason: `${site.callee}() caller for ${site.method} ${site.pattern}`,
+        line: lineAt(entry.text, site.offset),
+      });
+    }
+    // Captured body keys pick the exact caller among same-route calls
+    // (PATCH { done } is toggleDone, PATCH { title } is saveEdit).
+    const overlapping = candidates.filter((candidate) =>
+      candidate.keys.some((key) => bodyKeys.includes(key)));
+    const kept = bodyKeys.length > 0 && overlapping.length > 0
+      ? candidates.filter((candidate) =>
+        candidate.keys.length === 0 || overlapping.includes(candidate))
+      : candidates;
     for (const block of entry.blocks) {
       if (block.kind === "import" || !block.code) continue;
       const call = apiMethodCalls(block.code).find((entryCall) => eventMatchesApiMethod(event, entryCall.method));
-      const literal = [...block.code.matchAll(/(?:fetch|axios(?:\.\w+)?)\s*\(\s*["'`]([^"'`]+)["'`]/g)]
-        .some((match) => cleanPath(match[1]) === path);
-      if (!call && !literal) continue;
-      add(entry.file, block, call ? `${call.client}.${call.method}() caller` : `fetch ${path} caller`);
-      const component = entry.blocks.find((candidate) =>
-        candidate.id !== block.id && candidate.name.toLowerCase() === base.toLowerCase());
-      if (component) add(entry.file, component, `component of ${block.name}`);
+      if (!call) continue;
+      const at = block.code.indexOf(`${call.client}.${call.method}`);
+      kept.push({
+        offset: block.startOffset + Math.max(0, at), block, keys: [],
+        reason: `${call.client}.${call.method}() caller`,
+      });
+    }
+    kept.sort((left, right) =>
+      left.offset - right.offset || left.block.startOffset - right.block.startOffset);
+    for (const candidate of kept) {
+      add(entry.file, candidate.block, candidate.reason, candidate.line);
+      const component = entry.blocks.find((other) =>
+        other.id !== candidate.block.id && other.name.toLowerCase() === base.toLowerCase());
+      if (component) add(entry.file, component, `component of ${candidate.block.name}`);
     }
   }
   if (matches.length > 0) return matches;
@@ -2236,7 +2648,9 @@ export function faultyLineForMatch(
 ): number {
   const entry = files.find((file) => file.file === match.file);
   const block = entry?.blocks.find((candidate) => candidate.id === match.blockId);
-  if (!entry || !block) return 0;
+  if (!entry || !block) return match.line ?? 0;
+  // Wrapper/dispatch matches carry the exact call line already.
+  if (match.line && !/^component of /.test(match.reason)) return match.line;
   // The component block wraps the whole script; its caller block owns
   // the exact call line, so the component points at its own start.
   const base = (entry.file.split("/").pop() ?? "").replace(/\.[^.]+$/, "");
