@@ -1814,3 +1814,10 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .logWarn { color: #e0a83e; }
 .logBad { color: #e06c6c; }
 .toolGroupLink { text-align: left; }
+.externalCaller { z-index: 5; }
+.externalCaller.selected, .externalCaller.linked { z-index: 6; }
+.externalCaller.linked .externalCallerRing { border-color: var(--amber); box-shadow: 0 0 0 2px rgba(224,176,92,.7), 0 0 16px rgba(224,176,92,.4); }
+.block.externalLinked { border-color: var(--amber); box-shadow: 0 0 0 2px rgba(224,176,92,.8), 0 0 18px rgba(224,176,92,.35); }
+.block.chainParent { border-color: #b48ce0; box-shadow: 0 0 0 2px rgba(180,140,224,.65); }
+.block.chainNext { border-color: var(--okGreen); box-shadow: 0 0 0 2px rgba(87,201,138,.55); }
+.wire.externalWireSelected { stroke: var(--amber); stroke-width: 3.5; opacity: 1; }

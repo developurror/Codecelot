@@ -230,7 +230,59 @@ export function externalCallerDirection(caller: ExternalCaller): ExternalCallerD
 // caller file, no line numbers, so editing code above the call site
 // does not lose the user's placement.
 export function externalCallerLayoutKey(caller: ExternalCaller): string {
-  return `external:${caller.entryBlockName}:${caller.kind}:${caller.label}:${caller.callerFile}`;
+  // Incoming text separates same-label callers (two submit listeners
+  // into api with different paths) so one drag cannot stack them.
+  return `external:${caller.entryBlockName}:${caller.kind}:${caller.label}:${caller.callerFile}:${clip(caller.incoming ?? "", 60)}`;
+}
+
+// endpointTargetForCaller: a client call like
+// api('/api/todos', { method: 'POST' }) crosses to the server
+// handler for that endpoint. Jump should land on that handler
+// method, not the await api(...) line in the client.
+export function endpointTargetForCaller(
+  caller: Pick<ExternalCaller, "incoming" | "callText" | "callerFile">,
+  files: EntryFile[],
+): { file: string; line: number; blockName: string; label: string } | null {
+  const text = `${caller.incoming} ${caller.callText}`;
+  const path = text.match(/["'`](\/[^"'`\s]*)["'`]/)?.[1]?.replace(/\$\{[^}]*\}/g, ":param");
+  if (!path || !path.startsWith("/api")) return null;
+  const method = (text.match(/method\s*:\s*["'`](GET|POST|PUT|PATCH|DELETE)["'`]/i)?.[1]
+    ?? "GET").toUpperCase();
+  const basePath = path.split("/:")[0];
+  for (const file of files) {
+    if (file.path === caller.callerFile) continue;
+    const blocks = parseBlocks(file.text, file.path);
+    // Registration: app.post('/api/todos', handler)
+    for (const match of file.text.matchAll(
+      /\b(?:app|router|server|api)\s*\.\s*(get|post|put|patch|delete|all)\s*\(\s*["'`]([^"'`]+)["'`]\s*,\s*(?:async\s*)?\(?[^)]*?\)?\s*(?:=>|,)?\s*([A-Za-z_$][\w$]*)?/gi,
+    )) {
+      if (match[1].toUpperCase() !== method && match[1].toLowerCase() !== "all") continue;
+      if (match[2] !== path && match[2] !== basePath && !path.startsWith(`${match[2]}/`)) continue;
+      const line = lineOf(file.text, match.index);
+      return { file: file.path, line, blockName: match[3] ?? enclosingBlock(blocks, line)?.name ?? "", label: `${method} ${path}` };
+    }
+    // Hand-written dispatch: req.method === 'POST' near pathname check.
+    for (const match of file.text.matchAll(
+      /(?:req(?:uest)?\.method\s*===?\s*["'`](GET|POST|PUT|PATCH|DELETE)["'`]|case\s+["'`](GET|POST|PUT|PATCH|DELETE)["'`]\s*:)/g,
+    )) {
+      if ((match[1] ?? match[2]) !== method) continue;
+      const around = file.text.slice(Math.max(0, match.index - 500), match.index + 700);
+      if (!around.includes(basePath)) continue;
+      const line = lineOf(file.text, match.index);
+      return { file: file.path, line, blockName: enclosingBlock(blocks, line)?.name ?? "", label: `${method} ${path}` };
+    }
+    // Regex route + method branch: /^\/api\/todos\/.../ then PATCH.
+    if (file.text.includes(basePath.replaceAll("/", "\\/")) || file.text.includes(basePath)) {
+      for (const match of file.text.matchAll(
+        new RegExp(`req(?:uest)?\\.method\\s*===?\\s*["'\`]${method}["'\`]`, "g"),
+      )) {
+        const line = lineOf(file.text, match.index);
+        const name = enclosingBlock(blocks, line)?.name ?? "";
+        if (name) return { file: file.path, line, blockName: name, label: `${method} ${path}` };
+      }
+    }
+  }
+  return null;
 }
 
 export interface ExternalCallerLayout {
@@ -255,7 +307,7 @@ export function layoutExternalCallers(
   const blockHeight = 280;
   const circleWidth = 185;
   const slotWidth = 215;
-  const rowHeight = 150;
+  const rowHeight = 185;
   const columns = Math.max(1, Math.floor(((points.length
     ? Math.max(...points.map((point) => point.x)) + 300 - minX
     : slotWidth)) / slotWidth));
@@ -270,11 +322,9 @@ export function layoutExternalCallers(
     band.forEach((caller, index) => {
       const column = index % columns;
       const row = Math.floor(index / columns);
-      const entryX = blockPositions[caller.entryBlockId]?.x ?? minX;
-      // Centre over the entry box when the slot allows, else slot grid.
-      const slotX = minX + column * slotWidth;
-      const centredX = entryX + 150 - circleWidth / 2;
-      const x = Math.abs(centredX - slotX) < slotWidth / 2 ? centredX : slotX;
+      // Strict slot grid: centring over entries let neighbouring
+      // circles overlap, burying some under others (unselectable).
+      const x = minX + column * slotWidth + (slotWidth - circleWidth) / 2;
       const y = direction === "incoming"
         ? minY - 190 - row * rowHeight
         : maxY + blockHeight + 60 + row * rowHeight;
@@ -285,4 +335,20 @@ export function layoutExternalCallers(
     });
   }
   return layout;
+}
+
+// callerTargetBlock: the block a Jump to caller should land on —
+// the named caller block when known, else the smallest block
+// enclosing the call line. Null for top-level wiring / listeners
+// (no caller method exists; jump lands on the wiring line itself).
+export function callerTargetBlock(
+  blocks: CodeBlock[],
+  caller: Pick<ExternalCaller, "callerName" | "callerLine">,
+): CodeBlock | null {
+  if (caller.callerName) {
+    const named = blocks.find((block) => block.name === caller.callerName);
+    if (named) return named;
+  }
+  if (!caller.callerLine) return null;
+  return enclosingBlock(blocks, caller.callerLine);
 }

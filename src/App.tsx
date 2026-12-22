@@ -153,7 +153,7 @@ import {
 import { translateCodeBody } from "./codeProof.ts";
 import { adaptedRunInput, buildMockEnvironment, collectMockNames, mockInputForBlock, type MockSpec } from "./mocks.ts";
 import { findEntryPoints, reachableBlocks, type EntryPoint } from "./entryPoints.ts";
-import { externalCallerDirection, externalCallerLayoutKey, externalCallerState, findExternalCallers, layoutExternalCallers, type ExternalCaller } from "./externalCallers.ts";
+import { callerTargetBlock, endpointTargetForCaller, externalCallerDirection, externalCallerLayoutKey, externalCallerState, findExternalCallers, layoutExternalCallers, type ExternalCaller } from "./externalCallers.ts";
 import {
   applyFileBasics,
   buildConnections,
@@ -941,6 +941,8 @@ export function App() {
   // incoming/outgoing data in the Debugger panel; Ctrl+click jumps
   // to the caller's definition/file like peek definition.
   const [selectedExternalCallerId, setSelectedExternalCallerId] = useState("");
+  // Cross-file Jump to caller: block to select once that file opens.
+  const [pendingCallerJump, setPendingCallerJump] = useState<{ file: string; blockName: string; line: number } | null>(null);
   // Dragged external-caller circle positions (metaKey -> point);
   // persisted into project metadata on drag end, like block boxes.
   const [externalPositions, setExternalPositions] = useState<Record<string, { x: number; y: number }>>({});
@@ -10235,6 +10237,8 @@ export function App() {
       : [],
     [blocks, treeSourceFiles, currentFile],
   );
+  const selectedBlockParents = new Set(blocks.filter((b)=>selectedBlock && b.id!==selectedBlock.id && b.calls.includes(selectedBlock.name)).map((b)=>b.id));
+  const selectedBlockNext = new Set(blocks.filter((b)=>selectedBlock?.calls.includes(b.name)).map((b)=>b.id));
   const selectedExternalCaller = externalCallers.find(
     (caller) => caller.id === selectedExternalCallerId) ?? null;
   // Circle layout: incoming callers in a band above the file's
@@ -10258,18 +10262,71 @@ export function App() {
   // Ctrl+click a circle: navigate to the caller's file/line and its
   // graph (block scope), like peek definition's Jump. Plain click
   // only selects and shows data; it never moves the editor.
+  // Jump lands on the caller METHOD: its block selected in the
+  // graph and open in the editor, not just a caret move nobody sees.
+  // Top-level wiring / listeners have no caller block, so those land
+  // on the wiring line in whole-file view.
   function jumpToExternalCaller(caller: ExternalCaller) {
     if (!caller.callerFile) {
       setDebuggerRunNote({ ok: true, text: `${caller.label} calls ${caller.entryBlockName} from outside the project — no definition here to jump to.` });
       return;
     }
+    // Client wrapper call (api('/api/todos',{method:'POST'})):
+    // follow the fetch endpoint to the server handler method.
+    const endpoint = endpointTargetForCaller(caller, treeSourceFiles);
+    if (endpoint && endpoint.file !== currentFile) {
+      changeScope("block", "", "");
+      setPendingCallerJump({ file: endpoint.file, blockName: endpoint.blockName, line: endpoint.line });
+      void openFile(project, endpoint.file, "pin")
+        .catch((error) => { setPendingCallerJump(null); log(String(error)); });
+      setDebuggerRunNote({ ok: true, text: `${caller.label} → ${endpoint.label} handler ${endpoint.blockName || "dispatch"} in ${endpoint.file}:${endpoint.line}. Back on the scope bar returns.` });
+      return;
+    }
     changeScope("block", "", "");
-    void jumpToLocation(caller.callerFile, Math.max(0, caller.callerLine - 1), 0);
+    const callerBlocks = caller.callerFile === currentFile
+      ? blocks
+      : allBlocksByFile.find((entry) => entry.file === caller.callerFile)?.blocks ?? [];
+    const target = callerTargetBlock(callerBlocks, caller);
+    if (caller.callerFile === currentFile) {
+      if (target) {
+        selectBlock(target);
+        setChainIds([target.id]);
+        setHighlightBlockId(target.id);
+      } else {
+        showWholeFile();
+        jumpToFileLine(Math.max(1, caller.callerLine), 0, true);
+      }
+    } else {
+      setPendingCallerJump({
+        file: caller.callerFile, blockName: target?.name ?? "", line: caller.callerLine,
+      });
+      void openFile(project, caller.callerFile, "pin")
+        .catch((error) => { setPendingCallerJump(null); log(String(error)); });
+    }
     setDebuggerRunNote({
       ok: true,
-      text: `Caller of ${caller.entryBlockName}: ${caller.label} at ${caller.callerFile}:${caller.callerLine}. Back on the scope bar returns.`,
+      text: target
+        ? `Caller of ${caller.entryBlockName}: ${target.name} in ${caller.callerFile} (call at line ${caller.callerLine}). Back on the scope bar returns.`
+        : `Caller of ${caller.entryBlockName}: ${caller.label} wiring at ${caller.callerFile}:${caller.callerLine}. Back on the scope bar returns.`,
     });
   }
+  // Finish a cross-file caller jump once the file's blocks parse:
+  // select the caller block so graph + editor both show the method.
+  useEffect(() => {
+    if (!pendingCallerJump || pendingCallerJump.file !== currentFile || blocks.length === 0) return;
+    const target = callerTargetBlock(blocks, {
+      callerName: pendingCallerJump.blockName, callerLine: pendingCallerJump.line,
+    });
+    setPendingCallerJump(null);
+    if (target) {
+      selectBlock(target);
+      setChainIds([target.id]);
+      setHighlightBlockId(target.id);
+    } else {
+      jumpToFileLine(Math.max(1, pendingCallerJump.line), 0, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingCallerJump, currentFile, blocks]);
   // changeScope is the one way scope level changes: it records the
   // delve trail and per-scope selection, and never touches run
   // results, chain, or entry pick, so down-and-back is lossless.
@@ -12999,7 +13056,7 @@ export function App() {
                     <path
                       key={`wire-${caller.id}`}
                       d={`M ${startX} ${startY} C ${startX} ${startY + bend}, ${endX} ${endY - bend}, ${endX} ${endY}`}
-                      className={["wire externalWire", state === "live" ? "liveWire" : state === "error" ? "liveWireError" : state === "ran" ? "externalWireRan" : ""].filter(Boolean).join(" ")}
+                      className={["wire externalWire", caller.id === selectedExternalCallerId || caller.entryBlockId === selectedBlockId ? "externalWireSelected" : "", state === "live" ? "liveWire" : state === "error" ? "liveWireError" : state === "ran" ? "externalWireRan" : ""].filter(Boolean).join(" ")}
                     >
                       <title>{caller.label} → {caller.entryBlockName}: {caller.incoming}</title>
                     </path>
@@ -13085,6 +13142,9 @@ export function App() {
                     className={[
                       "block",
                       block.id === selectedBlockId ? "selected" : "",
+                      selectedExternalCaller?.entryBlockId === block.id ? "externalLinked" : "",
+                      selectedBlockParents.has(block.id) ? "chainParent" : "",
+                      selectedBlockNext.has(block.id) ? "chainNext" : "",
                       effectiveChainIds.includes(block.id) ? "inChain" : "",
                       entryPick.some((entry) => entry.blockId === block.id) ? "entryPick" : "",
                       chainCandidateIds.includes(block.id) ? "chainCandidate" : "",
@@ -13278,7 +13338,7 @@ export function App() {
                   <article
                     key={caller.id}
                     className={["externalCaller", `externalCaller-${state}`, `externalCaller-${position.direction}`,
-                      caller.id === selectedExternalCallerId ? "selected" : ""].filter(Boolean).join(" ")}
+                      caller.id === selectedExternalCallerId ? "selected" : "", caller.entryBlockId === selectedBlockId ? "linked" : ""].filter(Boolean).join(" ")}
                     style={{ left: position.x, top: position.y }}
                     title={`${position.direction === "incoming" ? "Incoming caller" : "Outgoing / export"} of ${caller.entryBlockName}: ${caller.label}${caller.callerFile ? ` (${caller.callerFile}:${caller.callerLine})` : ""}. Click for incoming/outgoing data. Drag to move it out of the way. Ctrl+click to jump to the caller.`}
                     onPointerDown={(event) => {
