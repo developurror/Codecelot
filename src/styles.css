@@ -1821,3 +1821,11 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .block.chainParent { border-color: #b48ce0; box-shadow: 0 0 0 2px rgba(180,140,224,.65); }
 .block.chainNext { border-color: var(--okGreen); box-shadow: 0 0 0 2px rgba(87,201,138,.55); }
 .wire.externalWireSelected { stroke: var(--amber); stroke-width: 3.5; opacity: 1; }
+/* Pulse travelling end-to-end over highlighted wires. */
+@keyframes wirePulseTravel { to { stroke-dashoffset: -28; } }
+.wire.externalWireSelected, .wire.chainWire, .wire.callPathWire, .wire.liveWire {
+  stroke-dasharray: 10 4; animation: wirePulseTravel 0.9s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .wire.externalWireSelected, .wire.chainWire, .wire.callPathWire, .wire.liveWire { animation: none; }
+}
