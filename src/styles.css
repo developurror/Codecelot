@@ -180,6 +180,7 @@ button.active { border-color: var(--accent); color: var(--accent); }
 .graphScopeZoomButton:hover:not(:disabled) { color: var(--text); border-color: var(--accent); }
 .scopeNode { min-height: 150px; }
 .scopeNodeError { color: #e06c6c; }
+.scopeNodeEntry { color: var(--okGreen); }
 .scopeWire-api { stroke: var(--okGreen); }
 .scopeWire-external { stroke: var(--muted); stroke-dasharray: 6 4; }
 .fileTabs { display: flex; gap: 4px; flex-wrap: nowrap; overflow-x: auto; flex: 1; min-width: 0; scrollbar-width: thin; }

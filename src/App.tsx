@@ -12,7 +12,7 @@ import {
   type PermissionsData, type ToolEvent, type ToolJob,
 } from "./agentTools.ts";
 import { panMoved, shouldDeselectOnPanRelease } from "./graph.ts";
-import { buildScopeGraph, graphScopes, scopeDown, scopeNodeHasError, scopeUp, type GraphScope, type ScopeNode } from "./graphScopes.ts";
+import { buildScopeGraph, graphScopes, pushScopeTrail, scopeDown, scopeNodeEntryPoints, scopeNodeHasError, scopeUp, type GraphScope, type ScopeNode, type ScopeTrailStep } from "./graphScopes.ts";
 import {
   automationDefinitions, automationGroups, defaultAutomation, sanitizeAutomation,
   type AutomationId, type AutomationMode, type AutomationSettings,
@@ -811,6 +811,13 @@ export function App() {
   const [graphScope, setGraphScope] = useState<GraphScope>("block");
   const [scopeFocus, setScopeFocus] = useState("");
   const [selectedScopeNode, setSelectedScopeNode] = useState("");
+  // Delve trail + per-scope selection: going down a scope and back up
+  // restores scope, focus, selected box and open file; run results and
+  // chain selection are never cleared by scope navigation.
+  const [scopeTrail, setScopeTrail] = useState<ScopeTrailStep[]>([]);
+  const [scopeSelections, setScopeSelections] = useState<Partial<Record<GraphScope, string>>>({});
+  const [pendingEntry, setPendingEntry] = useState<EntryPoint | null>(null);
+  const scopeRunRef = useRef<(() => void) | null>(null);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [fitOn, setFitOn] = useState(false);
   const [heatView, setHeatView] = useState(() => {
@@ -3685,7 +3692,7 @@ export function App() {
       : blocks
         .filter((block) => block.kind === "function" || block.kind === "class")
         .map((block) => ({
-          blockId: block.id, blockName: block.name,
+          file: currentFile, blockId: block.id, blockName: block.name,
           label: "starting point", reason: "no clear starting point found",
         }));
     setEntryPick(candidates);
@@ -3757,6 +3764,7 @@ export function App() {
   );
 
   async function runGraphAction() {
+    if (graphScope !== "block") { scopeRunRef.current?.(); return; }
     if (!currentFile || blocks.length === 0) return;
     const entry = resolveEntryForRun();
     if (!entry) return; // candidates highlighted; user picks one first
@@ -3811,6 +3819,22 @@ export function App() {
       setBusy("");
     }
   }
+
+  // A scope run with one starting point opens its file, then runs it
+  // here once that file's blocks are parsed. Selection/results from
+  // before the delve stay put; Back on the scope bar returns.
+  useEffect(() => {
+    if (!pendingEntry || graphScope !== "block" || currentFile !== pendingEntry.file) return;
+    if (!blocks.some((block) => block.id === pendingEntry.blockId)) return;
+    const entry = pendingEntry;
+    setPendingEntry(null);
+    setEntryPick([entry]);
+    setChainIds([entry.blockId]);
+    setSelectedBlockId(entry.blockId);
+    const timer = window.setTimeout(() => void runGraphAction(), 0);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingEntry, graphScope, currentFile, blocks]);
 
   // stepGraphAction runs one block per click, in dependency order, so the
   // graph shows values arriving block by block. Reset starts over.
@@ -6942,7 +6966,7 @@ export function App() {
     const graphRunControls = (
       <>
       <div className="panelActions">
-        <button type="button" disabled={Boolean(busy) || blocks.length === 0} onClick={() => void runGraphAction()}>
+        <button type="button" disabled={Boolean(busy) || (graphScope === "block" && blocks.length === 0)} onClick={() => void runGraphAction()}>
           {busy === "Running graph" ? <span className="spinner" /> : <i className="fa-solid fa-play" aria-hidden="true" />} Run graph
         </button>
         <button
@@ -10026,27 +10050,95 @@ export function App() {
         })), scopeFocus),
     [graphScope, treeSourceFiles, allBlocksByFile, scopeFocus],
   );
-  // drillScopeNode opens the level below a scope box: a component
+  // Starting points across the whole project, so every scope box can
+  // highlight where a run can begin (Blocks already does per file).
+  const projectEntryPoints = useMemo(
+    () => allBlocksByFile.flatMap((entry) =>
+      findEntryPoints(entry.blocks, treeSourceFiles, entry.file)),
+    [allBlocksByFile, treeSourceFiles],
+  );
+  // changeScope is the one way scope level changes: it records the
+  // delve trail and per-scope selection, and never touches run
+  // results, chain, or entry pick, so down-and-back is lossless.
+  function changeScope(scope: GraphScope, focus: string, selected?: string) {
+    if (scope === graphScope && focus === scopeFocus && selected === undefined) return;
+    setScopeTrail((trail) => pushScopeTrail(trail, {
+      scope: graphScope, focus: scopeFocus, selectedNode: selectedScopeNode, file: currentFile,
+    }));
+    setScopeSelections((previous) => ({ ...previous, [graphScope]: selectedScopeNode }));
+    setSelectedScopeNode(selected ?? scopeSelections[scope] ?? "");
+    setScopeFocus(focus);
+    setGraphScope(scope);
+  }
+  function backScopeTrail() {
+    const step = scopeTrail[scopeTrail.length - 1];
+    if (!step) return;
+    setScopeTrail(scopeTrail.slice(0, -1));
+    setScopeSelections((previous) => ({ ...previous, [graphScope]: selectedScopeNode }));
+    setSelectedScopeNode(step.selectedNode);
+    setScopeFocus(step.focus);
+    setGraphScope(step.scope);
+    if (step.file && step.file !== currentFile) {
+      void openFile(project, step.file, "activate").catch((error) => log(String(error)));
+    }
+  }
+  // drillScopeNode delves one level below a scope box: a component
   // opens its file's blocks, an app opens its components, a system
-  // part opens the apps. The scope bar steps up/down one level.
+  // part opens the apps. Back on the scope bar returns up the trail.
   function drillScopeNode(node: ScopeNode) {
     if (!node.drillScope) return;
-    setSelectedScopeNode("");
     if (node.drillFile) {
-      setGraphScope("block");
-      setScopeFocus("");
+      changeScope("block", "", "");
       void openFile(project, node.drillFile, "activate").catch((error) => log(String(error)));
       return;
     }
-    setScopeFocus(node.focus);
-    setGraphScope(node.drillScope);
+    changeScope(node.drillScope, node.focus);
   }
+  // runScopeNode runs the graph from a scope box: one starting point
+  // inside runs it directly; several delves a level down with those
+  // starting points highlighted, so the user picks the exact chain.
+  function runScopeNode(node: ScopeNode) {
+    const entries = scopeNodeEntryPoints(node, projectEntryPoints);
+    if (entries.length === 0) {
+      setDebuggerRunNote({ ok: false, text: `No starting point inside ${node.label} — delve into it or pick a highlighted box.` });
+      return;
+    }
+    if (entries.length === 1) {
+      const entry = entries[0];
+      setDebuggerRunNote({ ok: true, text: `Running ${node.label} from its starting point ${entry.blockName} (${entry.label}) in ${entry.file}…` });
+      changeScope("block", "", "");
+      setPendingEntry(entry);
+      if (entry.file !== currentFile) {
+        void openFile(project, entry.file, "activate").catch((error) => log(String(error)));
+      }
+      return;
+    }
+    setEntryPick(entries);
+    setDebuggerRunNote({
+      ok: true,
+      text: `${node.label} has ${entries.length} starting points (${entries.map((entry) => `${entry.blockName} — ${entry.label}`).join("; ")}). Delving in: pick one of the highlighted nodes, then hit Run graph again. Back returns to ${node.label}.`,
+    });
+    drillScopeNode(node);
+  }
+  // Run graph at a higher scope runs the selected box, or asks for a
+  // pick among the highlighted entry-bearing boxes.
+  function runScopeGraph() {
+    const selected = scopeGraph.nodes.find((node) => node.id === selectedScopeNode);
+    if (selected) { runScopeNode(selected); return; }
+    const bearing = scopeGraph.nodes.filter((node) => scopeNodeEntryPoints(node, projectEntryPoints).length > 0);
+    if (bearing.length === 1) { setSelectedScopeNode(bearing[0].id); runScopeNode(bearing[0]); return; }
+    setDebuggerRunNote({
+      ok: true,
+      text: bearing.length
+        ? `This scope has starting points in ${bearing.map((node) => node.label).join(", ")}. Pick one of the highlighted boxes, then hit Run graph again — or delve into it to inspect its call chain.`
+        : "No starting point at this scope. Delve into a box to inspect its call chain.",
+    });
+  }
+  scopeRunRef.current = runScopeGraph;
   // selectGraphScope is the one way the scope bar changes level:
   // selector pills and the zoom pair share the focus rules.
   function selectGraphScope(scope: GraphScope) {
-    setSelectedScopeNode("");
-    if (scope !== "component") setScopeFocus("");
-    setGraphScope(scope);
+    changeScope(scope, scope === "component" ? scopeFocus : "");
   }
   function graphScopeUp() {
     const up = scopeUp(graphScope);
@@ -12532,6 +12624,17 @@ export function App() {
                 onClick={() => selectGraphScope(scope.id)}
               >{scope.label}</button>
             ))}
+            {scopeTrail.length ? (
+              <button type="button" className="graphScopeButton" title="Back up the delve trail, restoring scope, selection and file" onClick={backScopeTrail}>
+                <i className="fa-solid fa-arrow-left" aria-hidden="true" /> Back
+              </button>
+            ) : null}
+            {scopeTrail.length ? (
+              <span className="graphScopeFocus" title="Delve trail: scopes you came down through">
+                {[...scopeTrail.map((step) => graphScopes.find((scope) => scope.id === step.scope)?.label ?? step.scope),
+                  graphScopes.find((scope) => scope.id === graphScope)?.label ?? graphScope].join(" › ")}
+              </span>
+            ) : null}
             {scopeFocus ? <span className="graphScopeFocus" title="Drilled into this app group">{scopeFocus}</span> : null}
             <span className="graphScopeZoom">
               <button
@@ -12598,10 +12701,11 @@ export function App() {
                   </svg>
                   {scopeGraph.nodes.map((node) => {
                     const nodeError = scopeNodeHasError(node, graphErrorFiles);
+                    const nodeEntries = scopeNodeEntryPoints(node, projectEntryPoints);
                     return (
                     <article
                       key={node.id}
-                      className={["block scopeNode", node.id === selectedScopeNode ? "selected" : "", nodeError ? "failed" : ""].filter(Boolean).join(" ")}
+                      className={["block scopeNode", node.id === selectedScopeNode ? "selected" : "", nodeEntries.length ? "entryPick" : "", nodeError ? "failed" : ""].filter(Boolean).join(" ")}
                       style={{ left: node.x, top: node.y, width: 320 }}
                       title={`${node.detail}${node.drillScope ? " — double-click to drill down" : ""}`}
                       onPointerDown={(event) => { event.stopPropagation(); setSelectedScopeNode(node.id); }}
@@ -12613,6 +12717,19 @@ export function App() {
                         <span>{node.files.length} files · {node.blockCount} blocks</span>
                         <span>{node.drillScope ? "double-click to drill down" : "outside the project"}</span>
                       </div>
+                      {nodeEntries.length ? (
+                        <div className="blockStatus scopeNodeEntry">
+                          <span>▶ {nodeEntries.length} starting point{nodeEntries.length === 1 ? "" : "s"}: {nodeEntries.slice(0, 4).map((entry) => `${entry.blockName} (${entry.label})`).join(", ")}{nodeEntries.length > 4 ? ` +${nodeEntries.length - 4} more` : ""}</span>
+                          <span>
+                            <button type="button" className="graphScopeButton" title={`Run the graph from ${node.label}'s starting point`} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); setSelectedScopeNode(node.id); runScopeNode(node); }}>▶ Run</button>
+                            {node.drillScope ? <button type="button" className="graphScopeButton" title="Delve deeper to inspect the call chain inside; Back returns here" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); setSelectedScopeNode(node.id); drillScopeNode(node); }}>Delve ›</button> : null}
+                          </span>
+                        </div>
+                      ) : node.drillScope ? (
+                        <div className="blockStatus">
+                          <span><button type="button" className="graphScopeButton" title="Delve deeper to inspect the call chain inside; Back returns here" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); setSelectedScopeNode(node.id); drillScopeNode(node); }}>Delve ›</button></span>
+                        </div>
+                      ) : null}
                       {nodeError ? (
                         <div className="blockStatus scopeNodeError">
                           <span>✕ error{errorAnnotation && node.files.includes(errorAnnotation.file)

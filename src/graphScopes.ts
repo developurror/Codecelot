@@ -279,3 +279,27 @@ export function scopeNodeHasError(node: ScopeNode, errorFiles: Iterable<string>)
   const files = new Set(errorFiles);
   return node.files.some((file) => files.has(file));
 }
+
+// scopeNodeEntryPoints lists starting points inside a scope box, so
+// Components / Apps / Architecture highlight where a run can begin,
+// same as Blocks does for one file.
+export function scopeNodeEntryPoints<T extends { file: string }>(node: ScopeNode, entries: T[]): T[] {
+  const files = new Set(node.files);
+  return entries.filter((entry) => files.has(entry.file));
+}
+
+export interface ScopeTrailStep {
+  scope: GraphScope;
+  focus: string;
+  selectedNode: string;
+  file: string;
+}
+
+// pushScopeTrail records where delve came from (cap 20, no dup top),
+// so Back restores scope, focus, selection and open file exactly.
+export function pushScopeTrail(trail: ScopeTrailStep[], step: ScopeTrailStep): ScopeTrailStep[] {
+  const top = trail[trail.length - 1];
+  if (top && top.scope === step.scope && top.focus === step.focus
+    && top.selectedNode === step.selectedNode && top.file === step.file) return trail;
+  return [...trail, step].slice(-20);
+}
