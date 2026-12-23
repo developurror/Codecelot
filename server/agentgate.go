@@ -108,6 +108,13 @@ func permissionBlockedTerminal(project, reply string) bool {
 // unverified: edits still need a passing check after them, and a
 // failed check still bounces.
 func gateProblems(project, reply string, proposals int, taskLike, lastToolFailed, teacher bool) []string {
+	return gateProblemsRequired(project, reply, proposals, taskLike, lastToolFailed, teacher, false)
+}
+
+// gateProblemsRequired adds the auto-fix Ask contract: explanation
+// alone is not a fix the user can accept. The turn must surface a
+// propose_change proposal card; direct edits do not satisfy Ask.
+func gateProblemsRequired(project, reply string, proposals int, taskLike, lastToolFailed, teacher, requireProposal bool) []string {
 	report := agentWorkReport(project)
 	problems := []string{}
 	if report.PermissionDenied != "" && replyAcknowledgesBlocker(reply, report) {
@@ -150,6 +157,10 @@ func gateProblems(project, reply string, proposals int, taskLike, lastToolFailed
 	if taskLike && claimsDone(reply) && report.Edits == 0 && proposals == 0 {
 		problems = append(problems,
 			"you claimed done but made no edits and no proposals this turn; do the work with tools (set_plan first), or say plainly what blocks you")
+	}
+	if requireProposal && proposals == 0 {
+		problems = append(problems,
+			"auto-fix Ask mode needs a proposal card the user can Accept: call propose_change with the fix now; an explanation alone, asking permission in prose, or editing directly does not satisfy it")
 	}
 	if claimsDone(reply) && proposals > 0 && report.Edits == 0 {
 		problems = append(problems,
