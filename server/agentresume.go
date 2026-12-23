@@ -190,7 +190,7 @@ func proposalStateNote(states []proposalStateSync) string {
 	if len(states) == 0 {
 		return ""
 	}
-	lines := []string{"Proposal states from the Codecelot UI (authoritative, supersede any earlier "not applied yet" claim above):"}
+	lines := []string{"Proposal states from the Codecelot UI (authoritative, supersede any earlier \"not applied yet\" claim above):"}
 	for _, state := range states {
 		line := fmt.Sprintf("- %s: %q in %s", state.State, state.Title, state.File)
 		if state.State == "applied" {
