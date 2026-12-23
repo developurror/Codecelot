@@ -136,6 +136,13 @@ export function appendTextToParts(parts: ChatPart[], text: string): ChatPart[] {
   return [...parts, { kind: "text", text }];
 }
 
+// clearDraftTextParts drops streamed draft text, keeping tool
+// groups. A gate bounce sends the model back; without this its
+// restated answer stacks onto the first draft in one bubble.
+export function clearDraftTextParts(parts: ChatPart[]): ChatPart[] {
+  return parts.filter((part) => part.kind !== "text");
+}
+
 // appendLineToParts adds one status line (checkpoint, model, error, ...)
 // as its own paragraph after whatever came before.
 export function appendLineToParts(parts: ChatPart[], line: string): ChatPart[] {

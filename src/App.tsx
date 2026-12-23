@@ -60,6 +60,7 @@ import {
 import {
   appendLineToParts,
   appendTextToParts,
+  clearDraftTextParts,
   chatDisplayText,
   checkpointIdOf,
   cleanDraftRequest,
@@ -7768,6 +7769,8 @@ export function App() {
               ? `Skipped ${attempt.model}: ${attempt.reason ?? "not available"}.`
               : `${attempt.model} was ${attempt.reason ?? "unavailable"} — trying the next model…`;
             updateLiveParts((parts) => appendLineToParts(parts, line));
+          } else if (event.type === "reset-draft") {
+            updateLiveParts((parts) => clearDraftTextParts(parts));
           } else if (event.type === "notice" && event.message) {
             updateLiveParts((parts) => appendLineToParts(parts, event.message!));
           } else if (event.type === "done") {
@@ -9517,8 +9520,8 @@ export function App() {
         setAutoFixNote(`Auto-fix attempt ${attemptsForError} for this error…`);
         const proposals = await sendChat(
           mode === "ask"
-            ? `This error happened: ${errorText}. Explain it briefly, then you MUST call propose_change with the fix so the user gets an Accept card. Do not edit files directly, do not only explain, and do not ask permission in prose — the proposal card is how the user decides.`
-            : `This error happened: ${errorText}. Explain it briefly and call propose_change with the fix; auto-fix will apply the proposal. Do not only explain.`,
+            ? `This error happened: ${errorText}. One solution only: call propose_change with the fix so the user gets an Accept card, then stop. Do not edit files directly, do not restate the explanation, and do not ask permission in prose — the proposal card is how the user decides, and tests/rules run after Accept.`
+            : `This error happened: ${errorText}. One solution only: call propose_change with the fix and stop; auto-fix applies it and runs tests/rules, retrying only if they fail. Do not restate the explanation.`,
           undefined,
           true,
           "heavy",

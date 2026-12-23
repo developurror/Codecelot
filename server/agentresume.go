@@ -215,9 +215,9 @@ func settledProposal(candidate proposal, states []proposalStateSync) bool {
 		if state.CodeHash != "" && state.CodeHash == proposalCodeHash(candidate.NewCode) {
 			return true
 		}
-		if state.CodeHash == "" && state.Title == candidate.Title {
-			return true
-		}
+		// Title alone never settles: a new fix for a recurring typo
+		// reuses the old title with different code, and dropping it
+		// left Ask mode with no card to Accept. Hash must match.
 	}
 	return false
 }

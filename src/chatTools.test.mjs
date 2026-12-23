@@ -6,6 +6,7 @@ import {
   chatDisplayText,
   checkpointIdOf,
   cleanDraftRequest,
+  clearDraftTextParts,
   appendTextToParts,
   appendToolToParts,
   dedupeToolCalls,
@@ -294,4 +295,12 @@ test("failed call diagnostics show arguments, duration, repeat attempt", () => {
   ]);
   assert.equal(merged[0].argsSummary, 'command="npm test"');
   assert.equal(merged[0].attempt, 3);
+});
+
+test("gate bounce reset drops draft text, keeps tool groups", () => {
+  let parts = appendTextToParts([], "The bug is feeeetch, explained at length.");
+  parts = appendToolToParts(parts, { id: "1", title: "propose_change", status: "failed" });
+  parts = appendTextToParts(parts, "Restated explanation.");
+  const cleared = clearDraftTextParts(parts);
+  assert.deepEqual(cleared.map((part) => part.kind), ["tools"]);
 });

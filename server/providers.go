@@ -1836,6 +1836,8 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	// silently burning the user's quota in one turn.
 	segmentTokens := 0
 	gateBounces := 0
+	lastGateSignature := ""
+	repeatedGateFinal := false
 	limitHit := false
 	lastToolFailed := false
 	repeatCounts := map[string]int{}
@@ -2216,8 +2218,9 @@ candidateLoop:
 				if replyCutOff(data) && !permissionBlockedTerminal(body.Project, replyText) {
 					problems = append([]string{"your reply was cut off by output limits; continue from where it stopped"}, problems...)
 				}
-				if len(problems) > 0 && gateBounces < 3 && toolRounds < maxToolRounds {
+				if len(problems) > 0 && shouldGateBounce(problems, lastGateSignature, gateBounces, body.RequireProposal, task == "auto-fix") && toolRounds < maxToolRounds {
 					gateBounces++
+					lastGateSignature = gateProblemsSignature(problems)
 					diagRecordTurn("gate-bounce")
 					// The bounce tells the model to verify; make sure
 					// every check tool is actually offered next round.
@@ -2225,6 +2228,7 @@ candidateLoop:
 						toolNames[name] = true
 					}
 					toolUsage = append(toolUsage, record(status, data, "", true, started))
+					stream.emit(map[string]any{"type": "reset-draft"})
 					stream.emit(map[string]any{"type": "notice", "message": "Completion check: not finished yet — sending the agent back to finish and verify."})
 					if responsesStyle {
 						responsesInput = append(responsesInput, outputItems...)
@@ -2244,6 +2248,12 @@ candidateLoop:
 					responsesInput = compactResponsesInput(responsesInput)
 					saveResume()
 					continue
+				}
+				if len(problems) > 0 && gateProblemsSignature(problems) == lastGateSignature {
+					// Same problems after a bounce: the model restated
+					// itself. Stop honestly instead of bouncing again;
+					// the final text is shortened below.
+					repeatedGateFinal = true
 				}
 				break
 			}
@@ -2348,9 +2358,7 @@ candidateLoop:
 							}
 							if result.Proposal != nil {
 								event["proposal"] = result.Proposal
-								if !settledProposal(*result.Proposal, proposalStates) {
-								toolProposals = append(toolProposals, *result.Proposal)
-							}
+								toolProposals = appendToolProposal(toolProposals, *result.Proposal, proposalStates)
 							}
 						}
 					} else {
@@ -2391,9 +2399,7 @@ candidateLoop:
 							}
 							if result.Proposal != nil {
 								event["proposal"] = result.Proposal
-								if !settledProposal(*result.Proposal, proposalStates) {
-								toolProposals = append(toolProposals, *result.Proposal)
-							}
+								toolProposals = appendToolProposal(toolProposals, *result.Proposal, proposalStates)
 							}
 						}
 					}
@@ -2585,10 +2591,21 @@ candidateLoop:
 			if dsmlDropped && !blocked && !(report.Verified && len(report.OpenItems) == 0) {
 				problems = append(problems, "the model tried another tool call that could not be run")
 			}
+			if repeatedGateFinal && len(proposals) == 0 && len(problems) > 0 {
+				// Identical restatement after a bounce: show the honest
+				// stop, not the same explanation again. After the gate
+				// ran, so the shortened text cannot erase the problems.
+				cleanReply = "Stopped without applying anything: the agent repeated its previous answer instead of making the missing change or proposal."
+			}
 			if len(problems) > 0 {
 				incomplete = true
-				cleanReply += "\n\nIncomplete — not verified finished: " + strings.Join(problems, "; ") +
-					". " + planSummaryLine(body.Project) + " Send Continue to resume."
+				cleanReply += "\n\nIncomplete — not verified finished: " + strings.Join(problems, "; ") + ". "
+				if body.RequireProposal {
+					// Ask is one prompt: no Continue loop, nothing applied.
+					cleanReply += "Nothing was applied."
+				} else {
+					cleanReply += planSummaryLine(body.Project) + " Send Continue to resume."
+				}
 			} else if blocked {
 				cleanReply += "\n\nBlocked: permission denied for " + report.PermissionDenied +
 					". That part did not run and was not retried. " + planSummaryLine(body.Project)

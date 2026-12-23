@@ -1020,7 +1020,7 @@ test("P1-8 autofix: live trigger, existing error, Yes/No modal", () => {
   assert.match(app, /networkTargets\(liveError\.event, liveFilesRef\.current, logText\)/);
   assert.match(app, /entry\.reason\.startsWith\("stack frame"\)/);
   // Ask: propose_change required, card stays pending for Accept.
-  assert.match(app, /MUST call propose_change/);
+  assert.match(app, /One solution only: call propose_change/);
   assert.match(app, /requireProposal: mode === "ask"/);
   assert.match(app, /requireProposal: options\.requireProposal === true/);
   assert.match(app, /Auto-fix proposal ready[\s\S]*?Nothing applied yet/);
