@@ -165,7 +165,7 @@ func TestAutoVerifyAndPlanDedupe(t *testing.T) {
 		t.Fatalf("app target: %+v %v", target, ok)
 	}
 	if defaultSegmentTokenBudget != 80000 {
-		t.Fatalf("default segment budget %d, want 80000", segmentTokenBudget)
+		t.Fatalf("default segment budget %d, want 80000", defaultSegmentTokenBudget)
 	}
 	ctx := context.Background()
 	call := func(name string, args map[string]any) readToolResult {

@@ -118,7 +118,7 @@ func agentToolDefinitions() []readToolDef {
 	}
 	defs = append(defs,
 		readToolDef{Name: "edit_file", Annotations: writeAnnotations,
-			Description: "Replace text in one project file. Exact oldText first; if it differs only in indentation, trailing whitespace, blank lines, or line endings and the region is unique, it still matches and newText is reindented (the result says so). contextBefore/contextAfter exact anchors pin which occurrence when oldText repeats. A checkpoint is made before writing and the result carries the diff. Secret files are refused. Tests go in the matching test file beside the source, never in-source (see test placement contract).",
+			Description: "Replace text in one project file. Exact oldText first; indentation, trailing whitespace, blank-line, or line-ending differences still match if the region is unique, and newText is reindented (result says so). contextBefore/After anchors pin repeated oldText. Checkpoint first; result carries the diff. Secret files refused. Tests go in the matching test file beside the source, never in-source.",
 			InputSchema: toolSchema(map[string]any{
 				"path": pathArg, "oldText": stringArg("Existing text to replace"),
 				"newText":             stringArg("Replacement text"),
@@ -145,7 +145,7 @@ func agentToolDefinitions() []readToolDef {
 			Description: "Run the project's unit tests in the editor (same runner as the Unit tests tab), optionally for one file or block. Results light the graph.",
 			InputSchema: toolSchema(map[string]any{"file": fileArg, "block": blockArg})},
 		readToolDef{Name: "run_native_tests", Annotations: checkAnnotations,
-			Description: "Run the project's native test suite in the agent container (same runner and choice as the Unit tests panel): Vitest, Jest, pytest, go test, cargo test, or the user's custom command. With no arguments it runs the chosen suite from list_native_tests; never guess a runner. Optional runner (vitest/jest/pytest/go/cargo/custom) plus dir, or command for a custom argv line. Returns passed/failed/skipped counts and failure names; exit code decides pass/fail.",
+			Description: "Run the project's native test suite in the agent container (same runner/choice as the Unit tests panel): Vitest, Jest, pytest, go, cargo, or custom. No arguments runs the chosen suite from list_native_tests; never guess a runner. Optional runner plus dir, or command for custom. Returns counts and failure names; exit code decides pass/fail.",
 			InputSchema: toolSchema(map[string]any{
 				"runner":  stringArg("Optional runner override: vitest, jest, pytest, go, cargo, or custom"),
 				"dir":     stringArg("Optional project-relative folder for the override"),
@@ -223,7 +223,7 @@ func agentToolDefinitions() []readToolDef {
 			Description: "Stop one running project process by the id project_status or run_command returned.",
 			InputSchema: toolSchema(map[string]any{"id": intArg("Process id")}, "id")},
 		readToolDef{Name: "verify_app", Annotations: checkAnnotations,
-			Description: "Deterministically verify the running app: health check plus a self-cleaning CRUD smoke cycle (create, list, toggle done, rename, delete a uniquely-marked item, confirm gone) against its API. Use after starting the app instead of cycling test runners; a pass is verification evidence and closes matching plan items. Localhost URLs only.",
+			Description: "Verify the running app: health check plus a self-cleaning CRUD smoke cycle (create, list, toggle, rename, delete a marked item, confirm gone) against its API. Use after starting the app; a pass is verification evidence and closes matching plan items. Localhost only.",
 			InputSchema: toolSchema(map[string]any{
 				"url":            stringArg("Localhost app URL, for example http://localhost:3000"),
 				"collectionPath": stringArg("Optional API collection path, default discover /api/todos, /api/items, /api/tasks"),

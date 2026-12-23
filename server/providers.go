@@ -1364,11 +1364,14 @@ func dsmlTextIndex(text string) int {
 // full text rides MCP tools/list once; the direct loop resends every
 // definition every round, and 47 long descriptions cost ~7k tokens a
 // round and dilute weak models. Contracts live in the system prompt.
+// Cap 80 keeps the todo-fix tool JSON inside its 6500-char budget.
+const compactDescriptionCap = 80
+
 func compactToolDescription(description string) string {
-	if len(description) <= 90 {
+	if len(description) <= compactDescriptionCap {
 		return description
 	}
-	cut := description[:90]
+	cut := description[:compactDescriptionCap]
 	if index := strings.LastIndex(cut, ". "); index > 60 {
 		return cut[:index+1]
 	}
