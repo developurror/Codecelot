@@ -1627,6 +1627,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		Resume             bool              `json:"resume,omitempty"`      // Continue: keep plan + exact tool history
 		ProposalStates     []proposalStateSync `json:"proposalStates,omitempty"` // UI-settled proposals; wins over snapshot claims
 		TeacherMode        bool              `json:"teacherMode,omitempty"` // teach while building; user tries first
+		RequireProposal    bool              `json:"requireProposal,omitempty"` // auto-fix Ask: turn must surface propose_change
 	}
 	if err := decodeJSONBody(request, &body); err != nil {
 		writeError(response, http.StatusBadRequest, err)
@@ -2184,7 +2185,13 @@ candidateLoop:
 				// intended call never ran. Strip it from view and
 				// bounce instead of treating it as a final answer.
 				replyText, dsmlDropped := stripDSMLText(replyText)
-				problems := gateProblems(body.Project, replyText, len(toolProposals), taskLikeRequest(body.Messages), lastToolFailed, body.TeacherMode)
+				// Structured/JSON proposals in the reply count too:
+				// only tool proposals would bounce a valid card.
+				_, replyProposals := parseProposals(replyText)
+				if _, structuredProposals, ok := parseStructuredReply(replyText); ok {
+					replyProposals = structuredProposals
+				}
+				problems := gateProblemsRequired(body.Project, replyText, len(toolProposals)+len(replyProposals), taskLikeRequest(body.Messages), lastToolFailed, body.TeacherMode, body.RequireProposal)
 				if len(problems) > 0 && onlyVerifyOpen(body.Project) {
 					// Only proof remains: run verify_app server-side
 					// instead of bouncing the model into another
@@ -2199,7 +2206,7 @@ candidateLoop:
 								"status": map[bool]string{true: "failed", false: "completed"}[result.Status == "failed"],
 								"detail": result.Summary,
 							})
-							problems = gateProblems(body.Project, replyText, len(toolProposals), taskLikeRequest(body.Messages), false, body.TeacherMode)
+							problems = gateProblemsRequired(body.Project, replyText, len(toolProposals)+len(replyProposals), taskLikeRequest(body.Messages), false, body.TeacherMode, body.RequireProposal)
 						}
 					}
 				}
@@ -2214,7 +2221,7 @@ candidateLoop:
 					diagRecordTurn("gate-bounce")
 					// The bounce tells the model to verify; make sure
 					// every check tool is actually offered next round.
-					for _, name := range []string{"run_tests", "run_native_tests", "check_rules", "list_native_tests", "verify_app", "monitor_health"} {
+					for _, name := range []string{"propose_change", "run_tests", "run_native_tests", "check_rules", "list_native_tests", "verify_app", "monitor_health"} {
 						toolNames[name] = true
 					}
 					toolUsage = append(toolUsage, record(status, data, "", true, started))
@@ -2566,8 +2573,8 @@ candidateLoop:
 		incomplete := false
 		blocked := false
 		var problems []string
-		if toolsEnabled && (report.Edits > 0 || len(report.Plan) > 0 || taskLikeRequest(body.Messages)) {
-			problems = gateProblems(body.Project, cleanReply, len(proposals), taskLikeRequest(body.Messages), lastToolFailed, body.TeacherMode)
+		if toolsEnabled && (report.Edits > 0 || len(report.Plan) > 0 || taskLikeRequest(body.Messages) || body.RequireProposal) {
+			problems = gateProblemsRequired(body.Project, cleanReply, len(proposals), taskLikeRequest(body.Messages), lastToolFailed, body.TeacherMode, body.RequireProposal)
 			// A permission denial the answer acknowledges ends the
 			// turn Blocked: not Incomplete (Continue would retry
 			// what the user refused) and never Verified.

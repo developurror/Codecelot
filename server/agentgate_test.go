@@ -2,11 +2,11 @@ package main
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -321,5 +321,20 @@ func TestDeniedDeleteEndsBlockedWithoutGateLoop(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(project, "notes.txt")); err != nil {
 		t.Fatal("denied delete removed the file")
+	}
+}
+
+// Auto-fix Ask: explanation alone bounces; a proposal satisfies.
+func TestGateRequireProposal(t *testing.T) {
+	resetAgentWork("ask-demo")
+	problems := gateProblemsRequired("ask-demo", "Want me to apply the one-character fix now?", 0, false, false, false, true)
+	if len(problems) != 1 || !strings.Contains(problems[0], "propose_change") {
+		t.Fatalf("explanation-only Ask turn should bounce: %v", problems)
+	}
+	if problems := gateProblemsRequired("ask-demo", "Proposal ready.", 1, false, false, false, true); len(problems) != 0 {
+		t.Fatalf("proposal should satisfy Ask gate: %v", problems)
+	}
+	if problems := gateProblemsRequired("ask-demo", "Explanation only.", 0, false, false, false, false); len(problems) != 0 {
+		t.Fatalf("normal chat must not require proposal: %v", problems)
 	}
 }

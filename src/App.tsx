@@ -7597,7 +7597,7 @@ export function App() {
     expectedProposal?: ExpectedProposal,
     structured = false,
     tier: TaskTier = expectedProposal && expectedProposal.kind !== "node" ? "light" : "standard",
-    options: { task?: string; automatic?: boolean; displayText?: string; resume?: boolean } = {},
+    options: { task?: string; automatic?: boolean; displayText?: string; resume?: boolean; requireProposal?: boolean } = {},
   ): Promise<Proposal[]> {
     const trimmed = text.trim();
     if (!trimmed || chatBusy) return [];
@@ -7731,6 +7731,7 @@ export function App() {
               codeHash: proposalCodeHash(proposal.newCode),
             })),
           teacherMode: settings.teacherMode,
+          requireProposal: options.requireProposal === true,
         }),
       });
       let result: DirectChatResult | null = null;
@@ -9495,7 +9496,8 @@ export function App() {
   // Auto-fix: opt-in, off by default. Attempts count per error; a different
   // error after a successful fix starts a fresh count.
   async function autoFixLoop(firstError: string, modeOverride?: AutomationMode) {
-    if ((modeOverride ?? agentAutomationFor().autoFix) === "off" || autoFixRunningRef.current) return;
+    const mode = modeOverride ?? agentAutomationFor().autoFix;
+    if (mode === "off" || autoFixRunningRef.current) return;
     if (settings.chatMode === "direct" && !agentChoiceForTier("heavy")) return;
     autoFixRunningRef.current = true;
     autoFixStopRef.current = false;
@@ -9514,16 +9516,27 @@ export function App() {
         }
         setAutoFixNote(`Auto-fix attempt ${attemptsForError} for this error…`);
         const proposals = await sendChat(
-          `This error happened: ${errorText}. Explain it briefly and propose a fix.`,
+          mode === "ask"
+            ? `This error happened: ${errorText}. Explain it briefly, then you MUST call propose_change with the fix so the user gets an Accept card. Do not edit files directly, do not only explain, and do not ask permission in prose — the proposal card is how the user decides.`
+            : `This error happened: ${errorText}. Explain it briefly and call propose_change with the fix; auto-fix will apply the proposal. Do not only explain.`,
           undefined,
           true,
           "heavy",
-          { task: "auto-fix", automatic: true },
+          { task: "auto-fix", automatic: true, requireProposal: mode === "ask" },
         );
         if (autoFixStopRef.current) break;
         if (quotaStoppedRef.current) break;
         if (proposals.length === 0) {
-          setAutoFixNote("Auto-fix stopped: the agent proposed no change.");
+          setAutoFixNote(mode === "ask"
+            ? "Auto-fix stopped: the agent explained but made no proposal to Accept. Nothing was applied."
+            : "Auto-fix stopped: the agent proposed no change.");
+          break;
+        }
+        if (mode === "ask") {
+          // Ask means the user decides on the card, not that the
+          // loop applies it after the yes/no prompt.
+          setAutoFixNote(`Auto-fix proposal ready (${proposals.length}) — review it in Chat and Accept or Reject. Nothing applied yet.`);
+          setActiveTab("Chat with your agent");
           break;
         }
         // One outcome per proposal actually applied, in order. Stop

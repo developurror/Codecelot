@@ -277,7 +277,7 @@ test("agent settings picker is wired and persisted", () => {
   assert.match(app, /sanitizeAgentTierChoices\(loaded\.agentTiers\)/);
   assert.match(app, /localStorage\.setItem\("codecelot\.settings", JSON\.stringify\(settings\)\)/);
   assert.match(app, /model: choice\.model/);
-  assert.match(app, /"heavy",\n          \{ task: "auto-fix", automatic: true \},\n        \);/);
+  assert.match(app, /"heavy",\n          \{ task: "auto-fix", automatic: true, requireProposal: mode === "ask" \},\n        \);/);
 });
 
 test("usage ledger and capacity fallback are wired", () => {
@@ -1019,6 +1019,11 @@ test("P1-8 autofix: live trigger, existing error, Yes/No modal", () => {
   assert.match(app, />No<\/button>[\s\S]*?>Yes<\/button>/);
   assert.match(app, /networkTargets\(liveError\.event, liveFilesRef\.current, logText\)/);
   assert.match(app, /entry\.reason\.startsWith\("stack frame"\)/);
+  // Ask: propose_change required, card stays pending for Accept.
+  assert.match(app, /MUST call propose_change/);
+  assert.match(app, /requireProposal: mode === "ask"/);
+  assert.match(app, /requireProposal: options\.requireProposal === true/);
+  assert.match(app, /Auto-fix proposal ready[\s\S]*?Nothing applied yet/);
 });
 
 test("not-probed recheck never triggers autofix; stop resolves banner", async () => {
