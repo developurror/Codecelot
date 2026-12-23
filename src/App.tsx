@@ -10509,6 +10509,19 @@ export function App() {
     const liveError = [...matched].reverse().find(({ event }) =>
       isLiveEventError(event)
       && Date.now() - Date.parse(event.at) < 120_000);
+    // Recovery: a successful API call newer than any error in this
+    // batch clears the stale live annotation and the auto-fix dedupe,
+    // so a fixed endpoint stops showing (and re-fixing) its old 500.
+    const recovered = [...matched].reverse().find(({ event }) =>
+      !isLiveEventError(event) && (event.status ?? 200) < 400
+      && /\/api\//.test(event.path ?? "")
+      && (!liveError || Date.parse(event.at) >= Date.parse(liveError.event.at)));
+    if (recovered && !liveError) {
+      setErrorAnnotation((current) => current?.source === "live" ? null : current);
+      setFailedBlockId("");
+      liveAutoFixRef.current = "";
+      autoFixAskRef.current = "";
+    }
     if (liveError) {
       // Server stack in process logs names the actual throw line
       // (handleApi replaaaaace), ahead of matched sendJson blocks.
@@ -10603,9 +10616,10 @@ export function App() {
             if (!cancelled) setAgentProcesses(listedProcesses.processes);
           } catch { /* agent off; poll error above covers it */ }
         }
+        // Baseline after reload: only recent events. An old 500 from
+        // before a fix must not re-annotate or retrigger auto-fix.
         const fresh = baseline
-          ? incoming.filter((event) =>
-              Date.now() - Date.parse(event.at) < 120_000 || isLiveEventError(event))
+          ? incoming.filter((event) => Date.now() - Date.parse(event.at) < 120_000)
           : incoming;
         if (fresh.length) applyLiveEvents(fresh);
       } catch (error) {
