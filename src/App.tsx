@@ -9261,7 +9261,15 @@ export function App() {
       }
     }
     log(`Applied proposal: ${proposal.title}`);
-    return recheckAfterApply(loaded, sources, autoFixRunningRef.current);
+    // The write is verified on disk; clear the stale error for this
+    // file so views stop showing a fix that already landed as broken.
+    setErrorAnnotation((current) => current?.file === proposal.file ? null : current);
+    try {
+      return await recheckAfterApply(loaded, sources, autoFixRunningRef.current);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "recheck failed";
+      return { ok: false, summary: `Applied and verified in ${proposal.file}, but the recheck could not run: ${message}` };
+    }
   }
 
   async function resolveProposal(entryIndex: number, proposalIndex: number, accept: boolean) {
@@ -9362,6 +9370,8 @@ export function App() {
           setAutoFixNote("Auto-fix: all errors cleared.");
           setPreviewError(null);
           setFailedBlockId("");
+          setErrorAnnotation(null);
+          liveAutoFixRef.current = "";
           break;
         }
         errorText = outcome.summary;

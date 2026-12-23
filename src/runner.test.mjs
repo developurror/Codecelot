@@ -921,3 +921,14 @@ test("browser shape still probes exactly as before, with no probe note", async (
   assert.deepEqual(browserProbeNotes(files), []);
   assert.ok(!lines.some((line) => line.startsWith("Browser probe:")));
 });
+
+test("registry loads dependencies first: no false TodoStore TDZ", () => {
+  const files = [
+    { path: "main.js", text: "import { TodoStore } from './src/store.js';\nimport { createServer } from './src/server.js';\nconst store = new TodoStore();\nconst server = createServer(store);" },
+    { path: "src/server.js", text: "import { TodoStore } from './store.js';\nexport function createServer(store) { return store instanceof TodoStore; }" },
+    { path: "src/store.js", text: "export class TodoStore { list() { return []; } }" },
+  ];
+  const registry = loadRegistry(files, sink);
+  assert.equal(typeof registry.TodoStore, "function");
+  assert.equal(registry.server, true);
+});
