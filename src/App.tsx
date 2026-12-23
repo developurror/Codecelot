@@ -153,6 +153,7 @@ import {
 import { translateCodeBody } from "./codeProof.ts";
 import { adaptedRunInput, buildMockEnvironment, collectMockNames, mockInputForBlock, type MockSpec } from "./mocks.ts";
 import { findEntryPoints, reachableBlocks, type EntryPoint } from "./entryPoints.ts";
+import { dedupeWirePairs, externalWirePath, rectWirePath } from "./graphWires.ts";
 import { callerTargetBlock, endpointTargetForCaller, externalCallerDirection, externalCallerLayoutKey, externalCallerState, findExternalCallers, layoutExternalCallers, type ExternalCaller } from "./externalCallers.ts";
 import {
   applyFileBasics,
@@ -776,7 +777,14 @@ export function App() {
   // Latest persisted metadata for async proposal applies, which can
   // run several times inside one chat closure.
   const metadataRef = useRef<ProjectMeta>(emptyMeta());
-  const [positions, setPositions] = useState<Record<string, { x: number; y: number }>>({});
+  // Drag overrides keyed by file+block; base positions derive
+  // synchronously below so a file switch never renders wires against
+  // the previous file's coordinates (or the {40,40} fallback).
+  const [dragPositions, setDragPositions] = useState<Record<string, { x: number; y: number }>>({});
+  // Measured box sizes for wire anchors; boxes grow with status
+  // lines, so fixed-height anchors detach.
+  const [blockSizes, setBlockSizes] = useState<Record<string, { width: number; height: number }>>({});
+  const blockSizeObserversRef = useRef(new Map<string, ResizeObserver>());
   const [notice, setNotice] = useState("");
   const [consoleLines, setConsoleLines] = useState<string[]>([]);
   const [projectModalOpen, setProjectModalOpen] = useState(false);
@@ -1173,6 +1181,47 @@ export function App() {
     () => (currentFile && /\.(js|jsx|ts|tsx|mjs|cjs|vue)$/.test(currentFile) ? parseBlocks(fileText, currentFile) : []),
     [currentFile, fileText],
   );
+  const positions = useMemo(() => {
+    const next: Record<string, { x: number; y: number }> = {};
+    blocks.forEach((block, index) => {
+      const saved = metadata.blocks[metaKey(currentFile, block.name)];
+      next[block.id] = dragPositions[`${currentFile}::${block.id}`] ?? {
+        x: saved?.x ?? 40 + (index % 3) * 340,
+        y: saved?.y ?? 40 + Math.floor(index / 3) * 300,
+      };
+    });
+    return next;
+  }, [blocks, metadata, currentFile, dragPositions]);
+  // observeBlockSize measures one graph box and keeps its size fresh
+  // as content changes; wire anchors read these measured rects.
+  const observeBlockSize = (key: string) => (element: HTMLElement | null) => {
+    const observers = blockSizeObserversRef.current;
+    if (!element) {
+      observers.get(key)?.disconnect();
+      observers.delete(key);
+      return;
+    }
+    if (observers.has(key)) return;
+    const measure = () => {
+      const width = element.offsetWidth;
+      const height = element.offsetHeight;
+      if (!width || !height) return;
+      setBlockSizes((previous) => {
+        const old = previous[key];
+        if (old && Math.abs(old.width - width) < 1 && Math.abs(old.height - height) < 1) return previous;
+        return { ...previous, [key]: { width, height } };
+      });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    observers.set(key, observer);
+  };
+  const blockRect = (blockId: string) => {
+    const position = positions[blockId] ?? { x: 40, y: 40 };
+    const size = blockSizes[`${currentFile}::${blockId}`] ?? { width: 300, height: 180 };
+    return { x: position.x, y: position.y, width: size.width, height: size.height };
+  };
   // Matcher input for live lighting / real-input diagnosis: all source
   // files plus the open file's current blocks, never just runnable JS.
   const liveFiles = useMemo(
@@ -3123,19 +3172,6 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Default box positions, with saved layout winning.
-  useEffect(() => {
-    const next: Record<string, { x: number; y: number }> = {};
-    blocks.forEach((block, index) => {
-      const saved = metadata.blocks[metaKey(currentFile, block.name)];
-      next[block.id] = {
-        x: saved?.x ?? 40 + (index % 3) * 340,
-        y: saved?.y ?? 40 + Math.floor(index / 3) * 300,
-      };
-    });
-    setPositions(next);
-  }, [blocks, metadata, currentFile]);
-
   // Property draft follows the selected block.
   useEffect(() => {
     if (!selectedBlock) return;
@@ -3408,8 +3444,8 @@ export function App() {
     const bandPoints = Object.values(externalLayoutRef.current);
     const minX = Math.min(...points.map((point) => point.x), ...bandPoints.map((point) => point.x)) - 24;
     const minY = Math.min(...points.map((point) => point.y), ...bandPoints.map((point) => point.y)) - 24;
-    const maxX = Math.max(...points.map((point) => point.x + 300), ...bandPoints.map((point) => point.x + 185));
-    const maxY = Math.max(...points.map((point) => point.y + 280), ...bandPoints.map((point) => point.y + 150));
+    const maxX = Math.max(...blocks.map((block) => { const rect = blockRect(block.id); return rect.x + rect.width; }), ...bandPoints.map((point) => point.x + 185));
+    const maxY = Math.max(...blocks.map((block) => { const rect = blockRect(block.id); return rect.y + rect.height; }), ...bandPoints.map((point) => point.y + 150));
     const scale = Math.min(
       graph.clientWidth / Math.max(1, maxX - minX),
       graph.clientHeight / Math.max(1, maxY - minY),
@@ -3435,9 +3471,9 @@ export function App() {
       const drag = dragRef.current;
       if (!drag) return;
       if (drag.kind === "box") {
-        setPositions((previous) => ({
+        setDragPositions((previous) => ({
           ...previous,
-          [drag.blockId]: {
+          [`${currentFile}::${drag.blockId}`]: {
             x: drag.originX + (event.clientX - drag.startX) / zoom,
             y: drag.originY + (event.clientY - drag.startY) / zoom,
           },
@@ -3453,10 +3489,10 @@ export function App() {
       } else if (drag.kind === "group") {
         const deltaX = (event.clientX - drag.startX) / zoom;
         const deltaY = (event.clientY - drag.startY) / zoom;
-        setPositions((previous) => {
+        setDragPositions((previous) => {
           const next = { ...previous };
           for (const [blockId, origin] of Object.entries(drag.origins)) {
-            next[blockId] = { x: origin.x + deltaX, y: origin.y + deltaY };
+            next[`${currentFile}::${blockId}`] = { x: origin.x + deltaX, y: origin.y + deltaY };
           }
           return next;
         });
@@ -9793,7 +9829,8 @@ export function App() {
         }
       }
     }
-    return result;
+    // Repeated calls to one name must not duplicate wire keys.
+    return dedupeWirePairs(result.map((wire) => ({ ...wire, fromId: wire.from.id, toId: wire.to.id })));
   }, [blocks]);
   const chainCandidateIds = shiftHeld
     ? chainCandidates(effectiveChainIds, wires.map((wire) => ({ fromId: wire.from.id, toId: wire.to.id })))
@@ -13025,13 +13062,15 @@ export function App() {
                       const from = scopeGraph.nodes.find((node) => node.id === wire.from);
                       const to = scopeGraph.nodes.find((node) => node.id === wire.to);
                       if (!from || !to) return null;
-                      const startX = from.x + 320; const startY = from.y + 80;
-                      const endX = to.x; const endY = to.y + 80;
-                      const bend = Math.max(40, Math.abs(endX - startX) / 2);
+                      const fromSize = blockSizes[`scope::${from.id}`] ?? { width: 320, height: 160 };
+                      const toSize = blockSizes[`scope::${to.id}`] ?? { width: 320, height: 160 };
                       return (
                         <path
                           key={wire.key}
-                          d={`M ${startX} ${startY} C ${startX + bend} ${startY}, ${endX - bend} ${endY}, ${endX} ${endY}`}
+                          d={rectWirePath(
+                            { x: from.x, y: from.y, width: fromSize.width, height: fromSize.height },
+                            { x: to.x, y: to.y, width: toSize.width, height: toSize.height },
+                          )}
                           className={`wire scopeWire scopeWire-${wire.kind}`}
                         >
                           <title>{wire.label}{wire.count > 1 ? ` (${wire.count})` : ""}</title>
@@ -13045,6 +13084,7 @@ export function App() {
                     return (
                     <article
                       key={node.id}
+                      ref={observeBlockSize(`scope::${node.id}`)}
                       className={["block scopeNode", node.id === selectedScopeNode ? "selected" : "", nodeEntries.length ? "entryPick" : "", nodeError ? "failed" : ""].filter(Boolean).join(" ")}
                       style={{ left: node.x, top: node.y, width: 320 }}
                       title={`${node.detail}${node.drillScope ? " — double-click to drill down" : ""}`}
@@ -13085,19 +13125,12 @@ export function App() {
               ) : (<>
               <svg className="wireLayer" width="4000" height="3000">
                 {wires.map((wire) => {
-                  const from = positions[wire.from.id] ?? { x: 40, y: 40 };
-                  const to = positions[wire.to.id] ?? { x: 40, y: 40 };
-                  const startX = from.x + 300;
-                  const startY = from.y + 90;
-                  const endX = to.x;
-                  const endY = to.y + 90;
-                  const bend = Math.max(40, Math.abs(endX - startX) / 2);
                   const fromHit = liveHits[`${currentFile}::${wire.from.id}`];
                   const toHit = liveHits[`${currentFile}::${wire.to.id}`];
                   return (
                     <path
                       key={wire.key}
-                      d={`M ${startX} ${startY} C ${startX + bend} ${startY}, ${endX - bend} ${endY}, ${endX} ${endY}`}
+                      d={rectWirePath(blockRect(wire.from.id), blockRect(wire.to.id))}
                       className={[
                         "wire",
                         wire.from.id === failedBlockId || wire.to.id === failedBlockId || (blockResults[wire.from.id] && !blockResults[wire.from.id].ok) || (blockResults[wire.to.id] && !blockResults[wire.to.id].ok) ? "failedWire" : "",
@@ -13111,7 +13144,6 @@ export function App() {
                 })}
                 {externalCallers.map((caller) => {
                   const from = externalCallerPosition(caller);
-                  const to = positions[caller.entryBlockId] ?? { x: 40, y: 40 };
                   const state = externalCallerState(
                     caller, liveHits[`${currentFile}::${caller.entryBlockId}`],
                     blockResults[caller.entryBlockId]);
@@ -13119,15 +13151,14 @@ export function App() {
                   // top; outgoing leaves the entry bottom to the
                   // circle below. Vertical bends either way.
                   const incoming = from.direction === "incoming";
-                  const startX = incoming ? from.x + 92 : to.x + 150;
-                  const startY = incoming ? from.y + 120 : to.y + 250;
-                  const endX = incoming ? to.x + 150 : from.x + 92;
-                  const endY = incoming ? to.y : from.y + 10;
-                  const bend = Math.max(40, Math.abs(endY - startY) / 2);
                   return (
                     <path
                       key={`wire-${currentFile}::${caller.id}`}
-                      d={`M ${startX} ${startY} C ${startX} ${startY + bend}, ${endX} ${endY - bend}, ${endX} ${endY}`}
+                      d={externalWirePath(
+                        { centerX: from.x + 92, ringTop: from.y + 4, ringBottom: from.y + 58 },
+                        blockRect(caller.entryBlockId),
+                        incoming ? "incoming" : "outgoing",
+                      )}
                       className={["wire externalWire", caller.id === selectedExternalCallerId || caller.entryBlockId === selectedBlockId ? "externalWireSelected" : "", state === "live" ? "liveWire" : state === "error" ? "liveWireError" : state === "ran" ? "externalWireRan" : ""].filter(Boolean).join(" ")}
                     >
                       <title>{caller.label} → {caller.entryBlockName}: {caller.incoming}</title>
@@ -13141,8 +13172,8 @@ export function App() {
                 const points = memberBlocks.map((block) => positions[block.id] ?? { x: 40, y: 40 });
                 const minX = Math.min(...points.map((point) => point.x)) - 16;
                 const minY = Math.min(...points.map((point) => point.y)) - 44;
-                const maxX = Math.max(...points.map((point) => point.x + 300)) + 16;
-                const maxY = Math.max(...points.map((point) => point.y + 260)) + 16;
+                const maxX = Math.max(...memberBlocks.map((block) => { const rect = blockRect(block.id); return rect.x + rect.width; })) + 16;
+                const maxY = Math.max(...memberBlocks.map((block) => { const rect = blockRect(block.id); return rect.y + rect.height; })) + 16;
                 return (
                   <div
                     key={group.id}
@@ -13211,6 +13242,7 @@ export function App() {
                 return (
                   <article
                     key={block.id}
+                    ref={observeBlockSize(`${currentFile}::${block.id}`)}
                     className={[
                       "block",
                       block.id === selectedBlockId ? "selected" : "",
