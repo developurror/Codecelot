@@ -1403,3 +1403,69 @@ export function findMatches(
   }
   return matches;
 }
+
+// findUndefinedCalls flags calls to names nothing in the file declares
+// (feeeetch) on save, so the error shows without running the debugger.
+// Heuristic: declared = imports, declarations, params, destructuring;
+// member calls (x.y()) and known globals are never flagged.
+const knownGlobals = new Set([
+  "fetch", "setTimeout", "setInterval", "clearTimeout", "clearInterval",
+  "setImmediate", "queueMicrotask", "requestAnimationFrame", "cancelAnimationFrame",
+  "alert", "confirm", "prompt", "require", "eval", "parseInt", "parseFloat",
+  "isNaN", "isFinite", "encodeURIComponent", "decodeURIComponent", "encodeURI",
+  "decodeURI", "structuredClone", "atob", "btoa", "getComputedStyle",
+  "Number", "String", "Boolean", "Array", "Object", "Promise", "Error",
+  "TypeError", "RangeError", "SyntaxError", "ReferenceError", "RegExp",
+  "Date", "Map", "Set", "WeakMap", "WeakSet", "Symbol", "BigInt", "Proxy",
+  "Reflect", "JSON", "Math", "console", "process", "Buffer", "URL",
+  "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController",
+  "FormData", "Headers", "Request", "Response", "Blob", "File", "Event",
+  "CustomEvent", "HTMLElement", "document", "window", "globalThis",
+  "describe", "it", "test", "expect", "beforeEach", "afterEach", "beforeAll", "afterAll",
+]);
+const callKeywords = new Set([
+  "if", "for", "while", "switch", "catch", "return", "typeof", "new",
+  "function", "class", "else", "do", "delete", "void", "in", "of",
+  "instanceof", "await", "yield", "throw", "case",
+]);
+
+export function findUndefinedCalls(source: string): { name: string; line: number; message: string }[] {
+  const masked = maskCommentsAndTemplates(scriptOnly(source))
+    .replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g, (match) => " ".repeat(match.length));
+  const declared = new Set<string>();
+  const addNames = (text: string) => {
+    for (const match of text.matchAll(/[A-Za-z_$][\w$]*/g)) declared.add(match[0]);
+  };
+  for (const match of masked.matchAll(/\bimport\s+([\s\S]*?)\s+from\b/g)) addNames(match[1].replace(/\bas\b/g, " "));
+  for (const match of masked.matchAll(/\b(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/g)) declared.add(match[1]);
+  for (const match of masked.matchAll(/\b(?:const|let|var)\s*[{[]([^}\]]*)[}\]]/g)) addNames(match[1]);
+  for (const match of masked.matchAll(/\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/g)) declared.add(match[1]);
+  // Parameters: any parenthesised list followed by => or a body brace
+  // after a function/method name. Names inside count as declared.
+  for (const match of masked.matchAll(/\(([^()]*)\)\s*(?:=>|\{)/g)) {
+    if (/[=<>!&|+\-*/%]/.test(match[1].replace(/=[^,)]*/g, ""))) continue;
+    addNames(match[1]);
+  }
+  for (const match of masked.matchAll(/([A-Za-z_$][\w$]*)\s*=>/g)) declared.add(match[1]);
+  const issues: { name: string; line: number; message: string }[] = [];
+  const seen = new Set<string>();
+  for (const match of masked.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(/g)) {
+    const name = match[1];
+    if (declared.has(name) || knownGlobals.has(name) || callKeywords.has(name)) continue;
+    // A definition `name(...) {` (method) is a declaration, not a call.
+    const after = masked.slice((match.index ?? 0) + match[0].length);
+    const close = after.indexOf(")");
+    if (close >= 0 && /^\s*(?::[^{]+)?\{/.test(after.slice(close + 1, close + 60))
+      && !/^\s*(?:=>|;|,|\)|\.|\?)/.test(after.slice(close + 1, close + 10))
+      && /(?:^|[{\n;,])\s*(?:async\s+|static\s+|get\s+|set\s+)*$/.test(masked.slice(0, match.index))) {
+      declared.add(name);
+      continue;
+    }
+    const line = lineAtOffset(masked, match.index ?? 0);
+    const key = `${name}:${line}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    issues.push({ name, line, message: `${name} is not defined in this file — check the spelling or import it.` });
+  }
+  return issues;
+}

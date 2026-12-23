@@ -1012,3 +1012,12 @@ test("P1-8 autofix: live trigger, existing error, Yes/No modal", () => {
   assert.match(app, /networkTargets\(liveError\.event, liveFilesRef\.current, logText\)/);
   assert.match(app, /entry\.reason\.startsWith\("stack frame"\)/);
 });
+
+test("not-probed recheck never triggers autofix; stop resolves banner", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const app = await readFile(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /Recheck not probed/);
+  assert.match(app, /is not probed in the browser\|recheck could not run/);
+  assert.doesNotMatch(app, /Auto-fix stopping/);
+  assert.match(app, /findUndefinedCalls\(text\)/);
+});
