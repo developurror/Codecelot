@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
 import { cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, watch as watchFs } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LspManager } from "./lsp.mjs";
@@ -620,6 +620,10 @@ function processView(entry) {
     startedAt: entry.startedAt,
     exitCode: entry.exitCode,
     exitSignal: entry.exitSignal || null,
+    watch: Boolean(entry.watch),
+    restarts: entry.restarts || 0,
+    lastRestartAt: entry.lastRestartAt || null,
+    watchNote: entry.watchNote || "",
     logs: entry.logs,
   };
 }
@@ -628,7 +632,7 @@ function processView(entry) {
 // command, checkpoints, then spawns it in its own process group so stop
 // can kill the whole tree. Manual commands run through sh -c inside the
 // agent container only, in a folder confined to the project.
-async function startProcess(project, dir, script, command) {
+async function startProcess(project, dir, script, command, options = {}) {
   const manualCommand = String(command || "").trim();
   if (Boolean(script) === Boolean(manualCommand)) {
     throw new Error("give either a package script or a manual command");
@@ -664,7 +668,10 @@ async function startProcess(project, dir, script, command) {
       entry.script === script && entry.command === manualCommand);
   // Starting what is already running is not an error: hand back the
   // live process so the caller reuses it (no new checkpoint either).
-  if (existing) return { entry: existing, alreadyRunning: true };
+  if (existing) {
+    if (typeof options.watch === "boolean") setProcessWatch(existing, options.watch);
+    return { entry: existing, alreadyRunning: true };
+  }
   // Starting a twin while the old one is still stopping frees no
   // port and looks like the stop restarted it; refuse plainly.
   const stopping = [...processes.values()].find((entry) => entry.status === "stopping" &&
@@ -673,32 +680,59 @@ async function startProcess(project, dir, script, command) {
   if (stopping) throw new Error(`${label} is still stopping; wait a moment and try again`);
   if (running.length >= maxProcesses) throw new Error(`at most ${maxProcesses} project processes at once; stop one first`);
   const checkpoint = await makeCheckpoint(project, `before ${label}`);
-  const child = script
-    ? spawn("npm", ["run", script], { cwd, env: childEnv(), detached: true })
-    : spawn("/bin/sh", ["-c", manualCommand], { cwd, env: childEnv(), detached: true });
   const entry = {
     id: nextProcessId++,
     project,
     dir,
     script,
     command: manualCommand,
+    cwd,
+    root,
+    label,
     status: "running",
     startedAt: new Date().toISOString(),
     exitCode: null,
     logs: "",
-    child,
+    child: null,
     checkpoint,
+    watch: false,
+    watcher: null,
+    restartTimer: null,
+    restarting: false,
+    restartQueued: false,
+    restarts: 0,
+    lastRestartAt: null,
+    watchNote: "",
   };
+  processes.set(entry.id, entry);
+  spawnProcessChild(entry);
+  if (options.watch) setProcessWatch(entry, true);
+  return { entry, alreadyRunning: false };
+}
+
+
+// spawnProcessChild (re)starts one entry's command in its own
+// process group. Live-reload restarts reuse the entry (same id, same
+// logs) so the UI card and preview stay attached.
+function spawnProcessChild(entry) {
+  const child = entry.script
+    ? spawn("npm", ["run", entry.script], { cwd: entry.cwd, env: childEnv(), detached: true })
+    : spawn("/bin/sh", ["-c", entry.command], { cwd: entry.cwd, env: childEnv(), detached: true });
+  entry.child = child;
+  entry.closed = false;
+  entry.exitSignal = null;
   const appendLog = (chunk) => {
     entry.logs = (entry.logs + chunk).slice(-maxOutputBytes);
   };
   child.stdout.on("data", appendLog);
   child.stderr.on("data", appendLog);
   child.on("error", (error) => {
+    if (entry.child !== child) return;
     entry.status = "failed";
     appendLog(`\n${error.message}\n`);
   });
   child.on("close", (code, signal) => {
+    if (entry.child !== child) return;
     entry.closed = true;
     entry.exitSignal = signal || null;
     if (entry.status === "running" || entry.status === "stopping") {
@@ -708,8 +742,88 @@ async function startProcess(project, dir, script, command) {
     }
     entry.exitCode = code;
   });
-  processes.set(entry.id, entry);
-  return { entry, alreadyRunning: false };
+}
+
+// Live reload: language-agnostic file watcher in the agent container.
+// Opt-in per process; any project file save restarts the command, so
+// apps need no nodemon/watch script of their own. Generated and data
+// folders are ignored so installs/builds/app-written data cannot
+// restart-loop the server.
+const watchIgnoredDirs = new Set([
+  "node_modules", ".git", ".codecelot", "dist", "build", "target",
+  "__pycache__", ".venv", "venv", "coverage", ".next", ".cache", "data",
+]);
+function watchPathIgnored(filename) {
+  if (!filename) return false;
+  const parts = String(filename).split(/[\\/]/);
+  if (parts.some((part) => watchIgnoredDirs.has(part))) return true;
+  return /\.(log|tmp|swp|swo)$/.test(parts[parts.length - 1] || "")
+    || (parts[parts.length - 1] || "").startsWith(".#");
+}
+
+function setProcessWatch(entry, enabled) {
+  entry.watch = Boolean(enabled);
+  if (!enabled) {
+    entry.watcher?.close();
+    entry.watcher = null;
+    if (entry.restartTimer) clearTimeout(entry.restartTimer);
+    entry.restartTimer = null;
+    entry.watchNote = "";
+    return entry;
+  }
+  if (entry.watcher) return entry;
+  try {
+    entry.watcher = watchFs(entry.root, { recursive: true }, (_event, filename) => {
+      if (watchPathIgnored(filename)) return;
+      if (entry.restartTimer) clearTimeout(entry.restartTimer);
+      // Debounce editor save bursts (write+rename+chmod) into one restart.
+      entry.restartTimer = setTimeout(() => {
+        entry.restartTimer = null;
+        void restartProcess(entry, String(filename || "a project file"));
+      }, 500);
+    });
+    entry.watcher.on("error", (error) => {
+      entry.watchNote = `live reload watcher failed: ${error.message}`;
+      entry.watcher = null;
+    });
+    entry.watchNote = "watching project files; saves restart this command";
+  } catch (error) {
+    entry.watch = false;
+    entry.watchNote = `live reload unavailable: ${error.message}`;
+  }
+  return entry;
+}
+
+async function restartProcess(entry, changedFile) {
+  if (!entry.watch || entry.status === "stopped") return;
+  if (entry.restarting) { entry.restartQueued = true; return; }
+  entry.restarting = true;
+  try {
+    entry.logs = (entry.logs
+      + `\n[live reload] ${changedFile} changed; restarting ${entry.label}\n`).slice(-maxOutputBytes);
+    if (entry.status === "running" || entry.status === "stopping") {
+      await stopProcess(entry.id);
+      if (entry.status === "running") {
+        entry.logs = (entry.logs
+          + "[live reload] restart skipped: old process would not stop\n").slice(-maxOutputBytes);
+        return;
+      }
+    }
+    entry.stopRequested = false;
+    entry.stopPromise = null;
+    entry.exitCode = null;
+    entry.status = "running";
+    entry.startedAt = new Date().toISOString();
+    entry.restarts += 1;
+    entry.lastRestartAt = entry.startedAt;
+    spawnProcessChild(entry);
+  } finally {
+    entry.restarting = false;
+    if (entry.restartQueued) {
+      entry.restartQueued = false;
+      void restartProcess(entry, changedFile);
+    }
+  }
 }
 
 // stopProcess kills the whole process group and waits until it has
@@ -720,6 +834,7 @@ async function startProcess(project, dir, script, command) {
 async function stopProcess(id) {
   const entry = processes.get(Number(id));
   if (!entry) throw new Error("process not found");
+  if (!entry.restarting && entry.watch) setProcessWatch(entry, false);
   if (entry.status !== "running" && entry.status !== "stopping") return entry;
   if (entry.stopPromise) return entry.stopPromise;
   entry.stopRequested = true;
@@ -1749,8 +1864,13 @@ const server = createServer(async (request, response) => {
       sendJson(response, 200, { ...result, checkpoint });
     } else if (request.method === "POST" && url.pathname === "/process/start") {
       const body = await readBody(request);
-      const { entry, alreadyRunning } = await startProcess(body.project, String(body.dir || ""), String(body.script || ""), String(body.command || ""));
+      const { entry, alreadyRunning } = await startProcess(body.project, String(body.dir || ""), String(body.script || ""), String(body.command || ""), { watch: body.watch === true });
       sendJson(response, 200, { process: processView(entry), checkpoint: entry.checkpoint, alreadyRunning });
+    } else if (request.method === "POST" && url.pathname === "/process/watch") {
+      const body = await readBody(request);
+      const entry = processes.get(Number(body.id));
+      if (!entry) throw new Error("process not found");
+      sendJson(response, 200, { process: processView(setProcessWatch(entry, body.watch === true)) });
     } else if (request.method === "POST" && url.pathname === "/process/stop") {
       const body = await readBody(request);
       sendJson(response, 200, { process: processView(await stopProcess(body.id)) });

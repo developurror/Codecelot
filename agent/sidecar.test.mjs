@@ -399,6 +399,42 @@ test("package script process starts, logs, and stops", async () => {
     const zombieStopped = await call("POST", "/process/stop", { id: zombie.body.process.id });
     assert.equal(zombieStopped.body.process.status, "stopped");
     assert.ok(Date.now() - stopStarted < 4000, "stop waited on a zombie grandchild");
+    // Live reload: opt-in watcher restarts the command on a project
+    // file save, ignores data/ writes, and manual stop disarms it.
+    const watched = await call("POST", "/process/start", {
+      project: "demo", script: "dev", watch: true,
+    });
+    assert.equal(watched.body.process.watch, true);
+    assert.equal(watched.body.process.restarts, 0);
+    await mkdir(path.join(project, "data"), { recursive: true });
+    await writeFile(path.join(project, "data", "todos.json"), "[]");
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    let listed = await call("GET", "/process?project=demo");
+    assert.equal(
+      listed.body.processes.find((entry) => entry.id === watched.body.process.id)?.restarts, 0,
+      "data/ write must not restart");
+    await writeFile(path.join(project, "main.js"), "export const x = 2;\n");
+    let restarts = 0;
+    for (let attempt = 0; attempt < 60 && restarts < 1; attempt++) {
+      listed = await call("GET", "/process?project=demo");
+      restarts = listed.body.processes.find((entry) => entry.id === watched.body.process.id)?.restarts ?? 0;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(restarts, 1, "file save restarted the watched command");
+    const watchedEntry = listed.body.processes.find((entry) => entry.id === watched.body.process.id);
+    assert.equal(watchedEntry.status, "running");
+    assert.match(watchedEntry.logs, /\[live reload\] main\.js changed/);
+    assert.ok(watchedEntry.lastRestartAt);
+    const unwatched = await call("POST", "/process/watch", { id: watched.body.process.id, watch: false });
+    assert.equal(unwatched.body.process.watch, false);
+    await writeFile(path.join(project, "main.js"), "export const x = 3;\n");
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    listed = await call("GET", "/process?project=demo");
+    assert.equal(
+      listed.body.processes.find((entry) => entry.id === watched.body.process.id)?.restarts, 1,
+      "watch off: save must not restart");
+    const watchedStopped = await call("POST", "/process/stop", { id: watched.body.process.id });
+    assert.equal(watchedStopped.body.process.status, "stopped");
   } finally {
     sidecar.kill("SIGKILL");
   }

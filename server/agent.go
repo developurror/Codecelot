@@ -125,6 +125,10 @@ func (config serverConfig) handleAgentProcessStart(response http.ResponseWriter,
 	config.proxyAgent(response, request, "/process/start")
 }
 
+func (config serverConfig) handleAgentProcessWatch(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/process/watch")
+}
+
 func (config serverConfig) handleAgentProcessStop(response http.ResponseWriter, request *http.Request) {
 	config.proxyAgent(response, request, "/process/stop")
 }
