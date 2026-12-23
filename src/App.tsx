@@ -212,6 +212,10 @@ interface AgentProcess {
   status: string;
   startedAt: string;
   exitCode: number | null;
+  watch?: boolean;
+  restarts?: number;
+  lastRestartAt?: string | null;
+  watchNote?: string;
   logs: string;
 }
 import {
@@ -890,6 +894,9 @@ export function App() {
   const [startingRunKey, setStartingRunKey] = useState("");
   const [runStartErrors, setRunStartErrors] = useState<Record<string, string>>({});
   const [runDevOnly, setRunDevOnly] = useState(true);
+  // Live reload opt-in per project: watcher in the agent container
+  // restarts the running command on file save, any language.
+  const [liveReload, setLiveReload] = useState(false);
   const [runSearch, setRunSearch] = useState("");
   // Live graph lighting: preview-proxy requests and log request lines
   // flash the blocks that served them. Hits keyed file::blockId.
@@ -5600,6 +5607,7 @@ export function App() {
   useEffect(() => {
     if (!project) { setManualCommands([]); return; }
     setRunDevOnly(localStorage.getItem(`codecelot.runDevOnly.${project}`) !== "off");
+    setLiveReload(localStorage.getItem(`codecelot.liveReload.${project}`) === "on");
     setRunSearch("");
     try {
       const saved = JSON.parse(localStorage.getItem(`codecelot.manualRunCommands.${project}`) ?? "[]") as ManualRunCommand[];
@@ -5684,7 +5692,7 @@ export function App() {
       const result = await apiJson<{ process: AgentProcess }>("/api/agent/process/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project, dir: config.dir, script: config.script }),
+        body: JSON.stringify({ project, dir: config.dir, script: config.script, watch: liveReload }),
       });
       setAgentProcesses((previous) => [...previous.filter((entry) => entry.id !== result.process.id), result.process]);
       if (config.url) {
@@ -5727,7 +5735,7 @@ export function App() {
       const result = await apiJson<{ process: AgentProcess }>("/api/agent/process/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project, dir: entry.dir, command: entry.command }),
+        body: JSON.stringify({ project, dir: entry.dir, command: entry.command, watch: liveReload }),
       });
       setAgentProcesses((previous) => [...previous.filter((item) => item.id !== result.process.id), result.process]);
       if (entry.url) {
@@ -5775,6 +5783,31 @@ export function App() {
         entry.status === "running" && entry.command === target.command && entry.dir === target.dir);
       if (!running) await startInstall(target);
     }
+  }
+
+  async function setProcessLiveReload(id: number, watch: boolean) {
+    try {
+      const result = await apiJson<{ process: AgentProcess }>("/api/agent/process/watch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, watch }),
+      });
+      setAgentProcesses((previous) => previous.map((entry) => (entry.id === id ? result.process : entry)));
+    } catch (error) {
+      log(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function toggleLiveReload(checked: boolean) {
+    setLiveReload(checked);
+    localStorage.setItem(`codecelot.liveReload.${project}`, checked ? "on" : "off");
+    // Apply to commands already running, not just the next start.
+    for (const entry of agentProcesses.filter((item) => item.status === "running")) {
+      await setProcessLiveReload(entry.id, checked);
+    }
+    log(checked
+      ? "Live reload on: saving a project file restarts the running command (watcher in the agent container, any language)."
+      : "Live reload off: file saves no longer restart running commands.");
   }
 
   async function stopAgentScript(id: number, key = "") {
@@ -5939,7 +5972,22 @@ export function App() {
               localStorage.setItem(`codecelot.runDevOnly.${project}`, checked ? "on" : "off");
             }}
           />
+          <Switch
+            className="runDevToggle"
+            title="Live reload: a watcher in the agent container restarts the running command when a project file is saved. Works for any language; node_modules, .git, build output and data folders are ignored."
+            label="Live reload on save"
+            checked={liveReload}
+            onChange={(checked) => void toggleLiveReload(checked)}
+          />
         </div>
+        {liveReload ? (
+          <p className="panelText" role="status">
+            Live reload on — saves restart the running command.
+            {agentProcesses.filter((entry) => entry.status === "running" && entry.watch).map((entry) => (
+              <span key={entry.id}> {entry.command || `npm run ${entry.script}`}: {entry.restarts ?? 0} restart{(entry.restarts ?? 0) === 1 ? "" : "s"}{entry.lastRestartAt ? `, last ${new Date(entry.lastRestartAt).toLocaleTimeString()}` : ""}.</span>
+            ))}
+          </p>
+        ) : null}
         {runConfigs.length === 0 ? (
           <p className="panelText">No package.json script, compose file, or Dockerfile found in this project.</p>
         ) : visibleConfigs.length === 0 ? (
@@ -6054,6 +6102,11 @@ export function App() {
               <details key={entry.id} open={entry.status === "running"}>
                 <summary>{entry.dir ? `${entry.dir}/` : ""}{entry.command || `npm run ${entry.script}`} · {entry.status === "running" && runStatusOf(entry).kind === "crashed" ? "crashed (watcher still running)" : entry.status}{entry.exitCode !== null ? ` · exit ${entry.exitCode}` : ""}</summary>
                 {entry.status === "running" ? <button type="button" disabled={processBusy} onClick={() => void stopAgentScript(entry.id)}>Stop process {entry.id}</button> : null}
+                {entry.status === "running" && mode === "run" ? (
+                  <button type="button" title={entry.watchNote || "Restart this command when a project file is saved"} onClick={() => void setProcessLiveReload(entry.id, !entry.watch)}>
+                    Live reload: {entry.watch ? `on (${entry.restarts ?? 0} restarts)` : "off"}
+                  </button>
+                ) : null}
                 <pre className="previewOutput processLogs">{entry.logs || "(no output yet)"}</pre>
               </details>
             ))}

@@ -350,7 +350,13 @@ preserved, so Vite absolute assets and HMR websockets work, embedded or
 in a separate window) or `/api/agent-preview/<port>/...` for simple
 apps. The Go server forwards to the sidecar, which forwards to the dev
 server's localhost inside the container, so no `--host` flag is needed.
-Only unprivileged ports, only that fixed target. A watcher process
+Only unprivileged ports, only that fixed target. **Live reload on
+save** (Run tab switch, opt-in per project, off by default) makes the
+sidecar watch project files and restart the running command on save —
+language-agnostic, so apps need no nodemon/watch script; node_modules,
+.git, build output, and data folders are ignored so installs and
+app-written data cannot restart-loop it, and the card/logs show restart
+count and last restart. A watcher process
 (tsx watch, nodemon) staying alive after the app dies reads as crashed
 from the fatal error in its logs, with Stop still available. Compose and
 Dockerfile entries are never executed by Codecelot — there is no Docker
