@@ -226,9 +226,41 @@ function probeImportMeta(text: string, filePath = ""): string {
     name ? metaValues[name] : `({ url: ${metaValues.url}, dirname: ${metaValues.dirname}, filename: ${metaValues.filename}, env: {} })`);
 }
 
-// scriptFiles picks the runnable project files, in load order.
+// scriptFiles picks runnable files in dependency load order: a file's
+// relative imports evaluate before it, like real ESM. Without this,
+// main.js top-level code ran before store.js defined its class and
+// died with a false "cannot access TodoStore before initialization".
 function scriptFiles(files: ProjectFile[]): ProjectFile[] {
-  return files.filter((file) => isScriptPath(file.path) && !isTestPath(file.path));
+  const scripts = files.filter((file) => isScriptPath(file.path) && !isTestPath(file.path));
+  const byPath = new Map(scripts.map((file) => [file.path, file]));
+  const resolveImport = (from: string, specifier: string): ProjectFile | undefined => {
+    if (!specifier.startsWith(".")) return undefined;
+    const parts = from.split("/").slice(0, -1);
+    for (const part of specifier.split("/")) {
+      if (part === "..") parts.pop();
+      else if (part !== ".") parts.push(part);
+    }
+    const base = parts.join("/");
+    for (const candidate of [base, `${base}.js`, `${base}.ts`, `${base}.mjs`, `${base}/index.js`, `${base}/index.ts`]) {
+      const hit = byPath.get(candidate);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+  const ordered: ProjectFile[] = [];
+  const state = new Map<string, "visiting" | "done">();
+  const visit = (file: ProjectFile) => {
+    if (state.has(file.path)) return;
+    state.set(file.path, "visiting");
+    for (const match of file.text.matchAll(/(?:from\s+|import\s+)["'](\.[^"']+)["']/g)) {
+      const dependency = resolveImport(file.path, match[1]);
+      if (dependency && dependency.path !== file.path) visit(dependency);
+    }
+    state.set(file.path, "done");
+    ordered.push(file);
+  };
+  for (const file of scripts) visit(file);
+  return ordered;
 }
 
 // Browser probe bindings for imports the shared scope cannot provide:
