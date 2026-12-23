@@ -542,7 +542,7 @@ test("automation toggles mirror home tabs in the Automation tab", () => {
   assert.match(registry, /Auto-detect language by file type/);
   assert.match(registry, /Project ESLint in the agent container/);
   // Semi-manual Ask prompts and new toggles are wired, not decorative.
-  assert.match(app, /agentAutomationFor\(\)\.autoFix === "ask"/);
+  assert.match(app, /mode === "ask"/);
   assert.match(app, /Auto-fix this error\?/);
   assert.match(app, /settings\.automation\.eslintFixOnSave === "ask"/);
   assert.match(app, /Apply ESLint fixes to/);
@@ -999,4 +999,16 @@ test("starting points list: title, snapshot rows, list/graph selection sync", ()
   assert.match(app, /function pickEntryPoint\(entry: EntryPoint\) \{[\s\S]*?setChainIds\(\[entry\.blockId\]\);[\s\S]*?selectBlock\(block\);/);
   assert.match(app, /setEntryPickSelection\(""\);\n\s+selectBlock\(block\);/);
   assert.match(app, /selectedBlockId === entry\.blockId \|\| chainIds\[0\] === entry\.blockId/);
+});
+
+test("P1-8 autofix: live trigger, existing error, Yes/No modal", () => {
+  const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(app, /maybeAutoFixRef\.current\([\s\S]*?undefined, true\)/);
+  assert.match(app, /Switching Ask\/On acts on an error already on screen/);
+  assert.match(app, /askYesNo\("Add a starter automatic-task budget\?"/);
+  assert.match(app, /askYesNo\("Auto-fix this error\?"/);
+  assert.doesNotMatch(app, /window\.confirm\("Add a starter/);
+  assert.match(app, />No<\/button>[\s\S]*?>Yes<\/button>/);
+  assert.match(app, /networkTargets\(liveError\.event, liveFilesRef\.current, logText\)/);
+  assert.match(app, /entry\.reason\.startsWith\("stack frame"\)/);
 });
