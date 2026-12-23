@@ -5,7 +5,7 @@ import {
   calledFunctionAt,
   defaultShortcuts,
   editorOffsetAtPoint,
-  findTypeMismatches,
+  findTypeMismatches, findUndefinedCalls,
   formatBinding,
   insertLineSpacer,
   insertLineSpacers,
@@ -472,4 +472,9 @@ test("highlighting follows the file: C++ and GDScript rules", async () => {
   assert.ok(gd.some((t) => t.text === "@export" && t.className === "tok-keyword"));
   assert.ok(gd.some((t) => t.text === "func" && t.className === "tok-keyword"));
   assert.ok(gd.some((t) => t.text === "$Sprite2D" && t.className === "tok-property"));
+});
+
+test("undefined call flagged on save shape, declared/global/member not", () => {
+  const src = "async function api(p){ const r = await feeeetch(p); return fetch(p); }\nconst x = helper(1); function helper(a){ return a; }\nconst o = { run(){ return 1; } }; o.run();";
+  assert.deepEqual(findUndefinedCalls(src).map((i) => [i.name, i.line]), [["feeeetch", 1]]);
 });

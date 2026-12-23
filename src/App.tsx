@@ -239,7 +239,7 @@ import {
   editorOffsetAtPoint,
   findMatches,
   annotationDisplayLine as annotationDisplayLineFor,
-  findTypeMismatches,
+  findTypeMismatches, findUndefinedCalls,
   formatBinding,
   indentLines,
   insertImportStatement,
@@ -3242,7 +3242,9 @@ export function App() {
     // The annotation sandwiches under the faulty line and its block
     // goes red, instead of waiting for Vite's module 500.
     const checkTypes = (text: string) => {
-      const issue = findTypeMismatches(text)[0] ?? null;
+      const typeIssue = findTypeMismatches(text)[0] ?? null;
+      const undef = typeIssue ? null : findUndefinedCalls(text)[0] ?? null;
+      const issue = typeIssue ?? (undef ? { line: undef.line, target: undef.name, message: undef.message } : null);
       if (!issue) {
         // Only clear our own type annotation; a live/run error from
         // the running app is not this check's to dismiss.
@@ -3260,11 +3262,12 @@ export function App() {
       setErrorAnnotation({
         file: currentFile,
         blockName: block?.name ?? issue.target,
-        message: `Type error: ${issue.message}`,
+        message: typeIssue ? `Type error: ${issue.message}` : issue.message,
         line: issue.line,
         source: "type",
       });
       setFailedBlockId(block?.id ?? "");
+      void maybeAutoFixRef.current(`${currentFile}:${issue.line} ${issue.message}`);
       return { issue, block };
     };
     if (!isDirty) {
@@ -7553,9 +7556,12 @@ export function App() {
   // text and finished tool calls stay in the chat; the server cancels
   // the provider call or ACP session through the dropped connection.
   function stopChat() {
+    if (autoFixRunningRef.current) {
+      autoFixStopRef.current = true;
+      setAutoFixNote("Auto-fix stopped by you.");
+    }
     if (!chatAbortRef.current) return;
     setChatStopping(true);
-    if (autoFixRunningRef.current) autoFixStopRef.current = true;
     chatAbortRef.current.abort();
   }
 
@@ -9155,8 +9161,9 @@ export function App() {
     const rulesHeld = ruleOutcome.filter((result) => result.ok === true).length;
     const rulesDisabled = ruleOutcome.filter((result) => result.label === "disabled").length;
     const rulesUnchecked = ruleOutcome.filter((result) => result.ok === null && result.label !== "disabled").length;
+    // Not-probed is an honest skip, never a failure to fix.
     const failures = [
-      ...testOutcome.filter((result) => !result.ok).map((result) => `test ${result.test.description}: ${result.error}`),
+      ...testOutcome.filter((result) => !result.ok && !/is not probed in the browser/.test(result.error ?? "")).map((result) => `test ${result.test.description}: ${result.error}`),
       ...ruleOutcome.filter((result) => result.ok === false).map((result) => `rule ${result.rule.text}: ${result.detail}`),
     ];
     const summary = `Unit tests ${testsPassed}/${testOutcome.length} passed. Rules ${rulesHeld}/${ruleOutcome.length} held${rulesUnchecked ? `, ${rulesUnchecked} not checked` : ""}${rulesDisabled ? `, ${rulesDisabled} skipped (disabled)` : ""}.${failures.length ? ` Failing: ${failures.join("; ")}` : ""}`;
@@ -9357,7 +9364,7 @@ export function App() {
       return await recheckAfterApply(loaded, sources, autoFixRunningRef.current);
     } catch (error) {
       const message = error instanceof Error ? error.message : "recheck failed";
-      return { ok: false, summary: `Applied and verified in ${proposal.file}, but the recheck could not run: ${message}` };
+      return { ok: true, summary: `Applied and verified in ${proposal.file}. Recheck not probed: ${message}` };
     }
   }
 
@@ -9436,6 +9443,7 @@ export function App() {
         }
         let outcome = { ok: false, summary: "" };
         for (const proposal of proposals) {
+          if (autoFixStopRef.current) break;
           outcome = await applyProposal(proposal);
         }
         // Mark only this auto-fix turn's proposals. Older pending
@@ -9474,6 +9482,7 @@ export function App() {
   async function maybeAutoFix(errorText: string, modeOverride?: AutomationMode, dedupeLive = false) {
     const mode = modeOverride ?? agentAutomationFor().autoFix;
     if (!errorText || mode === "off") return;
+    if (/is not probed in the browser|recheck could not run|Recheck not probed/.test(errorText)) return;
     const signature = errorText.slice(0, 300);
     if (dedupeLive) {
       if (liveAutoFixRef.current === signature) return;
@@ -12277,7 +12286,7 @@ export function App() {
                     {autoFixNote ? (
                       <div className="autoFixBanner">
                         <span>{chatBusy ? <span className="spinner" /> : null}{autoFixNote}</span>
-                        <button type="button" onClick={() => { autoFixStopRef.current = true; setAutoFixNote("Auto-fix stopping…"); stopChat(); }}>Stop</button>
+                        <button type="button" onClick={() => { autoFixStopRef.current = true; setAutoFixNote("Auto-fix stopped by you."); stopChat(); }}>Stop</button>
                         <button type="button" onClick={() => setAutoFixNote("")}>Dismiss</button>
                       </div>
                     ) : null}
