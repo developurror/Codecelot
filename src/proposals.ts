@@ -531,6 +531,25 @@ export function proposalCodePresent(text: string, proposal: ProposalChange): boo
   return Boolean(code) && text.includes(code);
 }
 
+// proposalAlreadyApplied reports the proposed code is already in the
+// file, so Accept is a no-op instead of rewriting (file mode would
+// clobber edits made since the proposal was drafted).
+export function proposalAlreadyApplied(text: string, proposal: ProposalChange): boolean {
+  return proposalCodePresent(text, proposal);
+}
+
+// proposalCodeHash is FNV-1a over UTF-8 bytes; the server computes
+// the same hash to match a synced state to its resumed proposal
+// without resending the whole proposed code.
+export function proposalCodeHash(code: string): string {
+  let hash = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(code)) {
+    hash ^= byte;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
 // appendCode adds code at the end, refusing names the file already has.
 // Exact code already present is a no-op, so retrying Accept cannot
 // duplicate a drafted test.

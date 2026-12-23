@@ -4,7 +4,7 @@ import { OcelotMark } from "./OcelotMark.tsx";
 // xterm.js is heavy; load the terminal panel only when Console opens.
 const TerminalPanel = lazy(() =>
   import("./TerminalPanel.tsx").then((module) => ({ default: module.TerminalPanel })));
-import { applyProposalToText, formatTestPlacementIssues, isAppendProposal, normalizeProposal, proposalActionLabel, proposalCodePresent, proposalSummary, ruleFromProposal, stripEchoedInstructions, testPlacementIssues, type ProposalMode, type TestPlacementIssue } from "./proposals.ts";
+import { applyProposalToText, formatTestPlacementIssues, isAppendProposal, normalizeProposal, proposalActionLabel, proposalAlreadyApplied, proposalCodeHash, proposalCodePresent, proposalSummary, ruleFromProposal, stripEchoedInstructions, testPlacementIssues, type ProposalMode, type TestPlacementIssue } from "./proposals.ts";
 import {
   chainJobResult, diffLines, firstChainValues, permissionRows, ruleJobResult,
   testJobResult, testMatchesJob, withPermission,
@@ -315,6 +315,7 @@ interface Proposal {
   ruleIssues?: RuleValidationIssue[];
   testIssues?: TestPlacementIssue[];
   state: "pending" | "applied" | "rejected";
+  appliedSummary?: string;
 }
 interface ExpectedProposal {
   kind: "node" | "test" | "rule"; file: string; mode: "append";
@@ -7693,6 +7694,19 @@ export function App() {
           tools: !expectedProposal,
           stream: true,
           resume: options.resume === true,
+          // Authoritative UI proposal states: resume replaces history
+          // with the saved snapshot, so without this the agent never
+          // learns a proposal was accepted between turns and reapplies it.
+          proposalStates: chatEntriesRef.current
+            .flatMap((entry) => entry.proposals ?? [])
+            .filter((proposal) => proposal.state !== "pending")
+            .slice(-20)
+            .map((proposal) => ({
+              title: proposal.title, file: proposal.file,
+              blockName: proposal.blockName, mode: proposal.mode,
+              state: proposal.state, summary: proposal.appliedSummary ?? "",
+              codeHash: proposalCodeHash(proposal.newCode),
+            })),
           teacherMode: settings.teacherMode,
         }),
       });
@@ -7767,7 +7781,12 @@ export function App() {
         if (!proposal) return;
         const duplicate = proposals.some((entry) =>
           entry.file === proposal.file && entry.mode === proposal.mode
-          && entry.newCode === proposal.newCode);
+          && entry.newCode === proposal.newCode)
+          // A resumed turn returns its saved proposals; one the user
+          // already accepted/rejected must not reappear as pending.
+          || chatEntriesRef.current.some((entry) => (entry.proposals ?? []).some((settled) =>
+            settled.state !== "pending" && settled.file === proposal.file
+            && settled.mode === proposal.mode && settled.newCode === proposal.newCode));
         if (!duplicate) proposals.push({ ...proposal, state: "pending" as const });
       };
       (result.proposals ?? []).forEach(addProposal);
@@ -7857,7 +7876,9 @@ export function App() {
       }
       for (const raw of liveProposalRaws) {
         const proposal = normalizeProposal(raw);
-        if (proposal && !proposals.some((entry) => entry.file === proposal.file && entry.newCode === proposal.newCode)) {
+        if (proposal && !proposals.some((entry) => entry.file === proposal.file && entry.newCode === proposal.newCode)
+          && !chatEntriesRef.current.some((entry) => (entry.proposals ?? []).some((settled) =>
+            settled.state !== "pending" && settled.file === proposal.file && settled.newCode === proposal.newCode))) {
           proposals.push({ ...proposal, state: "pending" as const });
         }
       }
@@ -9171,6 +9192,17 @@ export function App() {
     return { ok: failures.length === 0, summary };
   }
 
+  // clearProposalError drops the stale error views for a proposal
+  // whose fix is verified on disk: annotation, red block, preview.
+  function clearProposalError(proposal: Proposal) {
+    const annotationHere = errorAnnotation?.file === proposal.file;
+    setErrorAnnotation((current) => current?.file === proposal.file ? null : current);
+    setFailedBlockId((current) =>
+      annotationHere || (proposal.blockName && current.startsWith(`${proposal.blockName}@`)) ? "" : current);
+    setPreviewError((current) =>
+      annotationHere || (proposal.blockName && current?.block === proposal.blockName) ? null : current);
+  }
+
   // applyProposal writes one accepted proposal, then rechecks tests/rules.
   async function applyProposal(proposal: Proposal): Promise<{ ok: boolean; summary: string }> {
     if (!project) return { ok: false, summary: "No project open." };
@@ -9251,6 +9283,7 @@ export function App() {
         ? `Rule verified in .codecelot/project.json and checked: ${verdict} (${result.label}) — ${result.detail}`
         : "Rule verified in .codecelot/project.json; check produced no result for it.";
       log(summary);
+      clearProposalError(proposal);
       return { ok: result?.ok === true, summary };
     }
     const suiteForProposal = chosenNativeSuite();
@@ -9275,16 +9308,10 @@ export function App() {
     );
     const currentTargetDirty = proposal.file === currentFile && isDirty;
     const targetDirty = currentTargetDirty || wholeDraft !== undefined || sliceDrafts.length > 0;
-    if (targetDirty && !appendProposal) {
-      throw new Error(`${proposal.file} has unsaved edits. Save or discard them before applying this proposal; nothing was changed.`);
-    }
     const currentSliceKey = proposal.file === currentFile && editorMode === "member" && selectedMember
       ? `${targetPrefix}${selectedMember.className}.${selectedMember.memberName}`
       : proposal.file === currentFile && editorMode === "block" && selectedBlock
         ? `${targetPrefix}${selectedBlock.id}` : "";
-    if (sliceDrafts.some((key) => key !== currentSliceKey)) {
-      throw new Error(`${proposal.file} has an unsaved block draft. Save or discard it before applying this proposal; nothing was changed.`);
-    }
     let baseText = "";
     let fileExisted = false;
     if (currentTargetDirty) {
@@ -9303,6 +9330,29 @@ export function App() {
       }
     }
     if (isTestFile && !baseText.trim()) baseText = "// Unit tests.\n";
+    // Already-applied is a no-op, checked against disk (a dirty
+    // editor containing the fix is not proof it landed). Rewriting
+    // file mode would clobber edits made since the draft.
+    const diskResponse = await fetch(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(proposal.file)}`);
+    const diskText = diskResponse.ok ? await diskResponse.text() : "";
+    if (diskResponse.ok && proposalAlreadyApplied(diskText, proposal)) {
+      clearProposalError(proposal);
+      log(`Proposal already applied in ${proposal.file}; no write needed: ${proposal.title}`);
+      const { runnable: loaded, sources } = await fetchProjectFiles(project);
+      try {
+        const recheck = await recheckAfterApply(loaded, sources, autoFixRunningRef.current);
+        return { ok: recheck.ok, summary: `Already applied and verified in ${proposal.file}; no write was needed. ${recheck.summary}` };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "recheck failed";
+        return { ok: true, summary: `Already applied and verified in ${proposal.file}; no write was needed. Recheck not probed: ${message}` };
+      }
+    }
+    if (targetDirty && !appendProposal) {
+      throw new Error(`${proposal.file} has unsaved edits. Save or discard them before applying this proposal; nothing was changed.`);
+    }
+    if (sliceDrafts.some((key) => key !== currentSliceKey)) {
+      throw new Error(`${proposal.file} has an unsaved block draft. Save or discard it before applying this proposal; nothing was changed.`);
+    }
     const alreadyPresent = appendProposal && proposalCodePresent(baseText, proposal);
     // Append mode never replaces an existing block, even when blockName
     // matches one; a duplicate declared name throws before any write.
@@ -9359,7 +9409,7 @@ export function App() {
     log(`Applied proposal: ${proposal.title}`);
     // The write is verified on disk; clear the stale error for this
     // file so views stop showing a fix that already landed as broken.
-    setErrorAnnotation((current) => current?.file === proposal.file ? null : current);
+    clearProposalError(proposal);
     try {
       return await recheckAfterApply(loaded, sources, autoFixRunningRef.current);
     } catch (error) {
@@ -9372,19 +9422,12 @@ export function App() {
     const entry = chatEntries[entryIndex];
     const proposal = entry?.proposals?.[proposalIndex];
     if (!proposal || proposal.state !== "pending") return;
-    const mark = (state: Proposal["state"]) => {
-      chatEntriesRef.current = chatEntriesRef.current.map((item, at) =>
-        at === entryIndex
-          ? { ...item, proposals: item.proposals?.map((entry2, at2) => (at2 === proposalIndex ? { ...entry2, state } : entry2)) }
-          : item,
-      );
-      setChatEntries((previous) =>
-        previous.map((item, at) =>
-          at === entryIndex
-            ? { ...item, proposals: item.proposals?.map((entry2, at2) => (at2 === proposalIndex ? { ...entry2, state } : entry2)) }
-            : item,
-        ),
-      );
+    const mark = (state: Proposal["state"], appliedSummary?: string) => {
+      const settle = (item: ChatEntry, at: number) => at === entryIndex
+        ? { ...item, proposals: item.proposals?.map((entry2, at2) => (at2 === proposalIndex ? { ...entry2, state, appliedSummary } : entry2)) }
+        : item;
+      chatEntriesRef.current = chatEntriesRef.current.map(settle);
+      setChatEntries((previous) => previous.map(settle));
     };
     if (!accept) {
       mark("rejected");
@@ -9394,7 +9437,15 @@ export function App() {
     setBusy("Applying proposal");
     try {
       const outcome = await applyProposal(proposal);
-      mark("applied");
+      mark("applied", outcome.summary);
+      if (outcome.ok) {
+        // Recovery, same as a fixed endpoint returning 200: the
+        // auto-fix dedupe and stale attempt banner must not outlive
+        // a fix the user just accepted by hand.
+        liveAutoFixRef.current = "";
+        autoFixAskRef.current = "";
+        setAutoFixNote((note) => note.startsWith("Auto-fix attempt") ? "" : note);
+      }
       chatEntriesRef.current = [...chatEntriesRef.current, { role: "assistant", text: `Applied "${proposal.title}". ${outcome.summary}` }];
       setChatEntries(chatEntriesRef.current);
     } catch (error) {
@@ -9457,7 +9508,7 @@ export function App() {
             proposals: entry.proposals?.map((proposal) =>
               proposal.state === "pending" && appliedKeys.has(
                 `${proposal.file}\0${proposal.mode ?? ""}\0${proposal.blockName ?? ""}\0${proposal.newCode}`,
-              ) ? { ...proposal, state: "applied" as const } : proposal,
+              ) ? { ...proposal, state: "applied" as const, appliedSummary: outcome.summary } : proposal,
             ),
           })),
           { role: "assistant", text: `Auto-fix applied and verified ${proposals.length} proposal(s). ${outcome.summary}` },

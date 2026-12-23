@@ -215,3 +215,55 @@ func TestStopCommandPreflight(t *testing.T) {
 		t.Fatalf("unknown process should explain itself: %v", err)
 	}
 }
+
+// Accept-between-turns sync: a proposal the user applied while the
+// turn sat Incomplete must reach the resumed agent as applied, drop
+// out of the restored pending proposals, and reopen the plan item
+// that was blocked only on Accept — once, not per Continue.
+func TestProposalAcceptSyncOnResume(t *testing.T) {
+	resetAgentWork("demo")
+	clearAgentResume("demo")
+	if _, err := setAgentPlan("demo", []any{"fix fetch typo", "verify after the edit is applied"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := updateAgentPlan("demo", "2", "blocked",
+		"proposals are not applied until the user accepts them; do not claim done"); err != nil {
+		t.Fatal(err)
+	}
+	code := "async function api(path) { return fetch(path); }"
+	states := sanitizeProposalStates([]proposalStateSync{{
+		Title: "Fix typo: feeeetch to fetch in api()", File: "public/app.js",
+		Mode: "file", State: "applied", Summary: "Unit tests 15/15 passed.",
+		CodeHash: proposalCodeHash(code),
+	}, {Title: "junk", File: "", State: "applied"}})
+	if len(states) != 1 {
+		t.Fatalf("sanitize kept %d states, want 1", len(states))
+	}
+	note := proposalStateNote(states)
+	if !strings.Contains(note, "already applied and verified on disk") ||
+		!strings.Contains(note, "do not reapply") {
+		t.Fatalf("sync note does not forbid reapply: %s", note)
+	}
+	kept := dropSettledProposals([]proposal{
+		{Title: "Fix typo: feeeetch to fetch in api()", File: "public/app.js", Mode: "file", NewCode: code},
+		{Title: "Other", File: "public/app.js", Mode: "append", NewCode: "function extra() {}"},
+	}, states)
+	if len(kept) != 1 || kept[0].Title != "Other" {
+		t.Fatalf("settled proposal not dropped: %+v", kept)
+	}
+	syncProposalStates("demo", states)
+	report := agentWorkReport("demo")
+	if report.Edits != 1 {
+		t.Fatalf("accept recorded %d edits, want 1", report.Edits)
+	}
+	for _, item := range report.Plan {
+		if item.ID == "2" && item.Status != "todo" {
+			t.Fatalf("verify item still %s after accept sync", item.Status)
+		}
+	}
+	// A second Continue resends the same states: no second edit.
+	syncProposalStates("demo", states)
+	if report := agentWorkReport("demo"); report.Edits != 1 {
+		t.Fatalf("resent sync recorded %d edits, want 1", report.Edits)
+	}
+}

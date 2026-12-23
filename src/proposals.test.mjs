@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyProposalToText, normalizeProposal, proposalActionLabel, proposalCodePresent, proposalSummary, ruleFromProposal, stripEchoedInstructions, testPlacementIssues } from "./proposals.ts";
+import { applyProposalToText, normalizeProposal, proposalAlreadyApplied, proposalCodeHash, proposalActionLabel, proposalCodePresent, proposalSummary, ruleFromProposal, stripEchoedInstructions, testPlacementIssues } from "./proposals.ts";
 
 const catFile = `class Cat {
 \tconstructor(color) {
@@ -360,4 +360,15 @@ test("rule proposal drops leaked agent reasoning from text", () => {
   });
   assert.equal(proposal.rule.text, "Every function must return a number between 0 and 100.");
   assert.equal(proposal.description, undefined);
+});
+
+test("already-applied proposal is a no-op and hash matches server FNV-1a", () => {
+  const fixed = "async function api(path) { return fetch(path); }\n";
+  const proposal = { file: "public/app.js", mode: "file", newCode: fixed };
+  assert.equal(proposalAlreadyApplied(fixed, proposal), true);
+  // Edits made since the draft survive: presence, not equality.
+  assert.equal(proposalAlreadyApplied(fixed + "// later edit\n", proposal), true);
+  assert.equal(proposalAlreadyApplied("async function api(path) { return feeeetch(path); }\n", proposal), false);
+  assert.equal(proposalCodeHash(""), "811c9dc5");
+  assert.equal(proposalCodeHash("a"), "e40c292c");
 });

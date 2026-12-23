@@ -51,6 +51,10 @@ type agentWorkState struct {
 	// refused operation.
 	permissionDenied      string
 	permissionDeniedClass string
+	// appliedProposalKeys dedupes UI proposal-accept sync: the same
+	// accepted proposal resent on every Continue records one edit,
+	// not a fresh unverified edit each time.
+	appliedProposalKeys map[string]bool
 }
 
 var agentWork = struct {
