@@ -9,6 +9,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"hash/fnv"
 	"net/http"
 	"strconv"
 	"strings"
@@ -134,5 +136,145 @@ func waitForCapacity(ctx context.Context, delay time.Duration) bool {
 		return false
 	case <-timer.C:
 		return true
+	}
+}
+
+// proposalStateSync is one settled proposal as the UI knows it. The
+// user accepting a proposal between turns happens outside the agent
+// loop: resume restores the saved snapshot (which still says "not
+// applied"), so the UI sends these states and they win.
+type proposalStateSync struct {
+	Title     string `json:"title"`
+	File      string `json:"file"`
+	BlockName string `json:"blockName,omitempty"`
+	Mode      string `json:"mode,omitempty"`
+	State     string `json:"state"` // applied or rejected
+	Summary   string `json:"summary,omitempty"`
+	CodeHash  string `json:"codeHash,omitempty"`
+}
+
+// proposalCodeHash matches the frontend FNV-1a hash of the proposed
+// code, so a synced state matches its resumed proposal exactly.
+func proposalCodeHash(code string) string {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(code))
+	return fmt.Sprintf("%08x", hash.Sum32())
+}
+
+func sanitizeProposalStates(raw []proposalStateSync) []proposalStateSync {
+	states := []proposalStateSync{}
+	for _, state := range raw {
+		state.Title = strings.TrimSpace(state.Title)
+		state.File = strings.TrimSpace(state.File)
+		state.State = strings.ToLower(strings.TrimSpace(state.State))
+		if state.File == "" || (state.State != "applied" && state.State != "rejected") {
+			continue
+		}
+		if len(state.Title) > 200 {
+			state.Title = state.Title[:200]
+		}
+		if len(state.Summary) > 500 {
+			state.Summary = state.Summary[:500]
+		}
+		states = append(states, state)
+		if len(states) >= 20 {
+			break
+		}
+	}
+	return states
+}
+
+// proposalStateNote is the authoritative sync line for the model:
+// applied means already on disk, never reapply or repropose it.
+func proposalStateNote(states []proposalStateSync) string {
+	if len(states) == 0 {
+		return ""
+	}
+	lines := []string{"Proposal states from the Codecelot UI (authoritative, supersede any earlier "not applied yet" claim above):"}
+	for _, state := range states {
+		line := fmt.Sprintf("- %s: %q in %s", state.State, state.Title, state.File)
+		if state.State == "applied" {
+			line += " — already applied and verified on disk; do not reapply, repropose, or rewrite it. Only verify the result if verification is still open."
+		} else {
+			line += " — rejected by the user; do not reapply or repropose it unchanged."
+		}
+		if state.Summary != "" {
+			line += " Apply result: " + state.Summary
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// settledProposal reports a proposal the UI already applied/rejected.
+func settledProposal(candidate proposal, states []proposalStateSync) bool {
+	for _, state := range states {
+		if state.File != candidate.File {
+			continue
+		}
+		if state.CodeHash != "" && state.CodeHash == proposalCodeHash(candidate.NewCode) {
+			return true
+		}
+		if state.CodeHash == "" && state.Title == candidate.Title {
+			return true
+		}
+	}
+	return false
+}
+
+func dropSettledProposals(proposals []proposal, states []proposalStateSync) []proposal {
+	kept := []proposal{}
+	for _, candidate := range proposals {
+		if !settledProposal(candidate, states) {
+			kept = append(kept, candidate)
+		}
+	}
+	return kept
+}
+
+// syncProposalStates folds accepted proposals into plan state: an
+// item blocked only because a proposal awaited Accept reopens for
+// verification, and the accept records one edit (deduped) so the
+// gate still wants a passing check after it.
+func syncProposalStates(project string, states []proposalStateSync) {
+	applied := []proposalStateSync{}
+	for _, state := range states {
+		if state.State == "applied" {
+			applied = append(applied, state)
+		}
+	}
+	if project == "" || len(applied) == 0 {
+		return
+	}
+	work := workState(project)
+	agentWork.Lock()
+	if work.appliedProposalKeys == nil {
+		work.appliedProposalKeys = map[string]bool{}
+	}
+	newEdits := 0
+	for _, state := range applied {
+		key := state.File + "|" + state.Mode + "|" + state.BlockName + "|" + state.CodeHash + "|" + state.Title
+		if !work.appliedProposalKeys[key] {
+			work.appliedProposalKeys[key] = true
+			newEdits++
+		}
+	}
+	for index := range work.plan {
+		item := &work.plan[index]
+		if item.Status != "blocked" {
+			continue
+		}
+		haystack := strings.ToLower(item.Text + " " + item.Evidence)
+		if strings.Contains(haystack, "proposal") || strings.Contains(haystack, "accept") ||
+			strings.Contains(haystack, "not applied") {
+			item.Status = "todo"
+			item.Evidence = "Proposal accepted and applied in the UI (" +
+				applied[0].Title + " in " + applied[0].File +
+				"); verification still required."
+		}
+	}
+	agentWork.Unlock()
+	for range newEdits {
+		recordAgentEdit(project)
 	}
 }

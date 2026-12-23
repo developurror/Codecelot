@@ -1633,6 +1633,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		Tools              *bool             `json:"tools,omitempty"`       // absent means tools on
 		Stream             bool              `json:"stream,omitempty"`      // NDJSON events as they arrive
 		Resume             bool              `json:"resume,omitempty"`      // Continue: keep plan + exact tool history
+		ProposalStates     []proposalStateSync `json:"proposalStates,omitempty"` // UI-settled proposals; wins over snapshot claims
 		TeacherMode        bool              `json:"teacherMode,omitempty"` // teach while building; user tries first
 	}
 	if err := decodeJSONBody(request, &body); err != nil {
@@ -1657,6 +1658,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	}
 	tier := sanitizeTier(body.Tier)
 	task := sanitizeUsageLabel(body.Task, "chat")
+	proposalStates := sanitizeProposalStates(body.ProposalStates)
 
 	// Build the chain: chosen model first, then tier-down fallbacks.
 	// Duplicates drop out; another provider needs the explicit opt-in.
@@ -1769,6 +1771,9 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		}
 		messages = append(messages, chatMessage{Role: "system", Content: "Current Codecelot context:\n" + context})
 	}
+	if note := proposalStateNote(proposalStates); note != "" && !body.Resume {
+		messages = append(messages, chatMessage{Role: "system", Content: note})
+	}
 	if prompt := draftProposalPrompt(body.ExpectedProposal); prompt != "" {
 		messages = append(messages, chatMessage{Role: "system", Content: prompt})
 	}
@@ -1845,7 +1850,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	capacityWaits := 0
 	if resumeState != nil {
 		toolEvents = resumeState.toolEvents
-		toolProposals = resumeState.toolProposals
+		toolProposals = dropSettledProposals(resumeState.toolProposals, proposalStates)
 		toolMessages = resumeState.toolMessages
 		responsesInput = resumeState.responsesInput
 		responsesToolHistory = resumeState.responsesToolHistory
@@ -1864,6 +1869,13 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	toolMessages = compactToolMessages(toolMessages)
 	responsesInput = compactResponsesInput(responsesInput)
 	if body.Resume && toolsEnabled {
+		// Accept-between-turns sync first, so the plan line below
+		// reflects reopened verification instead of the old blocker.
+		syncProposalStates(body.Project, proposalStates)
+		if note := proposalStateNote(proposalStates); note != "" {
+			toolMessages = append(toolMessages, map[string]any{"role": "user", "content": note})
+			responsesInput = append(responsesInput, map[string]any{"role": "user", "content": note})
+		}
 		resumeNote := "Continue the interrupted task from the recorded state. " +
 			planSummaryLine(body.Project) +
 			" Tool results above already happened: do not redo completed edits or checks unless the files changed since. Finish every open item, run a passing check after the last edit, and update_plan each item done with evidence."
@@ -2337,7 +2349,9 @@ candidateLoop:
 							}
 							if result.Proposal != nil {
 								event["proposal"] = result.Proposal
+								if !settledProposal(*result.Proposal, proposalStates) {
 								toolProposals = append(toolProposals, *result.Proposal)
+							}
 							}
 						}
 					} else {
@@ -2378,7 +2392,9 @@ candidateLoop:
 							}
 							if result.Proposal != nil {
 								event["proposal"] = result.Proposal
+								if !settledProposal(*result.Proposal, proposalStates) {
 								toolProposals = append(toolProposals, *result.Proposal)
+							}
 							}
 						}
 					}

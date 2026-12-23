@@ -958,6 +958,14 @@ test("all proposal types verify persistence before applied", () => {
   // Auto-fix must not mark older unrelated pending proposals.
   assert.match(app, /Mark only this auto-fix turn's proposals/);
   assert.match(app, /entryIndex !== lastEntryIndex/);
+  // Accept-between-turns sync: settled states ride every chat so a
+  // resumed agent knows the fix landed instead of reapplying it.
+  assert.match(app, /proposalStates: chatEntriesRef\.current/);
+  assert.match(app, /codeHash: proposalCodeHash\(proposal\.newCode\)/);
+  assert.match(app, /must not reappear as pending/);
+  assert.match(app, /proposalAlreadyApplied\(diskText, proposal\)/);
+  assert.match(app, /Already applied and verified in/);
+  assert.match(app, /clearProposalError\(proposal\)/);
 });
 
 test("graph scope levels selector and drill down are wired", () => {
