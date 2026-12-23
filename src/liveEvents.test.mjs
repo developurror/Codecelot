@@ -1268,3 +1268,25 @@ test("runtime errors match exact block/line and scope into Debugger", async () =
   assert.match(formatted.text, /^HTML error page/);
   assert.ok(!formatted.text.includes("<html"));
 });
+
+test("server 500 stack log attributes throw line, not sendJson", async () => {
+  const { networkTargets } = await import("./liveEvents.ts");
+  const lines = ["function sendJson(res, status, payload) {", "  res.end(JSON.stringify(payload));", "}"];
+  while (lines.length < 91) lines.push(`// filler ${lines.length}`);
+  lines.push("async function handleApi(req, res, store) {"); // 92
+  lines.push("  const url = new URL(req.url, 'http://localhost');");
+  lines.push("  const pathname = url.pathname.replaaaaace(/\\/+$/, '') || '/';"); // 94
+  lines.push("  sendJson(res, 200, { todos: store.list() });", "}");
+  const files = [{ file: "src/server.js", text: lines.join("\n") }]
+    .map((entry) => ({ ...entry, blocks: parseBlocks(entry.text, entry.file) }));
+  const event = { id: 1, method: "GET", path: "/api/todos", status: 500,
+    durationMs: 2, at: "2026-12-23T16:00:00Z", port: 3000, source: "preview",
+    responseBody: { error: "Internal server error" } };
+  const logs = "TypeError: url.pathname.replaaaaace is not a function\n"
+    + "    at handleApi (/app/src/server.js:94:33)\n"
+    + "    at Server.<anonymous> (/app/src/server.js:150:5)";
+  const targets = networkTargets(event, files, logs);
+  assert.equal(targets[0].blockName, "handleApi");
+  assert.equal(targets[0].line, 94);
+  assert.match(targets[0].reason, /^stack frame/);
+});

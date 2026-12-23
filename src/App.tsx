@@ -1101,6 +1101,21 @@ export function App() {
   const autoFixRunningRef = useRef(false);
   // Ask mode: last error signature already prompted about.
   const autoFixAskRef = useRef("");
+  const liveAutoFixRef = useRef("");
+  const [confirmDialog, setConfirmDialog] = useState<{ title: string; message: string } | null>(null);
+  const confirmResolveRef = useRef<((yes: boolean) => void) | null>(null);
+  function askYesNo(title: string, message: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      confirmResolveRef.current?.(false);
+      confirmResolveRef.current = resolve;
+      setConfirmDialog({ title, message });
+    });
+  }
+  function answerConfirm(yes: boolean) {
+    setConfirmDialog(null);
+    confirmResolveRef.current?.(yes);
+    confirmResolveRef.current = null;
+  }
   // Ask mode body capture: decision for the current running ports.
   const [captureAskDecision, setCaptureAskDecision] = useState<{ key: string; approved: boolean }>({ key: "", approved: false });
   const effectiveCaptureBodies = settings.automation.captureBodies === "on"
@@ -9290,8 +9305,8 @@ export function App() {
 
   // Auto-fix: opt-in, off by default. Attempts count per error; a different
   // error after a successful fix starts a fresh count.
-  async function autoFixLoop(firstError: string) {
-    if (agentAutomationFor().autoFix === "off" || autoFixRunningRef.current) return;
+  async function autoFixLoop(firstError: string, modeOverride?: AutomationMode) {
+    if ((modeOverride ?? agentAutomationFor().autoFix) === "off" || autoFixRunningRef.current) return;
     if (settings.chatMode === "direct" && !agentChoiceForTier("heavy")) return;
     autoFixRunningRef.current = true;
     autoFixStopRef.current = false;
@@ -9357,20 +9372,26 @@ export function App() {
     }
   }
 
-  function maybeAutoFix(errorText: string) {
-    if (!errorText || agentAutomationFor().autoFix === "off") return;
-    if (agentAutomationFor().autoFix === "ask") {
-      // Semi-manual: confirm once per error signature, then run.
-      const signature = errorText.slice(0, 200);
+  async function maybeAutoFix(errorText: string, modeOverride?: AutomationMode, dedupeLive = false) {
+    const mode = modeOverride ?? agentAutomationFor().autoFix;
+    if (!errorText || mode === "off") return;
+    const signature = errorText.slice(0, 300);
+    if (dedupeLive) {
+      if (liveAutoFixRef.current === signature) return;
+      liveAutoFixRef.current = signature;
+    }
+    if (mode === "ask") {
       if (autoFixAskRef.current === signature) return;
       autoFixAskRef.current = signature;
-      if (!window.confirm(`Auto-fix this error?\n\n${errorText.slice(0, 300)}`)) {
+      if (!await askYesNo("Auto-fix this error?", errorText.slice(0, 500))) {
         setAutoFixNote("Auto-fix skipped for this error (Ask mode).");
         return;
       }
     }
-    void autoFixLoop(errorText);
+    void autoFixLoop(errorText, mode);
   }
+  const maybeAutoFixRef = useRef(maybeAutoFix);
+  maybeAutoFixRef.current = maybeAutoFix;
 
   // Automation controls: one render function for the home Settings
   // tab and the regrouped Automation tab, reading and writing the
@@ -9429,10 +9450,21 @@ export function App() {
       ...(id === "captureBodies" ? { captureLiveBodies: mode === "on" } : {}),
       ...(id === "eslintFixOnSave" ? { eslintFixOnSave: mode === "on" } : {}),
     }));
-    if (id === "autoFix" && mode !== "off" && quotaData
-      && !quotaData.quotas.some((quota) => quota.scope === "automatic" || quota.automaticOnly)
-      && window.confirm("Add a starter automatic-task budget? 30 requests / 200k tokens per day. Automatic work pauses at the limit; you can edit it in Settings ▸ Agent ▸ Quotas.")) {
-      void saveQuotas({ ...quotaData, quotas: [...quotaData.quotas, starterAutomaticQuota()] });
+    if (id === "autoFix" && mode !== "off") {
+      if (quotaData && !quotaData.quotas.some((quota) => quota.scope === "automatic" || quota.automaticOnly)) {
+        void askYesNo("Add a starter automatic-task budget?",
+          "30 requests / 200k tokens per day. Automatic work pauses at the limit; you can edit it in Settings ▸ Agent ▸ Quotas.")
+          .then((yes) => { if (yes) void saveQuotas({ ...quotaData, quotas: [...quotaData.quotas, starterAutomaticQuota()] }); });
+      }
+      // Switching Ask/On acts on an error already on screen, no reload.
+      const existing = errorAnnotation
+        ? `${errorAnnotation.file}${errorAnnotation.line ? `:${errorAnnotation.line}` : ""} ${errorAnnotation.blockName}: ${errorAnnotation.message}`
+        : previewError ? `Debugger failed in ${previewError.block}: ${previewError.message}` : "";
+      if (existing) {
+        liveAutoFixRef.current = "";
+        autoFixAskRef.current = "";
+        void maybeAutoFix(existing, mode, true);
+      }
     }
   }
 
@@ -10434,6 +10466,8 @@ export function App() {
   // request lines feed the same pipeline when processes refresh.
   const liveFilesRef = useRef(liveFiles);
   liveFilesRef.current = liveFiles;
+  const agentProcessesRef = useRef(agentProcesses);
+  agentProcessesRef.current = agentProcesses;
   const applyLiveEvents = useCallback((events: LiveRequestEvent[]) => {
     // One batch, one state update, one expiry timer. A reload lands
     // hundreds of module events (proxy + browser copies of the same
@@ -10466,10 +10500,15 @@ export function App() {
       isLiveEventError(event)
       && Date.now() - Date.parse(event.at) < 120_000);
     if (liveError) {
-      const target = networkTargets(liveError.event, liveFilesRef.current)
-        .find((entry) => entry.file === currentFileRef.current && entry.line > 0);
-      if (target) {
-        const codeError = codeErrorForEvent(liveError.event);
+      // Server stack in process logs names the actual throw line
+      // (handleApi replaaaaace), ahead of matched sendJson blocks.
+      const logText = agentProcessesRef.current.map((entry) => entry.logs).join("\n");
+      const targets = networkTargets(liveError.event, liveFilesRef.current, logText);
+      const target = targets.find((entry) => entry.reason.startsWith("stack frame") && entry.line > 0)
+        ?? targets.find((entry) => entry.file === currentFileRef.current && entry.line > 0)
+        ?? targets[0];
+      if (target && target.line > 0) {
+        const codeError = codeErrorForEvent(liveError.event, logText);
         const excerpt = target.message || codeError?.message
           || bodyExcerpt(liveError.event.responseBody)
           || bodyExcerpt(liveError.event.requestBody);
@@ -10481,6 +10520,11 @@ export function App() {
           source: "live",
         });
         if (target.blockId) setFailedBlockId(target.blockId);
+        void maybeAutoFixRef.current(
+          `${target.file}:${target.line} ${target.blockName}: ${liveEventLabel(liveError.event)}${excerpt ? ` — ${excerpt}` : ""}`,
+          undefined, true);
+      } else {
+        void maybeAutoFixRef.current(liveEventLabel(liveError.event), undefined, true);
       }
     }
     window.setTimeout(() => {
@@ -14275,6 +14319,19 @@ export function App() {
             <div className="modalActions">
               <button type="button" onClick={() => setDeleteProjectTarget(null)}>Cancel</button>
               <button type="button" className="dangerButton" onClick={() => void deleteProject()}>Delete project</button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {confirmDialog ? (
+        <div className="modalOverlay" style={{ zIndex: 40 }} onClick={() => answerConfirm(false)}>
+          <div className="modal" role="alertdialog" aria-label={confirmDialog.title} onClick={(event) => event.stopPropagation()}>
+            <h2>{confirmDialog.title}</h2>
+            <p style={{ whiteSpace: "pre-wrap" }}>{confirmDialog.message}</p>
+            <div className="modalActions">
+              <button type="button" onClick={() => answerConfirm(false)}>No</button>
+              <button type="button" onClick={() => answerConfirm(true)}>Yes</button>
             </div>
           </div>
         </div>
