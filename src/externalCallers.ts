@@ -7,7 +7,9 @@
 // result coming back, read from the call site, never invented.
 
 import { parseBlocks, type CodeBlock } from "./blocks.ts";
-import { findEntryPoints, type EntryFile, type EntryPoint } from "./entryPoints.ts";
+import {
+  findEntryPoints, routeRegistrations, type EntryFile, type EntryPoint,
+} from "./entryPoints.ts";
 
 export type ExternalCallerKind = "route" | "file" | "top-level" | "event" | "outside";
 
@@ -105,13 +107,12 @@ export function findExternalCallers(
 
     for (const file of files) {
       const fileBlocks = file.path === filePath ? blocks : parsedByFile.get(file.path) ?? [];
-      // Route registration naming this handler: app.post('/x', handler).
-      for (const match of file.text.matchAll(
-        /\b(?:app|router|server|api)\s*\.\s*(get|post|put|patch|delete|all|use)\s*\(\s*["'`]([^"'`]+)["'`]\s*,\s*(?:async\s*)?\(?[^)]*?\)?\s*(?:=>|,)?\s*([A-Za-z_$][\w$]*)?/gi,
-      )) {
-        if (match[3] !== name) continue;
-        const line = lineOf(file.text, match.index);
-        const label = `${match[1].toUpperCase()} ${match[2]}`;
+      // Route registration naming this handler as its last argument:
+      // app.post('/x', auth, handler) — auth is middleware, not handler.
+      for (const registration of routeRegistrations(file.text)) {
+        if (registration.handler !== name) continue;
+        const line = lineOf(file.text, registration.index);
+        const label = `${registration.method.toUpperCase()} ${registration.path}`;
         add({
           id: `${entry.blockId}::route::${file.path}:${line}`,
           entryBlockId: entry.blockId, entryBlockName: name, entryLabel: entry.label,
@@ -259,14 +260,15 @@ export function endpointTargetForCaller(
   for (const file of files) {
     if (file.path === caller.callerFile) continue;
     const blocks = parseBlocks(file.text, file.path);
-    // Registration: app.post('/api/todos', handler)
-    for (const match of file.text.matchAll(
-      /\b(?:app|router|server|api)\s*\.\s*(get|post|put|patch|delete|all)\s*\(\s*["'`]([^"'`]+)["'`]\s*,\s*(?:async\s*)?\(?[^)]*?\)?\s*(?:=>|,)?\s*([A-Za-z_$][\w$]*)?/gi,
-    )) {
-      if (match[1].toUpperCase() !== method && match[1].toLowerCase() !== "all") continue;
-      if (match[2] !== path && match[2] !== basePath && !path.startsWith(`${match[2]}/`)) continue;
-      const line = lineOf(file.text, match.index);
-      return { file: file.path, line, blockName: match[3] ?? enclosingBlock(blocks, line)?.name ?? "", label: `${method} ${path}` };
+    // Registration: app.post('/api/todos', auth, handler) — the last
+    // argument is the handler; middleware before it is not the target.
+    for (const registration of routeRegistrations(file.text)) {
+      if (registration.method.toUpperCase() !== method
+        && registration.method.toLowerCase() !== "all") continue;
+      if (registration.path !== path && registration.path !== basePath
+        && !path.startsWith(`${registration.path}/`)) continue;
+      const line = lineOf(file.text, registration.index);
+      return { file: file.path, line, blockName: registration.handler ?? enclosingBlock(blocks, line)?.name ?? "", label: `${method} ${path}` };
     }
     // Hand-written dispatch: req.method === 'POST' near pathname check.
     for (const match of file.text.matchAll(

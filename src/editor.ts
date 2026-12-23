@@ -1351,8 +1351,9 @@ export function findMatches(
 // (feeeetch) on save, so the error shows without running the debugger.
 // Language-aware through the registry (languages.ts): reserved words
 // and builtins come from the file's language, so `async () =>` (JS),
-// `async def` (Python), `go worker()` (Go), `sizeof(x)` (C++) are
-// never read as undefined calls. No path = script, for older callers.
+// `async def` (Python), `go worker()` (Go), `sizeof(x)` (C++), Vue
+// macros (defineProps), Svelte runes ($state) and Zig @builtins
+// (@import) are never read as undefined calls. No path = script.
 // Unknown extensions and data/doc languages are not checked at all —
 // a heuristic must not invent errors in a file it cannot read.
 // Heuristic: declared = imports, declarations, params, destructuring;
@@ -1459,6 +1460,9 @@ export function findUndefinedCalls(
   for (const match of masked.matchAll(/(?<![\w$.:])([A-Za-z_$][\w$]*)\s*\(/g)) {
     const name = match[1];
     const index = match.index ?? 0;
+    // Zig @name(...) is always a compiler builtin (@import, @panic,
+    // @intCast, ...): user code cannot define one, so never flag it.
+    if (languageId === "zig" && masked[index - 1] === "@") continue;
     if (declared.has(name) || builtins.has(name) || reserved.has(name)) continue;
     const line = lineAtOffset(masked, index);
     const key = `${name}:${line}`;

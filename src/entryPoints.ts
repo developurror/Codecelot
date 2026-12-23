@@ -34,6 +34,110 @@ function topLevelText(blocks: CodeBlock[], text: string): string {
   return lines.filter((_line, index) => !inside.has(index + 1)).join("\n");
 }
 
+export interface RouteRegistration {
+  method: string; // as written: "get", "post", "use", ...
+  path: string;
+  handler: string | null; // last argument's name, null for inline handlers
+  index: number; // offset of the registration in the text
+}
+
+// splitTopLevelArgs splits a call's argument list on top-level commas,
+// respecting nested (), [], {} and strings; comments are blanked out.
+function splitTopLevelArgs(text: string): string[] {
+  const args: string[] = [];
+  const clean = [...text];
+  let depth = 0;
+  let quote = "";
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (quote) {
+      if (char === "\\") index += 1;
+      else if (char === quote) quote = "";
+    } else if (char === '"' || char === "'" || char === "`") {
+      quote = char;
+    } else if (char === "/" && (text[index + 1] === "/" || text[index + 1] === "*")) {
+      const close = text[index + 1] === "/"
+        ? text.indexOf("\n", index)
+        : text.indexOf("*/", index + 2);
+      const stop = close < 0 ? text.length
+        : text[index + 1] === "/" ? close : close + 2;
+      for (let at = index; at < stop; at += 1) {
+        if (clean[at] !== "\n") clean[at] = " ";
+      }
+      index = stop - 1;
+    } else if (char === "(" || char === "[" || char === "{") {
+      depth += 1;
+    } else if (char === ")" || char === "]" || char === "}") {
+      depth -= 1;
+    } else if (char === "," && depth === 0) {
+      args.push(clean.slice(start, index).join(""));
+      start = index + 1;
+    }
+  }
+  args.push(clean.slice(start).join(""));
+  return args;
+}
+
+// handlerNameFromArg names the block an argument refers to: a plain
+// identifier, the last segment of a member (ctrl.createTodo), or the
+// last element of a handler array. Inline arrows/calls name no block.
+function handlerNameFromArg(arg: string): string | null {
+  const trimmed = arg.trim().replace(/\s+as\s+[\w$.<>[\]]+$/, "").replace(/!$/, "");
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    const elements = splitTopLevelArgs(trimmed.slice(1, -1));
+    return handlerNameFromArg(elements[elements.length - 1] ?? "");
+  }
+  return trimmed.match(/^(?:[A-Za-z_$][\w$]*\s*\.\s*)*([A-Za-z_$][\w$]*)$/)?.[1] ?? null;
+}
+
+// routeRegistrations finds app.post('/api/todos', auth, createTodo)
+// style registrations. The handler is the LAST argument: earlier
+// identifier arguments are middleware (auth), not the handler.
+export function routeRegistrations(text: string): RouteRegistration[] {
+  const registrations: RouteRegistration[] = [];
+  for (const match of text.matchAll(
+    /\b(?:app|router|server|api)\s*\.\s*(get|post|put|patch|delete|all|use)\s*\(/gi,
+  )) {
+    const openIndex = match.index + match[0].length - 1;
+    // Balanced (...) after the method, strings respected, so an inline
+    // arrow body cannot end the argument list early.
+    let depth = 0;
+    let quote = "";
+    let closeIndex = -1;
+    for (let index = openIndex; index < text.length; index += 1) {
+      const char = text[index];
+      if (quote) {
+        if (char === "\\") index += 1;
+        else if (char === quote) quote = "";
+      } else if (char === '"' || char === "'" || char === "`") {
+        quote = char;
+      } else if (char === "/" && text[index + 1] === "/") {
+        while (index < text.length && text[index] !== "\n") index += 1;
+      } else if (char === "/" && text[index + 1] === "*") {
+        index = text.indexOf("*/", index + 2);
+        if (index < 0) break;
+        index += 1;
+      } else if (char === "(") {
+        depth += 1;
+      } else if (char === ")") {
+        depth -= 1;
+        if (depth === 0) { closeIndex = index; break; }
+      }
+    }
+    if (closeIndex < 0) continue;
+    const args = splitTopLevelArgs(text.slice(openIndex + 1, closeIndex));
+    // Leading string literal is the path (also covers '/api/' + name).
+    const path = args[0]?.trim().match(/^["'`]([^"'`]+)["'`]/)?.[1];
+    if (!path || args.length < 2) continue;
+    registrations.push({
+      method: match[1], path, index: match.index,
+      handler: handlerNameFromArg(args[args.length - 1]),
+    });
+  }
+  return registrations;
+}
+
 // routeLabelsFor finds METHOD /route labels whose handler is this block:
 // app.post('/api/todos', createTodo), router.get(...), and hand-written
 // dispatch (req.method === 'POST' && pathname === '/api/todos') calling
@@ -43,10 +147,10 @@ function routeLabelsFor(name: string, texts: string[]): string[] {
   const add = (label: string) => { if (!labels.includes(label)) labels.push(label); };
   const escaped = escapeRegExp(name);
   for (const text of texts) {
-    for (const match of text.matchAll(
-      /\b(?:app|router|server|api)\s*\.\s*(get|post|put|patch|delete|all|use)\s*\(\s*["'`]([^"'`]+)["'`]\s*,\s*(?:async\s*)?\(?[^)]*?\)?\s*(?:=>|,)?\s*([A-Za-z_$][\w$]*)?/gi,
-    )) {
-      if (match[3] === name) add(`${match[1].toUpperCase()} ${match[2]}`);
+    for (const registration of routeRegistrations(text)) {
+      if (registration.handler === name) {
+        add(`${registration.method.toUpperCase()} ${registration.path}`);
+      }
     }
     // Dispatch: method check, then this handler called nearby.
     for (const match of text.matchAll(

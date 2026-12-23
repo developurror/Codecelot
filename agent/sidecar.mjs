@@ -700,6 +700,10 @@ async function startProcess(project, dir, script, command, options = {}) {
     restartTimer: null,
     restarting: false,
     restartQueued: false,
+    // Bumped by a user Stop; a restart that started before it must
+    // not respawn the process the user just stopped.
+    restartGeneration: 0,
+    restartTimes: [],
     restarts: 0,
     lastRestartAt: null,
     watchNote: "",
@@ -768,6 +772,9 @@ function setProcessWatch(entry, enabled) {
     entry.watcher = null;
     if (entry.restartTimer) clearTimeout(entry.restartTimer);
     entry.restartTimer = null;
+    // A queued restart must not fire after watch is turned off. An
+    // in-flight restart rechecks entry.watch before respawning.
+    entry.restartQueued = false;
     entry.watchNote = "";
     return entry;
   }
@@ -794,15 +801,49 @@ function setProcessWatch(entry, enabled) {
   return entry;
 }
 
+// Restart cap: an app that writes a watched file on every boot would
+// otherwise restart-loop forever. Past the cap, live reload disarms
+// itself with a note; the process keeps running as-is.
+const maxRestartsPerWindow = 10;
+const restartWindowMs = 60000;
+
 async function restartProcess(entry, changedFile) {
-  if (!entry.watch || entry.status === "stopped") return;
+  // "stopping" here means a user Stop is already in flight (a
+  // restart's own stop starts after this check): never resurrect it.
+  if (!entry.watch || entry.status === "stopped" || entry.status === "stopping") return;
   if (entry.restarting) { entry.restartQueued = true; return; }
+  const now = Date.now();
+  entry.restartTimes = entry.restartTimes.filter((at) => now - at < restartWindowMs);
+  if (entry.restartTimes.length >= maxRestartsPerWindow) {
+    entry.logs = (entry.logs
+      + `[live reload] ${maxRestartsPerWindow} restarts in a minute; live reload turned off to break the loop\n`).slice(-maxOutputBytes);
+    setProcessWatch(entry, false);
+    entry.watchNote = "live reload turned off: too many restarts in a minute (a file the app writes on boot?)";
+    return;
+  }
   entry.restarting = true;
+  const generation = entry.restartGeneration;
   try {
     entry.logs = (entry.logs
       + `\n[live reload] ${changedFile} changed; restarting ${entry.label}\n`).slice(-maxOutputBytes);
     if (entry.status === "running" || entry.status === "stopping") {
-      await stopProcess(entry.id);
+      await stopProcess(entry.id, { fromRestart: true });
+      // Stop or watch-off during the stop above wins over this
+      // restart: a user Stop bumps the generation (and disarms
+      // watch), watch-off clears entry.watch. No await between this
+      // check and the respawn, so nothing can slip in between.
+      if (generation !== entry.restartGeneration || !entry.watch) {
+        entry.logs = (entry.logs
+          + "[live reload] restart cancelled: stopped or watch turned off\n").slice(-maxOutputBytes);
+        if (entry.watch && entry.status === "stopped") {
+          // Watch was re-armed after the Stop; a stopped process
+          // cannot be restarted by saves, so say so instead of
+          // leaving a watcher that never fires.
+          setProcessWatch(entry, false);
+          entry.watchNote = "stopped during restart; start the command to watch it again";
+        }
+        return;
+      }
       if (entry.status === "running") {
         entry.logs = (entry.logs
           + "[live reload] restart skipped: old process would not stop\n").slice(-maxOutputBytes);
@@ -815,6 +856,7 @@ async function restartProcess(entry, changedFile) {
     entry.status = "running";
     entry.startedAt = new Date().toISOString();
     entry.restarts += 1;
+    entry.restartTimes.push(Date.now());
     entry.lastRestartAt = entry.startedAt;
     spawnProcessChild(entry);
   } finally {
@@ -831,10 +873,19 @@ async function restartProcess(entry, changedFile) {
 // servers that ignore SIGTERM (npm wrappers included). Returning
 // "stopped" before the exit is verified is how a server kept
 // serving while every layer claimed it was stopped.
-async function stopProcess(id) {
+async function stopProcess(id, options = {}) {
   const entry = processes.get(Number(id));
   if (!entry) throw new Error("process not found");
-  if (!entry.restarting && entry.watch) setProcessWatch(entry, false);
+  if (!options.fromRestart) {
+    // A user Stop wins over any in-flight live-reload restart, even
+    // one already awaiting this same stop: bump the generation so
+    // the restart sees the change and does not respawn, and disarm
+    // watch so the next save cannot resurrect it either. The
+    // restart's own stop (fromRestart) must do neither.
+    entry.restartGeneration += 1;
+    entry.restartQueued = false;
+    if (entry.watch) setProcessWatch(entry, false);
+  }
   if (entry.status !== "running" && entry.status !== "stopping") return entry;
   if (entry.stopPromise) return entry.stopPromise;
   entry.stopRequested = true;
@@ -1018,18 +1069,30 @@ function recordPreviewEvent(method, appPath, status, port, startedAt, source = "
   }
 }
 
+// previewPortAllowed gates every port the preview/capture surface
+// accepts: unprivileged only, and never this sidecar's own port —
+// proxying to itself would loop requests back into the agent API.
+function previewPortAllowed(value) {
+  return Number.isInteger(value) && value >= 1024 && value <= 65535 && value !== port;
+}
+
 function previewTarget(pathname) {
   const match = pathname.match(/^\/preview\/(\d{1,5})(\/.*)?$/);
   if (!match) return null;
-  const port = Number(match[1]);
-  if (port < 1024 || port > 65535) return null;
-  return { port, appPath: match[2] || "/" };
+  const targetPort = Number(match[1]);
+  if (!previewPortAllowed(targetPort)) return null;
+  return { port: targetPort, appPath: match[2] || "/" };
 }
 
 // connectPreview tries IPv6 loopback first (Vite's usual localhost bind),
 // then IPv4 loopback. Returns a connected socket or both dial errors.
-function connectPreview(port) {
+function connectPreview(targetPort) {
   return new Promise((resolve, reject) => {
+    // Defense in depth: callers already gate with previewPortAllowed.
+    if (!previewPortAllowed(targetPort)) {
+      reject(new Error(`preview port ${targetPort} is not allowed`));
+      return;
+    }
     const failures = [];
     const attempt = (hosts) => {
       if (hosts.length === 0) {
@@ -1037,7 +1100,7 @@ function connectPreview(port) {
         return;
       }
       const [host, ...rest] = hosts;
-      const socket = netConnect(port, host);
+      const socket = netConnect(targetPort, host);
       const onError = (error) => {
         failures.push(`${host}: ${error.code || error.message}`);
         socket.destroy();
@@ -1343,7 +1406,7 @@ async function handleLiveReport(request, response, target) {
     }
     const status = Math.min(599, Math.max(0, Number(body.status) || 0));
     const durationMs = Math.min(600000, Math.max(0, Number(body.durationMs) || 0));
-    const port = Number(body.port) || target.port;
+    const reportedPort = Number(body.port) || target.port;
     // Captured bodies: bounded again here, whatever the page sent.
     const boundedBody = (value) => {
       if (value === undefined) return undefined;
@@ -1371,7 +1434,7 @@ async function handleLiveReport(request, response, target) {
     seen.lastSeenAt = new Date().toISOString();
     if (!seen.interceptorVersion) seen.interceptorVersion = 1;
     recordPreviewEvent(method, appPath, status,
-      port >= 1024 && port <= 65535 ? port : target.port,
+      previewPortAllowed(reportedPort) ? reportedPort : target.port,
       performance.now(), "browser", Math.round(durationMs), bodies);
     response.writeHead(204);
     response.end();
@@ -1864,7 +1927,9 @@ const server = createServer(async (request, response) => {
       sendJson(response, 200, { ...result, checkpoint });
     } else if (request.method === "POST" && url.pathname === "/process/start") {
       const body = await readBody(request);
-      const { entry, alreadyRunning } = await startProcess(body.project, String(body.dir || ""), String(body.script || ""), String(body.command || ""), { watch: body.watch === true });
+      // Omitted watch means "leave it as-is" for an already-running
+      // process; only an explicit boolean changes the watch state.
+      const { entry, alreadyRunning } = await startProcess(body.project, String(body.dir || ""), String(body.script || ""), String(body.command || ""), { watch: typeof body.watch === "boolean" ? body.watch : undefined });
       sendJson(response, 200, { process: processView(entry), checkpoint: entry.checkpoint, alreadyRunning });
     } else if (request.method === "POST" && url.pathname === "/process/watch") {
       const body = await readBody(request);
@@ -1927,7 +1992,7 @@ const server = createServer(async (request, response) => {
       // has to reopen the preview in the right order.
       const body = await readBody(request);
       const ports = (Array.isArray(body.ports) ? body.ports : [body.port])
-        .map(Number).filter((value) => value >= 1024 && value <= 65535);
+        .map(Number).filter(previewPortAllowed);
       if (ports.length === 0) throw new Error("give a preview port to arm");
       for (const value of ports) armCapture(value, Boolean(body.capture));
       sendJson(response, 200, { capture: captureStatus() });

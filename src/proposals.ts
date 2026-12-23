@@ -524,17 +524,82 @@ export function proposalActionLabel(proposal: ProposalChange): string {
   return `Append to ${proposal.file}`;
 }
 
-// proposalCodePresent verifies the exact proposed code is in file text.
-// Accept must not report applied when a stale draft or failed write hid it.
-export function proposalCodePresent(text: string, proposal: ProposalChange): boolean {
-  const code = proposalCode(proposal).trim();
-  return Boolean(code) && text.includes(code);
+// withoutComments blanks comment text (newlines kept, strings kept),
+// so code quoted inside a comment does not count as present. A small
+// scanner, not a parser: regex literals and triple-quoted strings can
+// still fool it, which only ever makes the check stricter.
+function withoutComments(text: string, file: string): string {
+  const hashComments = /\.(py|rb|sh|bash|zsh|ya?ml|toml)$/i.test(file);
+  const htmlComments = /\.(vue|html?|md)$/i.test(file);
+  // UTF-16 units, so indexes line up with text.length/indexOf even
+  // when the file contains astral characters (emoji in strings).
+  const clean = text.split("");
+  const blank = (from: number, to: number) => {
+    for (let at = from; at < to; at += 1) {
+      if (clean[at] !== "\n") clean[at] = " ";
+    }
+  };
+  let quote = "";
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    const next = text[index + 1] ?? "";
+    if (quote) {
+      if (char === "\\") index += 1;
+      else if (char === quote || (char === "\n" && quote !== "`")) quote = "";
+    } else if (char === "\"" || char === "'" || char === "`") {
+      quote = char;
+    } else if (!hashComments && char === "/" && next === "/") {
+      // Not in #-comment languages: there // is floor division.
+      const end = text.indexOf("\n", index);
+      blank(index, end < 0 ? text.length : end);
+      index = (end < 0 ? text.length : end) - 1;
+    } else if (!hashComments && char === "/" && next === "*") {
+      const close = text.indexOf("*/", index + 2);
+      const end = close < 0 ? text.length : close + 2;
+      blank(index, end);
+      index = end - 1;
+    } else if (htmlComments && text.startsWith("<!--", index)) {
+      const close = text.indexOf("-->", index + 4);
+      const end = close < 0 ? text.length : close + 3;
+      blank(index, end);
+      index = end - 1;
+    } else if (hashComments && char === "#") {
+      const end = text.indexOf("\n", index);
+      blank(index, end < 0 ? text.length : end);
+      index = (end < 0 ? text.length : end) - 1;
+    }
+  }
+  return clean.join("");
 }
 
-// proposalAlreadyApplied reports the proposed code is already in the
-// file, so Accept is a no-op instead of rewriting (file mode would
-// clobber edits made since the proposal was drafted).
+// proposalCodePresent verifies the exact proposed code is in file text
+// outside comments. Accept must not report applied when a stale draft,
+// a failed write, or a commented-out copy hid that it never landed.
+export function proposalCodePresent(text: string, proposal: ProposalChange): boolean {
+  const code = withoutComments(proposalCode(proposal), proposal.file).trim();
+  return Boolean(code) && withoutComments(text, proposal.file).includes(code);
+}
+
+// proposalAlreadyApplied reports the proposal is already in the file,
+// so Accept is a no-op instead of rewriting. Presence alone is not
+// proof: file mode must equal the whole file (a later edit means the
+// proposal is not what is on disk, and rewriting would clobber that
+// edit), replace mode must equal the target block's current code (the
+// new code sitting in a comment, or another block, proves nothing),
+// and append mode must be present outside comments.
 export function proposalAlreadyApplied(text: string, proposal: ProposalChange): boolean {
+  const code = proposalCode(proposal).trim();
+  if (!code) return false;
+  if (proposal.mode === "file") return text.trim() === code;
+  if (!isAppendProposal(proposal) && proposal.blockName) {
+    const blocks = parseBlocks(text, proposal.file);
+    const target = blocks.find((block) => block.name === proposal.blockName)
+      ?? blocks.flatMap((block) => block.memberBlocks.map((member) => ({
+        name: member.name, fullName: `${block.name}.${member.name}`, code: member.code,
+      }))).find((member) =>
+        member.name === proposal.blockName || member.fullName === proposal.blockName);
+    return target ? target.code.trim() === code : false;
+  }
   return proposalCodePresent(text, proposal);
 }
 

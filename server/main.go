@@ -13,7 +13,9 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -248,7 +250,51 @@ func newHandler(config serverConfig) http.Handler {
 	mux.HandleFunc("POST /api/agent/checkpoints/restore", config.handleAgentCheckpointRestore)
 	mux.HandleFunc("POST /api/agent/checkpoints/diff", config.handleAgentCheckpointDiff)
 	mux.HandleFunc("/", config.handleWebUI)
-	return withAgentPreviewHost(mux)
+	return withAgentPreviewHost(withLocalAPIOriginGuard(mux))
+}
+
+// withLocalAPIOriginGuard refuses cross-origin browser calls to /api/*
+// (CSRF / DNS rebinding from a visited page). Same-origin UI calls and
+// no-Origin clients pass; with no API token, keep the port on loopback.
+func withLocalAPIOriginGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if strings.HasPrefix(request.URL.Path, "/api/") && crossOriginBrowserRequest(request, true) {
+			writeError(response, http.StatusForbidden,
+				errors.New("refused: cross-origin browser request to the local Codecelot API; open Codecelot itself at its localhost address"))
+			return
+		}
+		next.ServeHTTP(response, request)
+	})
+}
+
+// crossOriginBrowserRequest reports a browser request not from this
+// server's loopback origin. Strict also requires Origin host == Host
+// and honours Sec-Fetch-Site; loose only refuses non-loopback origins.
+func crossOriginBrowserRequest(request *http.Request, strict bool) bool {
+	if strict && request.Header.Get("Sec-Fetch-Site") == "cross-site" {
+		return true
+	}
+	origin := request.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		!isLoopbackHostname(parsed.Hostname()) {
+		return true
+	}
+	return strict && !strings.EqualFold(parsed.Host, request.Host)
+}
+
+// isLoopbackHostname accepts localhost and loopback IPs only; other
+// *.localhost names (agent preview hosts) are not the UI origin.
+func isLoopbackHostname(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (config serverConfig) handleHealth(response http.ResponseWriter, request *http.Request) {
@@ -846,6 +892,30 @@ func isInsideDir(dir string, path string) bool {
 	return relativePath != "." &&
 		relativePath != ".." &&
 		!strings.HasPrefix(relativePath, ".."+string(filepath.Separator))
+}
+
+// writeFileAtomic renames a randomly named temp file (same folder)
+// over path: a fixed temp name could be pre-planted as a symlink and
+// redirect the write. Mode is set before the rename.
+func writeFileAtomic(path string, content []byte, mode os.FileMode) error {
+	temp, err := os.CreateTemp(filepath.Dir(path), ".codecelot-tmp-*")
+	if err != nil {
+		return err
+	}
+	tempPath := temp.Name()
+	defer os.Remove(tempPath) // no-op once renamed
+	if _, err := temp.Write(content); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Chmod(mode); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, path)
 }
 
 // readLimitedFile reads a file, refusing anything over the editor limit.

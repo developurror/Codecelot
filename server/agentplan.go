@@ -326,9 +326,18 @@ func resultAlreadyRunning(result readToolResult) bool {
 // evidence at all, not a pass.
 func checkPassed(name string, result readToolResult) (bool, string) {
 	data, _ := result.Data.(map[string]any)
+	// Results arrive both as decoded JSON (float64) and built in Go
+	// (int status codes), so accept either shape.
 	number := func(key string) (float64, bool) {
-		value, ok := data[key].(float64)
-		return value, ok
+		switch value := data[key].(type) {
+		case float64:
+			return value, true
+		case int:
+			return float64(value), true
+		case int64:
+			return float64(value), true
+		}
+		return 0, false
 	}
 	if failed, ok := number("failed"); ok && failed > 0 {
 		return false, fmt.Sprintf("%v failed", failed)
@@ -342,6 +351,11 @@ func checkPassed(name string, result readToolResult) (bool, string) {
 	if exit, ok := number("exitCode"); ok && exit != 0 {
 		return false, fmt.Sprintf("exit code %v", exit)
 	}
+	// argv terminal results carry the sidecar's "code", not exitCode:
+	// a failing argv command must not count as verification.
+	if code, ok := number("code"); ok && code != 0 {
+		return false, fmt.Sprintf("exit code %v", code)
+	}
 	if okValue, present := data["ok"].(bool); present && !okValue {
 		return false, "reported not ok"
 	}
@@ -349,12 +363,21 @@ func checkPassed(name string, result readToolResult) (bool, string) {
 		if up, _ := data["up"].(bool); !up {
 			return false, "app not answering"
 		}
+		// Answering with a server error is not a passing check, even
+		// though the monitor counts any HTTP reply as "up".
+		if status, ok := number("status"); ok && status >= 500 {
+			return false, fmt.Sprintf("app answered HTTP %v", status)
+		}
 	}
 	if name == "verify_app" {
 		if checked, _ := data["crudChecked"].(bool); checked {
 			if passed, _ := data["crudPassed"].(bool); !passed {
 				return false, "CRUD smoke did not pass (see steps)"
 			}
+		} else if status, ok := number("status"); ok && status >= 400 {
+			// Health-only verify (crud=false): a 404 root is the whole
+			// evidence, and it does not prove the app serves.
+			return false, fmt.Sprintf("app answered HTTP %v", status)
 		}
 	}
 	if process, ok := data["process"].(map[string]any); ok {

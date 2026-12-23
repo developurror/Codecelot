@@ -580,3 +580,55 @@ test("undefined call: data, docs, and unknown files are not checked", () => {
   assert.deepEqual(findUndefinedCalls("feeeetch()", "notes.txt"), []);
   assert.deepEqual(findUndefinedCalls("<p>feeeetch()</p>", "index.html"), []);
 });
+
+test("undefined call: Vue macros, Svelte runes, Zig @builtins are built in", () => {
+  const vue = [
+    "<template><p>{{ label }}</p></template>",
+    "<script setup lang=\"ts\">",
+    "const props = withDefaults(defineProps({ label: String }), { label: 'x' });",
+    "const emit = defineEmits(['save']);",
+    "defineExpose({ props });",
+    "defineOptions({ name: 'Card' });",
+    "const model = defineModel();",
+    "const slots = defineSlots();",
+    "</script>",
+  ].join("\n");
+  assert.deepEqual(findUndefinedCalls(vue, "src/Card.vue"), []);
+
+  const svelte = [
+    "<script>",
+    "let count = $state(0);",
+    "let doubled = $derived(count * 2);",
+    "$effect(() => { $inspect(count); });",
+    "let { label = $bindable() } = $props();",
+    "let host = $host();",
+    "</script>",
+  ].join("\n");
+  assert.deepEqual(findUndefinedCalls(svelte, "src/Card.svelte"), []);
+
+  const zig = [
+    "const std = @import(\"std\");",
+    "pub fn main() void {",
+    "    const count: u32 = @intCast(3);",
+    "    _ = @sizeOf(u32);",
+    "    @compileLog(count);",
+    "    if (count == 0) @panic(\"empty\");",
+    "}",
+  ].join("\n");
+  assert.deepEqual(findUndefinedCalls(zig, "src/main.zig"), []);
+
+  // The same names outside their framework/language still flag, and a
+  // plain undefined call in Zig still flags: the exemption is scoped.
+  assert.deepEqual(
+    findUndefinedCalls("const props = defineProps({});", "src/card.ts").map((issue) => issue.name),
+    ["defineProps"],
+  );
+  assert.deepEqual(
+    findUndefinedCalls("let count = $state(0);", "src/card.ts").map((issue) => issue.name),
+    ["$state"],
+  );
+  assert.deepEqual(
+    findUndefinedCalls("pub fn main() void { feeeetch(); }", "src/main.zig").map((issue) => issue.name),
+    ["feeeetch"],
+  );
+});

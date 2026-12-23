@@ -73,6 +73,29 @@ app.post('/api/todos', createTodo);
   );
 });
 
+test("route middleware is not the handler: last argument wins", () => {
+  const server = `
+function auth(req, res, next) { next(); }
+function validate(req, res, next) { next(); }
+function createTodo(req, res) { return { ok: true }; }
+function listTodos(req, res) { return { todos: [] }; }
+app.post('/api/todos', auth, createTodo);
+app.get('/api/todos', [auth, validate], listTodos);
+app.put('/api/todos/:id', auth(), ctrl.createTodo);
+app.delete('/api/todos/:id', auth, async (req, res) => { res.end(); });
+app.use('/api', auth);
+`;
+  const blocks = parseBlocks(server, "src/server.js");
+  const entries = findEntryPoints(blocks, [{ path: "src/server.js", text: server }], "src/server.js");
+  const byName = Object.fromEntries(entries.map((entry) => [entry.blockName, entry.label]));
+  assert.equal(byName.createTodo, "POST /api/todos, PUT /api/todos/:id");
+  assert.equal(byName.listTodos, "GET /api/todos");
+  // auth is middleware on those routes; only app.use names it last.
+  assert.equal(byName.auth, "USE /api");
+  assert.ok(!entries.some((entry) => entry.label.includes("DELETE")),
+    "inline arrow handler names no block");
+});
+
 test("reachable blocks follow calls and data reads from the entry", () => {
   const blocks = parseBlocks(appJs, "public/app.js");
   const refresh = blocks.find((block) => block.name === "refresh");

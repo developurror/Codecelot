@@ -366,8 +366,10 @@ test("already-applied proposal is a no-op and hash matches server FNV-1a", () =>
   const fixed = "async function api(path) { return fetch(path); }\n";
   const proposal = { file: "public/app.js", mode: "file", newCode: fixed };
   assert.equal(proposalAlreadyApplied(fixed, proposal), true);
-  // Edits made since the draft survive: presence, not equality.
-  assert.equal(proposalAlreadyApplied(fixed + "// later edit\n", proposal), true);
+  // File mode needs exact content: later edits mean not (still) applied,
+  // and the fix sitting in a comment does not count either.
+  assert.equal(proposalAlreadyApplied(fixed + "// later edit\n", proposal), false);
+  assert.equal(proposalAlreadyApplied("// " + fixed, proposal), false);
   assert.equal(proposalAlreadyApplied("async function api(path) { return feeeetch(path); }\n", proposal), false);
   assert.equal(proposalCodeHash(""), "811c9dc5");
   assert.equal(proposalCodeHash("a"), "e40c292c");

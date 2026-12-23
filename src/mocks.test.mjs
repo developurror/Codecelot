@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseBlocks } from "./blocks.ts";
-import { adaptedRunInput, buildMockEnvironment, collectMockNames, mockForName, primitiveFor } from "./mocks.ts";
+import { adaptedRunInput, buildMockEnvironment, collectMockNames, mockForName, mockInputForBlock, primitiveFor } from "./mocks.ts";
 import { createStepRun, loadPreviewRegistry, runChain, stripTypes } from "./runner.ts";
 
 const feedVue = `<template><div>{{ posts.length }}</div></template>
@@ -197,4 +197,32 @@ test("adapted run input: real fields win, missing block fields guessed", () => {
   assert.equal(adapted.input.done, false);
   assert.deepEqual(adapted.guessedFields.sort(), ["done", "message"]);
   assert.deepEqual(adapted.realFields, ["todos"]);
+});
+
+test("recursive interface mocks terminate in stubs, not a stack overflow", () => {
+  const source = `
+interface Node {
+  value: number;
+  next: Node;
+  children: Node[];
+}
+interface Pair { left: Node; right: Node }
+interface Author { name: string; books: Book[] }
+interface Book { title: string; author: Author }
+function walk(node: Node) { return node.value; }
+function pair(pair: Pair) { return pair.left.value; }
+function shelve(book: Book) { return book.title; }
+`;
+  const blocks = parseBlocks(source, "src/tree.ts");
+  const byName = (name) => blocks.find((block) => block.name === name);
+  // Self-reference: next is the end of the chain, children is empty.
+  assert.deepEqual(mockInputForBlock(byName("walk"), source),
+    { node: { value: 1, next: null, children: [] } });
+  // The same type twice as siblings is not a cycle: both expand.
+  const pairMock = mockInputForBlock(byName("pair"), source).pair;
+  assert.deepEqual(pairMock.left, { value: 1, next: null, children: [] });
+  assert.deepEqual(pairMock.right, { value: 1, next: null, children: [] });
+  // Mutual recursion (Book -> Author -> Book[]) terminates too.
+  assert.deepEqual(mockInputForBlock(byName("shelve"), source),
+    { book: { title: "mock-book", author: { name: "mock-book", books: [] } } });
 });

@@ -219,3 +219,27 @@ func TestAutoVerifyAndPlanDedupe(t *testing.T) {
 		t.Fatalf("verify item should auto-close: %+v", open)
 	}
 }
+
+// Failing argv codes and error-status health checks are not
+// verification evidence.
+func TestCheckPassedHonestFailures(t *testing.T) {
+	cases := []struct {
+		name string
+		data map[string]any
+		want bool
+	}{
+		{"run_terminal_command", map[string]any{"code": float64(0)}, true},
+		{"run_terminal_command", map[string]any{"code": float64(1)}, false},
+		{"run_command", map[string]any{"code": float64(2)}, false},
+		{"monitor_health", map[string]any{"up": true, "status": 200}, true},
+		{"monitor_health", map[string]any{"up": true, "status": 500}, false},
+		{"verify_app", map[string]any{"up": true, "ok": true, "status": float64(200), "crudChecked": false}, true},
+		{"verify_app", map[string]any{"up": true, "ok": true, "status": float64(404), "crudChecked": false}, false},
+		{"verify_app", map[string]any{"up": true, "ok": true, "status": float64(404), "crudChecked": true, "crudPassed": true}, true},
+	}
+	for _, tc := range cases {
+		if passed, why := checkPassed(tc.name, readToolResult{Data: tc.data}); passed != tc.want {
+			t.Errorf("%s %v: passed=%v (%s), want %v", tc.name, tc.data, passed, why, tc.want)
+		}
+	}
+}

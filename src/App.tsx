@@ -832,6 +832,9 @@ export function App() {
   const [scopeSelections, setScopeSelections] = useState<Partial<Record<GraphScope, string>>>({});
   const [pendingEntry, setPendingEntry] = useState<EntryPoint | null>(null);
   const scopeRunRef = useRef<(() => void) | null>(null);
+  // Latest runGraphAction, so the pending-entry timer runs with the
+  // entry pick/selection it just set, not that render's stale closure.
+  const runGraphRef = useRef<(() => Promise<void>) | null>(null);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [fitOn, setFitOn] = useState(false);
   const [heatView, setHeatView] = useState(() => {
@@ -1118,6 +1121,10 @@ export function App() {
   // Ask mode: last error signature already prompted about.
   const autoFixAskRef = useRef("");
   const liveAutoFixRef = useRef("");
+  // Route (method + path pattern) and time of the live error currently
+  // annotated, so only a later success on that same route counts as
+  // recovery — any other /api/ success must not clear it or the dedupe.
+  const liveErrorRouteRef = useRef<{ route: string; at: number; blockId: string; file: string } | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<{ title: string; message: string } | null>(null);
   const confirmResolveRef = useRef<((yes: boolean) => void) | null>(null);
   function askYesNo(title: string, message: string): Promise<boolean> {
@@ -3088,6 +3095,12 @@ export function App() {
       setPreviewTodos([]);
       setPreviewError(null);
       setPreviewOutput("");
+      // The old project's preview/processes must not keep this project
+      // reading as "running" (Auto input source included). The process
+      // poll refills the list for the project just opened.
+      setAgentPreview(null);
+      setAgentProcesses([]);
+      liveErrorRouteRef.current = null;
       const loadedEntries = await loadEntries(projectName);
       try {
         const savedExpansion = JSON.parse(localStorage.getItem(`codecelot.treeExpansion.${projectName}`) ?? "{}") as unknown;
@@ -3788,7 +3801,10 @@ export function App() {
       setEntryPickSelection("");
       return blocks.find((block) => block.id === picked.blockId) ?? null;
     }
-    const entries = findEntryPoints(blocks, projectFiles, currentFile);
+    // Every source file (TS/Vue included), like the scope entry list:
+    // projectFiles is runnable JS only, so callers in TS/Vue files were
+    // invisible and their blocks looked like (or missed) entry points.
+    const entries = findEntryPoints(blocks, treeSourceFiles, currentFile);
     if (entries.length === 1) {
       setEntryPick([]);
       setEntryPickSelection("");
@@ -3814,9 +3830,9 @@ export function App() {
   // (project running, Auto) uses the newest captured real fields;
   // anything still missing gets a per-parameter guessed mock, labelled.
   // Sample fields only fill parameters a block actually asks for, and
-  // only on a manual Mock pick — never forced over real data.
+  // only in Mock — manual pick or Auto while stopped — never over real.
   function graphRunInput(subset: CodeBlock[]): { input: Record<string, unknown>; label: string } | null {
-    const sample = inputSourceOverride === "mock" ? parsedRunInput() : {};
+    const sample = inputSource === "mock" ? parsedRunInput() : {};
     if (sample === null) return null;
     let realFields: Record<string, unknown> = {};
     let realLabel = "";
@@ -3925,6 +3941,8 @@ export function App() {
     }
   }
 
+  runGraphRef.current = runGraphAction;
+
   // A scope run with one starting point opens its file, then runs it
   // here once that file's blocks are parsed. Selection/results from
   // before the delve stay put; Back on the scope bar returns.
@@ -3932,11 +3950,16 @@ export function App() {
     if (!pendingEntry || graphScope !== "block" || currentFile !== pendingEntry.file) return;
     if (!blocks.some((block) => block.id === pendingEntry.blockId)) return;
     const entry = pendingEntry;
-    setPendingEntry(null);
     setEntryPick([entry]);
     setChainIds([entry.blockId]);
     setSelectedBlockId(entry.blockId);
-    const timer = window.setTimeout(() => void runGraphAction(), 0);
+    // pendingEntry clears inside the timer, not before it: clearing it
+    // here re-ran this effect, whose cleanup cancelled the timer, so
+    // the scope run cancelled itself before it ever ran.
+    const timer = window.setTimeout(() => {
+      setPendingEntry(null);
+      void runGraphRef.current?.();
+    }, 0);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingEntry, graphScope, currentFile, blocks]);
@@ -9331,20 +9354,30 @@ export function App() {
     }
     if (isTestFile && !baseText.trim()) baseText = "// Unit tests.\n";
     // Already-applied is a no-op, checked against disk (a dirty
-    // editor containing the fix is not proof it landed). Rewriting
-    // file mode would clobber edits made since the draft.
+    // editor containing the fix is not proof it landed). It must not
+    // bypass the dirty check either: unsaved text that differs from
+    // disk would silently overwrite the landed fix on the next save,
+    // so that case falls through to the dirty refusal below (append
+    // mode instead merges onto the dirty base, as before).
     const diskResponse = await fetch(`/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(proposal.file)}`);
     const diskText = diskResponse.ok ? await diskResponse.text() : "";
-    if (diskResponse.ok && proposalAlreadyApplied(diskText, proposal)) {
-      clearProposalError(proposal);
+    const dirtyDiffersFromDisk = sliceDrafts.length > 0
+      || (currentTargetDirty && lspWholeText !== diskText)
+      || (wholeDraft !== undefined && wholeDraft !== diskText);
+    if (diskResponse.ok && !dirtyDiffersFromDisk && proposalAlreadyApplied(diskText, proposal)) {
       log(`Proposal already applied in ${proposal.file}; no write needed: ${proposal.title}`);
       const { runnable: loaded, sources } = await fetchProjectFiles(project);
       try {
         const recheck = await recheckAfterApply(loaded, sources, autoFixRunningRef.current);
-        return { ok: recheck.ok, summary: `Already applied and verified in ${proposal.file}; no write was needed. ${recheck.summary}` };
+        // Errors clear only when the recheck actually passes; a
+        // failing or unrun recheck leaves them on screen.
+        if (recheck.ok) clearProposalError(proposal);
+        return { ok: recheck.ok, summary: recheck.ok
+          ? `Already applied and verified in ${proposal.file}; no write was needed. ${recheck.summary}`
+          : `Already applied in ${proposal.file} (checked on disk); no write was needed, but the recheck did not pass. ${recheck.summary}` };
       } catch (error) {
         const message = error instanceof Error ? error.message : "recheck failed";
-        return { ok: true, summary: `Already applied and verified in ${proposal.file}; no write was needed. Recheck not probed: ${message}` };
+        return { ok: false, summary: `Already applied in ${proposal.file} (checked on disk); no write was needed, but it was not verified. Recheck not probed: ${message}` };
       }
     }
     if (targetDirty && !appendProposal) {
@@ -9444,6 +9477,7 @@ export function App() {
         // a fix the user just accepted by hand.
         liveAutoFixRef.current = "";
         autoFixAskRef.current = "";
+        liveErrorRouteRef.current = null;
         setAutoFixNote((note) => note.startsWith("Auto-fix attempt") ? "" : note);
       }
       chatEntriesRef.current = [...chatEntriesRef.current, { role: "assistant", text: `Applied "${proposal.title}". ${outcome.summary}` }];
@@ -9492,39 +9526,83 @@ export function App() {
           setAutoFixNote("Auto-fix stopped: the agent proposed no change.");
           break;
         }
+        // One outcome per proposal actually applied, in order. Stop
+        // or a throwing apply leaves the rest pending — never marked
+        // applied, and the failed one is reported, not hidden.
         let outcome = { ok: false, summary: "" };
+        const appliedSummaries = new Map<string, string[]>();
+        let appliedCount = 0;
+        let applyFailure = "";
         for (const proposal of proposals) {
           if (autoFixStopRef.current) break;
-          outcome = await applyProposal(proposal);
+          try {
+            outcome = await applyProposal(proposal);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : "could not apply proposal";
+            applyFailure = `Could not apply "${proposal.title}": ${message}`;
+            outcome = { ok: false, summary: applyFailure };
+            log(applyFailure);
+            break;
+          }
+          appliedCount += 1;
+          const key = `${proposal.file}\0${proposal.mode ?? ""}\0${proposal.blockName ?? ""}\0${proposal.newCode}`;
+          appliedSummaries.set(key, [...(appliedSummaries.get(key) ?? []), outcome.summary]);
         }
-        // Mark only this auto-fix turn's proposals. Older pending
-        // proposals were not applied and must stay pending.
-        const appliedKeys = new Set(proposals.map((proposal) =>
-          `${proposal.file}\0${proposal.mode ?? ""}\0${proposal.blockName ?? ""}\0${proposal.newCode}`));
+        // Mark only this auto-fix turn's proposals that were actually
+        // applied, each with its own outcome. Identical duplicates
+        // consume one outcome each, so an unapplied twin stays pending. Older
+        // pending proposals were not applied and must stay pending.
         const lastEntryIndex = chatEntriesRef.current.length - 1;
         chatEntriesRef.current = [
           ...chatEntriesRef.current.map((entry, entryIndex) => entryIndex !== lastEntryIndex ? entry : ({
             ...entry,
-            proposals: entry.proposals?.map((proposal) =>
-              proposal.state === "pending" && appliedKeys.has(
+            proposals: entry.proposals?.map((proposal) => {
+              if (proposal.state !== "pending") return proposal;
+              const queue = appliedSummaries.get(
                 `${proposal.file}\0${proposal.mode ?? ""}\0${proposal.blockName ?? ""}\0${proposal.newCode}`,
-              ) ? { ...proposal, state: "applied" as const, appliedSummary: outcome.summary } : proposal,
-            ),
+              );
+              const summary = queue?.shift();
+              return summary === undefined
+                ? proposal
+                : { ...proposal, state: "applied" as const, appliedSummary: summary };
+            }),
           })),
-          { role: "assistant", text: `Auto-fix applied and verified ${proposals.length} proposal(s). ${outcome.summary}` },
+          { role: "assistant", text: applyFailure
+            ? `Auto-fix applied ${appliedCount} of ${proposals.length} proposal(s), then failed. ${applyFailure} The rest stay pending.`
+            : appliedCount < proposals.length
+              ? `Auto-fix applied ${appliedCount} of ${proposals.length} proposal(s) before stopping. ${outcome.summary} The rest stay pending.`
+              : `Auto-fix applied ${appliedCount} proposal(s). ${outcome.summary}` },
         ];
         setChatEntries(chatEntriesRef.current);
-        if (outcome.ok) {
+        if (applyFailure) {
+          setAutoFixNote(`Auto-fix failed: ${applyFailure}`);
+          break;
+        }
+        if (autoFixStopRef.current) break;
+        // A recheck that could not run is not a fixable error to feed
+        // back to the agent, and not "all cleared" either, even when
+        // the write itself verified: stop and say so plainly.
+        if (/Recheck not probed/.test(outcome.summary)) {
+          setAutoFixNote("Auto-fix applied, but the recheck was not probed — errors are not claimed cleared.");
+          break;
+        }
+        if (outcome.ok && appliedCount === proposals.length) {
           setAutoFixNote("Auto-fix: all errors cleared.");
           setPreviewError(null);
           setFailedBlockId("");
           setErrorAnnotation(null);
           liveAutoFixRef.current = "";
+          liveErrorRouteRef.current = null;
           break;
         }
         errorText = outcome.summary;
       }
       if (autoFixStopRef.current) setAutoFixNote("Auto-fix stopped by you.");
+    } catch (error) {
+      // Nothing escapes with the banner stuck on "attempt N…".
+      const message = error instanceof Error ? error.message : "auto-fix failed";
+      log(message);
+      setAutoFixNote(`Auto-fix failed: ${message}`);
     } finally {
       autoFixRunningRef.current = false;
     }
@@ -10653,24 +10731,53 @@ export function App() {
       blocks: previous.blocks + Object.keys(hits).length,
     }));
     setLiveHits((previous) => ({ ...previous, ...hits }));
-    // A fresh live error in the open file annotates the editor line
-    // itself, not only after clicking its Network row. No selection
-    // yank: the annotation shows in whole/block view by line range.
-    const liveError = [...matched].reverse().find(({ event }) =>
-      isLiveEventError(event)
-      && Date.now() - Date.parse(event.at) < 120_000);
-    // Recovery: a successful API call newer than any error in this
-    // batch clears the stale live annotation and the auto-fix dedupe,
-    // so a fixed endpoint stops showing (and re-fixing) its old 500.
-    const recovered = [...matched].reverse().find(({ event }) =>
+    // Ordering decides, per route: the newest event for an endpoint
+    // wins. A reload batch landing an old 500 then a 200 for the same
+    // route must not annotate or retrigger auto-fix, and a success on
+    // some other /api/ route must not clear this route's annotation
+    // or dedupe. Ids in the path fold to :id, so /api/todos/3
+    // recovering clears /api/todos/4 failing, same route pattern.
+    const routeOf = (event: LiveRequestEvent) =>
+      `${(event.method || "").toUpperCase()} ${(event.path ?? "").split(/[?#]/)[0]
+        .replace(/\/+$/, "")
+        .replace(/\/(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=\/|$)/gi, "/:id")}`;
+    const timeOf = (event: LiveRequestEvent) => {
+      const time = Date.parse(event.at);
+      return Number.isFinite(time) ? time : 0;
+    };
+    const ordered = matched.map((entry, index) => ({ ...entry, index, time: timeOf(entry.event) }));
+    const successes = ordered.filter(({ event }) =>
       !isLiveEventError(event) && (event.status ?? 200) < 400
-      && /\/api\//.test(event.path ?? "")
-      && (!liveError || Date.parse(event.at) >= Date.parse(liveError.event.at)));
-    if (recovered && !liveError) {
-      setErrorAnnotation((current) => current?.source === "live" ? null : current);
-      setFailedBlockId("");
-      liveAutoFixRef.current = "";
-      autoFixAskRef.current = "";
+      && /\/api\//.test(event.path ?? ""));
+    const isAfter = (
+      left: { time: number; index: number }, right: { time: number; index: number },
+    ) => left.time > right.time || (left.time === right.time && left.index > right.index);
+    // A fresh live error annotates the editor line itself, not only
+    // after clicking its Network row — unless a newer success on the
+    // same route in this batch already recovered it. Newest
+    // unrecovered error wins when several routes fail at once.
+    const liveError = ordered
+      .filter(({ event, time }) => isLiveEventError(event) && Date.now() - time < 120_000)
+      .sort((left, right) => right.time - left.time || right.index - left.index)
+      .find((error) => !successes.some((success) =>
+        routeOf(success.event) === routeOf(error.event) && isAfter(success, error)));
+    if (!liveError) {
+      // Recovery of the error annotated by an earlier batch: only a
+      // later success on that same route clears it and the dedupe.
+      const previous = liveErrorRouteRef.current;
+      const recovered = previous !== null && successes.some((success) =>
+        routeOf(success.event) === previous.route && success.time > previous.at);
+      if (recovered && previous) {
+        setErrorAnnotation((current) =>
+          current?.source === "live" && previous.file && current.file === previous.file
+            ? null : current);
+        if (previous.blockId) {
+          setFailedBlockId((current) => current === previous.blockId ? "" : current);
+        }
+        liveAutoFixRef.current = "";
+        autoFixAskRef.current = "";
+        liveErrorRouteRef.current = null;
+      }
     }
     if (liveError) {
       // Server stack in process logs names the actual throw line
@@ -10693,10 +10800,19 @@ export function App() {
           source: "live",
         });
         if (target.blockId) setFailedBlockId(target.blockId);
+        liveErrorRouteRef.current = {
+          route: routeOf(liveError.event), at: liveError.time,
+          blockId: target.blockId ?? "", file: target.file,
+        };
         void maybeAutoFixRef.current(
           `${target.file}:${target.line} ${target.blockName}: ${liveEventLabel(liveError.event)}${excerpt ? ` — ${excerpt}` : ""}`,
           undefined, true);
       } else {
+        // No annotation landed, but the dedupe is set below: a later
+        // same-route success still clears it (file "" clears nothing).
+        liveErrorRouteRef.current = {
+          route: routeOf(liveError.event), at: liveError.time, blockId: "", file: "",
+        };
         void maybeAutoFixRef.current(liveEventLabel(liveError.event), undefined, true);
       }
     }
@@ -10812,6 +10928,14 @@ export function App() {
   useEffect(() => {
     setInputSourceOverride(null);
   }, [project, projectRunning]);
+  // A preview of a stopped/crashed agent process is not "project
+  // running": once no agent process runs, drop the stale preview so
+  // Auto falls back to Mock instead of sticking on Real.
+  useEffect(() => {
+    if (agentPreview && !agentProcesses.some((entry) => entry.status === "running")) {
+      setAgentPreview(null);
+    }
+  }, [agentPreview, agentProcesses]);
   useEffect(() => {
     if (!project || !runningCapturePortsKey) {
       // App stopped: the next run asks again in Ask mode.

@@ -132,3 +132,27 @@ export function handleApi(req, res) {
   assert.ok(serverCallers.every((caller) => caller.id.startsWith("src/server.js::")));
   assert.equal(appCallers.filter((caller) => ids.includes(caller.id)).length, 0);
 });
+
+test("route circle and endpoint jump land on the handler, not middleware", () => {
+  const server = `
+function auth(req, res, next) { next(); }
+function createTodo(req, res) { return { ok: true }; }
+app.post('/api/todos', auth, createTodo);
+app.delete('/api/todos/:id', auth, async (req, res) => { res.end(); });
+`;
+  const files = [
+    { path: "public/app.js", text: appJs },
+    { path: "src/server.js", text: server },
+  ];
+  const callers = findExternalCallers(parseBlocks(server, "src/server.js"), files, "src/server.js");
+  const route = callers.filter((caller) => caller.kind === "route");
+  assert.deepEqual(route.map((caller) => [caller.entryBlockName, caller.label]),
+    [["createTodo", "POST /api/todos"]],
+    "auth gets no route circle; the inline DELETE handler names no block");
+  const target = endpointTargetForCaller(
+    { incoming: "'/api/todos', { method: 'POST' }", callText: "await api('/api/todos', {", callerFile: "public/app.js" },
+    files,
+  );
+  assert.equal(target.file, "src/server.js");
+  assert.equal(target.blockName, "createTodo");
+});

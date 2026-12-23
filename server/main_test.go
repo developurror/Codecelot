@@ -231,3 +231,42 @@ func TestProjectHandlersEndToEnd(t *testing.T) {
 		t.Fatalf("traversal read: status %d, expected bad request", recorder.Code)
 	}
 }
+
+// Cross-origin browser calls to /api/* are refused (CSRF / DNS
+// rebinding); same-origin UI calls and no-Origin clients pass.
+func TestLocalAPIOriginGuard(t *testing.T) {
+	workspaceRoot := t.TempDir()
+	config := serverConfig{workspaceRoot: workspaceRoot, webRoot: workspaceRoot, address: ":0", configDir: t.TempDir()}
+	handler := newHandler(config)
+	cases := []struct {
+		host, origin, fetchSite string
+		want                    int
+	}{
+		{"localhost:18080", "http://localhost:18080", "same-origin", http.StatusOK},
+		{"127.0.0.1:18080", "http://127.0.0.1:18080", "", http.StatusOK},
+		{"localhost:18080", "", "", http.StatusOK}, // curl / scripts
+		{"example.com", "", "", http.StatusOK},     // non-browser client
+		{"localhost:18080", "https://evil.example", "cross-site", http.StatusForbidden},
+		{"evil.example:18080", "http://evil.example:18080", "same-origin", http.StatusForbidden}, // rebinding
+		{"localhost:18080", "http://agent-preview-5173.localhost:18080", "same-site", http.StatusForbidden},
+		{"localhost:18080", "http://localhost:5173", "same-site", http.StatusForbidden}, // host mismatch
+		{"localhost:18080", "null", "", http.StatusForbidden},
+		{"localhost:18080", "", "cross-site", http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		request := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+		request.Host = tc.host
+		if tc.origin != "" {
+			request.Header.Set("Origin", tc.origin)
+		}
+		if tc.fetchSite != "" {
+			request.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != tc.want {
+			t.Errorf("host %q origin %q fetch-site %q: got %d, want %d",
+				tc.host, tc.origin, tc.fetchSite, recorder.Code, tc.want)
+		}
+	}
+}

@@ -296,6 +296,13 @@ func workspaceBase(root string) string {
 // handleMCPHTTP is streamable-HTTP shaped, stateless: one JSON-RPC
 // message (or batch) per POST, JSON reply, no server-sent events.
 func (config serverConfig) handleMCPHTTP(response http.ResponseWriter, request *http.Request) {
+	// A visited page must not drive /mcp in loopback no-token mode;
+	// MCP clients send no Origin, local inspectors a loopback one.
+	if crossOriginBrowserRequest(request, false) {
+		writeError(response, http.StatusForbidden,
+			errors.New("refused: cross-origin browser request to the local MCP endpoint"))
+		return
+	}
 	if config.mcpToken != "" {
 		given := strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer ")
 		if subtle.ConstantTimeCompare([]byte(given), []byte(config.mcpToken)) != 1 {
