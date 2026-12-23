@@ -117,3 +117,18 @@ test("preview dropdown groups frameworks without a tall duplicate list", () => {
   assert.equal(gdscript.options.filter((option) => option.label.includes("Godot")).length, 1);
   assert.match(gdscript.options[0].detail, /connect.*Godot editor LSP.*detected/);
 });
+
+test("registry syntax table covers every language with reserved words", async () => {
+  const { languageSyntax, languageSyntaxForPath } = await import("./languages.ts");
+  for (const language of languages) {
+    assert.ok(languageSyntax[language.id], language.id);
+  }
+  assert.ok(languageSyntaxForPath("public/app.js").syntax.reserved.includes("async"));
+  assert.ok(languageSyntaxForPath("main.py").syntax.reserved.includes("async"));
+  assert.ok(languageSyntaxForPath("main.py").syntax.builtins.includes("print"));
+  assert.ok(languageSyntaxForPath("main.go").syntax.reserved.includes("go"));
+  assert.ok(languageSyntaxForPath("src/main.rs").syntax.reserved.includes("async"));
+  assert.ok(languageSyntaxForPath("Player.cpp").syntax.reserved.includes("sizeof"));
+  assert.ok(languageSyntaxForPath("player.gd").syntax.reserved.includes("await"));
+  assert.equal(languageSyntaxForPath("notes.txt"), null);
+});

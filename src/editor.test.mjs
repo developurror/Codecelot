@@ -478,3 +478,105 @@ test("undefined call flagged on save shape, declared/global/member not", () => {
   const src = "async function api(p){ const r = await feeeetch(p); return fetch(p); }\nconst x = helper(1); function helper(a){ return a; }\nconst o = { run(){ return 1; } }; o.run();";
   assert.deepEqual(findUndefinedCalls(src).map((i) => [i.name, i.line]), [["feeeetch", 1]]);
 });
+
+test("undefined call: async arrow is reserved, not a call (toggleDone shape)", () => {
+  const src = [
+    "async function toggleDone(id, done) {",
+    "  await guard(async () => {",
+    "    await api(`/api/todos/${id}`, { method: 'PATCH' });",
+    "  });",
+    "}",
+    "function guard(fn) { return fn(); }",
+    "async function api(path) { return fetch(path); }",
+    "const run = async (x) => x + 1;",
+    "class Store { async save() { return 1; } get size() { return 0; } }",
+  ].join("\n");
+  assert.deepEqual(findUndefinedCalls(src, "public/app.js"), []);
+  assert.deepEqual(findUndefinedCalls(src), []);
+  const broken = src.replace("fetch(path)", "feeeetch(path)");
+  assert.deepEqual(
+    findUndefinedCalls(broken, "public/app.js").map((i) => [i.name, i.line]),
+    [["feeeetch", 7]],
+  );
+});
+
+test("undefined call: reserved words and builtins per language via registry", () => {
+  const cases = [
+    ["main.py", [
+      "import os",
+      "async def load(path):",
+      "    async with open(path) as handle:",
+      "        data = await handle.read()",
+      "    print(len(data), os.getcwd())",
+      "    return [transform(item) for item in data]",
+      "def transform(item):",
+      "    return str(item)",
+      "run = lambda value: transform(value)",
+    ].join("\n"), []],
+    ["main.py", "async def load():\n    return await feeeetch()\n", [["feeeetch", 2]]],
+    ["main.go", [
+      "package main",
+      "import \"fmt\"",
+      "func worker(done chan bool) { done <- true }",
+      "func main() {",
+      "  items := make([]string, 0)",
+      "  defer fmt.Println(len(items))",
+      "  go worker(make(chan bool))",
+      "  if len(items) > 0 { println(items[0]) }",
+      "}",
+    ].join("\n"), []],
+    ["main.go", "package main\nfunc main() { feeeetch() }\n", [["feeeetch", 2]]],
+    ["src/main.rs", [
+      "async fn load() -> Option<String> { Some(String::new()) }",
+      "fn main() {",
+      "  let mut items = Vec::new();",
+      "  items.push(1);",
+      "  match load() { Some(value) => println!(\"{}\", value), None => {} }",
+      "  if let Ok(value) = parse() { drop(value); }",
+      "}",
+      "fn parse() -> Result<i32, String> { Ok(1) }",
+    ].join("\n"), []],
+    ["src/main.rs", "fn main() { feeeetch(); }\n", [["feeeetch", 1]]],
+    ["Player.cpp", [
+      "#include <vector>",
+      "static int count() { return sizeof(int); }",
+      "int main() {",
+      "  std::vector<int> items;",
+      "  auto total = static_cast<long>(count());",
+      "  if (total > 0) { printf(\"%ld\", total); }",
+      "  return 0;",
+      "}",
+    ].join("\n"), []],
+    ["Player.cpp", "int main() { return feeeetch(); }\n", [["feeeetch", 1]]],
+    ["player.gd", [
+      "extends Node",
+      "func _ready():",
+      "  await get_tree().create_timer(1.0).timeout",
+      "  print(len([1, 2]))",
+      "  for index in range(3):",
+      "    print(index)",
+    ].join("\n"), []],
+    ["Main.java", [
+      "public class Main {",
+      "  public static void main(String[] args) {",
+      "    System.out.println(args.length);",
+      "    var total = helper(1);",
+      "  }",
+      "  static int helper(int value) { return value * 2; }",
+      "}",
+    ].join("\n"), []],
+  ];
+  for (const [file, src, expected] of cases) {
+    assert.deepEqual(
+      findUndefinedCalls(src, file).map((i) => [i.name, i.line]),
+      expected, file,
+    );
+  }
+});
+
+test("undefined call: data, docs, and unknown files are not checked", () => {
+  assert.deepEqual(findUndefinedCalls("{\"run\": \"feeeetch()\"}", "data.json"), []);
+  assert.deepEqual(findUndefinedCalls("# Notes\n\nCall feeeetch() here.\n", "README.md"), []);
+  assert.deepEqual(findUndefinedCalls("feeeetch()", "notes.txt"), []);
+  assert.deepEqual(findUndefinedCalls("<p>feeeetch()</p>", "index.html"), []);
+});
