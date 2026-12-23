@@ -325,6 +325,229 @@ export const languages: LanguageSupport[] = [
 ];
 
 
+
+// Reserved words + always-available builtins per registry language id.
+// The save-time undefined-call check reads these through
+// languageSyntaxForPath, so `async () =>` (JS), `async def` (Python),
+// `go worker()` (Go), `sizeof(x)` (C++) and friends are never read as
+// calls to an undefined name — in any language, not just JavaScript.
+// Highlighting reads the same table. Data/doc languages list empty:
+// the check does not run on them at all.
+export interface LanguageSyntax {
+  reserved: string[];
+  builtins: string[];
+}
+
+const scriptReserved = [
+  "async", "await", "break", "case", "catch", "class", "const", "continue",
+  "debugger", "default", "delete", "do", "else", "export", "extends",
+  "false", "finally", "for", "from", "function", "get", "if", "import",
+  "in", "instanceof", "let", "new", "null", "of", "return", "set",
+  "static", "super", "switch", "this", "throw", "true", "try", "typeof",
+  "undefined", "var", "void", "while", "yield",
+  // TypeScript-only words.
+  "abstract", "as", "declare", "enum", "implements", "infer", "interface",
+  "is", "keyof", "namespace", "override", "private", "protected", "public",
+  "readonly", "satisfies", "type",
+];
+const scriptBuiltins = [
+  "fetch", "setTimeout", "setInterval", "clearTimeout", "clearInterval",
+  "setImmediate", "queueMicrotask", "requestAnimationFrame",
+  "cancelAnimationFrame", "alert", "confirm", "prompt", "require", "eval",
+  "parseInt", "parseFloat", "isNaN", "isFinite", "encodeURIComponent",
+  "decodeURIComponent", "encodeURI", "decodeURI", "structuredClone",
+  "atob", "btoa", "getComputedStyle", "Number", "String", "Boolean",
+  "Array", "Object", "Promise", "Error", "TypeError", "RangeError",
+  "SyntaxError", "ReferenceError", "RegExp", "Date", "Map", "Set",
+  "WeakMap", "WeakSet", "Symbol", "BigInt", "Proxy", "Reflect", "JSON",
+  "Math", "console", "process", "Buffer", "URL", "URLSearchParams",
+  "TextEncoder", "TextDecoder", "AbortController", "FormData", "Headers",
+  "Request", "Response", "Blob", "File", "Event", "CustomEvent",
+  "HTMLElement", "document", "window", "globalThis",
+  "describe", "it", "test", "expect", "beforeEach", "afterEach",
+  "beforeAll", "afterAll",
+];
+
+export const languageSyntax: Record<string, LanguageSyntax> = {
+  typescript: { reserved: scriptReserved, builtins: scriptBuiltins },
+  react: { reserved: scriptReserved, builtins: scriptBuiltins },
+  vue: { reserved: scriptReserved, builtins: scriptBuiltins },
+  svelte: { reserved: scriptReserved, builtins: scriptBuiltins },
+  astro: { reserved: scriptReserved, builtins: scriptBuiltins },
+  angular: { reserved: [], builtins: [] },
+  cpp: {
+    reserved: [
+      "alignas", "alignof", "asm", "auto", "bool", "break", "case", "catch",
+      "char", "char8_t", "char16_t", "char32_t", "class", "concept", "const",
+      "consteval", "constexpr", "constinit", "continue", "co_await",
+      "co_return", "co_yield", "decltype", "default", "delete", "do",
+      "double", "else", "enum", "explicit", "export", "extern", "false",
+      "float", "for", "friend", "goto", "if", "inline", "int", "long",
+      "mutable", "namespace", "new", "noexcept", "nullptr", "operator",
+      "private", "protected", "public", "register", "requires", "return",
+      "short", "signed", "sizeof", "static", "static_assert", "static_cast",
+      "dynamic_cast", "reinterpret_cast", "const_cast", "struct", "switch",
+      "template", "this", "throw", "true", "try", "typedef", "typeid",
+      "typename", "union", "unsigned", "using", "virtual", "void",
+      "volatile", "wchar_t", "while",
+    ],
+    builtins: ["printf", "fprintf", "sprintf", "snprintf", "malloc", "calloc", "realloc", "free", "memcpy", "memset", "strlen", "strcmp", "exit", "abort", "assert"],
+  },
+  gdscript: {
+    reserved: [
+      "and", "as", "assert", "await", "break", "breakpoint", "class",
+      "class_name", "const", "continue", "elif", "else", "enum", "extends",
+      "false", "for", "func", "if", "in", "is", "match", "not", "null",
+      "or", "pass", "return", "self", "signal", "static", "super", "true",
+      "var", "void", "while", "yield",
+    ],
+    builtins: ["print", "prints", "printerr", "len", "range", "str", "int", "float", "bool", "abs", "min", "max", "clamp", "lerp", "randf", "randi", "randf_range", "randi_range", "load", "preload", "typeof", "is_instance_valid", "weakref", "push_error", "push_warning", "get_tree", "get_node", "get_node_or_null", "add_child", "remove_child", "queue_free", "emit_signal", "connect", "disconnect", "is_inside_tree", "get_parent", "get_children", "find_child", "has_node", "set_process", "set_physics_process"],
+  },
+  python: {
+    reserved: [
+      "and", "as", "assert", "async", "await", "break", "class", "continue",
+      "def", "del", "elif", "else", "except", "False", "finally", "for",
+      "from", "global", "if", "import", "in", "is", "lambda", "match",
+      "case", "None", "nonlocal", "not", "or", "pass", "raise", "return",
+      "True", "try", "while", "with", "yield",
+    ],
+    builtins: [
+      "print", "len", "range", "str", "int", "float", "bool", "list", "dict",
+      "set", "tuple", "frozenset", "bytes", "bytearray", "open", "input",
+      "type", "isinstance", "issubclass", "hasattr", "getattr", "setattr",
+      "delattr", "callable", "id", "hash", "repr", "format", "round", "abs",
+      "min", "max", "sum", "sorted", "reversed", "enumerate", "zip", "map",
+      "filter", "any", "all", "iter", "next", "super", "object", "property",
+      "staticmethod", "classmethod", "vars", "dir", "help", "memoryview",
+      "complex", "divmod", "pow", "ord", "chr", "hex", "oct", "bin",
+      "Exception", "ValueError", "TypeError", "KeyError", "IndexError",
+      "RuntimeError", "NotImplementedError", "StopIteration", "OSError",
+      "IOError", "FileNotFoundError", "AttributeError", "ImportError",
+    ],
+  },
+  go: {
+    reserved: [
+      "break", "case", "chan", "const", "continue", "default", "defer",
+      "else", "fallthrough", "for", "func", "go", "goto", "if", "import",
+      "interface", "map", "package", "range", "return", "select", "struct",
+      "switch", "type", "var", "true", "false", "nil", "iota",
+    ],
+    builtins: ["append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max", "min", "new", "panic", "print", "println", "real", "recover", "string", "int", "int64", "int32", "float64", "float32", "bool", "byte", "rune", "error", "any", "uint", "uint64", "uint32"],
+  },
+  rust: {
+    reserved: [
+      "as", "async", "await", "break", "const", "continue", "crate", "dyn",
+      "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in",
+      "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+      "self", "Self", "static", "struct", "super", "trait", "true", "type",
+      "unsafe", "use", "where", "while",
+    ],
+    builtins: ["Some", "None", "Ok", "Err", "Vec", "String", "Box", "Option", "Result", "i32", "i64", "u32", "u64", "usize", "isize", "f32", "f64", "bool", "char", "str", "drop", "todo", "unimplemented", "unreachable", "panic"],
+  },
+  java: {
+    reserved: ["abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const", "continue", "default", "do", "double", "else", "enum", "extends", "final", "finally", "float", "for", "goto", "if", "implements", "import", "instanceof", "int", "interface", "long", "native", "new", "package", "private", "protected", "public", "return", "short", "static", "strictfp", "super", "switch", "synchronized", "this", "throw", "throws", "transient", "try", "void", "volatile", "while", "true", "false", "null", "var", "record", "sealed", "permits", "yield"],
+    builtins: ["String", "Object", "Integer", "Long", "Double", "Float", "Boolean", "Character", "Byte", "Short", "Number", "Math", "System", "Exception", "RuntimeException", "Override", "Deprecated", "SuppressWarnings", "FunctionalInterface"],
+  },
+  kotlin: {
+    reserved: ["abstract", "actual", "annotation", "as", "break", "by", "catch", "class", "companion", "const", "constructor", "continue", "crossinline", "data", "delegate", "do", "dynamic", "else", "enum", "expect", "external", "false", "field", "file", "final", "finally", "for", "fun", "get", "if", "import", "in", "infix", "init", "inline", "inner", "interface", "internal", "is", "it", "lateinit", "noinline", "null", "object", "open", "operator", "out", "override", "package", "param", "private", "property", "protected", "public", "receiver", "reified", "return", "sealed", "set", "super", "suspend", "tailrec", "this", "throw", "true", "try", "typealias", "typeof", "val", "var", "vararg", "when", "where", "while"],
+    builtins: ["println", "print", "listOf", "mutableListOf", "mapOf", "mutableMapOf", "setOf", "mutableSetOf", "arrayOf", "emptyList", "emptyMap", "emptySet", "require", "check", "error", "TODO", "run", "let", "also", "apply", "with", "repeat", "String", "Int", "Long", "Double", "Float", "Boolean", "Unit", "Any", "Nothing", "Pair", "Triple"],
+  },
+  csharp: {
+    reserved: ["abstract", "as", "async", "await", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event", "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is", "lock", "long", "nameof", "namespace", "new", "null", "object", "operator", "out", "override", "params", "private", "protected", "public", "readonly", "record", "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "var", "virtual", "void", "volatile", "when", "where", "while", "yield"],
+    builtins: ["Console", "String", "Object", "Int32", "Int64", "Double", "Boolean", "Exception", "Task", "List", "Dictionary", "Array", "Math", "DateTime", "Guid"],
+  },
+  fsharp: {
+    reserved: ["abstract", "and", "as", "assert", "async", "await", "base", "begin", "class", "default", "delegate", "do", "done", "downcast", "downto", "elif", "else", "end", "exception", "extern", "false", "finally", "fixed", "for", "fun", "function", "global", "if", "in", "inherit", "inline", "interface", "internal", "lazy", "let", "match", "member", "module", "mutable", "namespace", "new", "null", "of", "open", "or", "override", "private", "public", "rec", "return", "sig", "static", "struct", "then", "to", "true", "try", "type", "upcast", "use", "val", "void", "when", "while", "with", "yield"],
+    builtins: ["printfn", "sprintf", "failwith", "invalidArg", "ignore", "id", "fst", "snd", "Some", "None", "Ok", "Error", "List", "Array", "Seq", "Map", "Set", "Option", "Result"],
+  },
+  php: {
+    reserved: ["abstract", "and", "array", "as", "break", "callable", "case", "catch", "class", "clone", "const", "continue", "declare", "default", "do", "echo", "else", "elseif", "empty", "enddeclare", "endfor", "endforeach", "endif", "endswitch", "endwhile", "extends", "final", "finally", "fn", "for", "foreach", "function", "global", "goto", "if", "implements", "include", "include_once", "instanceof", "insteadof", "interface", "isset", "list", "match", "namespace", "new", "or", "print", "private", "protected", "public", "require", "require_once", "return", "static", "switch", "throw", "trait", "try", "unset", "use", "var", "while", "xor", "yield", "true", "false", "null"],
+    builtins: ["count", "strlen", "isset", "empty", "array_merge", "array_map", "array_filter", "in_array", "implode", "explode", "json_encode", "json_decode", "sprintf", "printf", "var_dump", "intval", "strval", "is_array", "is_string", "is_int", "trim", "strtolower", "strtoupper"],
+  },
+  ruby: {
+    reserved: ["alias", "and", "begin", "BEGIN", "break", "case", "class", "def", "defined", "do", "else", "elsif", "end", "END", "ensure", "false", "for", "if", "in", "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "return", "self", "super", "then", "true", "undef", "unless", "until", "when", "while", "yield"],
+    builtins: ["puts", "print", "p", "raise", "require", "require_relative", "attr_accessor", "attr_reader", "attr_writer", "lambda", "proc", "loop", "gets", "rand", "Integer", "Float", "String", "Array", "Hash"],
+  },
+  swift: {
+    reserved: ["actor", "as", "Any", "async", "associatedtype", "await", "break", "case", "catch", "class", "continue", "default", "defer", "deinit", "do", "else", "enum", "extension", "fallthrough", "false", "fileprivate", "for", "func", "guard", "if", "import", "in", "init", "inout", "internal", "is", "let", "nil", "open", "operator", "precedencegroup", "private", "protocol", "public", "repeat", "rethrows", "return", "self", "Self", "some", "static", "struct", "subscript", "super", "switch", "throw", "throws", "true", "try", "typealias", "var", "where", "while"],
+    builtins: ["print", "debugPrint", "String", "Int", "Double", "Float", "Bool", "Array", "Dictionary", "Set", "Optional", "Result", "Error", "fatalError", "precondition", "assert", "min", "max", "abs", "zip", "stride"],
+  },
+  dart: {
+    reserved: ["abstract", "as", "assert", "async", "await", "break", "case", "catch", "class", "const", "continue", "covariant", "default", "deferred", "do", "dynamic", "else", "enum", "export", "extends", "extension", "external", "factory", "false", "final", "finally", "for", "Function", "get", "hide", "if", "implements", "import", "in", "interface", "is", "late", "library", "mixin", "new", "null", "of", "on", "operator", "part", "required", "rethrow", "return", "sealed", "set", "show", "static", "super", "switch", "sync", "this", "throw", "true", "try", "typedef", "var", "void", "when", "while", "with", "yield"],
+    builtins: ["print", "String", "int", "double", "num", "bool", "List", "Map", "Set", "Future", "Stream", "Duration", "DateTime", "Object", "Exception", "identical", "hashValues"],
+  },
+  elixir: {
+    reserved: ["after", "alias", "and", "case", "catch", "cond", "def", "defimpl", "defmodule", "defmacro", "defmacrop", "defp", "defprotocol", "defrecord", "do", "else", "end", "false", "fn", "if", "import", "in", "nil", "not", "or", "quote", "receive", "require", "rescue", "super", "true", "try", "unless", "unquote", "use", "when"],
+    builtins: ["inspect", "is_atom", "is_binary", "is_integer", "is_list", "is_map", "length", "hd", "tl", "elem", "tuple_size", "map_size", "byte_size", "raise", "throw", "exit", "send", "spawn", "self"],
+  },
+  erlang: {
+    reserved: ["after", "and", "band", "begin", "bor", "bsl", "bsr", "bxor", "case", "catch", "cond", "div", "end", "fun", "if", "let", "not", "of", "or", "query", "receive", "rem", "try", "when", "xor"],
+    builtins: ["length", "hd", "tl", "element", "tuple_size", "byte_size", "is_atom", "is_integer", "is_list", "is_map", "self", "spawn", "exit", "throw", "error"],
+  },
+  haskell: {
+    reserved: ["as", "case", "class", "data", "default", "deriving", "do", "else", "foreign", "hiding", "if", "import", "in", "infix", "infixl", "infixr", "instance", "let", "module", "newtype", "of", "qualified", "then", "type", "where"],
+    builtins: ["print", "putStrLn", "show", "read", "length", "map", "filter", "foldr", "foldl", "head", "tail", "init", "last", "null", "reverse", "take", "drop", "zip", "concat", "Maybe", "Just", "Nothing", "Either", "Left", "Right", "IO", "String", "Int", "Bool", "True", "False"],
+  },
+  scala: {
+    reserved: ["abstract", "case", "catch", "class", "def", "do", "else", "enum", "export", "extends", "extension", "false", "final", "finally", "for", "forSome", "given", "if", "implicit", "import", "inline", "lazy", "match", "new", "null", "object", "opaque", "open", "override", "package", "private", "protected", "return", "sealed", "super", "this", "throw", "trait", "transparent", "true", "try", "type", "using", "val", "var", "while", "with", "yield"],
+    builtins: ["println", "print", "List", "Seq", "Vector", "Map", "Set", "Option", "Some", "None", "Either", "Left", "Right", "Try", "Success", "Failure", "String", "Int", "Long", "Double", "Boolean", "Unit", "Any", "require", "assert"],
+  },
+  ocaml: {
+    reserved: ["and", "as", "assert", "begin", "class", "constraint", "do", "done", "downto", "else", "end", "exception", "external", "false", "for", "fun", "function", "functor", "if", "in", "include", "inherit", "initializer", "lazy", "let", "match", "method", "module", "mutable", "new", "nonrec", "object", "of", "open", "or", "private", "rec", "sig", "struct", "then", "to", "true", "try", "type", "val", "virtual", "when", "while", "with"],
+    builtins: ["print_string", "print_int", "print_endline", "string_of_int", "int_of_string", "failwith", "invalid_arg", "raise", "Some", "None", "Ok", "Error", "List", "Array", "String"],
+  },
+  lua: {
+    reserved: ["and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"],
+    builtins: ["print", "pairs", "ipairs", "tostring", "tonumber", "type", "pcall", "xpcall", "error", "assert", "require", "select", "rawget", "rawset", "setmetatable", "getmetatable", "next", "unpack"],
+  },
+  zig: {
+    reserved: ["addrspace", "align", "allowzero", "and", "anyframe", "anytype", "asm", "async", "await", "break", "callconv", "catch", "comptime", "const", "continue", "defer", "else", "enum", "errdefer", "error", "export", "extern", "false", "fn", "for", "if", "inline", "linksection", "noalias", "noinline", "nosuspend", "null", "opaque", "or", "orelse", "packed", "pub", "resume", "return", "struct", "suspend", "switch", "test", "threadlocal", "true", "try", "type", "undefined", "union", "unreachable", "usingnamespace", "var", "volatile", "while"],
+    builtins: ["@import", "@panic", "@intCast", "@floatCast", "@ptrCast", "@alignCast", "@bitCast", "@truncate", "@as", "@sizeOf", "@alignOf", "@typeOf", "@TypeOf", "@hasDecl", "@hasField"],
+  },
+  julia: {
+    reserved: ["abstract", "baremodule", "begin", "break", "catch", "const", "continue", "do", "else", "elseif", "end", "export", "false", "finally", "for", "function", "global", "if", "import", "isa", "let", "local", "macro", "module", "mutable", "primitive", "quote", "return", "struct", "true", "try", "type", "using", "where", "while"],
+    builtins: ["println", "print", "length", "size", "push!", "append!", "String", "Int", "Float64", "Bool", "Vector", "Dict", "Set", "typeof", "isa", "error", "throw", "min", "max", "abs", "sqrt"],
+  },
+  r: {
+    reserved: ["break", "else", "FALSE", "for", "function", "if", "in", "Inf", "NA", "NaN", "next", "NULL", "repeat", "TRUE", "while"],
+    builtins: ["library", "require", "return", "print", "cat", "length", "c", "list", "data.frame", "matrix", "mean", "sum", "min", "max", "paste", "paste0", "sprintf", "is.null", "is.na", "sapply", "lapply", "apply"],
+  },
+  perl: {
+    reserved: ["default", "die", "do", "else", "elsif", "for", "foreach", "given", "goto", "if", "last", "local", "my", "next", "our", "package", "redo", "return", "state", "sub", "unless", "until", "use", "warn", "when", "while"],
+    builtins: ["print", "say", "printf", "sprintf", "chomp", "split", "join", "push", "pop", "shift", "unshift", "keys", "values", "scalar", "defined", "exists", "delete", "length", "substr", "index", "lc", "uc", "int", "abs", "sqrt", "die", "warn"],
+  },
+  clojure: {
+    reserved: ["and", "case", "catch", "cond", "def", "defmacro", "defn", "do", "false", "finally", "fn", "if", "import", "in-ns", "let", "loop", "new", "nil", "not", "ns", "or", "quote", "recur", "refer", "require", "set", "throw", "true", "try", "use", "var", "when"],
+    builtins: ["println", "prn", "str", "count", "first", "rest", "cons", "conj", "assoc", "dissoc", "get", "keys", "vals", "map", "filter", "reduce", "apply", "partial", "comp", "identity", "nil?", "empty?", "seq", "vec", "hash-map", "set"],
+  },
+  powershell: {
+    reserved: ["begin", "break", "catch", "class", "continue", "data", "define", "do", "dynamicparam", "else", "elseif", "end", "enum", "exit", "filter", "finally", "for", "foreach", "from", "function", "if", "in", "inlinescript", "parallel", "param", "process", "return", "sequence", "switch", "throw", "trap", "try", "until", "using", "var", "while", "workflow"],
+    builtins: ["Write-Host", "Write-Output", "Get-ChildItem", "Set-Location", "Get-Content", "Set-Content", "Test-Path", "Join-Path", "New-Item", "Remove-Item", "Copy-Item", "Move-Item"],
+  },
+  solidity: {
+    reserved: ["abstract", "anonymous", "as", "assembly", "break", "calldata", "catch", "constant", "constructor", "continue", "contract", "delete", "do", "else", "emit", "enum", "error", "event", "external", "fallback", "false", "for", "function", "if", "immutable", "import", "indexed", "interface", "internal", "is", "library", "mapping", "memory", "modifier", "mutable", "new", "override", "payable", "pragma", "private", "public", "pure", "receive", "require", "return", "returns", "revert", "storage", "struct", "true", "try", "type", "unchecked", "using", "view", "virtual", "while"],
+    builtins: ["require", "revert", "assert", "keccak256", "sha256", "ripemd160", "ecrecover", "addmod", "mulmod", "address", "uint256", "uint", "int256", "bool", "string", "bytes32", "bytes", "msg", "block", "tx", "abi"],
+  },
+  bash: {
+    reserved: ["case", "coproc", "do", "done", "elif", "else", "esac", "fi", "for", "function", "if", "in", "select", "then", "time", "until", "while"],
+    builtins: ["echo", "printf", "read", "local", "export", "return", "exit", "set", "shift", "source", "alias", "unalias", "bg", "fg", "jobs", "kill", "wait", "test", "true", "false", "cd", "pwd", "declare", "typeset", "readonly", "unset", "eval", "exec", "trap", "umask", "getopts"],
+  },
+  html: { reserved: [], builtins: [] },
+  css: { reserved: ["important", "media", "supports", "keyframes", "font-face", "import", "charset", "namespace", "page", "layer", "container", "property"], builtins: [] },
+  tailwind: { reserved: ["important", "media", "supports", "keyframes", "font-face", "import", "charset", "namespace", "page", "layer", "container", "property"], builtins: [] },
+  json: { reserved: [], builtins: [] },
+  yaml: { reserved: [], builtins: [] },
+  markdown: { reserved: [], builtins: [] },
+  dockerfile: { reserved: ["FROM", "RUN", "CMD", "COPY", "ADD", "ENTRYPOINT", "ENV", "ARG", "WORKDIR", "EXPOSE", "USER", "VOLUME", "LABEL", "HEALTHCHECK", "SHELL", "STOPSIGNAL", "ONBUILD"], builtins: [] },
+  prisma: { reserved: ["model", "enum", "type", "datasource", "generator", "relation", "map", "id", "default", "unique", "index"], builtins: [] },
+};
+
+// languageSyntaxForId returns reserved/builtins for one registry id;
+// unknown ids get empty sets (callers decide whether to check at all).
+export function languageSyntaxForId(id: string): LanguageSyntax {
+  return languageSyntax[id] ?? { reserved: [], builtins: [] };
+}
+
 // Frameworks that share their language server: shown under their
 // language category in Settings, detected by marker files. Picking the
 // language entry above is what starts the server.
@@ -436,6 +659,18 @@ export function languageForPath(
     Number(Boolean(a.framework)) - Number(Boolean(b.framework)));
   return ordered.find((language) =>
     language.extensions.some((extension) => lower.endsWith(extension))) ?? null;
+}
+
+
+// languageSyntaxForPath resolves a file through the registry and
+// returns its syntax table entry, or null when the extension is
+// unknown. Data/doc entries return empty sets.
+export function languageSyntaxForPath(
+  filePath: string, projectPaths: string[] = [],
+): { language: LanguageSupport; syntax: LanguageSyntax } | null {
+  const language = languageForPath(filePath, projectPaths);
+  if (!language) return null;
+  return { language, syntax: languageSyntaxForId(language.id) };
 }
 
 // languageDetected says whether project marker files include one of a

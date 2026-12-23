@@ -3244,7 +3244,7 @@ export function App() {
     // goes red, instead of waiting for Vite's module 500.
     const checkTypes = (text: string) => {
       const typeIssue = findTypeMismatches(text)[0] ?? null;
-      const undef = typeIssue ? null : findUndefinedCalls(text)[0] ?? null;
+      const undef = typeIssue ? null : findUndefinedCalls(text, currentFile)[0] ?? null;
       const issue = typeIssue ?? (undef ? { line: undef.line, target: undef.name, message: undef.message } : null);
       if (!issue) {
         // Only clear our own type annotation; a live/run error from

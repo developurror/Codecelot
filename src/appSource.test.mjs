@@ -1027,5 +1027,5 @@ test("not-probed recheck never triggers autofix; stop resolves banner", async ()
   assert.match(app, /Recheck not probed/);
   assert.match(app, /is not probed in the browser\|recheck could not run/);
   assert.doesNotMatch(app, /Auto-fix stopping/);
-  assert.match(app, /findUndefinedCalls\(text\)/);
+  assert.match(app, /findUndefinedCalls\(text, currentFile\)/);
 });

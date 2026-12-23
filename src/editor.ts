@@ -2,6 +2,7 @@
 // and line operations. Pure text in, text out — no React, no dependencies.
 
 import { parseBlocks } from "./blocks.ts";
+import { languageSyntaxForId, languageSyntaxForPath } from "./languages.ts";
 
 export interface Token {
   text: string;
@@ -11,79 +12,18 @@ export interface Token {
   peekHover?: boolean;
 }
 
-const keywords = new Set([
-  "async", "await", "break", "case", "catch", "class", "const", "continue",
-  "default", "delete", "do", "else", "export", "extends", "false", "finally",
-  "for", "from", "function", "if", "import", "in", "instanceof", "let", "new",
-  "null", "of", "return", "static", "super", "switch", "this", "throw", "true",
-  "try", "typeof", "undefined", "var", "void", "while", "yield",
-]);
-
-const cppKeywords = new Set([
-  "alignas", "alignof", "auto", "bool", "break", "case", "catch", "char",
-  "class", "concept", "const", "constexpr", "consteval", "continue",
-  "decltype", "default", "delete", "do", "double", "else", "enum",
-  "explicit", "export", "extern", "false", "float", "for", "friend",
-  "goto", "if", "inline", "int", "long", "mutable", "namespace", "new",
-  "noexcept", "nullptr", "operator", "private", "protected", "public",
-  "requires", "return", "short", "signed", "sizeof", "static",
-  "static_assert", "static_cast", "dynamic_cast", "reinterpret_cast",
-  "const_cast", "struct", "switch", "template", "this", "throw", "true",
-  "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
-  "virtual", "void", "volatile", "while",
-]);
-
-const gdscriptKeywords = new Set([
-  "and", "as", "assert", "await", "break", "breakpoint", "class",
-  "class_name", "const", "continue", "elif", "else", "enum", "extends",
-  "false", "for", "func", "if", "in", "is", "match", "not", "null",
-  "or", "pass", "return", "self", "signal", "static", "super", "true",
-  "var", "void", "while", "yield",
-]);
-
-const pythonKeywords = new Set([
-  "and", "as", "assert", "async", "await", "break", "class", "continue",
-  "def", "del", "elif", "else", "except", "False", "finally", "for", "from",
-  "global", "if", "import", "in", "is", "lambda", "None", "nonlocal", "not",
-  "or", "pass", "raise", "return", "True", "try", "while", "with", "yield",
-]);
-const goKeywords = new Set([
-  "break", "case", "chan", "const", "continue", "default", "defer", "else",
-  "fallthrough", "for", "func", "go", "goto", "if", "import", "interface",
-  "map", "package", "range", "return", "select", "struct", "switch", "type",
-  "var", "true", "false", "nil", "iota",
-]);
-const rustKeywords = new Set([
-  "as", "async", "await", "break", "const", "continue", "crate", "dyn",
-  "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let",
-  "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self",
-  "Self", "static", "struct", "super", "trait", "true", "type", "unsafe",
-  "use", "where", "while",
-]);
-
-const javaKeywords = new Set(["abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "const", "continue", "default", "do", "double", "else", "enum", "extends", "final", "finally", "float", "for", "goto", "if", "implements", "import", "instanceof", "int", "interface", "long", "native", "new", "package", "private", "protected", "public", "return", "short", "static", "strictfp", "super", "switch", "synchronized", "this", "throw", "throws", "transient", "try", "void", "volatile", "while", "true", "false", "null", "var", "record", "sealed", "permits", "yield"]);
-const csharpKeywords = new Set(["abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event", "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is", "lock", "long", "namespace", "new", "null", "object", "operator", "out", "override", "params", "private", "protected", "public", "readonly", "record", "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "var", "virtual", "void", "volatile", "while", "async", "await", "nameof", "when", "where", "yield"]);
-const phpKeywords = new Set(["abstract", "and", "array", "as", "break", "callable", "case", "catch", "class", "clone", "const", "continue", "declare", "default", "do", "echo", "else", "elseif", "empty", "enddeclare", "endfor", "endforeach", "endif", "endswitch", "endwhile", "extends", "final", "finally", "fn", "for", "foreach", "function", "global", "goto", "if", "implements", "include", "instanceof", "insteadof", "interface", "isset", "list", "match", "namespace", "new", "or", "print", "private", "protected", "public", "require", "return", "static", "switch", "throw", "trait", "try", "unset", "use", "var", "while", "xor", "yield", "true", "false", "null"]);
-const rubyKeywords = new Set(["alias", "and", "begin", "BEGIN", "break", "case", "class", "def", "defined", "do", "else", "elsif", "end", "END", "ensure", "false", "for", "if", "in", "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "return", "self", "super", "then", "true", "undef", "unless", "until", "when", "while", "yield", "require", "attr_accessor", "attr_reader", "attr_writer", "lambda", "proc", "raise", "puts"]);
-const swiftKeywords = new Set(["associatedtype", "class", "deinit", "enum", "extension", "fileprivate", "func", "import", "init", "inout", "internal", "let", "open", "operator", "private", "precedencegroup", "protocol", "public", "rethrows", "static", "struct", "subscript", "typealias", "var", "break", "case", "continue", "default", "defer", "do", "else", "fallthrough", "for", "guard", "if", "in", "repeat", "return", "switch", "where", "while", "as", "Any", "catch", "false", "is", "nil", "super", "self", "Self", "throw", "throws", "true", "try", "async", "await", "actor", "some"]);
-const dartKeywords = new Set(["abstract", "as", "assert", "async", "await", "break", "case", "catch", "class", "const", "continue", "covariant", "default", "deferred", "do", "dynamic", "else", "enum", "export", "extends", "extension", "external", "factory", "false", "final", "finally", "for", "Function", "get", "hide", "if", "implements", "import", "in", "interface", "is", "late", "library", "mixin", "new", "null", "of", "on", "operator", "part", "required", "rethrow", "return", "sealed", "set", "show", "static", "super", "switch", "sync", "this", "throw", "true", "try", "type", "typedef", "var", "void", "when", "while", "with", "yield"]);
-const elixirKeywords = new Set(["def", "defmodule", "defprotocol", "defimpl", "defrecord", "defmacro", "defmacrop", "defp", "alias", "import", "require", "use", "if", "unless", "cond", "case", "when", "and", "or", "not", "in", "true", "false", "nil", "do", "end", "fn", "receive", "try", "catch", "rescue", "after", "quote", "unquote", "super"]);
-const haskellKeywords = new Set(["case", "class", "data", "default", "deriving", "do", "else", "foreign", "if", "import", "in", "infix", "infixl", "infixr", "instance", "let", "module", "newtype", "of", "then", "type", "where", "as", "hiding", "qualified"]);
-const scalaKeywords = new Set(["abstract", "case", "catch", "class", "def", "do", "else", "extends", "false", "final", "finally", "for", "forSome", "if", "implicit", "import", "lazy", "match", "new", "null", "object", "override", "package", "private", "protected", "return", "sealed", "super", "this", "throw", "trait", "try", "true", "type", "val", "var", "while", "with", "yield", "given", "enum", "export", "extension", "inline", "opaque", "open", "transparent", "using"]);
-const luaKeywords = new Set(["and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"]);
-const zigKeywords = new Set(["addrspace", "align", "allowzero", "and", "anyframe", "anytype", "asm", "async", "await", "break", "callconv", "catch", "comptime", "const", "continue", "defer", "else", "enum", "errdefer", "error", "export", "extern", "false", "fn", "for", "if", "inline", "noalias", "noinline", "nosuspend", "null", "opaque", "or", "orelse", "packed", "pub", "resume", "return", "linksection", "struct", "suspend", "switch", "test", "threadlocal", "true", "try", "type", "undefined", "union", "unreachable", "usingnamespace", "var", "volatile", "while"]);
-const juliaKeywords = new Set(["baremodule", "begin", "break", "catch", "const", "continue", "do", "else", "elseif", "end", "export", "false", "finally", "for", "function", "global", "if", "import", "let", "local", "macro", "module", "mutable", "primitive", "quote", "return", "struct", "true", "try", "using", "where", "while", "abstract", "type", "isa"]);
-const clojureKeywords = new Set(["def", "defn", "defmacro", "let", "fn", "if", "do", "loop", "recur", "quote", "var", "throw", "try", "catch", "finally", "new", "set", "ns", "in-ns", "refer", "require", "import", "use", "when", "cond", "case", "and", "or", "not", "nil", "true", "false"]);
-const powershellKeywords = new Set(["begin", "break", "catch", "class", "continue", "data", "define", "do", "dynamicparam", "else", "elseif", "end", "enum", "exit", "filter", "finally", "for", "foreach", "from", "function", "if", "in", "inlinescript", "parallel", "param", "process", "return", "sequence", "switch", "throw", "trap", "try", "until", "using", "var", "while", "workflow"]);
-const solidityKeywords = new Set(["abstract", "anonymous", "as", "assembly", "break", "calldata", "catch", "constant", "constructor", "continue", "contract", "delete", "do", "else", "emit", "enum", "error", "event", "external", "fallback", "false", "for", "function", "if", "immutable", "import", "indexed", "interface", "internal", "is", "library", "mapping", "memory", "modifier", "mutable", "new", "override", "payable", "pragma", "private", "public", "pure", "receive", "require", "return", "returns", "revert", "storage", "struct", "true", "try", "type", "unchecked", "using", "view", "virtual", "while"]);
-const bashKeywords = new Set(["if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do", "done", "in", "function", "time", "coproc", "echo", "printf", "read", "local", "export", "return", "exit", "set", "shift", "source", "alias", "unalias", "bg", "fg", "jobs", "kill", "wait", "test", "true", "false"]);
-const cssKeywords = new Set(["important", "media", "supports", "keyframes", "font-face", "import", "charset", "namespace", "page", "layer", "container", "property"]);
-const prismaKeywords = new Set(["model", "enum", "type", "datasource", "generator", "relation", "map", "id", "default", "unique", "index"]);
-const dockerKeywords = new Set(["FROM", "RUN", "CMD", "COPY", "ADD", "ENTRYPOINT", "ENV", "ARG", "WORKDIR", "EXPOSE", "USER", "VOLUME", "LABEL", "HEALTHCHECK", "SHELL", "STOPSIGNAL", "ONBUILD"]);
-const ocamlKeywords = new Set(["and", "as", "assert", "begin", "class", "constraint", "do", "done", "downto", "else", "end", "exception", "external", "false", "for", "fun", "function", "functor", "if", "in", "include", "inherit", "initializer", "lazy", "let", "match", "method", "module", "mutable", "new", "nonrec", "object", "of", "open", "or", "private", "rec", "sig", "struct", "then", "to", "true", "try", "type", "val", "virtual", "when", "while", "with"]);
-const erlangKeywords = new Set(["after", "begin", "case", "catch", "cond", "div", "end", "fun", "if", "let", "of", "query", "receive", "rem", "try", "when", "xor", "band", "bor", "bxor", "bsl", "bsr", "not", "and", "or"]);
-const perlKeywords = new Set(["my", "our", "local", "sub", "use", "package", "return", "if", "elsif", "else", "unless", "while", "until", "for", "foreach", "next", "last", "redo", "goto", "die", "warn", "print", "say", "given", "when", "default", "state"]);
-const rKeywords = new Set(["function", "if", "else", "repeat", "while", "for", "in", "next", "break", "TRUE", "FALSE", "NULL", "Inf", "NaN", "NA", "library", "require", "return"]);
+// Keyword sets come from the language registry (languages.ts), the
+// same table the undefined-call check reads — one place to add a
+// language's reserved words. Contextual script words (get/set/as/is/
+// type) stay unhighlighted: they are ordinary identifiers in JS.
+const contextualScriptWords = new Set(["get", "set", "as", "is", "type"]);
+const keywords = new Set(
+  languageSyntaxForId("typescript").reserved.filter((word) => !contextualScriptWords.has(word)),
+);
+function reservedSet(id: string, withBuiltins = false): Set<string> {
+  const syntax = languageSyntaxForId(id);
+  return new Set(withBuiltins ? [...syntax.reserved, ...syntax.builtins] : syntax.reserved);
+}
 
 // highlightKind picks the keyword/comment rules for one file path.
 export type HighlightKind = string;
@@ -116,18 +56,21 @@ export function highlightKind(filePath = "", languageId = ""): HighlightKind {
   return extensionKinds.find(([pattern]) => pattern.test(filePath))?.[1] ?? "script";
 }
 const keywordSets: Record<string, Set<string>> = {
-  cpp: cppKeywords, gdscript: gdscriptKeywords, python: pythonKeywords,
-  go: goKeywords, rust: rustKeywords, java: javaKeywords,
-  kotlin: new Set([...javaKeywords, "fun", "val", "var", "when", "object", "companion", "data", "sealed", "suspend", "init", "constructor", "by", "is", "as", "in", "out", "reified", "inline", "crossinline", "noinline", "tailrec", "operator", "infix", "external", "internal", "open", "override", "lateinit", "const", "typealias", "where", "get", "set", "field", "property", "receiver", "param", "delegate", "file", "dynamic", "expect", "actual", "annotation", "enum", "interface", "class", "fun", "if", "else", "for", "while", "do", "try", "catch", "finally", "throw", "return", "break", "continue", "true", "false", "null", "this", "super", "package", "import", "private", "protected", "public", "abstract", "final"]),
-  csharp: csharpKeywords, fsharp: new Set(["abstract","and","as","assert","base","begin","class","default","delegate","do","done","downcast","downto","elif","else","end","exception","extern","false","finally","fixed","for","fun","function","global","if","in","inherit","inline","interface","internal","lazy","let","match","member","module","mutable","namespace","new","null","of","open","or","override","private","public","rec","return","sig","static","struct","then","to","true","try","type","upcast","use","val","void","when","while","with","yield","async","await"]),
-  php: phpKeywords, ruby: rubyKeywords, swift: swiftKeywords,
-  dart: dartKeywords, elixir: elixirKeywords, erlang: erlangKeywords,
-  haskell: haskellKeywords, scala: scalaKeywords, ocaml: ocamlKeywords,
-  lua: luaKeywords, zig: zigKeywords, julia: juliaKeywords, r: rKeywords,
-  perl: perlKeywords, clojure: clojureKeywords,
-  powershell: powershellKeywords, solidity: solidityKeywords,
-  shellscript: bashKeywords, css: cssKeywords, prisma: prismaKeywords,
-  dockerfile: dockerKeywords,
+  cpp: reservedSet("cpp"), gdscript: reservedSet("gdscript"),
+  python: reservedSet("python"), go: reservedSet("go"),
+  rust: reservedSet("rust"), java: reservedSet("java"),
+  kotlin: reservedSet("kotlin"), csharp: reservedSet("csharp"),
+  fsharp: reservedSet("fsharp"), php: reservedSet("php"),
+  ruby: reservedSet("ruby"), swift: reservedSet("swift"),
+  dart: reservedSet("dart"), elixir: reservedSet("elixir"),
+  erlang: reservedSet("erlang"), haskell: reservedSet("haskell"),
+  scala: reservedSet("scala"), ocaml: reservedSet("ocaml"),
+  lua: reservedSet("lua"), zig: reservedSet("zig"),
+  julia: reservedSet("julia"), r: reservedSet("r"),
+  perl: reservedSet("perl"), clojure: reservedSet("clojure"),
+  powershell: reservedSet("powershell"), solidity: reservedSet("solidity"),
+  shellscript: reservedSet("bash", true), css: reservedSet("css"),
+  prisma: reservedSet("prisma"), dockerfile: reservedSet("dockerfile"),
 };
 const hashCommentKinds = new Set(["gdscript", "python", "ruby", "elixir", "perl", "r", "julia", "shellscript", "yaml", "dockerfile", "powershell"]);
 const dashCommentKinds = new Set(["lua", "haskell"]);
@@ -1406,62 +1349,118 @@ export function findMatches(
 
 // findUndefinedCalls flags calls to names nothing in the file declares
 // (feeeetch) on save, so the error shows without running the debugger.
+// Language-aware through the registry (languages.ts): reserved words
+// and builtins come from the file's language, so `async () =>` (JS),
+// `async def` (Python), `go worker()` (Go), `sizeof(x)` (C++) are
+// never read as undefined calls. No path = script, for older callers.
+// Unknown extensions and data/doc languages are not checked at all —
+// a heuristic must not invent errors in a file it cannot read.
 // Heuristic: declared = imports, declarations, params, destructuring;
-// member calls (x.y()) and known globals are never flagged.
-const knownGlobals = new Set([
-  "fetch", "setTimeout", "setInterval", "clearTimeout", "clearInterval",
-  "setImmediate", "queueMicrotask", "requestAnimationFrame", "cancelAnimationFrame",
-  "alert", "confirm", "prompt", "require", "eval", "parseInt", "parseFloat",
-  "isNaN", "isFinite", "encodeURIComponent", "decodeURIComponent", "encodeURI",
-  "decodeURI", "structuredClone", "atob", "btoa", "getComputedStyle",
-  "Number", "String", "Boolean", "Array", "Object", "Promise", "Error",
-  "TypeError", "RangeError", "SyntaxError", "ReferenceError", "RegExp",
-  "Date", "Map", "Set", "WeakMap", "WeakSet", "Symbol", "BigInt", "Proxy",
-  "Reflect", "JSON", "Math", "console", "process", "Buffer", "URL",
-  "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController",
-  "FormData", "Headers", "Request", "Response", "Blob", "File", "Event",
-  "CustomEvent", "HTMLElement", "document", "window", "globalThis",
-  "describe", "it", "test", "expect", "beforeEach", "afterEach", "beforeAll", "afterAll",
+// member/path calls (x.y(), std::y()) are never flagged.
+const scriptLanguageIds = new Set(["typescript", "react", "vue", "svelte", "astro"]);
+const uncheckedLanguageIds = new Set([
+  "angular", "html", "css", "tailwind", "json", "yaml", "markdown",
+  "dockerfile", "prisma",
 ]);
-const callKeywords = new Set([
-  "if", "for", "while", "switch", "catch", "return", "typeof", "new",
-  "function", "class", "else", "do", "delete", "void", "in", "of",
-  "instanceof", "await", "yield", "throw", "case",
+// Languages whose line comments start with # or --; masked after
+// strings so a # inside a string cannot blank real code.
+const hashCommentLanguageIds = new Set([
+  "gdscript", "python", "ruby", "elixir", "perl", "r", "julia", "bash",
+  "powershell",
 ]);
+const dashCommentLanguageIds = new Set(["lua", "haskell"]);
 
-export function findUndefinedCalls(source: string): { name: string; line: number; message: string }[] {
-  const masked = maskCommentsAndTemplates(scriptOnly(source))
+export function findUndefinedCalls(
+  source: string, filePath = "",
+): { name: string; line: number; message: string }[] {
+  const resolved = filePath ? languageSyntaxForPath(filePath) : null;
+  if (filePath && !resolved) return [];
+  const languageId = resolved?.language.id ?? "typescript";
+  if (uncheckedLanguageIds.has(languageId)) return [];
+  const syntax = resolved?.syntax ?? languageSyntaxForId("typescript");
+  const reserved = new Set(syntax.reserved);
+  const builtins = new Set(syntax.builtins);
+  const isScript = scriptLanguageIds.has(languageId);
+
+  let masked = maskCommentsAndTemplates(isScript ? scriptOnly(source) : source)
     .replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g, (match) => " ".repeat(match.length));
+  if (hashCommentLanguageIds.has(languageId)) {
+    masked = masked.replace(/#[^\n]*/g, (match) => " ".repeat(match.length));
+  }
+  if (dashCommentLanguageIds.has(languageId)) {
+    masked = masked.replace(/--[^\n]*/g, (match) => " ".repeat(match.length));
+  }
+
   const declared = new Set<string>();
   const addNames = (text: string) => {
-    for (const match of text.matchAll(/[A-Za-z_$][\w$]*/g)) declared.add(match[0]);
+    for (const match of text.matchAll(/[A-Za-z_$][\w$]*/g)) {
+      if (!reserved.has(match[0])) declared.add(match[0]);
+    }
   };
+  // Imports, in the shapes the registry languages use.
   for (const match of masked.matchAll(/\bimport\s+([\s\S]*?)\s+from\b/g)) addNames(match[1].replace(/\bas\b/g, " "));
-  for (const match of masked.matchAll(/\b(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/g)) declared.add(match[1]);
-  for (const match of masked.matchAll(/\b(?:const|let|var)\s*[{[]([^}\]]*)[}\]]/g)) addNames(match[1]);
+  for (const match of masked.matchAll(/^\s*(?:import|from\s+[\w.]+\s+import)\s+([^\n;]+)/gm)) addNames(match[1].replace(/\bas\b/g, " "));
+  for (const match of masked.matchAll(/\buse\s+([\w:]+(?:::\{[^}]*\})?)/g)) addNames(match[1].replace(/::/g, " "));
+  for (const match of masked.matchAll(/\busing\s+(?:namespace\s+)?([\w:]+)/g)) addNames(match[1].replace(/::/g, " "));
+  for (const match of masked.matchAll(/\b(?:require|require_relative|include|include_once|open)\s*\(?\s*([A-Za-z_$][\w$]*)/g)) declared.add(match[1]);
+  // Declarations: keyword-led, across languages.
+  for (const match of masked.matchAll(/\b(?:const|let|var|val|function|func|fn|fun|def|sub|proc|class|struct|enum|trait|interface|protocol|object|module|namespace|type|record|actor|extension|impl|signal)\s+([A-Za-z_$][\w$]*)/g)) declared.add(match[1]);
+  for (const match of masked.matchAll(/\b(?:const|let|var|val)\s*[{[]([^}\]]*)[}\]]/g)) addNames(match[1]);
   for (const match of masked.matchAll(/\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/g)) declared.add(match[1]);
-  // Parameters: any parenthesised list followed by => or a body brace
-  // after a function/method name. Names inside count as declared.
-  for (const match of masked.matchAll(/\(([^()]*)\)\s*(?:=>|\{)/g)) {
+  // Assignments that introduce a name: Go :=, Python/Ruby/Lua line-start
+  // name =, Rust let mut name (let handled above, mut skipped here).
+  for (const match of masked.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*(?:\s*,\s*[A-Za-z_$][\w$]*)*)\s*:=/g)) addNames(match[1]);
+  for (const match of masked.matchAll(/^\s*([A-Za-z_$][\w$]*)\s*=(?![=>])/gm)) declared.add(match[1]);
+  for (const match of masked.matchAll(/\blet\s+mut\s+([A-Za-z_$][\w$]*)/g)) declared.add(match[1]);
+  // Go receiver methods and typed declarations (C++/Java/C#).
+  for (const match of masked.matchAll(/\bfunc\s*\([^)]*\)\s*([A-Za-z_$][\w$]*)/g)) declared.add(match[1]);
+  for (const match of masked.matchAll(/^\s*(?:[A-Za-z_$][\w$:<>,\[\]*&]*\s+)+([A-Za-z_$][\w$]*)\s*(?:=|;|\[)/gm)) {
+    if (!reserved.has(match[1])) declared.add(match[1]);
+  }
+  // Loop / with / except bindings.
+  for (const match of masked.matchAll(/\bfor\s*\(?\s*([A-Za-z_$][\w$]*(?:\s*,\s*[A-Za-z_$][\w$]*)*)\s+(?:in|of|range)\b/g)) addNames(match[1]);
+  for (const match of masked.matchAll(/\b(?:with|except|rescue)\b[^\n:]*\bas\s+([A-Za-z_$][\w$]*)/g)) declared.add(match[1]);
+  for (const match of masked.matchAll(/\blambda\s+([^:\n]+):/g)) addNames(match[1]);
+  // Parameters: any parenthesised list followed by =>, ->, :, or a body
+  // brace after a function/method name. Names inside count as declared.
+  for (const match of masked.matchAll(/\(([^()]*)\)\s*(?:=>|->|\{|:(?![=:]))/g)) {
     if (/[=<>!&|+\-*/%]/.test(match[1].replace(/=[^,)]*/g, ""))) continue;
     addNames(match[1]);
   }
   for (const match of masked.matchAll(/([A-Za-z_$][\w$]*)\s*=>/g)) declared.add(match[1]);
+
+  // A definition `name(...) {` (method, C++/Java/Go free function
+  // with a return type) is a declaration, not a call: a type/modifier
+  // word precedes it in the same statement (or it opens a block, JS
+  // object method) and no operator or control keyword does. Collected
+  // in a first pass so a definition below its first call still counts.
+  const isDefinition = (name: string, index: number, matchLength: number): boolean => {
+    const after = masked.slice(index + matchLength);
+    const close = after.indexOf(")");
+    if (close < 0) return false;
+    const tail = after.slice(close + 1, close + 60);
+    const statement = masked.slice(Math.max(
+      masked.lastIndexOf(";", index), masked.lastIndexOf("{", index),
+      masked.lastIndexOf("}", index), masked.lastIndexOf("\n", index),
+    ) + 1, index);
+    const words = statement.trim().split(/\s+/).filter(Boolean);
+    return /^\s*(?::[^{;]+)?\{/.test(tail)
+      && (words.length > 0 || statement.trim() === "")
+      && !/[=<>!&|+\-*/%?:()[\]]/.test(statement)
+      && !/\b(?:return|if|while|for|switch|catch|throw|await|yield|go|defer)\b/.test(statement)
+      && !reserved.has(name);
+  };
+  for (const match of masked.matchAll(/(?<![\w$.:])([A-Za-z_$][\w$]*)\s*\(/g)) {
+    if (isDefinition(match[1], match.index ?? 0, match[0].length)) declared.add(match[1]);
+  }
+
   const issues: { name: string; line: number; message: string }[] = [];
   const seen = new Set<string>();
-  for (const match of masked.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(/g)) {
+  for (const match of masked.matchAll(/(?<![\w$.:])([A-Za-z_$][\w$]*)\s*\(/g)) {
     const name = match[1];
-    if (declared.has(name) || knownGlobals.has(name) || callKeywords.has(name)) continue;
-    // A definition `name(...) {` (method) is a declaration, not a call.
-    const after = masked.slice((match.index ?? 0) + match[0].length);
-    const close = after.indexOf(")");
-    if (close >= 0 && /^\s*(?::[^{]+)?\{/.test(after.slice(close + 1, close + 60))
-      && !/^\s*(?:=>|;|,|\)|\.|\?)/.test(after.slice(close + 1, close + 10))
-      && /(?:^|[{\n;,])\s*(?:async\s+|static\s+|get\s+|set\s+)*$/.test(masked.slice(0, match.index))) {
-      declared.add(name);
-      continue;
-    }
-    const line = lineAtOffset(masked, match.index ?? 0);
+    const index = match.index ?? 0;
+    if (declared.has(name) || builtins.has(name) || reserved.has(name)) continue;
+    const line = lineAtOffset(masked, index);
     const key = `${name}:${line}`;
     if (seen.has(key)) continue;
     seen.add(key);
