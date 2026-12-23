@@ -11,8 +11,9 @@ package main
 //   - Path route: /api/agent-preview/<port>/... for simple apps. Absolute
 //     asset URLs escape the prefix, so the host route is preferred.
 //
-// Guard: only ports 1024-65535, only the fixed agent sidecar target. This
-// never proxies to an address the caller picks.
+// Guard: only ports 1024-65535 except 8090, only the fixed agent sidecar
+// target. Port 8090 is the sidecar itself: previewing it would hand the
+// caller its control API. This never proxies to an address the caller picks.
 
 import (
 	"fmt"
@@ -27,11 +28,19 @@ import (
 
 var agentPreviewHostPattern = regexp.MustCompile(`^agent-preview-(\d{1,5})\.localhost$`)
 
-// parseAgentPreviewPort accepts only unprivileged TCP ports.
+// agentSidecarPort is the sidecar control API inside the agent container;
+// a preview of it would proxy straight to that API, so it is refused.
+const agentSidecarPort = 8090
+
+// parseAgentPreviewPort accepts only unprivileged TCP ports, never the
+// sidecar's own control port.
 func parseAgentPreviewPort(raw string) (int, error) {
 	port, err := strconv.Atoi(raw)
 	if err != nil || port < 1024 || port > 65535 {
 		return 0, fmt.Errorf("agent preview port must be between 1024 and 65535")
+	}
+	if port == agentSidecarPort {
+		return 0, fmt.Errorf("agent preview port %d is the agent sidecar control API and is refused", port)
 	}
 	return port, nil
 }
@@ -122,6 +131,17 @@ func withAgentPreviewHost(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		if port, ok := agentPreviewHostPort(request.Host); ok {
 			agentPreviewProxy(port, request.URL.Path).ServeHTTP(response, request)
+			return
+		}
+		// A preview-shaped host with a refused port (8090, privileged)
+		// must not fall through to the UI/API handler either.
+		name := request.Host
+		if split, _, err := net.SplitHostPort(name); err == nil {
+			name = split
+		}
+		if agentPreviewHostPattern.MatchString(strings.ToLower(name)) {
+			writeError(response, http.StatusBadRequest,
+				fmt.Errorf("agent preview port in host %q is refused", request.Host))
 			return
 		}
 		next.ServeHTTP(response, request)

@@ -478,3 +478,27 @@ func TestPerformanceReportDepth(t *testing.T) {
 		t.Fatalf("performance_report summary: %s", result.Summary)
 	}
 }
+
+// A symlink with an innocent name pointing at a secret file is refused
+// for reads and writes alike; expanded secret names count too.
+func TestSecretSymlinkRefused(t *testing.T) {
+	config, _ := readToolFixture(t)
+	projectRoot := filepath.Join(config.workspaceRoot, "demo")
+	if err := os.Symlink(".env", filepath.Join(projectRoot, "notes.txt")); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := config.executeReadTool(ctx, "demo", "read_file", map[string]any{"path": "notes.txt"}); err == nil ||
+		!strings.Contains(err.Error(), "secret") {
+		t.Fatalf("symlink to .env must be refused for read, got %v", err)
+	}
+	if _, err := wholeFileChange(projectRoot, map[string]any{"path": "notes.txt", "content": "x\n"}); err == nil ||
+		!strings.Contains(err.Error(), "secret") {
+		t.Fatalf("symlink to .env must be refused for write, got %v", err)
+	}
+	for _, name := range []string{".envrc", "id_ecdsa", "secrets.json", ".pgpass"} {
+		if !secretFileName(name) {
+			t.Errorf("%s should count as a secret file", name)
+		}
+	}
+}

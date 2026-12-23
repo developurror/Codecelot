@@ -371,8 +371,24 @@ const scriptBuiltins = [
 export const languageSyntax: Record<string, LanguageSyntax> = {
   typescript: { reserved: scriptReserved, builtins: scriptBuiltins },
   react: { reserved: scriptReserved, builtins: scriptBuiltins },
-  vue: { reserved: scriptReserved, builtins: scriptBuiltins },
-  svelte: { reserved: scriptReserved, builtins: scriptBuiltins },
+  // Vue <script setup> compiler macros: available with no import.
+  vue: {
+    reserved: scriptReserved,
+    builtins: [
+      ...scriptBuiltins,
+      "defineProps", "defineEmits", "defineExpose", "withDefaults",
+      "defineOptions", "defineModel", "defineSlots",
+    ],
+  },
+  // Svelte 5 runes: available with no import.
+  svelte: {
+    reserved: scriptReserved,
+    builtins: [
+      ...scriptBuiltins,
+      "$state", "$derived", "$effect", "$props", "$bindable",
+      "$inspect", "$host",
+    ],
+  },
   astro: { reserved: scriptReserved, builtins: scriptBuiltins },
   angular: { reserved: [], builtins: [] },
   cpp: {

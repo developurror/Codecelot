@@ -180,24 +180,40 @@ export function mockForParameter(block: CodeBlock, name: string, fileText = ""):
   const annotation = block.code.match(
     new RegExp(`\\b${escaped}\\s*\\??\\s*:\\s*([A-Za-z_$][\\w$]*(?:<[^>]*>)?(?:\\[\\])?)`),
   )?.[1];
-  const fromType = (type: string): unknown => {
-    if (type.endsWith("[]") || /^Array<|^ReadonlyArray</.test(type)) {
-      const itemType = type.replace(/\[\]$/, "").replace(/^Array<|>$/g, "");
-      return [fromType(itemType)];
+  // seenTypes is the chain of interfaces being expanded, so a
+  // self-referencing type (interface Node { next: Node }) ends in a
+  // stub instead of recursing forever; the depth cap bounds long
+  // chains of distinct types the same way.
+  const maxTypeDepth = 5;
+  const fromType = (
+    type: string, seenTypes: Set<string> = new Set(), depth = 0,
+  ): unknown => {
+    if (type.endsWith("[]") || /^(?:Readonly)?Array</.test(type)) {
+      const itemType = type.replace(/\[\]$/, "").replace(/^(?:Readonly)?Array<|>$/g, "");
+      // A list of a type already being expanded is empty: no children
+      // is the stub that terminates the recursion (children: Node[]).
+      if (seenTypes.has(itemType) || depth >= maxTypeDepth) return [];
+      return [fromType(itemType, seenTypes, depth + 1)];
     }
     if (type === "string") return `mock-${name}`;
     if (type === "number" || type === "bigint") return 1;
     if (type === "boolean") return false;
     if (type === "Date") return "2026-01-01T00:00:00.000Z";
+    // A field of a type already being expanded is the end of the
+    // chain: next: Node becomes null, like a linked list's tail.
+    if (seenTypes.has(type)) return null;
+    if (depth >= maxTypeDepth) return {};
     // Interface/type alias in the same file: fields with their types.
     const shape = fileText.match(
       new RegExp(`\\b(?:interface|type)\\s+${type}\\b[^{]*\\{([^}]*)\\}`),
     )?.[1];
     if (shape) {
       const object: Record<string, unknown> = {};
-      for (const field of shape.matchAll(/([A-Za-z_$][\w$]*)\s*\??\s*:\s*([A-Za-z_$][\w$]*(?:\[\])?)/g)) {
-        object[field[1]] = fromType(field[2]);
+      seenTypes.add(type);
+      for (const field of shape.matchAll(/([A-Za-z_$][\w$]*)\s*\??\s*:\s*([A-Za-z_$][\w$]*(?:<[^>]*>)?(?:\[\])?)/g)) {
+        object[field[1]] = fromType(field[2], seenTypes, depth + 1);
       }
+      seenTypes.delete(type);
       if (Object.keys(object).length) return object;
     }
     return undefined;

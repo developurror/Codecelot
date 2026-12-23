@@ -459,6 +459,9 @@ func (config serverConfig) gitDiff(ctx context.Context, project, path string, st
 	if err != nil {
 		return "", err
 	}
+	if secretFileName(absolutePath) {
+		return fmt.Sprintf("%s looks like a secret file; its diff is not shown.", clean), nil
+	}
 
 	// Untracked (not in the index): git diff has nothing to say, so build
 	// the all-added diff from the file itself.
@@ -519,11 +522,12 @@ func validateGitPaths(repo gitRepo, paths []string, forStaging bool) ([]string, 
 		if clean == "" || clean == "." {
 			return nil, errors.New("missing file path")
 		}
-		if _, err := resolveProjectPath(repo.projectRoot, clean); err != nil {
+		resolved, err := resolveProjectPath(repo.projectRoot, clean)
+		if err != nil {
 			return nil, err
 		}
 		if forStaging {
-			if secretFileName(clean) {
+			if secretFileName(clean) || secretFileName(resolved) {
 				return nil, fmt.Errorf("refused: %s looks like a secret file; it is never staged", clean)
 			}
 			if err := protectedToolPath(clean); err != nil {

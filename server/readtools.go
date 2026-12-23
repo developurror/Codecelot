@@ -170,19 +170,38 @@ func argInt(args map[string]any, key string, fallback, min, max int) int {
 // credential stores. The refusal is shown to the agent, never silent.
 func secretFileName(path string) bool {
 	base := strings.ToLower(filepath.Base(path))
-	if base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env") {
+	if base == ".env" || base == ".envrc" || strings.HasPrefix(base, ".env.") ||
+		strings.HasSuffix(base, ".env") {
 		return true
 	}
-	for _, suffix := range []string{".pem", ".key", ".p12", ".pfx", ".keystore"} {
+	for _, suffix := range []string{".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".ppk", ".kdbx"} {
 		if strings.HasSuffix(base, suffix) {
 			return true
 		}
 	}
-	if strings.HasPrefix(base, "id_rsa") || strings.HasPrefix(base, "id_ed25519") ||
-		strings.HasPrefix(base, "credentials") || base == ".npmrc" || base == ".netrc" {
+	for _, prefix := range []string{"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials", "service-account"} {
+		if strings.HasPrefix(base, prefix) {
+			return true
+		}
+	}
+	switch base {
+	case ".npmrc", ".netrc", ".pgpass", ".git-credentials",
+		"secrets.json", "secret.json", "token.json", "auth.json":
 		return true
 	}
 	return false
+}
+
+// secretToolFile is secretFileName plus the symlink target: a link with
+// an innocent name pointing at .env is still a secret file. Resolving
+// also confines the path to the project; unresolvable means not secret
+// here (the caller's own resolve reports that error).
+func secretToolFile(projectRoot, relative string) bool {
+	if secretFileName(relative) {
+		return true
+	}
+	resolved, err := resolveProjectPath(projectRoot, relative)
+	return err == nil && secretFileName(resolved)
 }
 
 var skippedToolDirs = map[string]bool{
@@ -227,7 +246,7 @@ func toolProjectFiles(projectRoot string) []string {
 }
 
 func readToolFile(projectRoot, relative string) (string, error) {
-	if secretFileName(relative) {
+	if secretToolFile(projectRoot, relative) {
 		return "", fmt.Errorf("refused: %s looks like a secret file; read tools never open those", relative)
 	}
 	absolute, err := resolveProjectPath(projectRoot, relative)
@@ -617,7 +636,7 @@ func (config serverConfig) executeReadTool(ctx context.Context, project, name st
 			if prefix != "" && file != prefix && !strings.HasPrefix(file, prefix+"/") {
 				continue
 			}
-			entries = append(entries, map[string]any{"path": file, "kind": "file", "secret": secretFileName(file)})
+			entries = append(entries, map[string]any{"path": file, "kind": "file", "secret": secretToolFile(projectRoot, file)})
 			if len(entries) >= limit {
 				result.Truncated = true
 				break
@@ -671,7 +690,7 @@ func (config serverConfig) executeReadTool(ctx context.Context, project, name st
 			if prefix != "" && !strings.HasPrefix(file, prefix+"/") && file != prefix {
 				continue
 			}
-			if secretFileName(file) {
+			if secretToolFile(projectRoot, file) {
 				continue
 			}
 			text, err := readToolFile(projectRoot, file)

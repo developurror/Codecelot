@@ -224,11 +224,7 @@ func (config serverConfig) saveCooldownsLocked(cooldowns []modelCooldown) {
 	if err != nil {
 		return
 	}
-	temp := path + ".tmp"
-	if os.WriteFile(temp, append(data, '\n'), 0o600) == nil {
-		_ = os.Chmod(temp, 0o600)
-		_ = os.Rename(temp, path)
-	}
+	_ = writeFileAtomic(path, append(data, '\n'), 0o600)
 }
 
 // activeCooldowns returns unexpired cooldowns, pruning the file as it goes.

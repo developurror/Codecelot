@@ -423,14 +423,7 @@ func (config serverConfig) savePermissionsFor(agentID string, permissions map[st
 	if err != nil {
 		return err
 	}
-	tempPath := path + ".tmp"
-	if err := os.WriteFile(tempPath, append(data, '\n'), 0o600); err != nil {
-		return err
-	}
-	if err := os.Chmod(tempPath, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tempPath, path)
+	return writeFileAtomic(path, append(data, '\n'), 0o600)
 }
 
 func permissionsView(permissions map[string]string) map[string]any {
@@ -1167,6 +1160,11 @@ func readChangeTarget(projectRoot, path string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
+	// The resolved target counts too: a symlink to .env is a secret
+	// file whatever the link itself is called.
+	if secretFileName(absolute) {
+		return "", false, fmt.Errorf("refused: %s looks like a secret file; agent tools never read or write those", path)
+	}
 	content, err := readLimitedFile(absolute)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", false, nil
@@ -1489,20 +1487,14 @@ func (config serverConfig) applyFileChange(ctx context.Context, project, project
 	if err != nil {
 		return readToolResult{}, err
 	}
+	if secretFileName(absolute) {
+		return readToolResult{}, fmt.Errorf("refused: %s looks like a secret file; agent tools never read or write those", change.path)
+	}
 	mode := os.FileMode(0o644)
 	if info, err := os.Stat(absolute); err == nil {
 		mode = info.Mode().Perm()
 	}
-	tempPath := absolute + ".codecelot-tmp"
-	if err := os.WriteFile(tempPath, []byte(change.newText), mode); err != nil {
-		return readToolResult{}, err
-	}
-	if err := os.Chmod(tempPath, mode); err != nil {
-		_ = os.Remove(tempPath)
-		return readToolResult{}, err
-	}
-	if err := os.Rename(tempPath, absolute); err != nil {
-		_ = os.Remove(tempPath)
+	if err := writeFileAtomic(absolute, []byte(change.newText), mode); err != nil {
 		return readToolResult{}, err
 	}
 	// Read back before reporting applied: a write that cannot be
@@ -1818,6 +1810,9 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 				if err != nil {
 					return readToolResult{}, err
 				}
+				if secretFileName(absolute) {
+					return readToolResult{}, fmt.Errorf("refused: %s looks like a secret file; agent tools never read or write those", path)
+				}
 				if err := os.Remove(absolute); err != nil {
 					return readToolResult{}, err
 				}
@@ -2028,6 +2023,9 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 			if len(argv) > 32 {
 				return preparedTool{}, errors.New("argv is limited to 32 words")
 			}
+			if reason := secretTerminalReason(projectRoot, dir, argv, ""); reason != "" {
+				return preparedTool{}, fmt.Errorf("refused: %s, which looks like a secret file; agent tools never read or write those", reason)
+			}
 			timeoutSeconds := argInt(args, "timeoutSeconds", 60, 1, 300)
 			label := strings.Join(argv, " ")
 			class, detail := "", "Runs without a shell inside the agent container. A checkpoint is made first."
@@ -2069,6 +2067,9 @@ func (config serverConfig) prepareAgentTool(ctx context.Context, project, projec
 			return preparedTool{}, errors.New("give either script or command, not both")
 		}
 		if command != "" {
+		if reason := secretTerminalReason(projectRoot, dir, nil, command); reason != "" {
+			return preparedTool{}, fmt.Errorf("refused: %s, which looks like a secret file; agent tools never read or write those", reason)
+		}
 		if reason := terminalFilePrintReason(nil, command); reason != "" {
 			return preparedTool{}, fmt.Errorf(filePrintRedirect, reason)
 		}

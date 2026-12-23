@@ -4,9 +4,10 @@
 
 FROM node:24-alpine AS web-build
 WORKDIR /build
-COPY package.json package-lock.json* ./
-RUN npm install --no-audit --no-fund
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
 COPY index.html vite.config.ts tsconfig.json ./
+COPY public ./public
 COPY src ./src
 RUN npm run build
 

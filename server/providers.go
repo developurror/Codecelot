@@ -198,14 +198,7 @@ func (config serverConfig) saveProviders(providers []storedProvider) error {
 	if err != nil {
 		return err
 	}
-	tempPath := path + ".tmp"
-	if err := os.WriteFile(tempPath, append(data, '\n'), 0o600); err != nil {
-		return err
-	}
-	if err := os.Chmod(tempPath, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tempPath, path)
+	return writeFileAtomic(path, append(data, '\n'), 0o600)
 }
 
 // Model cache: fetched entries + last test, config folder, owner-only.
@@ -233,11 +226,7 @@ func (config serverConfig) saveModelCache(cache map[string]providerModelCache) {
 	if err != nil {
 		return
 	}
-	temp := path + ".tmp"
-	if os.WriteFile(temp, append(data, '\n'), 0o600) == nil {
-		_ = os.Chmod(temp, 0o600)
-		_ = os.Rename(temp, path)
-	}
+	_ = writeFileAtomic(path, append(data, '\n'), 0o600)
 }
 func (config serverConfig) recordModelFetch(id string, entries []providerModelEntry, total int) string {
 	cache := config.loadModelCache()

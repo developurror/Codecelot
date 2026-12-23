@@ -130,5 +130,15 @@ test("registry syntax table covers every language with reserved words", async ()
   assert.ok(languageSyntaxForPath("src/main.rs").syntax.reserved.includes("async"));
   assert.ok(languageSyntaxForPath("Player.cpp").syntax.reserved.includes("sizeof"));
   assert.ok(languageSyntaxForPath("player.gd").syntax.reserved.includes("await"));
+  // Framework macros/runes are builtins only in their own file type.
+  for (const macro of ["defineProps", "defineEmits", "defineExpose", "withDefaults", "defineOptions", "defineModel", "defineSlots"]) {
+    assert.ok(languageSyntaxForPath("src/Card.vue").syntax.builtins.includes(macro), macro);
+    assert.ok(!languageSyntaxForPath("src/card.ts").syntax.builtins.includes(macro), macro);
+  }
+  for (const rune of ["$state", "$derived", "$effect", "$props", "$bindable", "$inspect", "$host"]) {
+    assert.ok(languageSyntaxForPath("src/Card.svelte").syntax.builtins.includes(rune), rune);
+    assert.ok(!languageSyntaxForPath("src/card.ts").syntax.builtins.includes(rune), rune);
+  }
+  assert.ok(languageSyntaxForPath("src/main.zig").syntax.builtins.includes("@import"));
   assert.equal(languageSyntaxForPath("notes.txt"), null);
 });

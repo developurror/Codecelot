@@ -149,12 +149,7 @@ func (config serverConfig) saveQuotaConfig(quotaCfg quotaConfig) error {
 	if err != nil {
 		return err
 	}
-	temp := path + ".tmp"
-	if err := os.WriteFile(temp, append(data, '\n'), 0o600); err != nil {
-		return err
-	}
-	_ = os.Chmod(temp, 0o600)
-	return os.Rename(temp, path)
+	return writeFileAtomic(path, append(data, '\n'), 0o600)
 }
 
 func cleanQuotaText(value string, max int) string {

@@ -48,7 +48,9 @@ func smokeMarker() string {
 // verifyAppBases lists candidate base URLs for one named app URL.
 func verifyAppBases(parsed *url.URL) []string {
 	bases := []string{}
-	if port := parsed.Port(); port != "" {
+	// Never the sidecar port: its preview route would reach the
+	// sidecar control API itself (same refusal as the preview proxy).
+	if port := parsed.Port(); port != "" && port != strconv.Itoa(agentSidecarPort) {
 		bases = append(bases, agentURL()+"/preview/"+port)
 	}
 	for _, candidate := range monitorCandidates(parsed) {

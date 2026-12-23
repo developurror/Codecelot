@@ -14,7 +14,7 @@ func TestAgentPreviewPortGuard(t *testing.T) {
 			t.Errorf("expected %q allowed, got %v", raw, err)
 		}
 	}
-	for _, raw := range []string{"", "0", "80", "1023", "65536", "-1", "5173x", "example.com"} {
+	for _, raw := range []string{"", "0", "80", "1023", "65536", "-1", "5173x", "example.com", "8090"} {
 		if _, err := parseAgentPreviewPort(raw); err == nil {
 			t.Errorf("expected %q refused", raw)
 		}
@@ -22,7 +22,7 @@ func TestAgentPreviewPortGuard(t *testing.T) {
 	if port, ok := agentPreviewHostPort("agent-preview-5173.localhost:18080"); !ok || port != 5173 {
 		t.Errorf("expected host port 5173, got %d %v", port, ok)
 	}
-	for _, host := range []string{"localhost:18080", "agent-preview-80.localhost", "agent-preview-5173.example.com", "evil-agent-preview-5173.localhost"} {
+	for _, host := range []string{"localhost:18080", "agent-preview-80.localhost", "agent-preview-8090.localhost:18080", "agent-preview-5173.example.com", "evil-agent-preview-5173.localhost"} {
 		if _, ok := agentPreviewHostPort(host); ok {
 			t.Errorf("expected host %q refused", host)
 		}
