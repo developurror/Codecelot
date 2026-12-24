@@ -204,10 +204,7 @@ func secretToolFile(projectRoot, relative string) bool {
 	return err == nil && secretFileName(resolved)
 }
 
-var skippedToolDirs = map[string]bool{
-	"node_modules": true, ".git": true, "dist": true, "build": true,
-	"coverage": true, "vendor": true, ".codecelot": true,
-}
+var skippedToolDirs = generatedDirs
 
 var sourceExtensions = map[string]bool{
 	".js": true, ".jsx": true, ".ts": true, ".tsx": true, ".mjs": true,
@@ -223,8 +220,16 @@ func isSourcePath(path string) bool {
 // folders. Returns project-relative slash paths, sorted.
 func toolProjectFiles(projectRoot string) []string {
 	files := []string{}
+	ignore := loadGitignore(projectRoot)
 	_ = filepath.WalkDir(projectRoot, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
+			return nil
+		}
+		relative, relErr := filepath.Rel(projectRoot, path)
+		if relErr == nil && path != projectRoot && ignore.ignored(filepath.ToSlash(relative), entry.IsDir()) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if entry.IsDir() {
@@ -233,7 +238,7 @@ func toolProjectFiles(projectRoot string) []string {
 			}
 			return nil
 		}
-		if relative, err := filepath.Rel(projectRoot, path); err == nil {
+		if relErr == nil {
 			files = append(files, filepath.ToSlash(relative))
 		}
 		if len(files) >= maxListedEntries {

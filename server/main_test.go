@@ -197,6 +197,38 @@ func TestProjectHandlersEndToEnd(t *testing.T) {
 	if strings.Contains(recorder.Body.String(), "left-pad") {
 		t.Fatalf("file list leaked node_modules contents: %s", recorder.Body.String())
 	}
+	// Build caches stay unlisted too: an Angular .angular/cache of
+	// bundled chunks froze the editor when parsed as project code.
+	if err := os.WriteFile(filepath.Join(workspaceRoot, "demo", ".gitignore"), []byte("custom-cache/\n*.gen.js\n!keep.gen.js\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, generated := range []string{".angular/cache/20.1.1/test-ng/vite/deps/@angular_core.js", "dist/test-ng/browser/main.js", ".vite/deps/chunk.js", "custom-cache/chunk.js", "src/app.gen.js", "src/keep.gen.js", "src/bin/Debug/app.dll", ".venv/lib/site-packages/pkg.py"} {
+		full := filepath.Join(workspaceRoot, "demo", filepath.FromSlash(generated))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("export const bundled = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recorder = doRequest(http.MethodGet, "/api/files?project=demo", "")
+	for _, leaked := range []string{".angular", "dist/test-ng", ".vite", "custom-cache", "app.gen.js", "src/bin", ".venv"} {
+		if strings.Contains(recorder.Body.String(), leaked) {
+			t.Fatalf("file list leaked generated folder %s: %s", leaked, recorder.Body.String())
+		}
+	}
+	if !strings.Contains(recorder.Body.String(), "keep.gen.js") {
+		t.Fatalf("file list dropped gitignore-negated keep.gen.js: %s", recorder.Body.String())
+	}
+	if files := toolProjectFiles(filepath.Join(workspaceRoot, "demo")); strings.Contains(strings.Join(files, ","), ".angular") || strings.Contains(strings.Join(files, ","), "custom-cache") {
+		t.Fatalf("tool file scan leaked .angular cache: %v", files)
+	}
+
+	for _, generated := range []string{".angular", "dist", ".vite", "custom-cache", ".venv", ".gitignore", "src/app.gen.js", "src/keep.gen.js", "src/bin"} {
+		if err := os.RemoveAll(filepath.Join(workspaceRoot, "demo", filepath.FromSlash(generated))); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Remove the fixture so src can become the empty folder deleted below;
 	// a folder holding node_modules is not empty and delete must refuse it.
 	if err := os.RemoveAll(filepath.Join(workspaceRoot, "demo", "src", "node_modules")); err != nil {

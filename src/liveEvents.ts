@@ -9,6 +9,7 @@
 import { parseBlocks, type CodeBlock } from "./blocks.ts";
 import { findTypeMismatches } from "./editor.ts";
 import { htmlBodySummary, isHtmlBody } from "./displayValue.ts";
+import { isGeneratedPath } from "./generatedPaths.ts";
 
 export interface LiveRequestEvent {
   id: number;
@@ -68,7 +69,7 @@ export interface LiveFile {
 export function isLiveSourcePath(path: string): boolean {
   if (!/\.(?:js|jsx|ts|tsx|mjs|cjs|vue|svelte)$/i.test(path)) return false;
   if (/\.min\.(?:js|mjs|cjs)$/i.test(path)) return false;
-  return !/(?:^|\/)(?:node_modules|dist|build|coverage|vendor|\.git|\.codecelot)(?:\/|$)/.test(path);
+  return !isGeneratedPath(path);
 }
 
 // buildLiveFiles turns App-shaped project files ({ path, text }) into

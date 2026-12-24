@@ -33,6 +33,7 @@ import {
 
 export type { MockSpec } from "./mocks.ts";
 import { domBlockReason } from "./entryPoints.ts";
+import { isGeneratedPath } from "./generatedPaths.ts";
 
 export interface ProjectFile {
   path: string;
@@ -179,7 +180,7 @@ const isScriptPath = (path: string) => /\.(js|mjs|cjs)$/i.test(path);
 // metadata, minified bundles, and secret-shaped files stay out.
 export function isRuleSourcePath(path: string): boolean {
   const normalized = path.replace(/\\/g, "/");
-  if (/(?:^|\/)(?:node_modules|dist|build|coverage|vendor|\.git|\.codecelot)(?:\/|$)/.test(normalized)) return false;
+  if (isGeneratedPath(normalized)) return false;
   const name = normalized.split("/").pop() ?? "";
   if (/^\.env(?:\.|$)/i.test(name) || /\.(?:pem|key|p12|pfx)$/i.test(name)) return false;
   if (/\.min\.(?:js|mjs|cjs|css)$/i.test(name)) return false;

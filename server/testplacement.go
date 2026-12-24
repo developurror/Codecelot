@@ -149,6 +149,7 @@ func testPlacementIssues(path, code string, inSourceUsed bool, nativeRunner stri
 func projectInSourceVitest(projectRoot string) string {
 	evidence := ""
 	seen := 0
+	ignore := loadGitignore(projectRoot)
 	_ = filepath.WalkDir(projectRoot, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || evidence != "" {
 			if evidence != "" {
@@ -156,9 +157,14 @@ func projectInSourceVitest(projectRoot string) string {
 			}
 			return nil
 		}
+		if relative, relErr := filepath.Rel(projectRoot, path); relErr == nil && path != projectRoot && ignore.ignored(filepath.ToSlash(relative), entry.IsDir()) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if entry.IsDir() {
-			switch entry.Name() {
-			case "node_modules", ".git", "dist", "build", "coverage", "target", ".codecelot":
+			if path != projectRoot && generatedDirs[entry.Name()] {
 				return filepath.SkipDir
 			}
 			return nil
