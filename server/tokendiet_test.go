@@ -61,9 +61,12 @@ func TestTeacherGating(t *testing.T) {
 	if teacherRelevant("fix the delete bug") {
 		t.Fatal("plain bug fix should not drag TEACHER.md in")
 	}
-	for _, hint := range []string{"teacher mode teach learn build a todo app", "teach me how routes work", "I want to learn this codebase", "walk me through it step by step"} {
-		if !teacherRelevant(hint) {
-			t.Fatalf("TEACHER should ride %q", hint)
+	if !teacherRelevant("teacher mode teach learn build a todo app") {
+		t.Fatal("TEACHER should ride a teacher-mode turn")
+	}
+	for _, hint := range []string{"teach me how routes work", "I want to learn this codebase", "walk me through it step by step"} {
+		if teacherRelevant(hint) {
+			t.Fatalf("TEACHER must not ride %q while teacher mode is off", hint)
 		}
 	}
 }

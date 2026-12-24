@@ -523,19 +523,20 @@ paths only): a proposal writes nothing until the user accepts it in
 chat, and accepting checkpoints first, like every agent write.
 
 Teacher mode is a switch in Chat (mirrored in Settings ▸ Agent),
-off by default and persisted with settings. On, direct chat sends
+off by default and persisted with settings. `TEACHER.md` is off by
+default too; turning teacher mode on loads it (its Skills switch
+mirrors the mode) and turning it off unloads it — asking to learn
+in a message does not load it while the switch is off, so off
+costs no tokens and adds no context. On, direct chat sends
 `teacherMode: true`: the server folds a marker into the relevance
-hint so bundled `TEACHER.md` loads, adds a short teacher contract
-to the system prompt (so it holds even if the skill is switched
-off in Skills), and the completion gate lets a reply labelled
-"Your turn:" end the turn with practice items still open — only
-when nothing is unverified; a failed check or unverified edit
+hint so `TEACHER.md` loads, adds a teach-first contract to the
+system prompt, and refuses mutating tools that turn (read/check
+tools stay, so inspection and verification are unchanged) unless
+the user says "just do it". The completion gate lets a reply
+labelled "Your turn:" end the turn — the lesson is the work, even
+when it mentions "done" — but an unverified edit or a failed check
 still bounces. Harness turns carry the same contract plus the
-bundled text (hint-gated server-side), and a written `TEACHER.md`
-copy is only named for reading on teacher/learn turns. Asking to
-learn/teach in the message also loads the skill without the
-switch. Off and not asked, TEACHER.md never rides and costs no
-tokens.
+bundled text (hint-gated server-side).
 
 ## History: undo, timeline, and Git
 

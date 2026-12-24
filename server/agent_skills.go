@@ -8,7 +8,7 @@ package main
 // enabled by default, usable without writing anything: CODECELOT.md
 // (how to work in the editor), RULE.md (clean, safe, fast code
 // and effective rules), TDD.md (tests and rules first), and TEACHER.md
-// (teacher mode: teach while building; gated to teacher/learn turns
+// (teacher mode: teach while building; gated to teacher-mode turns
 // so it costs nothing while the mode is off). Writing a copy creates a real file beside
 // its bundled entry; bundled and copy form one group per skill, so
 // only one version of each loads with chat. Enabled skills are what
@@ -320,7 +320,7 @@ func normalizeBundledGroups(files []agentSkillFile) {
 
 // agentSkillsFor lists one project's skills with toggle state. The
 // bundled skills always lead the list as virtual entries, enabled
-// by default; a written copy (or a legacy SKILLS.md holding exactly
+// by default except TEACHER.md (off until teacher mode turns on); a written copy (or a legacy SKILLS.md holding exactly
 // the editor skill text) is listed beside its bundled entry. Only
 // one member of each group is enabled at a time.
 func (config serverConfig) agentSkillsFor(project, projectRoot string) []agentSkillFile {
@@ -333,6 +333,8 @@ func (config serverConfig) agentSkillsFor(project, projectRoot string) []agentSk
 	for index := range files {
 		if enabled, known := toggles[files[index].Path]; known {
 			files[index].Enabled = enabled
+		} else if files[index].Path == bundledTeacherPath {
+			files[index].Enabled = false // teacher copy: off by default
 		}
 		if def, isBundled := bundledSkillByPath(files[index].Path); isBundled {
 			files[index].Copy = true
@@ -358,7 +360,7 @@ func (config serverConfig) agentSkillsFor(project, projectRoot string) []agentSk
 	}
 	bundledEntries := []agentSkillFile{}
 	for _, def := range bundledSkillDefs() {
-		enabled := true
+		enabled := def.Group != "teacher"
 		if toggled, known := toggles[def.ID]; known {
 			enabled = toggled
 		} else if def.Group == "codecelot" && legacyCopy >= 0 {
@@ -651,6 +653,9 @@ func (config serverConfig) handleAgentSkillToggle(response http.ResponseWriter, 
 			}
 		}
 		for _, file := range current {
+			if file.Group == "teacher" {
+				continue // TEACHER.md follows teacher mode, not load-all
+			}
 			if isBundledGroup(file) {
 				projectToggles[file.ID] = body.Enabled && file.ID == groupChoices[file.Group]
 			} else {

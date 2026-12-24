@@ -1740,8 +1740,16 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 		clearAgentResume(body.Project)
 	}
 	systemPrompt := systemPromptForMode(relevanceHint, toolsEnabled)
-	if body.TeacherMode {
-		systemPrompt += "\n\nTeacher mode is on: teach while building. Small steps in this project, simple to complex; name the step and why in plain language, let the user try first, hint before answering, summarise docs honestly (never invent an API), check the step together, and end with one clear next action labelled \"Your turn:\". If the user says just do it, do it and explain briefly after. Reliability is unchanged: anything you write still gets verified."
+	teacherTeachFirst := body.TeacherMode && !teacherJustDoIt(body.Messages)
+	if body.TeacherMode && !teacherTeachFirst {
+		systemPrompt += "\n\nTeacher mode is on, and the user said just do it: do the work yourself, verify it as always, then explain briefly what you did and why."
+	} else if teacherTeachFirst {
+		systemPrompt += "\n\nTeacher mode is on: teach first, do not do the task. Inspect with read tools if needed, then reply with one small step in plain language (name the step and why, the exact file/block to touch, what working looks like) and end with exactly one next action labelled \"Your turn:\". Do not edit, write, propose, or run commands that change the project this turn — those tools are refused; the user tries first, hints come before answers. Reliability is unchanged: anything written still gets verified, and checking the user's attempt with tests/rules is welcome."
+		for name := range toolNames {
+			if teacherMutatingTool(name) {
+				delete(toolNames, name)
+			}
+		}
 	}
 	if toolsEnabled {
 		systemPrompt += "\n\nTool policy: the user's allow/ask/deny table decides what runs; writes/commands checkpoint first; secret files always refused. Verify after the last edit and name the checkpoint when you changed something."
@@ -2193,7 +2201,7 @@ candidateLoop:
 				if _, structuredProposals, ok := parseStructuredReply(replyText); ok {
 					replyProposals = structuredProposals
 				}
-				problems := gateProblemsRequired(body.Project, replyText, len(toolProposals)+len(replyProposals), taskLikeRequest(body.Messages), lastToolFailed, body.TeacherMode, body.RequireProposal)
+				problems := gateProblemsRequired(body.Project, replyText, len(toolProposals)+len(replyProposals), taskLikeRequest(body.Messages), lastToolFailed, teacherTeachFirst, body.RequireProposal)
 				if len(problems) > 0 && onlyVerifyOpen(body.Project) {
 					// Only proof remains: run verify_app server-side
 					// instead of bouncing the model into another
@@ -2208,7 +2216,7 @@ candidateLoop:
 								"status": map[bool]string{true: "failed", false: "completed"}[result.Status == "failed"],
 								"detail": result.Summary,
 							})
-							problems = gateProblemsRequired(body.Project, replyText, len(toolProposals)+len(replyProposals), taskLikeRequest(body.Messages), false, body.TeacherMode, body.RequireProposal)
+							problems = gateProblemsRequired(body.Project, replyText, len(toolProposals)+len(replyProposals), taskLikeRequest(body.Messages), false, teacherTeachFirst, body.RequireProposal)
 						}
 					}
 				}
@@ -2308,7 +2316,17 @@ candidateLoop:
 					var result readToolResult
 					var toolErr error
 					handled := false
-					if call.Name == "find_tools" && argsErr == nil {
+					if teacherTeachFirst && teacherMutatingTool(call.Name) {
+						// Teach-first: the user tries the step before
+						// the agent changes anything. Refuse plainly so
+						// the model teaches instead of retrying edits.
+						encoded, _ := json.Marshal(map[string]any{"error": "teacher mode: " + call.Name + " is refused this turn — teach one small step and end with \"Your turn:\" so the user tries first (they can say just do it to waive this)"})
+						content = string(encoded)
+						event["status"] = "failed"
+						event["detail"] = "teacher mode: teach first, user tries the step"
+						lastToolFailed = true
+						handled = true
+					} else if call.Name == "find_tools" && argsErr == nil {
 						query, _ := arguments["query"].(string)
 						found := findTools(query)
 						for _, name := range found {
@@ -2580,7 +2598,7 @@ candidateLoop:
 		blocked := false
 		var problems []string
 		if toolsEnabled && (report.Edits > 0 || len(report.Plan) > 0 || taskLikeRequest(body.Messages) || body.RequireProposal) {
-			problems = gateProblemsRequired(body.Project, cleanReply, len(proposals), taskLikeRequest(body.Messages), lastToolFailed, body.TeacherMode, body.RequireProposal)
+			problems = gateProblemsRequired(body.Project, cleanReply, len(proposals), taskLikeRequest(body.Messages), lastToolFailed, teacherTeachFirst, body.RequireProposal)
 			// A permission denial the answer acknowledges ends the
 			// turn Blocked: not Incomplete (Continue would retry
 			// what the user refused) and never Verified.

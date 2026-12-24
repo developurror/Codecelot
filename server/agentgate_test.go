@@ -194,6 +194,31 @@ func TestTeacherModeHandsTurnToUser(t *testing.T) {
 	if !strings.Contains(strings.Join(problems, "; "), "no passing check") {
 		t.Fatalf("unverified edit must bounce in teacher mode: %v", problems)
 	}
+	// The live failure shape: a teaching reply mentioning "done"
+	// with no edits and no plan must end the turn, not bounce the
+	// agent into doing the task itself.
+	resetAgentWork("demo")
+	lesson := "When a todo is checked as done, its title gets the .done class. Your turn: add a colour rule for .todo-item.done .todo-title in styles.css."
+	if problems := gateProblems("demo", lesson, 0, true, false, true); len(problems) != 0 {
+		t.Fatalf("teaching reply should end the turn: %v", problems)
+	}
+	// No hand-off in teacher mode bounces once, naming Your turn.
+	problems = gateProblems("demo", "I changed the colour for you.", 0, true, false, true)
+	if !strings.Contains(strings.Join(problems, "; "), "Your turn:") {
+		t.Fatalf("teacher reply without hand-off must bounce: %v", problems)
+	}
+	if !teacherJustDoIt([]chatMessage{{Role: "user", Content: "just do it"}}) ||
+		teacherJustDoIt([]chatMessage{{Role: "user", Content: "make the title green"}}) {
+		t.Fatal("just-do-it detection wrong")
+	}
+	if !teacherMutatingTool("edit_file") || teacherMutatingTool("run_tests") || teacherMutatingTool("read_file") {
+		t.Fatal("teacher mutating-tool set wrong")
+	}
+	resetAgentWork("demo")
+	if _, err := setAgentPlan("demo", []any{"explain routes"}); err != nil {
+		t.Fatal(err)
+	}
+	recordAgentEdit("demo")
 	// A failed check still bounces too.
 	recordAgentVerify("demo", "run_tests", readToolResult{
 		Summary: "0/1 tests passed",

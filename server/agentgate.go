@@ -71,6 +71,35 @@ func teacherHandsTurn(reply string) bool {
 	return strings.Contains(strings.ToLower(reply), "your turn")
 }
 
+// teacherJustDoItPattern: the user explicitly waives the lesson for
+// this turn, so the agent may do the work itself (and explain after).
+var teacherJustDoItPattern = regexp.MustCompile(`(?i)\b(just do it|do it for me|just show me|show me the (code|answer|solution)|go ahead and (do|fix|apply|make)|apply it for me)\b`)
+
+// teacherJustDoIt reports the last user message waiving teach-first.
+func teacherJustDoIt(messages []chatMessage) bool {
+	for index := len(messages) - 1; index >= 0; index-- {
+		if messages[index].Role == "user" {
+			return teacherJustDoItPattern.MatchString(messages[index].Content)
+		}
+	}
+	return false
+}
+
+// teacherMutatingTool reports a tool that changes the project (or
+// proposes the change). In teach-first turns these are refused: the
+// user tries the step first. Read/check tools stay available, so
+// inspection and verification are unchanged.
+func teacherMutatingTool(name string) bool {
+	switch name {
+	case "edit_file", "write_file", "delete_file", "apply_change",
+		"propose_change", "propose_skill_change", "run_command",
+		"run_terminal_command", "install_project", "restore_checkpoint",
+		"git_stage", "git_unstage", "git_commit", "git_branch", "git_init":
+		return true
+	}
+	return false
+}
+
 // replyAcknowledgesBlocker reports a final answer naming the
 // blocker (or a blocked plan item whose evidence does). A denial
 // the model ignores while claiming done still bounces; one it
@@ -118,6 +147,26 @@ func gateProblems(project, reply string, proposals int, taskLike, lastToolFailed
 func gateProblemsRequired(project, reply string, proposals int, taskLike, lastToolFailed, teacher, requireProposal bool) []string {
 	report := agentWorkReport(project)
 	problems := []string{}
+	if teacher && !requireProposal {
+		// Teach-first turn (the caller excludes "just do it"): the
+		// lesson is the work. A reply handing the step to the user
+		// ends the turn even when it mentions "done" (the live
+		// failure: "when a todo is checked as done" read as a done
+		// claim with no edits, the gate bounced, and the agent did
+		// the task itself). Only verification still gates: an
+		// unverified edit or a failed check bounces as always.
+		for _, problem := range report.Problems {
+			if strings.Contains(problem, "no passing check") ||
+				strings.Contains(problem, "the last check did not pass") {
+				problems = append(problems, problem)
+			}
+		}
+		if !teacherHandsTurn(reply) {
+			problems = append(problems,
+				"teacher mode: teach one small step first and end with exactly one next action labelled \"Your turn:\" for the user to try; do not do the task for them")
+		}
+		return problems
+	}
 	if report.PermissionDenied != "" && replyAcknowledgesBlocker(reply, report) {
 		// Blocked is terminal for the refused work. Independent
 		// items still open (todo/doing, not blocked) are the only
@@ -144,10 +193,6 @@ func gateProblemsRequired(project, reply string, proposals int, taskLike, lastTo
 				". Do not edit or re-run checks; update_plan each open item done with the verification evidence, then finish")
 	} else if report.Edits > 0 || len(report.Plan) > 0 {
 		for _, problem := range report.Problems {
-			if teacher && teacherHandsTurn(reply) && report.Verified &&
-				strings.HasPrefix(problem, "plan item ") {
-				continue // the open item is the user's practice step
-			}
 			problems = append(problems, problem)
 		}
 	}

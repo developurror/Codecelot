@@ -161,7 +161,7 @@ func TestProposeSkillChangeTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list_skills: %v", err)
 	}
-	if !strings.Contains(result.Summary, "5 agent skills, 5 enabled") {
+	if !strings.Contains(result.Summary, "5 agent skills, 4 enabled") {
 		t.Fatalf("list_skills summary: %s", result.Summary)
 	}
 }
@@ -248,11 +248,18 @@ func TestBundledSkillCopyAndLoadAll(t *testing.T) {
 		t.Fatalf("individual toggle wrong: %+v", skills)
 	}
 
-	// Load all on flips them back on.
+	// Load all on flips them back on — except TEACHER.md, which
+	// follows teacher mode and stays off.
 	recorder = doProviderRequest(handler, http.MethodPost, "/api/skills/toggle",
 		`{"project":"demo","all":true,"enabled":true}`)
 	skills = skillListFromBody(t, recorder.Body.String())
 	for _, skill := range skills {
+		if skill.Group == "teacher" {
+			if skill.Enabled {
+				t.Fatalf("load all on enabled %s; teacher follows teacher mode", skill.ID)
+			}
+			continue
+		}
 		if !skill.Enabled {
 			t.Fatalf("load all on left %s disabled", skill.ID)
 		}

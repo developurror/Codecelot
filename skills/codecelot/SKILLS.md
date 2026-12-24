@@ -71,7 +71,7 @@ Use these instead of asking the user to paste context:
 - Project and recovery state: `project_status`, `list_checkpoints`,
   `file_history`.
 - Git, local only: `git_status`, `git_diff`, `git_log`.
-- Agent instructions: `list_skills`, then `read_file` for a written skill (bundled `CODECELOT.md`/`RULE.md`/`TDD.md`/`TEACHER.md` are already in your instructions when enabled; TEACHER.md only on teacher/learn turns).
+- Agent instructions: `list_skills`, then `read_file` for a written skill (bundled `CODECELOT.md`/`RULE.md`/`TDD.md`/`TEACHER.md` are already in your instructions when enabled; TEACHER.md off by default, only while teacher mode is on).
 - Proof: `proof_obligation` exports SMT-LIB; exporting is not proving.
 
 Secret files (`.env`, keys, credential stores) are always refused.
@@ -294,7 +294,7 @@ them all, keeping one version per bundled group. Bundled skills
 are always listed as `CODECELOT.md`, `RULE.md`, `TDD.md`, and
 `TEACHER.md` (bundled), enabled by default, loading as-is with no
 project file. TEACHER.md is teacher mode (teach while building,
-user tries first) and only loads on teacher/learn turns.
+user tries first) is off by default, and only loads while teacher mode is on.
 Writing a copy creates an editable file beside its bundled entry;
 only one version of each loads. Direct chat adds enabled skills
 to instructions; harness prompt carries bundled text and names

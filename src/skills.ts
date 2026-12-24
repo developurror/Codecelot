@@ -68,6 +68,9 @@ function groupKey(file: AgentSkillFile): string {
 // allSkillsLoaded drives the Load all skills switch. Each bundled
 // group counts as loaded when exactly one member is on.
 export function allSkillsLoaded(files: AgentSkillFile[]): boolean {
+  // TEACHER.md follows teacher mode, not load-all: it is off by
+  // default and only loads while teacher mode is on.
+  files = files.filter((file) => groupKey(file) !== "teacher" || !isBundledGroup(file));
   if (files.length === 0) return false;
   const groups = new Map<string, AgentSkillFile[]>();
   for (const file of files.filter(isBundledGroup)) {

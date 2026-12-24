@@ -168,8 +168,9 @@ func TestBundledEditorSkillServedAndInSync(t *testing.T) {
 }
 
 // The bundled TEACHER.md skill is listed beside the other bundled
-// skills, viewable, in sync, and gated: it loads only on
-// teacher/learn turns, never on an ordinary build turn.
+// skills, viewable, in sync, off by default, and gated: it loads
+// only while teacher mode is on, never on an ordinary build turn
+// or a learn-worded one.
 func TestBundledTeacherSkillListedGatedAndInSync(t *testing.T) {
 	handler, workspaceRoot := skillsTestHandler(t)
 	project := filepath.Join(workspaceRoot, "demo")
@@ -177,7 +178,7 @@ func TestBundledTeacherSkillListedGatedAndInSync(t *testing.T) {
 	recorder := doProviderRequest(handler, http.MethodGet, "/api/skills?project=demo", "")
 	skills := skillListFromBody(t, recorder.Body.String())
 	teacher := skillByID(t, skills, bundledTeacherID)
-	if teacher.Path != "TEACHER.md" || !teacher.Enabled || !teacher.Bundled || teacher.Written || teacher.Group != "teacher" {
+	if teacher.Path != "TEACHER.md" || teacher.Enabled || !teacher.Bundled || teacher.Written || teacher.Group != "teacher" {
 		t.Fatalf("bundled teacher skill wrong: %+v", teacher)
 	}
 	recorder = doProviderRequest(handler, http.MethodGet,
@@ -209,6 +210,10 @@ func TestBundledTeacherSkillListedGatedAndInSync(t *testing.T) {
 	loaded := config.loadProjectSkillsFor("demo", "build a todo app with rules and tests")
 	if strings.Contains(loaded.Text, "Teacher mode: build it together") {
 		t.Fatalf("teacher skill loaded on an ordinary build turn: %+v", loaded.Files)
+	}
+	loaded = config.loadProjectSkillsFor("demo", "teach me, I want to learn")
+	if strings.Contains(loaded.Text, "Teacher mode: build it together") {
+		t.Fatalf("teacher skill loaded on a learn-worded turn with mode off: %+v", loaded.Files)
 	}
 	loaded = config.loadProjectSkillsFor("demo", "teacher mode teach learn build a todo app")
 	if !strings.Contains(loaded.Text, "Teacher mode: build it together") ||
