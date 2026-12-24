@@ -27,7 +27,7 @@ type nativeSuite struct {
 }
 
 var nativeRunnerLabels = map[string]string{
-	"vitest": "Vitest", "jest": "Jest", "pytest": "pytest",
+	"vitest": "Vitest", "jest": "Jest", "angular": "Angular (ng test)", "pytest": "pytest",
 	"go": "go test", "cargo": "cargo test", "custom": "Custom command",
 }
 
@@ -37,6 +37,8 @@ func nativeCommand(runner string) []string {
 		return []string{"npx", "--no-install", "vitest", "run"}
 	case "jest":
 		return []string{"npx", "--no-install", "jest", "--ci"}
+	case "angular":
+		return angularTestCommand("")
 	case "pytest":
 		return []string{"python3", "-m", "pytest", "-q"}
 	case "go":
@@ -45,6 +47,37 @@ func nativeCommand(runner string) []string {
 		return []string{"cargo", "test"}
 	}
 	return []string{}
+}
+
+// angularTestCommand is ng test run once, never watch mode: plain
+// ng test waits forever in the container. Karma also needs the
+// headless browser the agent image ships (CHROME_BIN).
+func angularTestCommand(builder string) []string {
+	command := []string{"npx", "--no-install", "ng", "test", "--watch=false"}
+	if strings.Contains(strings.ToLower(builder), "karma") {
+		command = append(command, "--browsers=ChromeHeadless")
+	}
+	return command
+}
+
+// angularTestBuilder reads the test builder from angular.json text.
+func angularTestBuilder(text string) string {
+	var parsed struct {
+		Projects map[string]struct {
+			Architect map[string]struct {
+				Builder string `json:"builder"`
+			} `json:"architect"`
+		} `json:"projects"`
+	}
+	if json.Unmarshal([]byte(text), &parsed) != nil {
+		return ""
+	}
+	for _, project := range parsed.Projects {
+		if builder := project.Architect["test"].Builder; builder != "" {
+			return builder
+		}
+	}
+	return ""
 }
 
 var (
@@ -118,6 +151,17 @@ func detectNativeSuites(projectRoot string) []nativeSuite {
 			add("jest", dir, base)
 		case base == "pytest.ini":
 			add("pytest", dir, base)
+		case base == "angular.json":
+			builder := angularTestBuilder(readConfig(path))
+			evidence := "angular.json in project"
+			if builder != "" {
+				evidence = "angular.json test builder: " + builder
+			}
+			add("angular", dir, evidence)
+			if suite, exists := suites["angular:"+dir]; exists {
+				suite.Command = angularTestCommand(builder)
+				suites["angular:"+dir] = suite
+			}
 		case base == "go.mod":
 			add("go", dir, base)
 		case base == "Cargo.toml":

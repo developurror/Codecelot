@@ -590,6 +590,7 @@ interface CliCatalogEntry {
 
 const cliCatalog: CliCatalogEntry[] = [
   { id: "angular", label: "Angular CLI", binary: "ng", detail: "ng serve / ng build / ng generate", npmPackage: "@angular/cli", files: ["angular.json"], deps: ["@angular/cli", "@angular/core"], scriptPattern: /\bng\s+(serve|build|test)\b/, versionFrom: ["@angular/cli", "@angular/core"] },
+  { id: "angular-language-server", label: "Angular language server", binary: "ngserver", detail: "template diagnostics/completion for Angular majors newer than the bundled 17-22", npmPackage: "@angular/language-server", files: ["angular.json"], deps: ["@angular/core"], versionFrom: ["@angular/core"] },
   { id: "vite", label: "Vite", binary: "vite", detail: "vite dev server and build", npmPackage: "vite", files: ["vite.config.ts", "vite.config.js", "vite.config.mjs"], deps: ["vite"], scriptPattern: /\bvite\b/ },
   { id: "next", label: "Next.js", binary: "next", detail: "next dev / next build", npmPackage: "next", files: ["next.config.ts", "next.config.js", "next.config.mjs"], deps: ["next"], scriptPattern: /\bnext\s+(dev|build|start)\b/ },
   { id: "nuxt", label: "Nuxt", binary: "nuxt", detail: "nuxt dev / nuxt build", npmPackage: "nuxt", files: ["nuxt.config.ts", "nuxt.config.js"], deps: ["nuxt"], scriptPattern: /\bnuxt\s+(dev|build)\b/ },

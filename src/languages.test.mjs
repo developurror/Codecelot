@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   frameworkCatalog, languageGroups, languagePreviewGroups, languages, languageForPath,
-  languageDetected, resolveLanguage, sanitizeLanguageSettings,
+  detectedProjectLanguage, languageDetected, resolveLanguage, sanitizeLanguageSettings,
   withFileLanguage, withProjectLanguage,
 } from "./languages.ts";
 import { exampleForFramework, exampleForLanguage } from "./languageExamples.ts";
@@ -141,4 +141,19 @@ test("registry syntax table covers every language with reserved words", async ()
   }
   assert.ok(languageSyntaxForPath("src/main.zig").syntax.builtins.includes("@import"));
   assert.equal(languageSyntaxForPath("notes.txt"), null);
+});
+
+test("angular project: component and template default to Angular", () => {
+  const paths = ["angular.json", "package.json", "tsconfig.json",
+    "src/app/tab/tab-component.ts", "src/app/tab/tab-component.html"];
+  assert.equal(languageForPath("src/app/tab/tab-component.ts", paths)?.id, "angular");
+  assert.equal(languageForPath("src/app/tab/tab-component.html", paths)?.id, "angular");
+  assert.equal(languageForPath("src/app/tab/tab-component.ts")?.id, "typescript");
+  assert.equal(detectedProjectLanguage(paths)?.id, "angular");
+  assert.equal(detectedProjectLanguage(["tsconfig.json"])?.id, "typescript");
+  const resolved = resolveLanguage(
+    { autoDetect: true, projects: {} }, "test-ng",
+    "src/app/tab/tab-component.ts", paths);
+  assert.equal(resolved.language?.id, "angular");
+  assert.equal(resolved.source, "auto");
 });

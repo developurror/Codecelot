@@ -10,6 +10,21 @@ image with compile-database detection, and GDScript over TCP to a
 running Godot (host.docker.internal:6005, honest unreachable state).
 Verified: ngserver template diagnostics/completion against a minimal
 Angular 22 project, fake-Godot TCP session, routing/version tests.
+
+Update 2026-12-24 (P2-9 Angular): `angular.json` makes Angular the
+detected project default; component `.ts` and template `.html` both
+resolve to Angular in Settings. Behind that, two sessions run:
+ngserver for templates (diagnostics, template completion, rename
+into the component) and the TypeScript server with the
+`@angular/language-service` plugin for component code (`this.`
+completion, hover, rename into the template). ngserver only reads
+its own Angular major, so the agent image bundles majors 17-22 side
+by side and picks the one matching the project's `@angular/core`;
+newer majors install from Build ▸ Framework / language CLIs
+("Angular language server"). Verified against a minimal Angular
+20.1 project: template error diagnostics, template completion,
+`this.` completion, and rename covering component + template.
+Rename in the editor previews every file/line before applying.
 Not yet: TextMate/tree-sitter grammars, Vue tsserver bridge, React
 graph polish, Unreal database/host decision, DAP.
 

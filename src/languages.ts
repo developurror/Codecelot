@@ -46,12 +46,12 @@ export const languages: LanguageSupport[] = [
     needs: "agent container; bundled 2.x standalone server, project types", dap: "js-debug (planned)", status: "bundled",
   },
   {
-    id: "angular", label: "Angular templates",
+    id: "angular", label: "Angular",
     category: "TypeScript / JavaScript", framework: "Angular",
-    extensions: [".html"], languageId: "html",
+    extensions: [".ts", ".html"], languageId: "typescript",
     serverKind: "angular", server: "@angular/language-server (ngserver)",
     licence: "MIT", detect: ["angular.json"],
-    needs: "Angular project with dependencies installed; server major must match @angular/core", dap: "js-debug (planned)", status: "bundled",
+    needs: "Angular project with dependencies installed; component .ts uses TypeScript server + Angular plugin, template .html uses ngserver, bundled majors 17-22", dap: "js-debug (planned)", status: "bundled",
   },
   {
     id: "cpp", label: "C / C++",
@@ -390,7 +390,7 @@ export const languageSyntax: Record<string, LanguageSyntax> = {
     ],
   },
   astro: { reserved: scriptReserved, builtins: scriptBuiltins },
-  angular: { reserved: [], builtins: [] },
+  angular: { reserved: scriptReserved, builtins: scriptBuiltins },
   cpp: {
     reserved: [
       "alignas", "alignof", "asm", "auto", "bool", "break", "case", "catch",
@@ -665,9 +665,14 @@ export function languageForPath(
   if (base === "dockerfile" || base.startsWith("dockerfile.")) {
     return languages.find((language) => language.id === "dockerfile") ?? null;
   }
+  const angularProject = projectPaths.some((entry) => entry.split("/").pop() === "angular.json");
+  if (angularProject && /\.(ts|html?)$/.test(lower)) {
+    // Component and template share one ngserver session, so rename,
+    // references, diagnostics, and completion see both sides.
+    return languages.find((language) => language.id === "angular") ?? null;
+  }
   if (/\.html?$/.test(lower)) {
-    const angular = projectPaths.some((entry) => entry.split("/").pop() === "angular.json");
-    return languages.find((language) => language.id === (angular ? "angular" : "html")) ?? null;
+    return languages.find((language) => language.id === "html") ?? null;
   }
   // Plain language before framework sharing an extension (.css before
   // Tailwind, .cpp before any framework entry).
@@ -694,6 +699,33 @@ export function languageSyntaxForPath(
 export function languageDetected(language: LanguageSupport, projectPaths: string[]): boolean {
   const names = new Set(projectPaths.map((entry) => entry.split("/").pop() ?? ""));
   return language.detect.some((marker) => names.has(marker));
+}
+
+// detectedProjectLanguage names the project-level default from marker
+// files, most specific framework first. Settings shows it as the
+// auto-detect default instead of a plain extension guess.
+export function detectedProjectLanguage(projectPaths: string[]): LanguageSupport | null {
+  const names = new Set(projectPaths.map((entry) => entry.split("/").pop() ?? ""));
+  const markers: [string, string][] = [
+    ["angular.json", "angular"],
+    ["svelte.config.js", "svelte"], ["svelte.config.ts", "svelte"],
+    ["astro.config.mjs", "astro"], ["astro.config.ts", "astro"], ["astro.config.js", "astro"],
+    ["project.godot", "gdscript"],
+    ["go.mod", "go"], ["Cargo.toml", "rust"],
+    ["pyproject.toml", "python"], ["requirements.txt", "python"],
+    ["composer.json", "php"], ["Gemfile", "ruby"], ["pubspec.yaml", "dart"],
+    ["Package.swift", "swift"], ["mix.exs", "elixir"],
+  ];
+  for (const [marker, id] of markers) {
+    if (names.has(marker)) return languages.find((language) => language.id === id) ?? null;
+  }
+  if ([...names].some((name) => name.endsWith(".csproj") || name.endsWith(".sln"))) {
+    return languages.find((language) => language.id === "csharp") ?? null;
+  }
+  if (names.has("tsconfig.json")) {
+    return languages.find((language) => language.id === "typescript") ?? null;
+  }
+  return null;
 }
 
 export const noLanguageId = "none";

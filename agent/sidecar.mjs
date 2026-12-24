@@ -110,14 +110,20 @@ function projectDir(name) {
 // Returns { code, stdout, stderr }.
 function runCommand(argv, cwd, timeoutMs = 60000) {
   return new Promise((resolve) => {
-    const child = spawn(argv[0], argv.slice(1), { cwd, env: childEnv(localBinDirs(cwd, cwd)) });
+    // Own process group: a timed-out ng test must take its Karma and
+    // browser children with it, or they linger holding ports/files.
+    const child = spawn(argv[0], argv.slice(1), { cwd, env: childEnv(localBinDirs(cwd, cwd)), detached: true });
     let stdout = "";
     let stderr = "";
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+    }, timeoutMs);
     child.stdout.on("data", (chunk) => { if (stdout.length < maxOutputBytes) stdout += chunk; });
     child.stderr.on("data", (chunk) => { if (stderr.length < maxOutputBytes) stderr += chunk; });
     child.on("error", (error) => { clearTimeout(timer); resolve({ code: -1, stdout, stderr: stderr + String(error.message) }); });
-    child.on("close", (code) => { clearTimeout(timer); resolve({ code: code ?? -1, stdout: stdout.slice(0, maxOutputBytes), stderr: stderr.slice(0, maxOutputBytes) }); });
+    child.on("close", (code) => { clearTimeout(timer); resolve({ code: code ?? -1, timedOut, stdout: stdout.slice(0, maxOutputBytes), stderr: (timedOut ? `${stderr}\n[codecelot] command timed out after ${Math.round(timeoutMs / 1000)}s and was stopped (whole process group).` : stderr).slice(0, maxOutputBytes) }); });
   });
 }
 
@@ -1075,7 +1081,7 @@ const maxPreviewEvents = 400;
 // page's heartbeat, so the UI can say armed/waiting/connected instead
 // of guessing. Memory only, like the events themselves.
 const captureState = new Map();
-const interceptorVersion = 4;
+const interceptorVersion = 5;
 function captureEntry(port) {
   let entry = captureState.get(port);
   if (!entry) {
@@ -1116,7 +1122,7 @@ function recordPreviewEvent(method, appPath, status, port, startedAt, source = "
   // The browser interceptor and the proxy can both see one API call
   // (relative /api through Vite's own proxy); keep one copy, merging
   // captured bodies into it when the browser report carries them.
-  const duplicate = bodies?.kind === "runtime" ? null : previewEvents.slice(-30).find((entry) =>
+  const duplicate = bodies?.kind === "runtime" || bodies?.kind === "interaction" ? null : previewEvents.slice(-30).find((entry) =>
     entry.kind !== "runtime" && entry.source !== source && entry.method === method && entry.path === appPath &&
     entry.status === status && Date.now() - Date.parse(entry.at) < 5000);
   if (duplicate) {
@@ -1152,6 +1158,10 @@ function recordPreviewEvent(method, appPath, status, port, startedAt, source = "
     ...(bodies?.requestBodyMalformed ? { requestBodyMalformed: true } : {}),
     ...(bodies?.responseBodyMalformed ? { responseBodyMalformed: true } : {}),
     ...(bodies?.kind ? { kind: bodies.kind } : {}),
+    ...(bodies?.interactionType ? { interactionType: bodies.interactionType } : {}),
+    ...(bodies?.targetTag ? { targetTag: bodies.targetTag } : {}),
+    ...(bodies?.targetText ? { targetText: bodies.targetText } : {}),
+    ...(bodies?.targetHref ? { targetHref: bodies.targetHref } : {}),
     ...(bodies?.runtimeKind ? { runtimeKind: bodies.runtimeKind } : {}),
     ...(bodies?.message ? { message: bodies.message } : {}),
     ...(bodies?.stack ? { stack: bodies.stack } : {}),
@@ -1345,6 +1355,32 @@ var stack="";try{stack=new Error(text).stack||"";}catch(e){}
 var loc=runtimeLocation(stack);
 reportRuntime("vue-warn",text.slice(0,1000),stack,loc.file,loc.line,loc.column);}}catch(e){}
 return originalWarn.apply(this,arguments);};}
+function reportInteraction(type,target){try{
+var el=target&&target.closest?target.closest("button,a,[role='tab'],[role='button'],input,select,textarea,label,summary"):target;
+if(!el||!el.tagName)return;
+var tag=String(el.tagName).toLowerCase();
+var text="";
+if(tag==="input"||tag==="select"||tag==="textarea"){
+text=el.getAttribute("aria-label")||el.getAttribute("name")||el.getAttribute("placeholder")||tag;
+}else{
+text=(el.innerText||el.textContent||"").replace(/\\s+/g," ").trim()
+||el.getAttribute("aria-label")||el.getAttribute("title")||tag;
+}
+var href="";
+var anchor=el.closest?el.closest("a[href]"):null;
+if(anchor){try{href=new URL(anchor.getAttribute("href"),location.href).pathname;}catch(e){}}
+var payload={kind:"interaction",interactionType:type,targetTag:tag,
+targetText:String(text).slice(0,120),targetHref:href,path:location.pathname};
+var body=JSON.stringify(payload);
+if(navigator.sendBeacon&&navigator.sendBeacon("${liveReportPath}",new Blob([body],{type:"application/json"})))return;
+fetch("${liveReportPath}",{method:"POST",headers:{"Content-Type":"application/json"},body:body,keepalive:true}).catch(function(){});}catch(e){}}
+["click","submit","change"].forEach(function(type){
+window.addEventListener(type,function(event){
+var target=event.target;
+// Report after the app handler and any router navigation settle,
+// so path names the page the interaction landed on.
+setTimeout(function(){reportInteraction(type,target);},30);
+},true);});
 var originalFetch=window.fetch;
 if(originalFetch){window.fetch=function(input,init){var started=performance.now();var method=(init&&init.method)||(input&&input.method)||"GET";var url=typeof input==="string"?input:(input&&input.url)||"";
 var requestPromise=capture?bodyText(init&&init.body).then(function(text){if(text!==undefined)return text;
@@ -1429,6 +1465,26 @@ async function handleHeartbeat(request, response, target) {
 async function handleLiveReport(request, response, target) {
   try {
     const body = await readBody(request);
+    if (body.kind === "interaction") {
+      const interactionType = ["click", "submit", "change"].includes(body.interactionType)
+        ? body.interactionType : "click";
+      let appPath = String(body.path || "/").split(/[?#]/)[0].slice(0, 2048);
+      if (!appPath.startsWith("/")) appPath = `/${appPath}`;
+      const targetHref = String(body.targetHref || "").split(/[?#]/)[0].slice(0, 2048);
+      recordPreviewEvent("INTERACTION", appPath, 200, target.port, performance.now(),
+        "browser", 0, {
+          kind: "interaction", interactionType,
+          targetTag: String(body.targetTag || "").toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 40),
+          targetText: String(body.targetText || "").replace(/\s+/g, " ").trim().slice(0, 120),
+          targetHref: targetHref.startsWith("/") ? targetHref : "",
+        });
+      const seenInteraction = captureEntry(target.port);
+      seenInteraction.lastSeenAt = new Date().toISOString();
+      if (!seenInteraction.interceptorVersion) seenInteraction.interceptorVersion = interceptorVersion;
+      response.writeHead(204);
+      response.end();
+      return;
+    }
     if (body.kind === "runtime") {
       const runtimeKind = ["error", "unhandledrejection", "vue-warn"].includes(body.runtimeKind)
         ? body.runtimeKind : "error";
