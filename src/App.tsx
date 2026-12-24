@@ -10995,6 +10995,13 @@ export function App() {
         setCaptureAskDecision({ key: runKey, approved });
         capture = approved;
       }
+      // Self-heal: captureStatus polls every second, so a port the
+      // sidecar reports disarmed (old preview window reload, sidecar
+      // restart) re-arms instead of sticking at "capture starting".
+      // When status already matches, skip the POST.
+      const statusMatches = captureStatus !== null && ports.every((port) =>
+        captureStatus.ports.find((entry) => entry.port === port)?.capture === capture);
+      if (statusMatches) return;
       try {
         const result = await apiJson<{ capture: CaptureStatus }>("/api/agent/capture/arm", {
           method: "POST",
@@ -11006,7 +11013,7 @@ export function App() {
         // Agent profile off: the poll error already says so plainly.
       }
     })();
-  }, [project, runningCapturePortsKey, effectiveCaptureBodies, settings.automation.captureBodies, captureAskDecision.key]);
+  }, [project, runningCapturePortsKey, effectiveCaptureBodies, settings.automation.captureBodies, captureAskDecision.key, captureStatus]);
 
   useEffect(() => {
     const fresh: LiveRequestEvent[] = [];

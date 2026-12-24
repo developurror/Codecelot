@@ -979,15 +979,21 @@ function captureEntry(port) {
   let entry = captureState.get(port);
   if (!entry) {
     entry = {
-      port, armed: false, capture: false, pageCapture: false,
+      port, armed: false, capture: false, pageCapture: false, uiArmed: false,
       interceptorVersion: 0, lastSeenAt: "", path: "",
     };
     captureState.set(port, entry);
   }
   return entry;
 }
-function armCapture(port, capture) {
+function armCapture(port, capture, fromUi = false) {
   const entry = captureEntry(port);
+  // The UI setting is the authority once it has armed a port: a
+  // preview window opened earlier still carries its old
+  // ?__codecelot_capture=0/1 flag, and reloading it must not
+  // silently disarm (or re-arm) what the setting now says.
+  if (!fromUi && entry.uiArmed) return entry;
+  if (fromUi) entry.uiArmed = true;
   entry.armed = true;
   entry.capture = Boolean(capture);
   return entry;
@@ -1448,8 +1454,10 @@ async function handleLiveReport(request, response, target) {
 // Network inspector. A Vite module 500 body carries the code error
 // (message/frame/loc); without capturing it here, the UI only sees the
 // status. Same opt-in and 16 KiB cap as browser-reported bodies.
-function capturedProxyBody(text, contentType) {
+function capturedProxyBody(text, contentType, field = "responseBody") {
   if (!text) return {};
+  const malformedField = field === "requestBody"
+    ? "requestBodyMalformed" : "responseBodyMalformed";
   const truncated = text.length > maxCapturedBodyChars;
   const kept = truncated ? text.slice(0, maxCapturedBodyChars) : text;
   const trimmed = kept.trim();
@@ -1457,21 +1465,21 @@ function capturedProxyBody(text, contentType) {
   if (looksJson) {
     try {
       return {
-        responseBody: JSON.parse(kept),
+        [field]: JSON.parse(kept),
         ...(truncated ? { bodyTruncated: true } : {}),
       };
     } catch {
       return {
-        responseBody: kept,
+        [field]: kept,
         bodyTruncated: truncated || undefined,
-        responseBodyMalformed: true,
+        [malformedField]: true,
       };
     }
   }
   return {
-    responseBody: kept,
+    [field]: kept,
     ...(truncated ? { bodyTruncated: true } : {}),
-    ...(/json/i.test(contentType || "") ? { responseBodyMalformed: true } : {}),
+    ...(/json/i.test(contentType || "") ? { [malformedField]: true } : {}),
   };
 }
 
@@ -1591,6 +1599,19 @@ async function proxyPreviewHttp(request, response, target, search) {
   if (String(headers.accept || "").includes("text/html") || captureReadable) {
     headers["accept-encoding"] = "identity";
   }
+  // Tee a bounded copy of a JSON/text request body for the event;
+  // the stream itself passes through untouched below.
+  const requestChunks = [];
+  let requestTotal = 0;
+  if (captureBodies && /json|text/i.test(String(request.headers["content-type"] || ""))) {
+    request.on("data", (chunk) => {
+      requestTotal += chunk.length;
+      const kept = requestChunks.reduce((sum, part) => sum + part.length, 0);
+      if (kept < maxCapturedBodyChars) {
+        requestChunks.push(chunk.subarray(0, maxCapturedBodyChars - kept));
+      }
+    });
+  }
   const upstream = httpRequest({
     host: "localhost",
     port: target.port,
@@ -1603,11 +1624,17 @@ async function proxyPreviewHttp(request, response, target, search) {
     const contentType = String(reply.headers["content-type"] || "");
     const isHtml = contentType.includes("text/html") && !reply.headers["content-encoding"];
     // Failed text/JSON/HTML bodies are captured (opt-in only) so the
-    // Network detail can parse the Vite/code error. Successful module
-    // bodies are source code and are not stored.
-    const wantsBody = captureBodies && status >= 400
+    // Network detail can parse the Vite/code error, and successful
+    // JSON bodies too: the proxy sees every preview request, so
+    // bodies must not depend on the page interceptor having flipped
+    // on. Successful module/page bodies are source code, not stored.
+    const wantsBody = captureBodies
       && !reply.headers["content-encoding"]
-      && /json|text|html|javascript|xml/i.test(contentType || "text/plain");
+      && ((status >= 400
+        && /json|text|html|javascript|xml/i.test(contentType || "text/plain"))
+        || /json/i.test(contentType)
+        || (/json|text/i.test(String(request.headers["content-type"] || ""))
+          && request.method !== "GET" && request.method !== "HEAD"));
     let recorded = false;
     const record = (extra = {}) => {
       if (recorded) return;
@@ -1617,8 +1644,13 @@ async function proxyPreviewHttp(request, response, target, search) {
           query: safeQuery(search),
           requestHeaders: safeHeaders(request.headers),
           responseHeaders: safeHeaders(reply.headers),
-          requestSize: headerSize(request.headers),
+          requestSize: requestTotal || headerSize(request.headers),
           responseSize: headerSize(reply.headers),
+          ...(requestChunks.length
+            ? capturedProxyBody(
+              Buffer.concat(requestChunks).toString("utf8"),
+              String(request.headers["content-type"] || ""), "requestBody")
+            : {}),
           ...extra,
         } : null);
     };
@@ -1994,7 +2026,7 @@ const server = createServer(async (request, response) => {
       const ports = (Array.isArray(body.ports) ? body.ports : [body.port])
         .map(Number).filter(previewPortAllowed);
       if (ports.length === 0) throw new Error("give a preview port to arm");
-      for (const value of ports) armCapture(value, Boolean(body.capture));
+      for (const value of ports) armCapture(value, Boolean(body.capture), true);
       sendJson(response, 200, { capture: captureStatus() });
     } else if (request.method === "GET" && url.pathname === "/checkpoints") {
       const project = url.searchParams.get("project") || "";

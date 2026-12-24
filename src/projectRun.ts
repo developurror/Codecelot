@@ -134,12 +134,13 @@ export function agentPreviewUrl(
   location: { protocol: string; hostname: string; port: string },
   captureBodies = false,
 ): string {
-  // Opt-in live body capture: always send the flag explicitly (1 or 0)
-  // so toggling the setting off also turns a remembered capture off.
-  // The sidecar strips it before the app sees the request, injects the
-  // capturing script, and remembers the choice for this port so SPA
-  // navigation/reload (which drops the query) keeps capturing.
-  const query = `?__codecelot_capture=${captureBodies ? "1" : "0"}`;
+  // Opt-in live body capture: send the flag only when on. An explicit
+  // =0 baked into a window's URL would disarm capture on every reload
+  // of that window, even after the setting was turned on; toggling
+  // off is armed by the UI directly instead. The sidecar strips the
+  // flag before the app sees the request and remembers the choice
+  // for this port so SPA navigation/reload keeps capturing.
+  const query = captureBodies ? "?__codecelot_capture=1" : "";
   if (location.hostname === "localhost" || location.hostname === "127.0.0.1" || location.hostname.endsWith(".localhost")) {
     const hostPort = location.port ? `:${location.port}` : "";
     return `${location.protocol}//agent-preview-${port}.localhost${hostPort}/${query}`;
