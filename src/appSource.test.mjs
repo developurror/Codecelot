@@ -187,6 +187,18 @@ test("network inspector lists, filters, inspects, and jumps to faulty line", () 
   assert.match(styles, /\.networkEventError \.networkStatus \{ color: var\(--errorRed\); \}/);
   assert.match(styles, /\.networkDetailError \{ border-color: var\(--errorRed\); \}/);
   assert.match(styles, /\.networkMalformed \{/);
+  // Polish: six-row scrollable list, chevron before the status,
+  // empty body says just "empty", JSON bodies use editor colours,
+  // detail line is code/message, port, timestamp only.
+  assert.match(styles, /max-height: calc\(6 \* var\(--network-row-height\)/);
+  assert.match(styles, /\.networkEventList \{[\s\S]*?overflow-y: auto/);
+  assert.match(app, /className="networkChevron"/);
+  assert.match(styles, /\.networkEventSelected \.networkChevron \{ transform: rotate\(90deg\); \}/);
+  assert.match(app, /<p className="panelText">empty<\/p>/);
+  assert.doesNotMatch(app, /No body captured for this event/);
+  assert.match(app, /highlightCode\(formatted\.text, "body\.json"\)/);
+  assert.match(app, /\{statusMessage\(event\)\}/);
+  assert.doesNotMatch(app, /statusExplanation\(event\)\} Source:/);
 });
 
 
@@ -555,7 +567,7 @@ test("automation toggles mirror home tabs in the Automation tab", () => {
   // Manual commands with no URL arm from the port in their logs,
   // and Debugger lists requests (bodies/headers), not only errors.
   assert.match(app, /portFromUrl\(config\?\.url \?\? manual\?\.url \?\? ""\) \?\? portFromLogs\(entry\.logs\)/);
-  assert.match(app, /click a request for bodies\/headers/);
+  assert.doesNotMatch(app, /click a request for bodies\/headers/);
   assert.match(app, /if \(!settings\.automation\.autoCompletion\) return;/);
   assert.match(app, /if \(!settings\.automation\.autoSnapshots\) return;/);
   assert.match(app, /settings\.automation\.recheckAfterApply/);

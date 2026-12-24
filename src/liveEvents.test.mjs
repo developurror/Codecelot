@@ -461,7 +461,7 @@ test("failed live hits are errors and win a mixed batch", () => {
 });
 
 test("network inspector filters, explains status, flags malformed json", async () => {
-  const { filterNetworkEvents, formatCapturedBody, statusExplanation, bodyExcerpt } =
+  const { filterNetworkEvents, formatCapturedBody, statusExplanation, statusMessage, bodyExcerpt } =
     await import("./liveEvents.ts");
   const events = [
     { id: 1, method: "GET", path: "/src/views/Feed.vue", status: 304, durationMs: 2, at: "2026-12-16T18:00:01Z", port: 5173, source: "preview" },
@@ -486,6 +486,16 @@ test("network inspector filters, explains status, flags malformed json", async (
   assert.equal(formatCapturedBody("not json", { "content-type": "application/json" }).malformed, true);
   assert.equal(formatCapturedBody("plain error text", { "content-type": "text/plain" }).malformed, false);
   assert.equal(formatCapturedBody(undefined).text, "");
+  // Detail line is code + message only; JSON bodies flag for the
+  // editor's JSON highlighting, plain text does not.
+  assert.equal(statusMessage({ ...events[1], status: 200 }), "200 OK");
+  assert.equal(statusMessage(events[1]), "500 Internal Server Error");
+  assert.equal(statusMessage(events[3]), "0 Network failure");
+  assert.equal(formatCapturedBody({ a: 1 }).json, true);
+  assert.equal(formatCapturedBody('{"a":1}').json, true);
+  assert.equal(malformed.json, true);
+  assert.equal(formatCapturedBody("plain error text", { "content-type": "text/plain" }).json, false);
+  assert.equal(formatCapturedBody(undefined).json, false);
 });
 
 test("network targets find call line, handler, and stack frames", async () => {

@@ -143,7 +143,7 @@ import {
   type SlotId,
   type ViewId,
 } from "./layoutSlots.ts";
-import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, captureStatusLabel, capturedBodyBytes, codeErrorForEvent, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, isRuntimeEvent, liveEventLabel, matchLiveEvent, mergeCapturedEvents, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, toggleNetworkSelection, type CaptureStatus, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
+import { apiMethodCalls, bodyExcerpt, buildLiveFiles, buildLiveHits, captureDiagnostics, captureStatusLabel, capturedBodyBytes, codeErrorForEvent, debuggerNetworkErrors, dedupeLiveEvents, diagnoseRealInputForBlocks, filterNetworkEvents, formatCapturedBody, isLiveEventError, isLiveSourcePath, isRuntimeEvent, liveEventLabel, matchLiveEvent, mergeCapturedEvents, networkEventKey, networkPerformance, networkTargets, parseLogRequestEvents, pickLiveChip, realResponsesForApiMethods, slowestNetworkEvents, statusExplanation, statusMessage, toggleNetworkSelection, type CaptureStatus, type LiveHit, type LiveMatch, type LiveRequestEvent, type NetworkFilter, type NetworkTarget } from "./liveEvents.ts";
 import { displayValue, truncateDisplayText } from "./displayValue.ts";
 import { inputSourceAutoLabel, inputSourceNote, resolveInputSource, type InputSourceOverride } from "./inputSource.ts";
 import {
@@ -239,6 +239,7 @@ import {
   duplicateLine,
   editorOffsetAtPoint,
   findMatches,
+  highlightCode,
   annotationDisplayLine as annotationDisplayLineFor,
   findTypeMismatches, findUndefinedCalls,
   formatBinding,
@@ -6299,7 +6300,7 @@ export function App() {
       ?? (event.responseBody !== undefined ? capturedBodyBytes(event.responseBody) : undefined);
   }
 
-  // renderNetworkDetail is the shared per-request detail: status meaning,
+  // renderNetworkDetail is the shared per-request detail: status line,
   // matched blocks / stack frames to jump to, headers, and bodies.
   // Monitor, Debugger, and Performance slowest rows all open this.
   function renderNetworkDetail(event: LiveRequestEvent) {
@@ -6331,16 +6332,22 @@ export function App() {
         <div className="networkDetailSection">
           <strong>{title}{size !== undefined ? ` · ${formatNetworkSize(size)}` : ""}</strong>
           {formatted.malformed ? <span className="networkMalformed">malformed JSON</span> : null}
-          {value === undefined ? (
+          {value === undefined && !effectiveCaptureBodies ? (
             <p className="panelText">
-              {effectiveCaptureBodies
-                ? "No body captured for this event (empty body or module/asset load). Check the capture status: page connected means poke the app again."
-                : "Live network monitoring is off. Set it to Ask or On in Settings ▸ Automation. Bodies stay in memory only."}
+              Live network monitoring is off. Set it to Ask or On in Settings ▸ Automation. Bodies stay in memory only.
             </p>
+          ) : !formatted.text.trim() ? (
+            <p className="panelText">empty</p>
           ) : (
             <>
               {formatted.note ? <p className="runFieldError">{formatted.note}</p> : null}
-              <pre className="previewOutput networkBody">{formatted.text}</pre>
+              <pre className="previewOutput networkBody">
+                {formatted.json
+                  ? highlightCode(formatted.text, "body.json").map((token, index) => (
+                    <span key={index} className={token.className}>{token.text}</span>
+                  ))
+                  : formatted.text}
+              </pre>
             </>
           )}
         </div>
@@ -6370,11 +6377,9 @@ export function App() {
             : `${event.method} ${event.path}${event.query ? `?${event.query}` : ""}`}</code>
         </p>
         <p className="panelText">
-          {statusExplanation(event)} Source: {event.source}
+          {statusMessage(event)}
           {event.port ? ` · port ${event.port}` : ""}
-          {event.durationMs ? ` · ${Math.round(event.durationMs)} ms` : ""}
           {formatNetworkTime(event.at) ? ` · ${formatNetworkTime(event.at)}` : ""}
-          {event.bodyTruncated ? " · body truncated at capture limit" : ""}
         </p>
         {showCodeError ? (
           <div className="networkDetailSection">
@@ -6454,6 +6459,9 @@ export function App() {
             : "Inspect this request: status, headers, bodies, matched blocks."}
           onClick={() => inspectNetworkEvent(event)}
         >
+          <span className="networkChevron" aria-hidden="true">
+            <i className="fa-solid fa-chevron-right" />
+          </span>
           <span className="networkStatus">{isRuntimeEvent(event) ? "ERR" : event.status || (failed ? "0" : "—")}</span>
           <span className="networkMethod">{isRuntimeEvent(event) ? "runtime" : event.method}</span>
           <span className="networkPath">{isRuntimeEvent(event)
@@ -6528,7 +6536,6 @@ export function App() {
           <p className="panelText">
             {networkStatus} · {scopedErrors.length} error{scopedErrors.length === 1 ? "" : "s"}
             {" "}· {allEvents.length} request{allEvents.length === 1 ? "" : "s"}
-            {effectiveCaptureBodies ? " · click a request for bodies/headers" : ""}
           </p>
         ) : (
           <p className="panelText">
