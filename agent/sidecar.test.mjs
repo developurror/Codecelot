@@ -448,6 +448,17 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
       response.end("[vite] Internal server error: Type 'string' is not assignable to type 'boolean'.\n  Plugin: vite:vue\n  File: /app/client/src/views/Feed.vue:114:19\n> 114 |   loading.value = \"potato\";\n      |                     ^\n");
       return;
     }
+    if (request.url.startsWith("/api/todos")) {
+      const chunks = [];
+      request.on("data", (chunk) => chunks.push(chunk));
+      request.on("end", () => {
+        let received = null;
+        try { received = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* GET */ }
+        response.writeHead(200, { "Content-Type": "application/json", "Set-Cookie": "sid=sekrit" });
+        response.end(JSON.stringify({ todos: [{ id: 1, title: "cat" }], received }));
+      });
+      return;
+    }
     if (request.url === "/") {
       response.writeHead(200, {
         "Content-Type": "text/html",
@@ -637,6 +648,33 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
     assert.equal(portStatus.pageConnected, true);
     assert.equal(portStatus.pageCapture, false);
     assert.equal(portStatus.interceptorVersion, 2); // page-reported version
+    // UI arm is the authority: reloading an old preview window whose
+    // URL still carries __codecelot_capture=0 must not disarm it.
+    const staleWindowHtml = await (await fetch(
+      `http://127.0.0.1:18105/preview/${appPort}/?__codecelot_capture=0`,
+      { headers: { Accept: "text/html" } },
+    )).text();
+    assert.match(staleWindowHtml, /var capture=true/);
+    // Proxy captures successful JSON bodies/headers itself, so they
+    // do not depend on the page interceptor flipping on.
+    await fetch(`http://127.0.0.1:18105/preview/${appPort}/api/todos`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: "sid=sekrit" },
+      body: JSON.stringify({ title: "new todo" }),
+    });
+    await fetch(`http://127.0.0.1:18105/preview/${appPort}/api/todos`);
+    const todoEvents = (await (await fetch(
+      "http://127.0.0.1:18105/preview-events?since=0")).json())
+      .events.filter((entry) => entry.path === "/api/todos");
+    const posted = todoEvents.find((entry) => entry.method === "POST");
+    assert.deepEqual(posted.requestBody, { title: "new todo" });
+    assert.deepEqual(posted.responseBody.todos, [{ id: 1, title: "cat" }]);
+    assert.equal(posted.requestHeaders.cookie, "[redacted]");
+    assert.equal(posted.responseHeaders["set-cookie"], "[redacted]");
+    assert.ok(posted.requestSize > 0 && posted.responseSize > 0);
+    const fetched = todoEvents.find((entry) => entry.method === "GET");
+    assert.deepEqual(fetched.responseBody.todos, [{ id: 1, title: "cat" }]);
+    assert.ok(!JSON.stringify(todoEvents).includes("sekrit"));
     // Merged body re-delivery: proxy event polled first, browser body
     // merges later under the same id with a new revision, so a poll
     // since the old latest receives it.

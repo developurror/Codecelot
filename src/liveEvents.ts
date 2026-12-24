@@ -928,7 +928,9 @@ export function captureStatusLabel(
     : ports;
   const connected = relevant.find((entry) => entry.pageConnected);
   if (connected) {
-    return connected.pageCapture
+    // The proxy captures bodies itself once armed, so an armed port
+    // is connected even before the page heartbeat flips its flag.
+    return connected.pageCapture || connected.capture
       ? `Connected · port ${connected.port}`
       : `Connected · capture starting · port ${connected.port}`;
   }
