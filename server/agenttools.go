@@ -1196,6 +1196,12 @@ func editChange(projectRoot string, args map[string]any) (fileChange, error) {
 	}
 	oldText, hasOld := rawArgString(args, "oldText")
 	newText, hasNew := rawArgString(args, "newText")
+	if !hasNew {
+		// Models mix the proposal shape into edits (mode:"edit",
+		// newCode instead of newText); accept the alias instead of
+		// failing a correct fix and bouncing the turn.
+		newText, hasNew = rawArgString(args, "newCode")
+	}
 	insertAfter, _ := rawArgString(args, "insertAfter")
 	insertBefore, _ := rawArgString(args, "insertBefore")
 	if path == "" || !hasNew || (oldText == "" && insertAfter == "" && insertBefore == "") {
@@ -1215,7 +1221,9 @@ func editChange(projectRoot string, args map[string]any) (fileChange, error) {
 	var next, note string
 	if insertAfter != "" || insertBefore != "" {
 		anchor := insertAfter
-		if anchor == "" { anchor = insertBefore }
+		if anchor == "" {
+			anchor = insertBefore
+		}
 		if strings.Count(current, anchor) != 1 {
 			return fileChange{}, fmt.Errorf("insert anchor occurs %d times in %s, expected exactly 1; copy exact anchor text from read_file", strings.Count(current, anchor), path)
 		}
@@ -1413,7 +1421,7 @@ func proposalChange(projectRoot string, args map[string]any) (fileChange, propos
 // content, or proposal shape. Returns the proposal object when the
 // shape carries one (or a synthesized file proposal for propose_change).
 func changeFromArgs(projectRoot string, args map[string]any) (fileChange, *proposal, error) {
-	if _, hasOld := args["oldText"]; hasOld {
+	if _, hasOld := args["oldText"]; hasOld || strings.EqualFold(argString(args, "mode"), "edit") {
 		change, err := editChange(projectRoot, args)
 		if err != nil {
 			return fileChange{}, nil, err
@@ -1526,7 +1534,13 @@ func (config serverConfig) applyFileChange(ctx context.Context, project, project
 		Data: map[string]any{
 			"path": change.path, "created": !change.exists,
 			"bytes": len(change.newText), "verified": true, "checkpoint": checkpoint, "diff": change.diff,
-			"matchNote": change.note, "hash": func() string { h := sha256.Sum256([]byte(change.newText)); return hex.EncodeToString(h[:])[:12] }(), "context": func() string { lines := strings.Split(change.newText, "\n"); if len(lines) > 30 { lines = lines[:30] }; return strings.Join(lines, "\n") }(), "note": "Edit verified on disk; diff+context above are proof, no re-read needed.",
+			"matchNote": change.note, "hash": func() string { h := sha256.Sum256([]byte(change.newText)); return hex.EncodeToString(h[:])[:12] }(), "context": func() string {
+				lines := strings.Split(change.newText, "\n")
+				if len(lines) > 30 {
+					lines = lines[:30]
+				}
+				return strings.Join(lines, "\n")
+			}(), "note": "Edit verified on disk; diff+context above are proof, no re-read needed.",
 		},
 		Blocks: touchedBlocks(change.path, change.newText),
 		Files:  []string{change.path}, Edited: true,

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -78,8 +79,8 @@ func TestStubbornDoneClaimEndsIncomplete(t *testing.T) {
 	_ = doProviderRequest(handler, http.MethodPut, "/api/providers", save)
 	chat := `{"providerId":"fake","model":"weak","project":"demo","messages":[{"role":"user","content":"build the whole app"}]}`
 	recorder := doProviderRequest(handler, http.MethodPost, "/api/chat", chat)
-	if calls != 4 {
-		t.Fatalf("provider calls %d, want 1 + 3 gate bounces", calls)
+	if calls != 2 {
+		t.Fatalf("provider calls %d, want 1 + 1 bounce, then identical stop", calls)
 	}
 	if !strings.Contains(recorder.Body.String(), `"incomplete":true`) {
 		t.Fatalf("stubborn claim must end incomplete: %s", recorder.Body.String())
@@ -336,5 +337,63 @@ func TestGateRequireProposal(t *testing.T) {
 	}
 	if problems := gateProblemsRequired("ask-demo", "Explanation only.", 0, false, false, false, false); len(problems) != 0 {
 		t.Fatalf("normal chat must not require proposal: %v", problems)
+	}
+}
+
+// Gate bounces: identical problems never bounce twice, Ask gets
+// one bounce, total capped — restating must stop, not loop.
+func TestGateBounceCaps(t *testing.T) {
+	problems := []string{"auto-fix Ask mode needs a proposal card"}
+	signature := gateProblemsSignature(problems)
+	if shouldGateBounce(problems, "", 0, true, true) {
+		t.Fatal("Ask is one prompt: card or honest stop, never a bounce")
+	}
+	if shouldGateBounce(problems, signature, 1, false, true) {
+		t.Fatal("auto-fix must not bounce for a missing proposal")
+	}
+	failed := []string{"the last check did not pass: run_tests: 1 failed"}
+	if !shouldGateBounce(failed, "", 0, false, true) {
+		t.Fatal("auto-fix retries when tests/rules fail")
+	}
+	if shouldGateBounce(failed, gateProblemsSignature(failed), 1, false, true) {
+		t.Fatal("identical check failure must not bounce again")
+	}
+	if shouldGateBounce([]string{"other"}, signature, maxGateBounces, false, false) {
+		t.Fatal("bounce cap must stop the loop")
+	}
+	if !shouldGateBounce([]string{"other"}, signature, 1, false, false) {
+		t.Fatal("different problems may bounce within cap")
+	}
+	if gateProblemsSignature([]string{"b", "a"}) != gateProblemsSignature([]string{"a", "b"}) {
+		t.Fatal("signature must be order-independent")
+	}
+	if strings.Contains(gateMessage(problems), "Re-read the original request") {
+		t.Fatal("bounce must not invite restating the whole answer")
+	}
+}
+
+// propose_change edit alias shape (mode edit + newCode) and
+// settled-title: a recurring fix reusing an old title surfaces.
+func TestProposeChangeEditAliasAndSettledTitle(t *testing.T) {
+	config, _, _, _ := agentToolFixture(t)
+	result, err := config.executeAgentTool(context.Background(), "demo", "propose_change", map[string]any{
+		"file": "main.js", "mode": "edit",
+		"oldText": "posts: []", "newCode": "posts: [1]",
+		"title": "Fix fetch typo in api()",
+	})
+	if err != nil || result.Proposal == nil || !strings.Contains(result.Diff, "posts: [1]") {
+		t.Fatalf("edit alias proposal: %+v %v", result, err)
+	}
+	states := []proposalStateSync{{
+		Title: "Fix fetch typo in api()", File: "main.js", State: "applied",
+		CodeHash: proposalCodeHash("different code"),
+	}}
+	if settledProposal(*result.Proposal, states) {
+		t.Fatal("same title, different code must not be settled")
+	}
+	list := appendToolProposal(nil, *result.Proposal, states)
+	list = appendToolProposal(list, *result.Proposal, states)
+	if len(list) != 1 {
+		t.Fatalf("identical proposals dedupe to one card: %d", len(list))
 	}
 }

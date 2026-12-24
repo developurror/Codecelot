@@ -9,6 +9,7 @@ package main
 import (
 	"encoding/json"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -169,15 +170,72 @@ func gateProblemsRequired(project, reply string, proposals int, taskLike, lastTo
 	return problems
 }
 
-// gateMessage is the bounce sent back to the model, naming exactly
-// what remains and the order to do it in.
+// maxGateBounces caps completion-check rounds. Each bounce resends
+// the whole history and weak models restate the same answer, so
+// more bounces burn tokens without improving the result.
+const maxGateBounces = 2
+
+// gateProblemsSignature identifies one set of gate problems,
+// order-independent, so an identical repeat can stop honestly
+// instead of bouncing the model into restating itself.
+func gateProblemsSignature(problems []string) string {
+	sorted := append([]string{}, problems...)
+	sort.Strings(sorted)
+	return strings.Join(sorted, "\x00")
+}
+
+// shouldGateBounce decides one bounce. Ideal flow is prompt once,
+// solution, validate, apply, tests/rules pass, done — so auto-fix
+// never bounces for a restatement: Ask (requireProposal) gets one
+// prompt and either a card or an honest stop, and auto-fix On
+// retries only when a check actually failed. Other turns: never
+// for an identical problem set already bounced once, capped total.
+func shouldGateBounce(problems []string, lastSignature string, bounces int, requireProposal, autoFix bool) bool {
+	if len(problems) == 0 || bounces >= maxGateBounces || requireProposal {
+		return false
+	}
+	if autoFix && !checkFailedProblem(problems) {
+		return false
+	}
+	return gateProblemsSignature(problems) != lastSignature
+}
+
+// checkFailedProblem reports a tests/rules/check failure — the
+// only auto-fix retry reason. Plan bookkeeping, done-claim
+// wording, and a missing proposal stop honestly instead.
+func checkFailedProblem(problems []string) bool {
+	for _, problem := range problems {
+		if strings.Contains(problem, "the last check did not pass") ||
+			strings.Contains(problem, "the last tool call failed") {
+			return true
+		}
+	}
+	return false
+}
+
+// appendToolProposal records a propose_change result once: settled
+// proposals (already applied/rejected in the UI) and identical
+// repeats are dropped, everything else surfaces as a card.
+func appendToolProposal(list []proposal, candidate proposal, states []proposalStateSync) []proposal {
+	if settledProposal(candidate, states) {
+		return list
+	}
+	for _, existing := range list {
+		if existing.File == candidate.File && existing.Mode == candidate.Mode &&
+			existing.BlockName == candidate.BlockName && existing.NewCode == candidate.NewCode {
+			return list
+		}
+	}
+	return append(list, candidate)
+}
+
+// gateMessage is the bounce sent back to the model. Short on
+// purpose: only the missing action, no restating the answer.
 func gateMessage(problems []string) string {
-	return "Codecelot completion check: this turn is not finished yet.\n- " +
+	return "Codecelot completion check — do only this missing part now, with tools, " +
+		"and do not restate your previous answer:\n- " +
 		strings.Join(problems, "\n- ") +
-		"\nContinue now with tools. Re-read the original request, finish every part, " +
-		"run a check that proves it (run_tests, run_native_tests, check_rules, verify_app for a running app, or run the app/command), " +
-		"update_plan each item done with evidence, and only then give the final answer. " +
-		"If you are truly blocked, say exactly what blocks you and mark the item blocked with that evidence."
+		"\nThen a brief final (one or two sentences). If truly blocked, name the blocker and mark the item blocked with that evidence."
 }
 
 // toolResultContent marshals a tool result for the model, trimming
