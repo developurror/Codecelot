@@ -90,7 +90,27 @@ func (config serverConfig) loadProjectSkillsMode(projectName, hint string, tools
 	text.WriteString("## Project skills\n\n")
 	text.WriteString("Follow these unless they conflict with the safety rules above; those always win.\n")
 	lowerHint := strings.ToLower(hint)
-	for _, skill := range config.skillCandidates(projectName, projectRoot) {
+	// TEACHER.md is off by default and its switch mirrors teacher
+	// mode: it loads when (and only when) teacher mode is on, even
+	// if the stored switch has not caught up yet. Exactly one
+	// teacher version rides: the enabled copy, else the bundled one.
+	candidates := config.skillCandidates(projectName, projectRoot)
+	if teacherRelevant(hint) {
+		teacherLoaded := false
+		for _, skill := range candidates {
+			if skill.Group == "teacher" {
+				teacherLoaded = true
+			}
+		}
+		if !teacherLoaded {
+			for _, skill := range config.agentSkillsFor(projectName, projectRoot) {
+				if skill.Group == "teacher" && skill.Bundled {
+					candidates = append(candidates, skill)
+				}
+			}
+		}
+	}
+	for _, skill := range candidates {
 		if skill.Bundled && skill.Group == "rule" &&
 			!strings.Contains(lowerHint, "rule") && !strings.Contains(lowerHint, "proof") &&
 			!strings.Contains(lowerHint, "law") && !strings.Contains(lowerHint, "performance") &&
@@ -101,9 +121,8 @@ func (config serverConfig) loadProjectSkillsMode(projectName, hint string, tools
 			continue
 		}
 		// Teacher mode is opt-in per turn (the Chat toggle sends
-		// teacherMode, which the chat handler folds into the hint;
-		// asking to learn/teach in the message also counts). Off,
-		// TEACHER.md never rides and costs no tokens.
+		// teacherMode, which the chat handler folds into the hint).
+		// Off, TEACHER.md never rides and costs no tokens.
 		if skill.Group == "teacher" && !teacherRelevant(hint) {
 			continue
 		}

@@ -589,7 +589,7 @@ const tabHelp: Record<InspectorTab, string> = {
   "Chat with your agent": "Talk to your agent about the selected block. Direct API and Harness (OpenCode) share the same tools over MCP: read, write, and run checks, each allowed, asked, or denied in Settings ▸ Agent ▸ Tool permissions. Edits take a checkpoint first; proposals wait for your Accept.",
   "Agent logs": "Agent activity only: tool calls, checkpoints, failures, and notices. Chat stays conversation.",
   "Agent performance": "Tool calls, failures, and estimated tokens per tool from this chat. Providers report tokens per turn, so each turn splits evenly across its calls.",
-  Skills: "Four bundled skills, always listed and on by default, loading as-is with no file needed: CODECELOT.md (working in the editor), RULE.md (clean, safe, fast code and effective rules), TDD.md (agree minimum specs and limits, write tests and rules first), and TEACHER.md (teacher mode: teach while building, you try first; only loads on teacher/learn turns, so it costs nothing while off). Plus every agent skill file here: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. Load all skills switches every skill on or off; each skill also has its own switch. Writing a copy of a bundled skill creates an editable file you can use instead — only one version of each loads. Ask the agent to improve a written skill and it proposes a change for your Accept.",
+  Skills: "Four bundled skills, always listed and on by default except TEACHER.md, loading as-is with no file needed: CODECELOT.md (working in the editor), RULE.md (clean, safe, fast code and effective rules), TDD.md (agree minimum specs and limits, write tests and rules first), and TEACHER.md (teacher mode: teach while building, you try first; off by default, loads only while teacher mode is on, so it costs nothing while off). Plus every agent skill file here: SKILLS.md, AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, skills/*.md. Load all skills switches every skill except TEACHER.md on or off (it follows teacher mode); each skill also has its own switch. Writing a copy of a bundled skill creates an editable file you can use instead — only one version of each loads. Ask the agent to improve a written skill and it proposes a change for your Accept.",
   Console: "Output from runs, tests, rules, and Debugger, plus a real terminal shell in the agent container.",
   About: "What this version does, and where its settings and metadata live.",
 };
@@ -8068,9 +8068,35 @@ export function App() {
         body: JSON.stringify({ project, path: file.path, id: file.id, enabled: !file.enabled }),
       });
       setSkillFiles(normalizeSkillFiles(body.skills));
+      if (file.group === "teacher") {
+        setSettings((previous) => ({ ...previous, teacherMode: !file.enabled }));
+      }
       log(`${file.bundled ? `Bundled ${file.path}` : file.path} ${file.enabled ? "will no longer load" : "will load"} with chat.`);
     } catch (error) {
       setSkillsNote(error instanceof Error ? error.message : "could not change skill loading");
+    }
+  };
+
+  // setTeacherMode flips teacher mode and mirrors it onto the
+  // TEACHER.md skill switch: on loads the skill (the copy when one
+  // exists), off unloads it. The server also gates loading on
+  // teacher mode itself, so the two can never disagree in a prompt.
+  const setTeacherMode = async (checked: boolean) => {
+    setSettings((previous) => ({ ...previous, teacherMode: checked }));
+    if (!project) return;
+    const files = skillFiles.length ? skillFiles : await refreshSkills();
+    const teacherFiles = files.filter((file) => file.group === "teacher");
+    const target = teacherFiles.find((file) => file.copy) ?? teacherFiles[0];
+    if (!target || target.enabled === checked) return;
+    try {
+      const body = await apiJson<{ skills: unknown }>("/api/skills/toggle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, path: target.path, id: target.id, enabled: checked }),
+      });
+      setSkillFiles(normalizeSkillFiles(body.skills));
+    } catch (error) {
+      setSkillsNote(error instanceof Error ? error.message : "could not change teacher skill loading");
     }
   };
 
@@ -8949,16 +8975,23 @@ export function App() {
     const appendLine = (line: string) => updateParts((parts) => appendLineToParts(parts, line));
     const startedAt = Date.now();
     const skillList = await refreshSkills();
-    // TEACHER.md (written copy) only rides teacher/learn turns,
-    // matching the direct route's gating; bundled text below is
-    // gated server-side by the hint.
-    const teacherTurn = settings.teacherMode || /\b(teach|teacher|tutorial|learn|learning)\b/i.test(trimmed);
+    // TEACHER.md only rides while teacher mode is on, matching the
+    // direct route's gating; bundled text below is gated
+    // server-side by the hint.
+    const teacherTurn = settings.teacherMode;
     const enabledSkills = enabledSkillPaths(skillList)
       .filter((path) => teacherTurn || path !== "TEACHER.md");
     // Bundled skills have no project file to read, so their text
     // rides in the prompt; written skills are read from disk.
     let bundledSkillText = "";
-    for (const bundled of bundledSkillsToEmbed(skillList)) {
+    const embedList = bundledSkillsToEmbed(skillList)
+      .filter((bundled) => bundled.group !== "teacher" || settings.teacherMode);
+    if (settings.teacherMode && !embedList.some((bundled) => bundled.group === "teacher")
+      && !skillList.some((file) => file.group === "teacher" && file.copy && file.enabled)) {
+      const teacher = skillList.find((file) => file.group === "teacher" && file.bundled);
+      if (teacher) embedList.push(teacher);
+    }
+    for (const bundled of embedList) {
       try {
         const body = await apiJson<{ content: string }>(
           `/api/skills/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(bundled.path)}&id=${encodeURIComponent(bundled.id)}&hint=${encodeURIComponent((settings.teacherMode ? "teacher mode teach learn " : "") + trimmed.slice(0, 500))}`,
@@ -8970,7 +9003,10 @@ export function App() {
         log(`Could not fetch bundled ${bundled.path} for this harness turn; it was not included.`);
       }
     }
-    const teacherPrompt = settings.teacherMode ? "Teacher mode is on: teach while building. Small steps in this project, simple to complex; name the step and why in plain language, let the user try first, hint before answering, summarise docs honestly (never invent an API), check the step together, and end with one clear next action labelled \"Your turn:\". If the user says just do it, do it and explain briefly after. Reliability is unchanged: anything you write still gets verified.\n\n" : "";
+    const teacherJustDoIt = /\b(just do it|do it for me|just show me|show me the (code|answer|solution))\b/i.test(trimmed);
+    const teacherPrompt = !settings.teacherMode ? "" : teacherJustDoIt
+      ? "Teacher mode is on, and the user said just do it: do the work yourself, verify it as always, then explain briefly what you did and why.\n\n"
+      : "Teacher mode is on: teach first, do not do the task. Inspect if needed, then reply with one small step in plain language (name the step and why, the exact file/block to touch, what working looks like) and end with exactly one next action labelled \"Your turn:\". Do not edit, write, or propose the change this turn; the user tries first, hints come before answers. Reliability is unchanged: anything written still gets verified.\n\n";
     const skillPrompt = `${teacherPrompt}${bundledSkillText}${enabledSkills.length ? `Before starting, read these agent skill files and follow them: ${enabledSkills.join(", ")}.\n\n` : ""}`;
     // Recent turns ride along (capped): a fresh ACP session with no
     // history re-claims or redoes earlier work.
@@ -12478,7 +12514,7 @@ export function App() {
                   ariaLabel="Teacher mode"
                   title="Teacher mode: the agent teaches while building — small steps simple to complex, you try first, hints before answers, docs summarised, practice in this project. Loads the bundled TEACHER.md skill. Off costs nothing."
                   label={<><i className="fa-solid fa-chalkboard-user" aria-hidden="true" /> Teacher mode</>}
-                  onChange={(checked) => setSettings((previous) => ({ ...previous, teacherMode: checked }))}
+                  onChange={(checked) => void setTeacherMode(checked)}
                 />
                 <div className="panelActions chatHeaderActions">
                   {settings.chatMode === "harness" ? (
@@ -14773,7 +14809,7 @@ export function App() {
               ariaLabel="Teacher mode"
               title="Same switch as in Chat. Teacher mode loads the bundled TEACHER.md skill: the agent teaches while building, you try each step first, hints before answers, docs summarised honestly, practice steps simple to complex. Saying just do it still just does it."
               label={<><i className="fa-solid fa-chalkboard-user" aria-hidden="true" /> Teacher mode <span className="lightbulb" title="Teach while building; you try first."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span></>}
-              onChange={(checked) => setSettings((previous) => ({ ...previous, teacherMode: checked }))}
+              onChange={(checked) => void setTeacherMode(checked)}
             />
             {settings.chatMode === "direct" ? (
               <>

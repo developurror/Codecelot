@@ -77,7 +77,14 @@ test("teacher bundled skill has its own icon and group", () => {
     { id: "TEACHER.md", path: "TEACHER.md", label: "Teacher skill copy",
       kind: "teacher", enabled: false, bytes: 12, bundled: false, copy: true, written: true, group: "teacher" },
   ]);
-  // Exactly one teacher version on: load all is satisfied.
-  assert.equal(skills.allSkillsLoaded(files), true);
+  // TEACHER.md follows teacher mode, not load-all: alone it does
+  // not satisfy (or block) the load-all switch.
+  assert.equal(skills.allSkillsLoaded(files), false);
+  const withOther = skills.normalizeSkillFiles([
+    { id: "AGENTS.md", path: "AGENTS.md", label: "Agents", kind: "agents",
+      enabled: true, bytes: 5, bundled: false, copy: false, written: true },
+    ...files.map((file) => ({ ...file, enabled: false })),
+  ]);
+  assert.equal(skills.allSkillsLoaded(withOther), true);
   assert.deepEqual(skills.bundledSkillsToEmbed(files).map((file) => file.path), ["TEACHER.md"]);
 });

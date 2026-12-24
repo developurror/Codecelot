@@ -232,10 +232,11 @@ func tddRelevant(hint string) bool {
 	return tddHintPattern.MatchString(hint)
 }
 
-// teacherRelevant reports whether TEACHER.md rides this turn:
-// teacher mode on (the chat handler adds the marker to the hint)
-// or the user asking to learn/be taught in the message itself.
-var teacherHintPattern = regexp.MustCompile(`(?i)teacher mode|\b(teach|teacher|tutorial|learn|learning|explain like|walk me through|step by step)\b`)
+// teacherRelevant reports whether TEACHER.md rides this turn: only
+// teacher mode on (the chat handler adds the marker to the hint).
+// Asking to learn in a message no longer loads it while the switch
+// is off, so off costs no tokens and adds no context.
+var teacherHintPattern = regexp.MustCompile(`(?i)teacher mode`)
 
 func teacherRelevant(hint string) bool {
 	return teacherHintPattern.MatchString(hint)

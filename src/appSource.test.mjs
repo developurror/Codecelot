@@ -689,7 +689,8 @@ test("eslint and skills tab wiring, duplicates removed", () => {
   assert.equal((app.match(/ariaLabel="Teacher mode"/g) ?? []).length, 2);
   assert.match(app, /fa-chalkboard-user/);
   assert.match(app, /teacherMode: settings\.teacherMode/);
-  assert.match(app, /Teacher mode is on: teach while building/);
+  assert.match(app, /Teacher mode is on: teach first, do not do the task/);
+  assert.match(app, /setTeacherMode/);
   assert.match(app, /teacher mode teach learn/);
   // Chat-header switch shares the 14px inset of the pickers/actions.
   assert.match(app, /className="chatTeacherSwitch"/);

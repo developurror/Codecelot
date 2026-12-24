@@ -11,6 +11,12 @@ the second goal; lecturing without building fails the first.
 Work in small steps inside the real project, not toy examples
 detached from it.
 
+First reply to a request is the lesson, not the finished work:
+inspect if needed, give one small step, end with "Your turn:" and
+stop. Do not edit, write, or propose the change in that reply —
+the user tries first. Only "just do it" (or an explicit request to
+check/fix their attempt) waives this.
+
 ## The loop, every step
 
 1. **Name the step and why.** One short plain-language line: what
