@@ -27,6 +27,31 @@ const permissionPolicy = process.env.AGENT_PERMISSION_POLICY || "workspace";
 // means the harness default, which may be a paid model the login cannot use.
 const defaultModel = (process.env.AGENT_MODEL || "").trim();
 const maxCheckpointBytes = 50 * 1024 * 1024;
+// Dependency, build-output, and tool-cache folders: checkpoints, diffs,
+// and the live-reload watcher skip them (mirrors generatedDirs in
+// server/main.go). Copying an Angular .angular/cache into every
+// checkpoint was slow and pointless; it regenerates on the next run.
+const generatedDirs = new Set([
+  "node_modules", ".git", ".codecelot", "bower_components", "jspm_packages",
+  ".pnpm-store", ".deno", ".bun", "dist", "build",
+  "coverage", "vendor", "target", "out", ".output",
+  "bin", "obj", "TestResults", ".vs",
+  ".angular", ".next", ".nuxt", ".svelte-kit", ".astro",
+  ".docusaurus", ".jekyll-cache", "_site", ".vite", ".cache",
+  ".turbo", ".parcel-cache", ".nyc_output", "storybook-static", ".serverless",
+  ".terraform", ".gradle", ".kotlin", ".metals", ".bloop",
+  ".bsp", ".dart_tool", ".pub-cache", ".build", "Carthage",
+  "Pods", "DerivedData", "DerivedDataCache", "Binaries", "Intermediate",
+  ".godot", ".import",
+  ".stack-work", "dist-newstyle", "_build", ".elixir_ls",
+  "zig-cache", ".zig-cache", "zig-out", "nimcache", "buck-out",
+  ".bazel", ".scannerwork", ".vscode-test", "test-results", "playwright-report",
+  "htmlcov", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+  ".hypothesis", ".ipynb_checkpoints", "__pypackages__", "site-packages", ".tox",
+  ".nox", ".venv", "venv", ".bundle", ".m2",
+  ".ivy2", ".sbt", ".coursier", ".opam", ".Rproj.user",
+  ".julia", ".cxx", ".externalNativeBuild", "cmake-build-debug", "cmake-build-release",
+]);
 const maxOutputBytes = 256 * 1024;
 
 // childEnv is the scrubbed environment for harness and command processes:
@@ -102,7 +127,7 @@ async function copyProject(fromDir, toDir) {
   async function walk(from, to) {
     await mkdir(to, { recursive: true });
     for (const entry of await readdir(from, { withFileTypes: true })) {
-      if (entry.name === "node_modules" || entry.name === ".git") continue;
+      if (entry.isDirectory() && generatedDirs.has(entry.name)) continue;
       const fromPath = path.join(from, entry.name);
       const toPath = path.join(to, entry.name);
       if (entry.isDirectory()) await walk(fromPath, toPath);
@@ -209,7 +234,7 @@ async function listProjectFiles(root) {
     let entries;
     try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
-      if (entry.name === "node_modules" || entry.name === ".git") continue;
+      if (entry.isDirectory() && generatedDirs.has(entry.name)) continue;
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) await walk(path.join(dir, entry.name), relative);
       else if (entry.isFile()) files.push(relative);
@@ -753,10 +778,7 @@ function spawnProcessChild(entry) {
 // apps need no nodemon/watch script of their own. Generated and data
 // folders are ignored so installs/builds/app-written data cannot
 // restart-loop the server.
-const watchIgnoredDirs = new Set([
-  "node_modules", ".git", ".codecelot", "dist", "build", "target",
-  "__pycache__", ".venv", "venv", "coverage", ".next", ".cache", "data",
-]);
+const watchIgnoredDirs = new Set([...generatedDirs, "data"]);
 function watchPathIgnored(filename) {
   if (!filename) return false;
   const parts = String(filename).split(/[\\/]/);

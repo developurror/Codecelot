@@ -109,10 +109,7 @@ func configContentWanted(kind string, path string) bool {
 	return false
 }
 
-var skippedConfigDirs = map[string]bool{
-	"node_modules": true, ".git": true, "dist": true, "build": true,
-	"coverage": true, "vendor": true, ".codecelot": true, "target": true,
-}
+var skippedConfigDirs = generatedDirs
 
 // detectProjectConfigs walks one project and lists its configs, nested
 // ones included, dependency and output folders skipped. package.json

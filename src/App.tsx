@@ -1,5 +1,6 @@
 import { Fragment, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseBlocks, type CodeBlock } from "./blocks";
+import { isGeneratedPath } from "./generatedPaths.ts";
 import { OcelotMark } from "./OcelotMark.tsx";
 // xterm.js is heavy; load the terminal panel only when Console opens.
 const TerminalPanel = lazy(() =>
@@ -1469,7 +1470,7 @@ export function App() {
   useEffect(() => {
     setPeekHover(null);
   }, [currentFile, displayText, showingTests]);
-  const visibleEntries = entries.filter((entry) => !entry.path.startsWith(".codecelot"));
+  const visibleEntries = entries.filter((entry) => !entry.path.startsWith(".codecelot") && !isGeneratedPath(entry.path) && !(entry.kind === "folder" && isGeneratedPath(`${entry.path}/x`)));
   const allFiles = visibleEntries.filter((entry) => entry.kind === "file");
   const tree = useMemo(() => {
     const query = treeSearch.trim().toLowerCase();
@@ -1764,12 +1765,17 @@ export function App() {
     const sources = entriesToUse.filter(
       (entry) => entry.kind === "file" && (isLiveSourcePath(entry.path) || isRuleSourcePath(entry.path)),
     );
-    const fetched = await Promise.all(sources.map(async (entry) => {
-      const response = await fetch(
-        `/api/file?project=${encodeURIComponent(projectName)}&path=${encodeURIComponent(entry.path)}`,
-      );
-      return response.ok ? { path: entry.path, text: await response.text() } : null;
-    }));
+    // Bounded batches: firing one request per source file at once
+    // froze the page on larger projects.
+    const fetched: (ProjectFile | null)[] = [];
+    for (let start = 0; start < sources.length; start += 16) {
+      fetched.push(...await Promise.all(sources.slice(start, start + 16).map(async (entry) => {
+        const response = await fetch(
+          `/api/file?project=${encodeURIComponent(projectName)}&path=${encodeURIComponent(entry.path)}`,
+        );
+        return response.ok ? { path: entry.path, text: await response.text() } : null;
+      })));
+    }
     const allSources = fetched.filter((file): file is ProjectFile => file !== null);
     const liveSources = allSources.filter((file) => isLiveSourcePath(file.path));
     const ruleSources = allSources.filter((file) => isRuleSourcePath(file.path));

@@ -1720,7 +1720,7 @@ func findPackageDir(projectRoot, dir string) (string, error) {
 		}
 		depth := len(strings.Split(filepath.ToSlash(relative), "/"))
 		if entry.IsDir() {
-			if skippedToolDirs[entry.Name()] || depth > 3 {
+			if (path != projectRoot && skippedToolDirs[entry.Name()]) || depth > 3 {
 				return filepath.SkipDir
 			}
 			return nil

@@ -31,6 +31,32 @@ const maxFileBytes = 2 << 20 // 2 MiB
 // maxListedEntries caps one project listing for the same reason.
 const maxListedEntries = 5000
 
+// generatedDirs are dependency, build-output, and tool-cache folders.
+// The tree, graph, and every project scan skip them: an Angular
+// .angular/cache alone holds megabytes of bundled chunks, and parsing
+// those as project code froze the editor on a small project.
+var generatedDirs = map[string]bool{
+	"node_modules": true, ".git": true, ".codecelot": true, "bower_components": true, "jspm_packages": true,
+	".pnpm-store": true, ".deno": true, ".bun": true, "dist": true, "build": true,
+	"coverage": true, "vendor": true, "target": true, "out": true, ".output": true,
+	"bin": true, "obj": true, "TestResults": true, ".vs": true,
+	".angular": true, ".next": true, ".nuxt": true, ".svelte-kit": true, ".astro": true,
+	".docusaurus": true, ".jekyll-cache": true, "_site": true, ".vite": true, ".cache": true,
+	".turbo": true, ".parcel-cache": true, ".nyc_output": true, "storybook-static": true, ".serverless": true,
+	".terraform": true, ".gradle": true, ".kotlin": true, ".metals": true, ".bloop": true,
+	".bsp": true, ".dart_tool": true, ".pub-cache": true, ".build": true, "Carthage": true,
+	"Pods": true, "DerivedData": true, "DerivedDataCache": true, "Binaries": true, "Intermediate": true,
+	".godot": true, ".import": true,
+	".stack-work": true, "dist-newstyle": true, "_build": true, ".elixir_ls": true,
+	"zig-cache": true, ".zig-cache": true, "zig-out": true, "nimcache": true, "buck-out": true,
+	".bazel": true, ".scannerwork": true, ".vscode-test": true, "test-results": true, "playwright-report": true,
+	"htmlcov": true, "__pycache__": true, ".pytest_cache": true, ".mypy_cache": true, ".ruff_cache": true,
+	".hypothesis": true, ".ipynb_checkpoints": true, "__pypackages__": true, "site-packages": true, ".tox": true,
+	".nox": true, ".venv": true, "venv": true, ".bundle": true, ".m2": true,
+	".ivy2": true, ".sbt": true, ".coursier": true, ".opam": true, ".Rproj.user": true,
+	".julia": true, ".cxx": true, ".externalNativeBuild": true, "cmake-build-debug": true, "cmake-build-release": true,
+}
+
 type serverConfig struct {
 	workspaceRoot string
 	webRoot       string
@@ -345,12 +371,20 @@ func (config serverConfig) handleListProjects(response http.ResponseWriter, requ
 // folders. The count stops at the listing cap.
 func countProjectFiles(projectRoot string) int {
 	count := 0
+	ignore := loadGitignore(projectRoot)
 	_ = filepath.WalkDir(projectRoot, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
+		relative, relErr := filepath.Rel(projectRoot, path)
+		if relErr == nil && path != projectRoot && ignore.ignored(filepath.ToSlash(relative), entry.IsDir()) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if entry.IsDir() {
-			if entry.Name() == "node_modules" || entry.Name() == ".git" {
+			if path != projectRoot && generatedDirs[entry.Name()] {
 				return filepath.SkipDir
 			}
 			return nil
@@ -472,7 +506,7 @@ type fileEntry struct {
 }
 
 // handleListFiles returns the entries of one project, project-relative, so
-// the screen can build the tree. Dependency and VCS folders are skipped,
+// the screen can build the tree. Generated folders are skipped,
 // but the folders holding a node_modules are named in nodeModulesDirs so
 // the install section can say what is already installed.
 func (config serverConfig) handleListFiles(response http.ResponseWriter, request *http.Request) {
@@ -486,6 +520,7 @@ func (config serverConfig) handleListFiles(response http.ResponseWriter, request
 	_ = ensureProjectMetadata(projectRoot)
 	entries := []fileEntry{}
 	nodeModulesDirs := []string{}
+	ignore := loadGitignore(projectRoot)
 	walkErr := filepath.WalkDir(projectRoot, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -503,10 +538,16 @@ func (config serverConfig) handleListFiles(response http.ResponseWriter, request
 			}
 			return filepath.SkipDir
 		}
-		if entry.IsDir() && entry.Name() == ".git" {
+		if entry.IsDir() && generatedDirs[entry.Name()] {
 			return filepath.SkipDir
 		}
 		relativePath, err := filepath.Rel(projectRoot, path)
+		if err == nil && ignore.ignored(filepath.ToSlash(relativePath), entry.IsDir()) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if err != nil {
 			return err
 		}

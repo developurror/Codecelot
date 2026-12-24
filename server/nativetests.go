@@ -79,17 +79,24 @@ func detectNativeSuites(projectRoot string) []nativeSuite {
 		return string(raw)
 	}
 	paths := []string{}
+	ignore := loadGitignore(projectRoot)
 	_ = filepath.WalkDir(projectRoot, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if entry.IsDir() {
-			if entry.Name() == "node_modules" || entry.Name() == ".git" || entry.Name() == "target" {
+		relative, relErr := filepath.Rel(projectRoot, path)
+		if relErr == nil && path != projectRoot && ignore.ignored(filepath.ToSlash(relative), entry.IsDir()) {
+			if entry.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		relative, relErr := filepath.Rel(projectRoot, path)
+		if entry.IsDir() {
+			if path != projectRoot && generatedDirs[entry.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if relErr == nil {
 			paths = append(paths, filepath.ToSlash(relative))
 		}
