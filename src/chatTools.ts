@@ -459,7 +459,8 @@ export type ChatInline =
   | { kind: "code"; text: string }
   | { kind: "bold"; spans: ChatInline[] }
   | { kind: "italic"; spans: ChatInline[] }
-  | { kind: "link"; text: string; href: string };
+  | { kind: "link"; text: string; href: string }
+  | { kind: "break" };
 
 export type ChatBlock =
   | { kind: "paragraph"; spans: ChatInline[] }
@@ -538,6 +539,60 @@ export function parseChatInline(text: string): ChatInline[] {
   return spans;
 }
 
+// sentenceBreaks puts a line break after every sentence in prose, so
+// a long answer reads one sentence per line while streaming and in
+// the final bubble. Only text spans split: periods inside code spans
+// (file names, selectors, values) never break, and abbreviations
+// (e.g., i.e., etc.) and initials keep their sentence together.
+const sentenceAbbreviations = new Set(["e.g", "i.e", "etc", "vs", "mr", "mrs", "ms", "dr", "fig", "no"]);
+function endsSentence(text: string): boolean {
+  const match = /([A-Za-z]+(?:\.[A-Za-z]+)*)?[.!?]["'”’)]?$/.exec(text.trimEnd());
+  if (!match) return false;
+  const word = (match[1] ?? "").toLowerCase();
+  return !sentenceAbbreviations.has(word) && word.length !== 1;
+}
+export function sentenceBreaks(spans: ChatInline[]): ChatInline[] {
+  const out: ChatInline[] = [];
+  const flatText = (span: ChatInline): string =>
+    span.kind === "text" || span.kind === "code" || span.kind === "link"
+      ? span.text
+      : span.kind === "break" ? "" : span.spans.map(flatText).join("");
+  spans.forEach((span, spanIndex) => {
+    const next = spans[spanIndex + 1];
+    if (span.kind !== "text") {
+      out.push(span);
+      // Bold/italic ending a sentence: "**Step.** Everything …"
+      if ((span.kind === "bold" || span.kind === "italic") && next?.kind === "text"
+        && /^\s+[A-Z0-9"'“‘(]/.test(next.text) && endsSentence(flatText(span))) {
+        out.push({ kind: "break" });
+      }
+      return;
+    }
+    let rest = out[out.length - 1]?.kind === "break" ? span.text.replace(/^\s+/, "") : span.text;
+    let searchFrom = 0;
+    for (;;) {
+      const match = /[.!?]+["'”’)]?\s+(?=[A-Z0-9"'“‘(])/.exec(rest.slice(searchFrom));
+      if (!match) break;
+      const at = searchFrom + match.index;
+      const before = rest.slice(0, at + match[0].trimEnd().length);
+      if (!endsSentence(before)) {
+        searchFrom = at + match[0].length;
+        continue;
+      }
+      out.push({ kind: "text", text: before }, { kind: "break" });
+      rest = rest.slice(at + match[0].length);
+      searchFrom = 0;
+    }
+    // Sentence ending right before a code/bold span: "…line 12. `x` …"
+    if (next && next.kind !== "break" && /[.!?]["'”’)]?\s+$/.test(rest) && endsSentence(rest)) {
+      out.push({ kind: "text", text: rest.trimEnd() }, { kind: "break" });
+    } else if (rest) {
+      out.push({ kind: "text", text: rest });
+    }
+  });
+  return out;
+}
+
 // parseChatMarkdown splits a reply into blocks: fenced code, headings,
 // lists, and paragraphs (blank-line separated, single newlines kept).
 export function parseChatMarkdown(text: string): ChatBlock[] {
@@ -547,7 +602,7 @@ export function parseChatMarkdown(text: string): ChatBlock[] {
   const flushParagraph = () => {
     const joined = paragraph.join("\n").trim();
     paragraph = [];
-    if (joined) blocks.push({ kind: "paragraph", spans: parseChatInline(joined) });
+    if (joined) blocks.push({ kind: "paragraph", spans: sentenceBreaks(parseChatInline(joined)) });
   };
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
@@ -577,12 +632,12 @@ export function parseChatMarkdown(text: string): ChatBlock[] {
     if (item) {
       flushParagraph();
       const ordered = item[1] !== undefined;
-      const items: ChatInline[][] = [parseChatInline(item[2])];
+      const items: ChatInline[][] = [sentenceBreaks(parseChatInline(item[2]))];
       while (index + 1 < lines.length) {
         const next = /^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/.exec(lines[index + 1]);
         if (!next || (next[1] !== undefined) !== ordered) break;
         index++;
-        items.push(parseChatInline(next[2]));
+        items.push(sentenceBreaks(parseChatInline(next[2])));
       }
       blocks.push({ kind: "list", ordered, items });
       continue;

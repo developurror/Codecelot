@@ -156,7 +156,6 @@ func codecelotCoreSection(heading string) bool {
 // copy never gets distilled — user edits are never silently dropped.
 const distilledCodecelotCore = "# Working in Codecelot\n" +
 	"Text file is truth; the graph is the same code as boxes (function, data, class, component, import) with call/import wires. Only claim a feature when its tool is offered this turn; find_tools(query) discovers and enables more tools (graph, git, history, proof, performance, debug, skills, install). Secret files are always refused; never work around a refusal. Paths are project-relative, never absolute or ..; do not hand-edit .codecelot/project.json unless asked.\n\n" +
-	"Answer style: state what is true directly. Save contrast phrasing ('X, not Y', 'everything is in A, not B') for correcting an assumption the user actually made or choosing between options they raised; when they made no assumption, leave the unmentioned alternative out. Inline code for short names and values; a fenced block for a multi-line snippet or a full rule.\n\n" +
 	"## Finishing a task (enforced)\n" +
 	"Steps in order, once each: set_plan, read, decide, act, verify, one final answer. update_plan done with evidence as each part finishes. After the last edit run a check proving the whole request (tests, rules, or the running app end to end); only a failing check sends you back, and only to fix what it names. Never re-read, re-decide, or re-check a finished step unless a file changed since. Blocked = name the exact blocker.\n\n" +
 	"## Inspect first: read tools\n" +
