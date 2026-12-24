@@ -472,6 +472,12 @@ test("highlighting follows the file: C++ and GDScript rules", async () => {
   assert.ok(gd.some((t) => t.text === "@export" && t.className === "tok-keyword"));
   assert.ok(gd.some((t) => t.text === "func" && t.className === "tok-keyword"));
   assert.ok(gd.some((t) => t.text === "$Sprite2D" && t.className === "tok-property"));
+  // JSON keys are properties, string values stay strings, numbers
+  // and literals keep their editor colours (network bodies reuse this).
+  const json = highlightCode('{"title": "cat", "done": true, "count": 2}', "body.json");
+  assert.ok(json.some((t) => t.text === '"title"' && t.className === "tok-property"));
+  assert.ok(json.some((t) => t.text === '"cat"' && t.className === "tok-string"));
+  assert.ok(json.some((t) => t.text === "2" && t.className === "tok-number"));
 });
 
 test("undefined call flagged on save shape, declared/global/member not", () => {

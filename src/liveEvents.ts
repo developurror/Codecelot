@@ -1350,10 +1350,25 @@ export function statusExplanation(event: LiveRequestEvent): string {
       : `${event.status} — successful response.`);
 }
 
+// statusMessage is the short detail line: response code and its
+// standard message only ("200 OK"), no explanation sentence.
+export function statusMessage(event: LiveRequestEvent): string {
+  if (isRuntimeEvent(event)) return "Runtime error";
+  if (event.status === 0) return "0 Network failure";
+  const known = statusText[event.status]?.split(" — ")[0];
+  if (known) return known;
+  const phrase = event.status >= 500 ? "Server error"
+    : event.status >= 400 ? "Client error"
+    : event.status >= 300 ? "Redirect"
+    : event.status >= 200 ? "Success" : "Response";
+  return `${event.status} ${phrase}`;
+}
+
 export interface FormattedBody {
   text: string;
   malformed: boolean;
   note: string;
+  json: boolean; // highlight with the editor's JSON rules
 }
 
 // formatCapturedBody pretty-prints JSON and flags malformed JSON: a body
@@ -1364,7 +1379,7 @@ export function formatCapturedBody(
   headers?: Record<string, string>,
   malformedFlag = false,
 ): FormattedBody {
-  if (value === undefined) return { text: "", malformed: false, note: "" };
+  if (value === undefined) return { text: "", malformed: false, note: "", json: false };
   const contentType = Object.entries(headers ?? {})
     .find(([name]) => name.toLowerCase() === "content-type")?.[1] ?? "";
   if (isHtmlBody(value)) {
@@ -1373,6 +1388,7 @@ export function formatCapturedBody(
       malformed: /json/i.test(contentType) || malformedFlag,
       note: "HTML page where data was expected; summarized here, not dumped. "
         + "The code error section above names the faulty line when known.",
+      json: false,
     };
   }
   if (typeof value === "string") {
@@ -1380,19 +1396,20 @@ export function formatCapturedBody(
     const looksJson = trimmed.startsWith("{") || trimmed.startsWith("[");
     if (looksJson) {
       try {
-        return { text: JSON.stringify(JSON.parse(trimmed), null, 2), malformed: false, note: "" };
+        return { text: JSON.stringify(JSON.parse(trimmed), null, 2), malformed: false, note: "", json: true };
       } catch (error) {
         return {
           text: value,
           malformed: true,
           note: `Malformed JSON: ${error instanceof Error ? error.message : "does not parse"}`,
+          json: true,
         };
       }
     }
     if (malformedFlag || /json/i.test(contentType)) {
-      return { text: value, malformed: true, note: `Declared ${contentType || "JSON"} but the body is not valid JSON.` };
+      return { text: value, malformed: true, note: `Declared ${contentType || "JSON"} but the body is not valid JSON.`, json: true };
     }
-    return { text: value, malformed: false, note: "" };
+    return { text: value, malformed: false, note: "", json: false };
   }
   const record = plainRecord(value);
   if (record && typeof record.__codecelotTruncated === "string") {
@@ -1400,12 +1417,13 @@ export function formatCapturedBody(
       text: record.__codecelotTruncated,
       malformed: false,
       note: "Body was truncated at the capture limit; shown raw.",
+      json: /^\s*[{[]/.test(record.__codecelotTruncated),
     };
   }
   try {
-    return { text: JSON.stringify(value, null, 2) ?? String(value), malformed: malformedFlag, note: malformedFlag ? "Captured as malformed JSON." : "" };
+    return { text: JSON.stringify(value, null, 2) ?? String(value), malformed: malformedFlag, note: malformedFlag ? "Captured as malformed JSON." : "", json: true };
   } catch {
-    return { text: String(value), malformed: malformedFlag, note: "" };
+    return { text: String(value), malformed: malformedFlag, note: "", json: false };
   }
 }
 

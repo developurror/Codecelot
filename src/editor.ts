@@ -123,7 +123,10 @@ export function highlightCode(source: string, filePath = "", languageId = ""): T
     } else if ((match = rest.match(/^\/\/[^\n]*/)) || (match = rest.match(/^\/\*[\s\S]*?\*\//))) {
       push(match[0], "tok-comment");
     } else if ((match = rest.match(/^"(?:\\.|[^"\\\n])*"|^'(?:\\.|[^'\\\n])*'|^`(?:\\.|[^`\\])*`/))) {
-      push(match[0], "tok-string");
+      // JSON/YAML keys read as properties, values as strings.
+      const isKey = (kind === "json" || kind === "yaml")
+        && /^\s*:/.test(rest.slice(match[0].length));
+      push(match[0], isKey ? "tok-property" : "tok-string");
     } else if ((match = rest.match(/^\b\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?\b/))) {
       push(match[0], "tok-number");
     } else if ((kind === "json" || kind === "yaml")
