@@ -22,9 +22,11 @@ FROM node:24-alpine
 # bash + python3 power the interactive terminal: python3 owns the PTY
 # (agent/pty-helper.py), bash is the shell. No Docker socket, no host
 # folders: the shell lives and dies inside this container.
+# py3-pip installs optional Python CLI modules (uv, ruff, poetry)
+# into the agent home from the Build tab.
 # go, cargo, and py3-pytest power native test suites (Unit tests tab);
 # Vitest/Jest use the project's own install.
-RUN apk add --no-cache git bash python3 go gopls cargo rust-analyzer py3-pytest clang-extra-tools g++ \
+RUN apk add --no-cache git bash python3 py3-pip go gopls cargo rust-analyzer py3-pytest clang-extra-tools g++ \
     && npm install --global --no-audit --no-fund \
       opencode-ai@1.19.6 \
       typescript-language-server@6.1.0 \

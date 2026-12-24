@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
 import { cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync, watch as watchFs } from "node:fs";
+import { existsSync, readFileSync, watch as watchFs } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LspManager } from "./lsp.mjs";
@@ -54,11 +54,34 @@ const generatedDirs = new Set([
 ]);
 const maxOutputBytes = 256 * 1024;
 
+// localBinDirs lists node_modules/.bin folders from cwd up to the
+// project root. Project CLIs (ng, vite, ...) live there, not on the
+// container PATH: npm scripts add .bin themselves, a manual "ng serve"
+// through sh -c did not, and died with "ng: not found" (exit 127).
+function localBinDirs(cwd, root) {
+  const dirs = [];
+  let current = cwd;
+  for (;;) {
+    const bin = path.join(current, "node_modules", ".bin");
+    if (existsSync(bin)) dirs.push(bin);
+    if (!root || current === root) break;
+    const parent = path.dirname(current);
+    if (parent === current || !parent.startsWith(root)) break;
+    current = parent;
+  }
+  return dirs;
+}
+
 // childEnv is the scrubbed environment for harness and command processes:
-// no server secrets, home on the private agent volume.
-function childEnv() {
+// no server secrets, home on the private agent volume. binDirs (project
+// node_modules/.bin) go first on PATH, like npm run does.
+function childEnv(binDirs = []) {
+  const basePath = process.env.PATH || "/usr/local/bin:/usr/bin:/bin";
+  // CLI modules installed from the Build tab land in
+  // $HOME/.local/bin; project-local .bin still wins over them.
+  const cliBin = path.join(agentHome, ".local", "bin");
   return {
-    PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+    PATH: [...binDirs, cliBin, basePath].join(path.delimiter),
     HOME: agentHome,
     XDG_DATA_HOME: path.join(agentHome, ".local", "share"),
     XDG_CONFIG_HOME: path.join(agentHome, ".config"),
@@ -87,7 +110,7 @@ function projectDir(name) {
 // Returns { code, stdout, stderr }.
 function runCommand(argv, cwd, timeoutMs = 60000) {
   return new Promise((resolve) => {
-    const child = spawn(argv[0], argv.slice(1), { cwd, env: childEnv() });
+    const child = spawn(argv[0], argv.slice(1), { cwd, env: childEnv(localBinDirs(cwd, cwd)) });
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
@@ -740,13 +763,65 @@ async function startProcess(project, dir, script, command, options = {}) {
 }
 
 
+
+// angularCliMajor reads the project's declared @angular/cli major
+// from the nearest package.json (cwd up to root), "" when undeclared.
+function angularCliMajor(cwd, root) {
+  let current = cwd;
+  for (;;) {
+    try {
+      const manifest = JSON.parse(readFileSync(path.join(current, "package.json"), "utf8"));
+      const spec = manifest.devDependencies?.["@angular/cli"] ?? manifest.dependencies?.["@angular/cli"] ?? "";
+      const major = String(spec).match(/(\d+)\./)?.[1];
+      if (major) return major;
+    } catch { /* no manifest here; keep walking up */ }
+    if (!root || current === root) return "";
+    const parent = path.dirname(current);
+    if (parent === current || !parent.startsWith(root)) return "";
+    current = parent;
+  }
+}
+
+const angularInstallGuidance =
+  "Angular CLI (ng) is a project dependency, not a container binary. " +
+  "Run Install in the Build tab (npm install) so node_modules/.bin/ng exists, " +
+  "then run npm start (ng serve) from Run commands.";
+
+// resolveManualCommand rewrites a bare "ng ..." manual command when
+// the project has no local CLI yet: npx fetches @angular/cli (pinned
+// to the project's declared major when known) instead of dying with
+// "ng: not found". With a local .bin/ng, PATH already resolves it.
+function resolveManualCommand(entry) {
+  const match = entry.command.match(/^ng(\s+.*)?$/s);
+  if (!match) return { command: entry.command, note: "" };
+  const localNg = localBinDirs(entry.cwd, entry.root)
+    .some((bin) => existsSync(path.join(bin, "ng")));
+  if (localNg) return { command: entry.command, note: "" };
+  const isAngular = existsSync(path.join(entry.cwd, "angular.json"))
+    || existsSync(path.join(entry.root, "angular.json"))
+    || angularCliMajor(entry.cwd, entry.root);
+  if (!isAngular) return { command: entry.command, note: "" };
+  const major = angularCliMajor(entry.cwd, entry.root);
+  const pkg = major ? `@angular/cli@${major}` : "@angular/cli";
+  return {
+    command: `npx --yes --package=${pkg} ng${match[1] ?? ""}`,
+    note: `[codecelot] no local ng yet; using npx ${pkg}. ${angularInstallGuidance}\n`,
+  };
+}
+
 // spawnProcessChild (re)starts one entry's command in its own
 // process group. Live-reload restarts reuse the entry (same id, same
 // logs) so the UI card and preview stay attached.
 function spawnProcessChild(entry) {
+  const env = childEnv(localBinDirs(entry.cwd, entry.root));
+  const resolved = entry.script ? null : resolveManualCommand(entry);
+  if (resolved?.note && !entry.angularNoteShown) {
+    entry.angularNoteShown = true;
+    entry.logs = (entry.logs + resolved.note).slice(-maxOutputBytes);
+  }
   const child = entry.script
-    ? spawn("npm", ["run", entry.script], { cwd: entry.cwd, env: childEnv(), detached: true })
-    : spawn("/bin/sh", ["-c", entry.command], { cwd: entry.cwd, env: childEnv(), detached: true });
+    ? spawn("npm", ["run", entry.script], { cwd: entry.cwd, env, detached: true })
+    : spawn("/bin/sh", ["-c", resolved.command], { cwd: entry.cwd, env, detached: true });
   entry.child = child;
   entry.closed = false;
   entry.exitSignal = null;
@@ -770,6 +845,10 @@ function spawnProcessChild(entry) {
       entry.status = entry.stopRequested ? "stopping" : code === 0 ? "exited" : "failed";
     }
     entry.exitCode = code;
+    if (code === 127 && /\bng: (not found|command not found)/.test(entry.logs)
+        && !entry.logs.includes("Run Install in the Build tab")) {
+      appendLog(`\n[codecelot] ${angularInstallGuidance}\n`);
+    }
   });
 }
 
@@ -2050,6 +2129,14 @@ const server = createServer(async (request, response) => {
       if (ports.length === 0) throw new Error("give a preview port to arm");
       for (const value of ports) armCapture(value, Boolean(body.capture), true);
       sendJson(response, 200, { capture: captureStatus() });
+    } else if (request.method === "GET" && url.pathname === "/cli-modules") {
+      // Binaries installed into the agent home from Build > CLI
+      // modules, so the UI can mark them installed after a reload.
+      let binaries = [];
+      try {
+        binaries = (await readdir(path.join(agentHome, ".local", "bin"))).sort();
+      } catch { /* nothing installed yet */ }
+      sendJson(response, 200, { binaries });
     } else if (request.method === "GET" && url.pathname === "/checkpoints") {
       const project = url.searchParams.get("project") || "";
       projectDir(project);

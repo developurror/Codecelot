@@ -811,3 +811,78 @@ test("preview root fallback lists API endpoints, else plain Cannot GET", async (
     bare.close();
   }
 });
+
+test("manual ng serve resolves local .bin, else npx @angular/cli with install guidance", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "codecelot-sidecar-ng-"));
+  const workspace = path.join(root, "workspace");
+  const project = path.join(workspace, "test-ng");
+  const fakeBin = path.join(root, "fake-bin");
+  await mkdir(path.join(project, "node_modules", ".bin"), { recursive: true });
+  await mkdir(fakeBin, { recursive: true });
+  await writeFile(path.join(project, "angular.json"), "{}");
+  await writeFile(path.join(project, "package.json"), JSON.stringify({
+    scripts: { start: "ng serve" },
+    devDependencies: { "@angular/cli": "^20.1.0" },
+  }));
+  const localNg = path.join(project, "node_modules", ".bin", "ng");
+  await writeFile(localNg, "#!/bin/sh\necho \"local ng $@ up\"\nsleep 60\n");
+  await chmod(localNg, 0o755);
+  await mkdir(path.join(root, "agent-home", ".local", "bin"), { recursive: true });
+  await writeFile(path.join(root, "agent-home", ".local", "bin", "fakecli"), "#!/bin/sh\n");
+  const fakeNpx = path.join(fakeBin, "npx");
+  await writeFile(fakeNpx, "#!/bin/sh\necho \"fake npx $@\"\nsleep 60\n");
+  await chmod(fakeNpx, 0o755);
+  const sidecar = spawn(process.execPath, [sidecarPath], {
+    env: {
+      ...process.env,
+      PATH: `${fakeBin}:${process.env.PATH}`,
+      CODECELOT_WORKSPACE_ROOT: workspace,
+      AGENT_HOME: path.join(root, "agent-home"),
+      AGENT_PORT: "18111",
+    },
+    stdio: "ignore",
+  });
+  const call = async (method, target, body) => {
+    const response = await fetch(`http://127.0.0.1:18111${target}`, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const logsFor = async (id, needle) => {
+    let logs = "";
+    for (let attempt = 0; attempt < 50 && !logs.includes(needle); attempt++) {
+      const listed = await call("GET", "/process?project=test-ng");
+      logs = listed.body.processes.find((entry) => entry.id === id)?.logs ?? "";
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return logs;
+  };
+  try {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      try { if ((await fetch("http://127.0.0.1:18111/health")).ok) break; } catch { /* not up yet */ }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const cli = await call("GET", "/cli-modules");
+    assert.deepEqual(cli.body.binaries, ["fakecli"]);
+    // Installed project: manual "ng serve" finds node_modules/.bin/ng.
+    const local = await call("POST", "/process/start", { project: "test-ng", command: "ng serve" });
+    assert.equal(local.body.process.status, "running");
+    assert.match(await logsFor(local.body.process.id, "local ng"), /local ng serve up/);
+    await call("POST", "/process/stop", { id: local.body.process.id });
+    // Not installed: same command falls back to npx, pinned to the
+    // declared Angular major, and says how to install for real.
+    const { rm } = await import("node:fs/promises");
+    await rm(localNg);
+    const fallback = await call("POST", "/process/start", { project: "test-ng", command: "ng serve" });
+    assert.equal(fallback.body.process.status, "running");
+    const logs = await logsFor(fallback.body.process.id, "fake npx");
+    assert.match(logs, /no local ng yet; using npx @angular\/cli@20/);
+    assert.match(logs, /Run Install in the Build tab/);
+    assert.match(logs, /fake npx --yes --package=@angular\/cli@20 ng serve/);
+    await call("POST", "/process/stop", { id: fallback.body.process.id });
+  } finally {
+    sidecar.kill("SIGKILL");
+  }
+});

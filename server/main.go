@@ -253,6 +253,7 @@ func newHandler(config serverConfig) http.Handler {
 	mux.HandleFunc("POST /api/agent/process/stop", config.handleAgentProcessStop)
 	mux.HandleFunc("POST /api/agent/process/watch", config.handleAgentProcessWatch)
 	mux.HandleFunc("GET /api/agent/process", config.handleAgentProcessList)
+	mux.HandleFunc("GET /api/agent/cli-modules", config.handleAgentCliModules)
 	mux.HandleFunc("POST /api/agent/terminal/start", config.handleAgentTerminalStart)
 	mux.HandleFunc("GET /api/agent/terminal", config.handleAgentTerminalList)
 	mux.HandleFunc("GET /api/agent/terminal/stream", config.handleAgentTerminalStream)

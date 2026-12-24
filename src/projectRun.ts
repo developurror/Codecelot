@@ -251,6 +251,24 @@ function urlForPort(port: number | undefined): string {
 
 // scriptPort guesses the port a package script serves on: explicit
 // --port / PORT= wins, then well-known dev servers by name.
+// isDevServerScript says whether a package script starts a dev
+// server, whatever its name. Angular's default is start: "ng serve",
+// so name-only detection hid it behind the Dev only filter and left
+// a manual "ng serve" (which then failed: ng is a project-local CLI,
+// not a container binary) as the apparent way to run it.
+export function isDevServerScript(name: string, command: string): boolean {
+  if (/(^|:)dev($|:)/.test(name)) return true;
+  return /\bng\s+serve\b/.test(command)
+    || /\bvite\b(?!\s+(build|preview)\b)/.test(command)
+    || /\b(next|nuxt|astro|svelte-kit|remix|quasar)\s+dev\b/.test(command)
+    || /\breact-scripts\s+start\b/.test(command)
+    || /\bvue-cli-service\s+serve\b/.test(command)
+    || /\bwebpack(-dev-server|\s+serve)\b/.test(command)
+    || /\bgatsby\s+develop\b/.test(command)
+    || /\bionic\s+serve\b/.test(command)
+    || /\b(nodemon|tsx\s+watch)\b/.test(command);
+}
+
 export function scriptPort(script: string): number | undefined {
   const explicit = script.match(/--port[= ](\d{2,5})/) ?? script.match(/\bPORT=(\d{2,5})\b/);
   if (explicit) return Number(explicit[1]);
@@ -276,7 +294,7 @@ function packageConfigs(project: string, file: RunConfigFile, sourceFiles: RunCo
   const names = Object.keys(scripts).filter(
     (name) => ["dev", "start", "preview", "serve"].includes(name) || /(^|:)dev($|:)/.test(name),
   ).sort((left, right) => {
-    const rank = (name: string) => /(^|:)dev($|:)/.test(name) ? 0 : ["start", "preview", "serve"].indexOf(name) + 1;
+    const rank = (name: string) => isDevServerScript(name, scripts[name] ?? "") ? 0 : ["start", "preview", "serve"].indexOf(name) + 1;
     return rank(left) - rank(right) || left.localeCompare(right);
   });
   for (const name of names) {
@@ -299,7 +317,7 @@ function packageConfigs(project: string, file: RunConfigFile, sourceFiles: RunCo
       ports: port ? [port] : [],
       url: urlForPort(port),
       hostCommand: `cd ${hostDir(project, dir)} && npm run ${name}`,
-      dev: /(^|:)dev($|:)/.test(name),
+      dev: isDevServerScript(name, command),
     });
   }
   return configs;
@@ -536,4 +554,115 @@ export function installStatusOf(
     return { kind: "installed", label: "Installed", message: "node_modules is present.", errorLines: [] };
   }
   return { kind: "idle", label: "Not installed", message: "Run Install before the dev command.", errorLines: [] };
+}
+
+// --- Framework / language CLI modules --------------------------------------
+// Optional CLI tools installed into the agent container's private home
+// ($HOME/.local/bin, on PATH for run/manual/terminal commands), for
+// frameworks whose CLI is normally project-local (ng, vite, ...) or a
+// language tool the image does not bundle (uv, air, cargo-watch).
+// Project-local node_modules/.bin still wins on PATH; this is the
+// fallback when dependencies are not installed or a project has no
+// local CLI. Installing never touches the project folder.
+
+export interface CliModule {
+  id: string;
+  label: string;
+  binary: string; // command name once installed
+  detail: string;
+  command: string; // exact install command run in the agent container
+  detected: boolean; // project files/deps point at this CLI
+  reason: string; // why detected, "" when not
+}
+
+interface CliCatalogEntry {
+  id: string;
+  label: string;
+  binary: string;
+  detail: string;
+  npmPackage?: string; // install via npm --global --prefix $HOME/.local
+  installCommand?: string; // non-npm ecosystems, exact command
+  files?: string[]; // basenames that detect it
+  deps?: string[]; // package.json dependency names that detect it
+  scriptPattern?: RegExp;
+  versionFrom?: string[]; // deps whose major pins the npm install
+}
+
+const cliCatalog: CliCatalogEntry[] = [
+  { id: "angular", label: "Angular CLI", binary: "ng", detail: "ng serve / ng build / ng generate", npmPackage: "@angular/cli", files: ["angular.json"], deps: ["@angular/cli", "@angular/core"], scriptPattern: /\bng\s+(serve|build|test)\b/, versionFrom: ["@angular/cli", "@angular/core"] },
+  { id: "vite", label: "Vite", binary: "vite", detail: "vite dev server and build", npmPackage: "vite", files: ["vite.config.ts", "vite.config.js", "vite.config.mjs"], deps: ["vite"], scriptPattern: /\bvite\b/ },
+  { id: "next", label: "Next.js", binary: "next", detail: "next dev / next build", npmPackage: "next", files: ["next.config.ts", "next.config.js", "next.config.mjs"], deps: ["next"], scriptPattern: /\bnext\s+(dev|build|start)\b/ },
+  { id: "nuxt", label: "Nuxt", binary: "nuxt", detail: "nuxt dev / nuxt build", npmPackage: "nuxt", files: ["nuxt.config.ts", "nuxt.config.js"], deps: ["nuxt"], scriptPattern: /\bnuxt\s+(dev|build)\b/ },
+  { id: "vue", label: "Vue CLI", binary: "vue", detail: "vue create / vue serve (legacy Vue projects)", npmPackage: "@vue/cli", files: ["vue.config.js", "vue.config.ts"], deps: ["@vue/cli-service"], scriptPattern: /\bvue-cli-service\b/ },
+  { id: "sveltekit", label: "SvelteKit", binary: "svelte-kit", detail: "svelte-kit sync / dev tooling", npmPackage: "@sveltejs/kit", files: ["svelte.config.js", "svelte.config.ts"], deps: ["@sveltejs/kit"], scriptPattern: /\bsvelte-kit\b/ },
+  { id: "astro", label: "Astro", binary: "astro", detail: "astro dev / astro build", npmPackage: "astro", files: ["astro.config.mjs", "astro.config.ts", "astro.config.js"], deps: ["astro"], scriptPattern: /\bastro\s+(dev|build)\b/ },
+  { id: "nest", label: "Nest CLI", binary: "nest", detail: "nest start / nest generate", npmPackage: "@nestjs/cli", files: ["nest-cli.json"], deps: ["@nestjs/cli", "@nestjs/core"], scriptPattern: /\bnest\s+(start|build)\b/ },
+  { id: "ionic", label: "Ionic CLI", binary: "ionic", detail: "ionic serve / ionic build", npmPackage: "@ionic/cli", files: ["ionic.config.json"], deps: ["@ionic/angular", "@ionic/react", "@ionic/vue"], scriptPattern: /\bionic\s+serve\b/ },
+  { id: "expo", label: "Expo CLI", binary: "expo", detail: "expo start (React Native)", npmPackage: "expo", files: ["app.json", "app.config.js", "app.config.ts"], deps: ["expo"], scriptPattern: /\bexpo\s+start\b/ },
+  { id: "prisma", label: "Prisma", binary: "prisma", detail: "prisma migrate / prisma generate / prisma studio", npmPackage: "prisma", files: ["schema.prisma"], deps: ["prisma"], scriptPattern: /\bprisma\s+(migrate|generate|studio)\b/ },
+  { id: "tailwind", label: "Tailwind CSS", binary: "tailwindcss", detail: "tailwindcss CLI build/watch", npmPackage: "@tailwindcss/cli", files: ["tailwind.config.js", "tailwind.config.ts"], deps: ["tailwindcss"], scriptPattern: /\btailwindcss\b/ },
+  { id: "gatsby", label: "Gatsby", binary: "gatsby", detail: "gatsby develop / gatsby build", npmPackage: "gatsby", files: ["gatsby-config.js", "gatsby-config.ts"], deps: ["gatsby"], scriptPattern: /\bgatsby\s+(develop|build)\b/ },
+  { id: "remix", label: "Remix", binary: "remix", detail: "remix vite:dev / remix build", npmPackage: "@remix-run/dev", deps: ["@remix-run/dev", "@remix-run/node"], scriptPattern: /\bremix\s+(vite:dev|build)\b/ },
+  { id: "storybook", label: "Storybook", binary: "storybook", detail: "storybook dev / storybook build", npmPackage: "storybook", deps: ["storybook", "@storybook/react", "@storybook/angular", "@storybook/vue3"], scriptPattern: /\bstorybook\s+(dev|build)\b/ },
+  { id: "playwright", label: "Playwright", binary: "playwright", detail: "playwright test (browsers install separately)", npmPackage: "@playwright/test", files: ["playwright.config.ts", "playwright.config.js"], deps: ["@playwright/test"], scriptPattern: /\bplaywright\s+test\b/ },
+  { id: "eslint", label: "ESLint", binary: "eslint", detail: "eslint linting CLI", npmPackage: "eslint", files: ["eslint.config.js", "eslint.config.mjs", "eslint.config.ts", ".eslintrc.json", ".eslintrc.js"], deps: ["eslint"], scriptPattern: /\beslint\b/ },
+  { id: "typescript", label: "TypeScript", binary: "tsc", detail: "tsc compiler CLI", npmPackage: "typescript", files: ["tsconfig.json"], deps: ["typescript"], scriptPattern: /\btsc\b/ },
+  { id: "uv", label: "uv (Python)", binary: "uv", detail: "uv run / uv sync Python package manager", installCommand: "python3 -m pip install --user --break-system-packages uv", files: ["pyproject.toml", "uv.lock"] },
+  { id: "ruff", label: "Ruff (Python)", binary: "ruff", detail: "ruff check / ruff format", installCommand: "python3 -m pip install --user --break-system-packages ruff", files: ["pyproject.toml", "ruff.toml", ".ruff.toml", "requirements.txt"] },
+  { id: "poetry", label: "Poetry (Python)", binary: "poetry", detail: "poetry install / poetry run", installCommand: "python3 -m pip install --user --break-system-packages poetry", files: ["poetry.lock", "pyproject.toml"] },
+  { id: "air", label: "Air (Go live reload)", binary: "air", detail: "air rebuilds and reruns a Go app on save", installCommand: "GOBIN=\"$HOME/.local/bin\" go install github.com/air-verse/air@latest", files: ["go.mod", ".air.toml"] },
+  { id: "delve", label: "Delve (Go debugger)", binary: "dlv", detail: "dlv debug / dlv test", installCommand: "GOBIN=\"$HOME/.local/bin\" go install github.com/go-delve/delve/cmd/dlv@latest", files: ["go.mod"] },
+  { id: "cargo-watch", label: "cargo-watch (Rust)", binary: "cargo-watch", detail: "cargo watch -x run (compiles from source, slow first install)", installCommand: "cargo install --root \"$HOME/.local\" cargo-watch", files: ["Cargo.toml"] },
+  { id: "trunk", label: "Trunk (Rust/WASM)", binary: "trunk", detail: "trunk serve for Rust web apps (compiles from source)", installCommand: "cargo install --root \"$HOME/.local\" trunk", files: ["Trunk.toml"] },
+  { id: "wasm-pack", label: "wasm-pack (Rust/WASM)", binary: "wasm-pack", detail: "wasm-pack build (compiles from source)", installCommand: "cargo install --root \"$HOME/.local\" wasm-pack", files: ["Cargo.toml"] },
+];
+
+function majorOfSpec(spec: string | undefined): string {
+  return String(spec ?? "").match(/(\d+)\./)?.[1] ?? "";
+}
+
+// cliModules lists the whole catalog for a project: detected modules
+// first (with the reason), the rest available to install anyway.
+// npm installs pin to the declared major when the project names one,
+// so a container-global ng matches the project's Angular major.
+export function cliModules(paths: string[], packageFiles: RunConfigFile[] = []): CliModule[] {
+  const basenames = new Set(paths.map((path) => path.split("/").pop() ?? path));
+  const deps: Record<string, string> = {};
+  const scripts: string[] = [];
+  for (const file of packageFiles) {
+    try {
+      const parsed = JSON.parse(file.text) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+        scripts?: Record<string, string>;
+      };
+      Object.assign(deps, parsed.dependencies ?? {}, parsed.devDependencies ?? {});
+      scripts.push(...Object.values(parsed.scripts ?? {}));
+    } catch { /* unreadable package.json: file detection still works */ }
+  }
+  const modules = cliCatalog.map((entry) => {
+    const fileHit = entry.files?.find((name) => basenames.has(name));
+    const depHit = entry.deps?.find((name) => name in deps);
+    const scriptHit = entry.scriptPattern && scripts.some((script) => entry.scriptPattern!.test(script));
+    const reason = fileHit ? `${fileHit} in project`
+      : depHit ? `${depHit} in package.json`
+        : scriptHit ? "used by a package script" : "";
+    let command = entry.installCommand ?? "";
+    if (entry.npmPackage) {
+      const major = (entry.versionFrom ?? [entry.npmPackage])
+        .map((name) => majorOfSpec(deps[name])).find(Boolean) ?? "";
+      command = `npm install --global --prefix "$HOME/.local" ${entry.npmPackage}${major ? `@${major}` : ""}`;
+    }
+    return {
+      id: entry.id,
+      label: entry.label,
+      binary: entry.binary,
+      detail: entry.detail,
+      command,
+      detected: Boolean(reason),
+      reason,
+    };
+  });
+  return modules.sort((left, right) =>
+    Number(right.detected) - Number(left.detected) || left.label.localeCompare(right.label));
 }

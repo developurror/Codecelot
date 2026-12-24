@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { agentPreviewUrl, bootWindowMs, composeServices, detectInstallTargets, detectRunConfigs, filterRunConfigs, installCommand, installStatusOf, portFromLogs, portFromUrl, runStatusOf, scriptEntryFile, scriptPort, serverPortFromSource } from "./projectRun.ts";
+import { agentPreviewUrl, bootWindowMs, composeServices, cliModules, detectInstallTargets, detectRunConfigs, filterRunConfigs, installCommand, installStatusOf, portFromLogs, portFromUrl, runStatusOf, scriptEntryFile, scriptPort, isDevServerScript, serverPortFromSource } from "./projectRun.ts";
 
 test("package scripts detected with port guesses and host command", () => {
   const configs = detectRunConfigs("palette-app", [
@@ -224,4 +224,51 @@ test("plain node server port read from entry source and logs", () => {
   assert.equal(portFromLogs("Server running at http://localhost:3000/"), 3000);
   assert.equal(portFromLogs("listening on port 4000\nrestarted http://127.0.0.1:4001"), 4001);
   assert.equal(portFromLogs("no address yet"), undefined);
+});
+
+test("angular start: ng serve is a dev command on port 4200, not hidden by Dev only", () => {
+  // Angular CLI's generated package.json: no dev script at all.
+  const configs = detectRunConfigs("test-ng", [
+    { path: "package.json", text: JSON.stringify({ scripts: { ng: "ng", start: "ng serve", build: "ng build", watch: "ng build --watch --configuration development", test: "ng test" } }) },
+  ]);
+  assert.deepEqual(configs.map((config) => config.label), ["npm run start"]);
+  assert.equal(configs[0].dev, true);
+  assert.equal(configs[0].url, "http://localhost:4200");
+  assert.deepEqual(
+    filterRunConfigs(configs, { devOnly: true, query: "" }).map((config) => config.label),
+    ["npm run start"],
+  );
+  assert.equal(isDevServerScript("start", "ng serve"), true);
+  assert.equal(isDevServerScript("start", "node dist/index.js"), false);
+  assert.equal(isDevServerScript("preview", "vite preview"), false);
+});
+
+test("cli modules: angular detected and pinned to declared major, others available", () => {
+  const modules = cliModules(
+    ["angular.json", "package.json", "src/main.ts"],
+    [{ path: "package.json", text: JSON.stringify({
+      scripts: { start: "ng serve" },
+      dependencies: { "@angular/core": "^20.1.0" },
+      devDependencies: { "@angular/cli": "^20.1.0", typescript: "~5.8.0" },
+    }) }],
+  );
+  const angular = modules.find((module) => module.id === "angular");
+  assert.equal(angular.detected, true);
+  assert.equal(angular.binary, "ng");
+  assert.equal(angular.command, 'npm install --global --prefix "$HOME/.local" @angular/cli@20');
+  assert.equal(modules[0].detected, true, "detected modules sort first");
+  const vite = modules.find((module) => module.id === "vite");
+  assert.equal(vite.detected, false);
+  assert.match(vite.command, /npm install --global .* vite$/);
+});
+
+test("cli modules: python, go, and rust tools detected from project files", () => {
+  const byId = (paths) => new Map(cliModules(paths).map((module) => [module.id, module]));
+  assert.equal(byId(["pyproject.toml"]).get("uv").detected, true);
+  assert.match(byId(["pyproject.toml"]).get("ruff").command, /pip install --user .* ruff/);
+  assert.equal(byId(["go.mod"]).get("air").detected, true);
+  assert.match(byId(["go.mod"]).get("delve").command, /go install .*delve/);
+  assert.equal(byId(["Cargo.toml", "Trunk.toml"]).get("trunk").detected, true);
+  assert.match(byId(["Cargo.toml"]).get("cargo-watch").command, /cargo install --root/);
+  assert.equal(byId(["src/main.ts"]).get("angular").detected, false);
 });

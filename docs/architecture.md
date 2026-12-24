@@ -330,7 +330,18 @@ with the last log lines under the card) — and `node_modules` lands in the
 workspace folder on disk. pnpm/yarn run through corepack, bun is fetched
 as an npm package; a custom install command can go in Run ▸ Manual dev
 commands. A finished install reloads the file list so the card flips to
-Installed from what is actually on disk.
+Installed from what is actually on disk. Below it, **Framework /
+language CLIs** lists optional CLI modules detected from the project
+(Angular `ng`, Vite, Next, Nuxt, Vue, SvelteKit, Astro, Nest, Ionic,
+Expo, Prisma, Tailwind, Gatsby, Remix, Storybook, Playwright, ESLint,
+TypeScript, Python uv/ruff/poetry, Go air/delve, Rust
+cargo-watch/trunk/wasm-pack), plus a picker for the rest of the
+catalog. Install CLI puts the tool in the agent container home
+(`$HOME/.local/bin`, on PATH for run/manual/terminal commands); the
+project folder is untouched, a project-local `node_modules/.bin` copy
+still wins, and npm CLIs pin to the major version the project
+declares. Installed state comes from the sidecar listing that folder
+(`GET /api/agent/cli-modules`), so it survives reloads.
 
 The **Run** tab lists how the project says it can run, detected in
 `src/projectRun.ts` from `package.json` scripts (dev variants plus
@@ -339,6 +350,12 @@ files (services and published ports), and Dockerfiles (EXPOSE/CMD).
 The list is dev-first: a **Dev only** toggle (on by default, remembered
 per project) keeps dev scripts and dev compose files/services and hides
 preview/start/production entries; a search box filters by keywords.
+A script that starts a dev server counts as dev whatever its name —
+Angular's default `start: ng serve` included, on port 4200. Manual
+commands get the project's `node_modules/.bin` on PATH (like
+`npm run` does), so a manual `ng serve` finds the local Angular CLI;
+with no local CLI yet it falls back to `npx @angular/cli` pinned to
+the declared major and logs the install guidance.
 Package scripts and user-entered manual commands (command, project
 folder, monitor address, saved per project) run in the agent container
 through the sidecar process registry — checkpoint first, capped logs,
