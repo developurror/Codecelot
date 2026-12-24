@@ -133,6 +133,12 @@ func (config serverConfig) handleAgentProcessStop(response http.ResponseWriter, 
 	config.proxyAgent(response, request, "/process/stop")
 }
 
+// handleAgentCliModules lists CLI binaries installed into the agent
+// home (Build tab CLI modules), proxied from the sidecar.
+func (config serverConfig) handleAgentCliModules(response http.ResponseWriter, request *http.Request) {
+	config.proxyAgent(response, request, "/cli-modules")
+}
+
 func (config serverConfig) handleAgentProcessList(response http.ResponseWriter, request *http.Request) {
 	config.proxyAgent(response, request, "/process")
 }

@@ -127,7 +127,7 @@ import {
 } from "./performance.ts";
 import type { PureBlockBatchResult } from "./runner.ts";
 import type { StepRun } from "./runner.ts";
-import { agentPreviewUrl, detectInstallTargets, detectRunConfigs, filterRunConfigs, installStatusOf, isRunConfigPath, portFromLogs, portFromUrl, runStatusOf, type InstallTarget, type ManualRunCommand, type RunConfig, type RunStatus } from "./projectRun.ts";
+import { agentPreviewUrl, cliModules, detectInstallTargets, detectRunConfigs, filterRunConfigs, installStatusOf, isRunConfigPath, portFromLogs, portFromUrl, runStatusOf, type CliModule, type InstallTarget, type ManualRunCommand, type RunConfig, type RunStatus } from "./projectRun.ts";
 import {
   allowedSlots,
   cancelPending,
@@ -934,6 +934,11 @@ export function App() {
   // Dockerfile, localhost health, agent-container script processes.
   const [runConfigs, setRunConfigs] = useState<RunConfig[]>([]);
   const [installTargets, setInstallTargets] = useState<InstallTarget[]>([]);
+  // CLI modules (ng, vite, uv, ...): catalog with per-project
+  // detection, plus binaries already installed in the agent home.
+  const [cliModuleList, setCliModuleList] = useState<CliModule[]>([]);
+  const [installedCliBinaries, setInstalledCliBinaries] = useState<string[]>([]);
+  const [selectedCliId, setSelectedCliId] = useState("");
   const [nodeModulesDirs, setNodeModulesDirs] = useState<string[]>([]);
   const [monitorUrl, setMonitorUrl] = useState("");
   const [monitorHealth, setMonitorHealth] = useState<{ up: boolean; status?: number; latencyMs?: number; error?: string } | null>(null);
@@ -5652,7 +5657,7 @@ export function App() {
 
   // Load run configs and install targets whenever the file list changes.
   useEffect(() => {
-    if (!project) { setRunConfigs([]); setInstallTargets([]); return; }
+    if (!project) { setRunConfigs([]); setInstallTargets([]); setCliModuleList([]); return; }
     let cancelled = false;
     void (async () => {
       const paths = entries.filter((entry) => entry.kind === "file" && isRunConfigPath(entry.path)).map((entry) => entry.path);
@@ -5674,11 +5679,9 @@ export function App() {
       if (cancelled) return;
       const configs = detectRunConfigs(project, files, sourceFiles);
       setRunConfigs(configs);
-      setInstallTargets(detectInstallTargets(
-        entries.filter((entry) => entry.kind === "file").map((entry) => entry.path),
-        files,
-        nodeModulesDirs,
-      ));
+      const filePaths = entries.filter((entry) => entry.kind === "file").map((entry) => entry.path);
+      setInstallTargets(detectInstallTargets(filePaths, files, nodeModulesDirs));
+      setCliModuleList(cliModules(filePaths, files));
       const saved = localStorage.getItem(`codecelot.monitorUrl.${project}`) ?? "";
       setMonitorUrl(saved || configs.find((config) => config.url)?.url || "");
     })();
@@ -5717,6 +5720,8 @@ export function App() {
       try {
         const listed = await apiJson<{ processes: AgentProcess[] }>(`/api/agent/process?project=${encodeURIComponent(project)}`);
         if (!cancelled) setAgentProcesses(listed.processes);
+        const cli = await apiJson<{ binaries: string[] }>("/api/agent/cli-modules");
+        if (!cancelled) setInstalledCliBinaries(cli.binaries ?? []);
       } catch { /* agent profile off; section says so on start */ }
     };
     void poll();
@@ -5866,6 +5871,30 @@ export function App() {
     }
   }
 
+  // CLI module install: into the agent home ($HOME/.local/bin, on
+  // PATH for run/manual/terminal), never into the project folder.
+  async function startCliInstall(module: CliModule) {
+    setProcessBusy(true);
+    setStartingRunKey(`cli:${module.id}`);
+    setRunStartErrors((previous) => ({ ...previous, [`cli:${module.id}`]: "" }));
+    try {
+      const result = await apiJson<{ process: AgentProcess }>("/api/agent/process/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project, dir: "", command: module.command }),
+      });
+      setAgentProcesses((previous) => [...previous.filter((entry) => entry.id !== result.process.id), result.process]);
+      log(`Installing ${module.label} (${module.binary}) into the agent container home. It will be on PATH for run, manual, and terminal commands; a project-local copy still wins.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setRunStartErrors((previous) => ({ ...previous, [`cli:${module.id}`]: message }));
+      log(message);
+    } finally {
+      setProcessBusy(false);
+      setStartingRunKey("");
+    }
+  }
+
   async function setProcessLiveReload(id: number, watch: boolean) {
     try {
       const result = await apiJson<{ process: AgentProcess }>("/api/agent/process/watch", {
@@ -5975,8 +6004,9 @@ export function App() {
         </>
       );
     };
-    const isInstallProcess = (entry: AgentProcess) => installTargets.some((target) =>
-      entry.command === target.command && entry.dir === target.dir);
+    const isInstallProcess = (entry: AgentProcess) =>
+      installTargets.some((target) => entry.command === target.command && entry.dir === target.dir)
+      || cliModuleList.some((module) => entry.command === module.command);
     const visibleProcesses = agentProcesses.filter((entry) =>
       mode === "build" ? isInstallProcess(entry) : !isInstallProcess(entry));
     return (
@@ -6029,6 +6059,68 @@ export function App() {
             })}
           </>
         )}
+        <div className="panelHeading">
+          <span><i className="fa-solid fa-terminal runPlayIcon" aria-hidden="true" /> Framework / language CLIs</span>
+          <span className="lightbulb" title="Optional CLI tools (ng, vite, uv, air, ...) installed into the agent container home and put on PATH for run, manual, and terminal commands. The project folder is untouched and a project-local copy in node_modules/.bin still wins. npm CLIs pin to the major version your project declares."><i className="fa-solid fa-lightbulb" aria-hidden="true" /></span>
+        </div>
+        {cliModuleList.filter((module) => module.detected).length === 0 ? (
+          <p className="panelText">No framework CLI detected in this project. Pick one below to install it into the agent container anyway.</p>
+        ) : cliModuleList.filter((module) => module.detected).map((module) => {
+          const latest = latestProcess((entry) => entry.command === module.command);
+          const running = latest?.status === "running" || latest?.status === "stopping" ? latest : undefined;
+          const installed = installedCliBinaries.includes(module.binary);
+          const status = installStatusOf(latest, {
+            starting: startingRunKey === `cli:${module.id}`,
+            installed,
+          });
+          return (
+            <div className={`runConfig runConfig-${status.kind}`} key={module.id}>
+              <div className="runConfigHead">
+                <strong>{module.label}</strong>
+                <span className="runConfigKind">{module.binary}{installed ? " · installed in container" : ""}</span>
+              </div>
+              <p className="panelText runConfigDetail">{module.detail} · {module.reason}</p>
+              {renderRunStatus(status, runStartErrors[`cli:${module.id}`] ?? "")}
+              <div className="panelActions runConfigActions">
+                {running ? (
+                  <button type="button" disabled={processBusy} onClick={() => void stopAgentScript(running.id, `cli:${module.id}`)}>
+                    <i className="fa-solid fa-stop runStopIcon" aria-hidden="true" /> Stop install
+                  </button>
+                ) : (
+                  <button type="button" disabled={processBusy} title="Install into the agent container home ($HOME/.local/bin). The project folder is untouched." onClick={() => void startCliInstall(module)}>
+                    {startingRunKey === `cli:${module.id}` ? <span className="spinner" /> : <i className="fa-solid fa-screwdriver-wrench runPlayIcon" aria-hidden="true" />}
+                    {" "}{installed || status.kind === "installed" ? "Reinstall CLI" : "Install CLI"}
+                  </button>
+                )}
+              </div>
+              <code className="hostCommand">{module.command}</code>
+            </div>
+          );
+        })}
+        <div className="manualRunForm">
+          <select
+            value={selectedCliId}
+            aria-label="Other CLI module"
+            onChange={(event) => setSelectedCliId(event.target.value)}
+          >
+            <option value="">Other CLI module…</option>
+            {cliModuleList.filter((module) => !module.detected).map((module) => (
+              <option key={module.id} value={module.id}>
+                {module.label} ({module.binary}){installedCliBinaries.includes(module.binary) ? " · installed" : ""}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={processBusy || !selectedCliId}
+            onClick={() => {
+              const module = cliModuleList.find((entry) => entry.id === selectedCliId);
+              if (module) void startCliInstall(module);
+            }}
+          >
+            Install CLI
+          </button>
+        </div>
           </>
         ) : (
           <>
