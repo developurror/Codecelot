@@ -34,6 +34,10 @@ export interface NativeResult {
   durationMs: number | null;
   failures: NativeFailure[];
   summary: string;
+  // Plain first error line for runs with no test summary (browser
+  // failed to start, compile error, runner missing). "" when the
+  // counts already tell the story.
+  reason: string;
   outputTail: string;
 }
 
@@ -473,17 +477,25 @@ function parseCargo(text: string): Counts {
 }
 
 function parseAngular(text: string): Counts {
-  // Karma: "TOTAL: 3 SUCCESS" / "Executed 4 of 4 (1 FAILED)".
-  // Jasmine/Vitest builders print their own summaries; reuse those.
+  // Karma prints progress lines as specs run, then a TOTAL line:
+  // "Executed 3 of 5 (1 FAILED)", "TOTAL: 1 FAILED, 2 SUCCESS".
+  // The last progress line and the TOTAL line carry the final
+  // counts. Jasmine/Vitest builders print their own summaries.
   const counts = emptyCounts();
-  const total = text.match(/TOTAL:\s+(\d+)\s+(SUCCESS|FAILED)/);
-  const executed = text.match(/Executed\s+(\d+)\s+of\s+(\d+)(?:\s+\((\d+)\s+FAILED\))?/);
-  if (total || executed) {
-    const failed = executed?.[3] ? Number(executed[3]) : total?.[2] === "FAILED" ? Number(total[1]) : 0;
-    const ran = executed ? Number(executed[1]) : Number(total?.[1] ?? 0);
+  const executedLines = [...text.matchAll(/Executed\s+(\d+)\s+of\s+(\d+)(?:\s+\((\d+)\s+FAILED\))?/g)];
+  const executed = executedLines[executedLines.length - 1];
+  const totalFailed = text.match(/TOTAL:\s+(\d+)\s+FAILED(?:,\s+(\d+)\s+SUCCESS)?/);
+  const totalSuccess = text.match(/TOTAL:\s+(\d+)\s+SUCCESS/);
+  if (executed || totalFailed || totalSuccess) {
+    const failed = totalFailed ? Number(totalFailed[1])
+      : executed?.[3] ? Number(executed[3]) : 0;
+    const passed = totalFailed?.[2] ? Number(totalFailed[2])
+      : totalSuccess ? Number(totalSuccess[1])
+        : executed ? Math.max(0, Number(executed[1]) - failed) : 0;
     counts.failed = failed;
-    counts.passed = Math.max(0, ran - failed);
-    counts.skipped = executed ? Math.max(0, Number(executed[2]) - ran) : 0;
+    counts.passed = passed;
+    counts.skipped = executed
+      ? Math.max(0, Number(executed[2]) - Number(executed[1])) : 0;
     counts.total = counts.passed + counts.failed + counts.skipped;
   } else {
     const vitest = parseVitest(text);
@@ -491,14 +503,45 @@ function parseAngular(text: string): Counts {
     const jest = parseJest(text);
     if (jest.total !== null) return jest;
   }
-  for (const line of text.split("\n")) {
-    const fail = line.match(/^\s*(?:FAILED|✕|×)\s+(.+?)\s*$/)
+  // Karma/Jasmine failure blocks: a bare FAILED line, the spec name
+  // on the next line, then the error. Some reporters put the name
+  // and FAILED on one line.
+  const lines = text.split("\n");
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (/^\s*FAILED\s*$/.test(line)) {
+      const name = (lines[index + 1] ?? "").trim();
+      const detail = (lines[index + 2] ?? "").trim();
+      if (name && !/^(TOTAL|Executed|Chrome)/.test(name)) {
+        counts.failures.push({ name, detail: detail.slice(0, 300) });
+      }
+      continue;
+    }
+    const fail = line.match(/^\s*(?:✕|×)\s+(.+?)\s*$/)
       ?? line.match(/^(.+?)\s+FAILED\s*$/);
     if (fail && !/TOTAL|Executed/.test(line)) {
       counts.failures.push({ name: fail[1].trim(), detail: "" });
     }
   }
   return counts;
+}
+
+// nativeErrorReason picks the first line that explains a run with
+// no test summary: browser start failures, compile errors, missing
+// modules. Plain words plus the line itself, capped.
+export function nativeErrorReason(text: string): string {
+  const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
+  const browser = lines.find((line) =>
+    /No binary for .* browser|set CHROME_BIN|Cannot load browser|is not registered|Cannot start Chrome|ChromeHeadless failed|failed \d+ times \(cannot start\)|No browser for/i.test(line));
+  if (browser) {
+    return `${browser.slice(0, 240)} The agent image ships Chromium for Karma; rebuild it with docker compose --profile agent up --build, then run the suite again.`;
+  }
+  const compile = lines.find((line) =>
+    /✘ \[ERROR\]|error TS\d+|NG\d{4}:|Module not found|Cannot find module|Failed to compile|Build failed|compilation failed/i.test(line));
+  if (compile) return compile.slice(0, 300);
+  const error = lines.find((line) =>
+    /^(Error|ERROR|error)[:\s]|Unhandled|Exception|ENOENT|EACCES/i.test(line));
+  return error ? error.slice(0, 300) : "";
 }
 
 // parseNativeResult turns one finished command into the concise
@@ -531,8 +574,10 @@ export function parseNativeResult(
   }
 
   const combined = `${stdout}\n${stderr}`;
+  const reason = exitCode === 0 ? "" : nativeErrorReason(combined);
+  const browserMissing = /No binary for .* browser|set CHROME_BIN|Cannot load browser|is not registered|Cannot start Chrome|ChromeHeadless failed|failed \d+ times \(cannot start\)|No browser for/i.test(combined);
   const missingTool = exitCode < 0
-    || /command not found|No module named pytest|not installed|Cannot find module '?(vitest|jest)|npx: .*not found|ng: not found|No browser for ChromeHeadless|Cannot start ChromeHeadless/i.test(combined);
+    || /command not found|No module named pytest|not installed|Cannot find module '?(vitest|jest)|npx: .*not found|ng: not found/i.test(combined);
   const noTests = /no tests? (found|ran|collected)|No test files found|collected 0 items|no test files/i.test(combined)
     && (counts.total === null || counts.total === 0);
 
@@ -541,7 +586,10 @@ export function parseNativeResult(
   const countText = counts.total !== null
     ? `${counts.passed ?? 0} passed, ${counts.failed ?? 0} failed${counts.skipped ? `, ${counts.skipped} skipped` : ""} (${counts.total} total)`
     : "";
-  if (missingTool) {
+  if (browserMissing && exitCode !== 0) {
+    status = "error";
+    summary = `${suite.label}: the headless browser did not start. ${reason}`;
+  } else if (missingTool) {
     status = "error";
     summary = `${suite.label}: runner not available in the agent container. Next: run_command npm test if package.json defines it, else install dependencies (Build tab).`;
   } else if (noTests && exitCode !== 0) {
@@ -556,8 +604,8 @@ export function parseNativeResult(
   } else {
     status = "error";
     summary = countText
-      ? `${suite.label}: ${countText}, exit ${exitCode}.`
-      : `${suite.label}: exited ${exitCode} without a test summary.`;
+      ? `${suite.label}: ${countText}, exit ${exitCode}.${reason ? ` ${reason}` : ""}`
+      : `${suite.label}: exited ${exitCode} without a test summary.${reason ? ` ${reason}` : " Output is shown below."}`;
   }
 
   return {
@@ -574,6 +622,7 @@ export function parseNativeResult(
     durationMs: counts.durationMs,
     failures: counts.failures.slice(0, 50),
     summary,
+    reason,
     outputTail: outputTail(tailSource, stderr),
   };
 }

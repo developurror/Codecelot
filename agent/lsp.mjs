@@ -22,7 +22,7 @@
 // against the project's TypeScript SDK and Vue types.
 import { spawn } from "node:child_process";
 import { connect } from "node:net";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
 const maxDiagnostics = 200;
@@ -734,7 +734,10 @@ export function normalizeLocations(result, projectDir, knownTexts = new Map()) {
         ? snippetForLine(projectDir, relativePath, range.startLine, knownTexts.get(relativePath))
         : "",
     };
-  }).filter((entry) => entry.name);
+  }).filter((entry) => entry.name
+    // Angular type-check shims are virtual files the server invents
+    // beside a component; they are never rename/reference targets.
+    && !/\.(ngtypecheck|ngfactory|ngsummary)\.ts$/i.test(entry.name));
   locations.sort((left, right) =>
     left.path.localeCompare(right.path) || left.line - right.line || left.character - right.character);
   return locations;
@@ -840,6 +843,141 @@ export function normalizePrepareRename(result) {
   }
   if (result.start && result.end) return { range: normalizeRange(result), placeholder: "" };
   return null;
+}
+
+// wordAtPosition reads the identifier at one LSP position in known
+// text. Returns { word, range } or null off a name.
+export function wordAtPosition(text, position) {
+  const lines = String(text ?? "").split("\n");
+  const line = lines[position?.line ?? -1];
+  if (line === undefined) return null;
+  let start = Math.max(0, Math.min(position.character ?? 0, line.length));
+  let end = start;
+  while (start > 0 && /[\w$]/.test(line[start - 1])) start -= 1;
+  while (end < line.length && /[\w$]/.test(line[end])) end += 1;
+  if (start === end || !/^[A-Za-z_$]/.test(line.slice(start, end))) return null;
+  return {
+    word: line.slice(start, end),
+    range: {
+      startLine: position.line, startCharacter: start,
+      endLine: position.line, endCharacter: end,
+    },
+  };
+}
+
+// mergeReferenceEdits folds reference locations into a workspace
+// edit: every reference whose current text is exactly the old name
+// becomes an edit to the new name, unless the edit already covers
+// that range. Aliased imports keep their local name (their uses
+// hold the alias text, so only the import specifier matches), and
+// template bindings for a renamed member match by name. This is
+// what keeps a partial server edit (definition only) from breaking
+// the files that import the symbol.
+export function mergeReferenceEdits(edit, references, texts, oldName, newName) {
+  const byPath = new Map();
+  const covered = new Set();
+  let editCount = 0;
+  for (const file of edit?.files ?? []) {
+    byPath.set(file.path, [...file.edits]);
+    for (const textEdit of file.edits) {
+      covered.add(`${file.path}:${textEdit.startLine}:${textEdit.startCharacter}:${textEdit.endLine}:${textEdit.endCharacter}`);
+      editCount += 1;
+    }
+  }
+  for (const reference of references ?? []) {
+    if (!reference.path || isSecretPath(reference.path)) continue;
+    const key = `${reference.path}:${reference.line}:${reference.character}:${reference.endLine}:${reference.endCharacter}`;
+    if (covered.has(key)) continue;
+    const text = texts.get(reference.path);
+    if (typeof text !== "string") continue;
+    const lines = text.split("\n");
+    if (reference.line !== reference.endLine) continue;
+    const current = (lines[reference.line] ?? "")
+      .slice(reference.character, reference.endCharacter);
+    if (current !== oldName) continue;
+    covered.add(key);
+    const list = byPath.get(reference.path) ?? [];
+    list.push({
+      startLine: reference.line, startCharacter: reference.character,
+      endLine: reference.endLine, endCharacter: reference.endCharacter,
+      newText: newName,
+    });
+    byPath.set(reference.path, list);
+    editCount += 1;
+  }
+  if (byPath.size > maxWorkspaceEditFiles || editCount > maxWorkspaceEdits) {
+    return {
+      files: [], editCount,
+      unsupported: [`edit is too large (${byPath.size} files, ${editCount} edits)`],
+    };
+  }
+  return {
+    files: [...byPath.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([filePath, edits]) => ({
+        path: filePath,
+        edits: edits.sort((a, b) => a.startLine - b.startLine
+          || a.startCharacter - b.startCharacter),
+      })),
+    unsupported: edit?.unsupported ?? [],
+    editCount,
+  };
+}
+
+const diskSkipFolders = new Set([
+  "node_modules", ".git", "dist", "build", "out", "coverage",
+  ".angular", ".next", ".cache", "vendor", "target", "__pycache__",
+  ".codecelot",
+]);
+const diskSourcePattern = /\.(vue|tsx?|jsx?|mjs|cjs|html?|svelte|astro|cpp|cc|cxx|c|hpp|hh|hxx|h|gd|pyi?|go|rs)$/i;
+
+// diskDocuments reads project source files from disk for the wanted
+// server kinds. Rename/references/definition sync these beside the
+// editor's documents: a solution-style tsconfig (Angular's root
+// tsconfig lists no files) leaves the TypeScript server with an
+// inferred project holding only synced files, so a rename that
+// relies on the editor's loaded set alone can miss app.routes.ts
+// and rename the definition only. Editor documents win over disk
+// text for the same path; caps match syncDocuments.
+export function diskDocuments(projectDir, wantedKinds, manualId = "") {
+  const documents = [];
+  const walk = (folder, relative) => {
+    if (documents.length >= maxDocuments) return;
+    let entries;
+    try {
+      entries = readdirSync(folder, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (documents.length >= maxDocuments) return;
+      const entryRelative = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (diskSkipFolders.has(entry.name) || entry.name.startsWith(".")) continue;
+        walk(path.join(folder, entry.name), entryRelative);
+        continue;
+      }
+      if (!entry.isFile() || !diskSourcePattern.test(entry.name)) continue;
+      if (/\.(ngtypecheck|ngfactory|ngsummary)\.ts$/i.test(entry.name)) continue;
+      if (isSecretPath(entryRelative)) continue;
+      const language = manualId === "angular" && /\.(ts|html?)$/i.test(entry.name)
+        ? "angular" : "";
+      const kind = serverKindForPath(entryRelative, language, projectDir);
+      if (!kind || !wantedKinds.has(kind)) continue;
+      try {
+        const fullPath = path.join(folder, entry.name);
+        if (statSync(fullPath).size > maxDocumentBytes) continue;
+        documents.push({
+          path: entryRelative,
+          text: readFileSync(fullPath, "utf8"),
+          language,
+        });
+      } catch { /* unreadable file: the editor set still syncs */ }
+    }
+  };
+  walk(projectDir, "");
+  return documents;
 }
 
 const clientCapabilities = {
@@ -1109,6 +1247,17 @@ class LspSession {
     return texts;
   }
 
+  // closeDocument closes one synced document and drops its
+  // diagnostics. Cross-session checks open a file in the other
+  // Angular session briefly and close it again here.
+  closeDocument(filePath) {
+    const uri = fileUri(path.join(this.projectDir, filePath));
+    if (!this.documents.has(uri)) return;
+    this.notify("textDocument/didClose", { textDocument: { uri } });
+    this.documents.delete(uri);
+    this.diagnostics.delete(uri);
+  }
+
   // closeMissing closes synced documents the editor no longer lists,
   // so deleted/renamed files stop contributing project diagnostics.
   closeMissing(keepPaths) {
@@ -1279,6 +1428,75 @@ export class LspManager {
     return { synced: seen.size, trimmed };
   }
 
+  // augmentedDocuments merges the editor's documents with project
+  // source files read from disk, for actions whose answer must
+  // cover the whole project (definition, references, rename).
+  // Editor text wins for the same path, so unsaved drafts are what
+  // the server sees.
+  augmentedDocuments(project, filePath, manualId, clientDocuments) {
+    const projectDir = this.projectDirFor(project);
+    const kind = serverKindForPath(filePath, manualId, projectDir);
+    const wantedKinds = new Set([kind]);
+    if (manualId === "angular" || isAngularProjectFile(projectDir, filePath)) {
+      wantedKinds.add("typescript");
+      wantedKinds.add("angular");
+    }
+    const byPath = new Map();
+    for (const document of diskDocuments(projectDir, wantedKinds, manualId)) {
+      byPath.set(document.path, document);
+    }
+    for (const document of Array.isArray(clientDocuments) ? clientDocuments : []) {
+      if (document?.path && typeof document.text === "string") {
+        byPath.set(String(document.path), document);
+      }
+    }
+    // Editor documents first: sync caps trim from the end, and the
+    // open file plus unsaved drafts must never be the trimmed part.
+    const clientPaths = new Set(
+      (Array.isArray(clientDocuments) ? clientDocuments : [])
+        .map((document) => String(document?.path ?? "")),
+    );
+    return [...byPath.values()].sort((left, right) =>
+      Number(clientPaths.has(right.path)) - Number(clientPaths.has(left.path))
+      || left.path.localeCompare(right.path));
+  }
+
+  // angularCrossCheck asks ngserver about a component .ts position.
+  // The TypeScript session (with the Angular plugin) can miss
+  // template bindings for a renamed member, and its rename can fail
+  // outright when the plugin compilation is not analyzed; ngserver
+  // answers references/definition across component and template.
+  // Returns normalized locations, [] when ngserver is unavailable.
+  async angularCrossCheck(project, filePath, text, position, method, documents) {
+    const projectDir = this.projectDirFor(project);
+    if (!/\.tsx?$/i.test(filePath) || !isAngularProjectFile(projectDir, filePath)) {
+      return [];
+    }
+    const folder = path.dirname(filePath);
+    const dummyTemplate = folder === "." ? "template.html" : `${folder}/template.html`;
+    const found = this.sessionFor(project, dummyTemplate, "angular");
+    if (found.unavailable || found.kind !== "angular") return [];
+    const session = found.session;
+    const wasOpen = session.documents.has(fileUri(path.join(projectDir, filePath)));
+    try {
+      for (const document of documents ?? []) {
+        if (/\.(ts|html?)$/i.test(document.path) && document.path !== filePath) {
+          await session.syncDocument(document.path, document.text, "angular");
+        }
+      }
+      const uri = await session.syncDocument(filePath, text, "angular");
+      const params = method === "textDocument/references"
+        ? { textDocument: { uri }, position, context: { includeDeclaration: true } }
+        : { textDocument: { uri }, position };
+      const result = await session.request(method, params);
+      return normalizeLocations(result, projectDir, session.knownTexts());
+    } catch {
+      return [];
+    } finally {
+      if (!wasOpen) session.closeDocument(filePath);
+    }
+  }
+
   // handle runs one UI action: document/documents (sync + project
   // diagnostics), diagnostics (poll), completion, hover, definition,
   // references, prepareRename, rename, codeActions, resolveCodeAction,
@@ -1310,14 +1528,32 @@ export class LspManager {
     const { session } = found;
     const text = typeof body.text === "string" ? body.text : null;
     let documentsNote = "";
-    if (Array.isArray(body.documents)) {
+    // Definition/references/rename answers must cover files the
+    // editor has not loaded, so those actions also sync project
+    // source files from disk (editor drafts win). Other actions
+    // keep the editor's document set as sent.
+    const wholeProjectAction = ["definition", "references", "prepareRename", "rename"]
+      .includes(action);
+    const documents = wholeProjectAction
+      ? this.augmentedDocuments(project, filePath, manualId, body.documents)
+      : body.documents;
+    if (Array.isArray(documents)) {
       const synced = await this.syncDocuments(
-        project, body.documents, body.completeDocuments === true,
+        project, documents, body.completeDocuments === true,
       );
       if (synced.trimmed) {
-        documentsNote = `project diagnostics cover ${synced.synced} synced files (caps reached)`;
+        documentsNote = wholeProjectAction
+          ? `rename/references cover ${synced.synced} synced files (caps reached); files past the cap are not included`
+          : `project diagnostics cover ${synced.synced} synced files (caps reached)`;
       }
     }
+    const knownTexts = new Map();
+    for (const document of Array.isArray(documents) ? documents : []) {
+      if (document?.path && typeof document.text === "string") {
+        knownTexts.set(String(document.path), document.text);
+      }
+    }
+    if (text !== null) knownTexts.set(filePath, text);
     const withNote = (extra = {}) => this.statusOf(project, filePath, {
       ...(documentsNote ? { documentsNote } : {}),
       ...extra,
@@ -1359,9 +1595,13 @@ export class LspManager {
     }
     if (action === "definition") {
       const result = await session.request("textDocument/definition", { textDocument: { uri }, position });
-      return withNote({
-        definitions: normalizeLocations(result, found.projectDir, session.knownTexts()),
-      });
+      let definitions = normalizeLocations(result, found.projectDir, knownTexts);
+      if (!definitions.length && text !== null) {
+        definitions = await this.angularCrossCheck(
+          project, filePath, text, position, "textDocument/definition", documents,
+        );
+      }
+      return withNote({ definitions });
     }
     if (action === "references") {
       const result = await session.request("textDocument/references", {
@@ -1369,9 +1609,21 @@ export class LspManager {
         position,
         context: { includeDeclaration: body.includeDeclaration !== false },
       });
-      return withNote({
-        references: normalizeLocations(result, found.projectDir, session.knownTexts()),
-      });
+      const references = normalizeLocations(result, found.projectDir, knownTexts);
+      if (text !== null) {
+        const seen = new Set(references.map((entry) =>
+          `${entry.path}:${entry.line}:${entry.character}`));
+        for (const entry of await this.angularCrossCheck(
+          project, filePath, text, position, "textDocument/references", documents,
+        )) {
+          const key = `${entry.path}:${entry.line}:${entry.character}`;
+          if (!seen.has(key)) references.push(entry);
+        }
+        references.sort((left, right) =>
+          left.path.localeCompare(right.path) || left.line - right.line
+          || left.character - right.character);
+      }
+      return withNote({ references });
     }
     if (action === "prepareRename") {
       let result = null;
@@ -1382,19 +1634,74 @@ export class LspManager {
       } catch {
         result = null; // server says this spot cannot be renamed
       }
-      return withNote({ prepareRename: normalizePrepareRename(result) });
+      let prepared = normalizePrepareRename(result);
+      if (!prepared && text !== null) {
+        // The Angular plugin in the TypeScript session answers
+        // prepareRename with null for component members/classes
+        // while references still work. A name with references is
+        // renameable; the preview shows every edit before applying.
+        const word = wordAtPosition(text, position);
+        if (word) {
+          let references = [];
+          try {
+            const foundReferences = await session.request("textDocument/references", {
+              textDocument: { uri }, position,
+              context: { includeDeclaration: true },
+            });
+            references = normalizeLocations(foundReferences, found.projectDir, knownTexts);
+          } catch { /* fall through to the ngserver check */ }
+          if (!references.length) {
+            references = await this.angularCrossCheck(
+              project, filePath, text, position, "textDocument/references", documents,
+            );
+          }
+          if (references.length) {
+            prepared = { range: word.range, placeholder: word.word };
+          }
+        }
+      }
+      return withNote({ prepareRename: prepared });
     }
     if (action === "rename") {
       const newName = String(body.newName ?? "").trim();
       if (!newName || newName.length > 200 || /[\s]/.test(newName)) {
         throw new Error("rename needs one new name without spaces");
       }
-      const result = await session.request("textDocument/rename", {
-        textDocument: { uri }, position, newName,
-      });
-      return withNote({
-        workspaceEdit: result ? normalizeWorkspaceEdit(result, found.projectDir) : null,
-      });
+      let edit = null;
+      let renameError = "";
+      try {
+        const result = await session.request("textDocument/rename", {
+          textDocument: { uri }, position, newName,
+        });
+        edit = result ? normalizeWorkspaceEdit(result, found.projectDir) : null;
+      } catch (error) {
+        // The Angular plugin's rename throws when its compilation
+        // analysis is incomplete. References still answer, so the
+        // edit is built from them below.
+        renameError = error instanceof Error ? error.message : String(error);
+      }
+      if (edit?.unsupported.length) return withNote({ workspaceEdit: edit });
+      const word = text !== null ? wordAtPosition(text, position) : null;
+      if (word && word.word !== newName) {
+        let references = [];
+        try {
+          const foundReferences = await session.request("textDocument/references", {
+            textDocument: { uri }, position,
+            context: { includeDeclaration: true },
+          });
+          references = normalizeLocations(foundReferences, found.projectDir, knownTexts);
+        } catch { /* ngserver check below may still answer */ }
+        if (text !== null) {
+          references.push(...await this.angularCrossCheck(
+            project, filePath, text, position, "textDocument/references", documents,
+          ));
+        }
+        if (references.length) {
+          edit = mergeReferenceEdits(edit, references, knownTexts, word.word, newName);
+        }
+      }
+      if (!edit && renameError) throw new Error(renameError);
+      return withNote({ workspaceEdit: edit });
     }
     if (action === "codeActions") {
       const selection = body.selection ?? {};

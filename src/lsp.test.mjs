@@ -81,6 +81,13 @@ test("diagnostics wait for idle or save, completion delays clamp", () => {
   assert.equal(lsp.diagnosticsSyncDelay("save", true, 2500), -1);
   assert.equal(lsp.diagnosticsSyncDelay("save", false, 2500), 250);
   assert.equal(lsp.diagnosticsSyncDelay("idle", true, 10), 500);
+  // Completion popup open on dirty text holds diagnostics, so a
+  // half-typed directive is not flagged while choosing. Clean text
+  // (saved) syncs promptly even with the popup open.
+  assert.equal(lsp.diagnosticsSyncDelay("idle", true, 2500, true), -2);
+  assert.equal(lsp.diagnosticsSyncDelay("save", true, 2500, true), -2);
+  assert.equal(lsp.diagnosticsSyncDelay("idle", false, 2500, true), 250);
+  assert.equal(lsp.diagnosticsSyncDelay("idle", true, 2500, false), 2500);
   assert.equal(lsp.clampLspDelay("nope", 350, 0, 2000), 350);
   assert.equal(lsp.clampLspDelay(99999, 350, 0, 2000), 2000);
 });
@@ -209,4 +216,23 @@ test("rename preview rows name every file and line, template included", () => {
   ]);
   assert.match(rows[0].after, /togglePeaksAndLows/);
   assert.match(rows[1].before, /togglePeaks\(\): void/);
+});
+
+test("resolveModuleSpecifier maps relative imports to project files", () => {
+  const paths = [
+    "src/app/app.routes.ts",
+    "src/app/tab/tab.component.ts",
+    "src/app/shared/index.ts",
+    "src/app/data.json",
+  ];
+  assert.equal(
+    lsp.resolveModuleSpecifier("src/app/app.routes.ts", "./tab/tab.component", paths),
+    "src/app/tab/tab.component.ts",
+  );
+  assert.equal(
+    lsp.resolveModuleSpecifier("src/app/tab/tab.component.ts", "../shared", paths),
+    "src/app/shared/index.ts",
+  );
+  assert.equal(lsp.resolveModuleSpecifier("src/app/app.routes.ts", "@angular/core", paths), "");
+  assert.equal(lsp.resolveModuleSpecifier("src/app/app.routes.ts", "./missing", paths), "");
 });

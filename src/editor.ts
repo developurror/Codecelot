@@ -287,6 +287,114 @@ export function calledFunctionAt(text: string, offset: number): CalledFunction |
   };
 }
 
+const definitionKeywords = new Set([
+  ...nonCallKeywords,
+  "as", "async", "await", "class", "const", "declare", "default", "else",
+  "enum", "export", "extends", "from", "get", "implements", "import",
+  "in", "instanceof", "interface", "let", "new", "of", "private",
+  "protected", "public", "readonly", "set", "static", "super", "this",
+  "type", "typeof", "var", "void", "yield",
+]);
+
+// Plain HTML elements have no project definition to peek at.
+const plainHtmlTags = new Set([
+  "a", "article", "aside", "audio", "b", "body", "br", "button", "canvas",
+  "code", "div", "em", "footer", "form", "h1", "h2", "h3", "h4", "h5",
+  "h6", "head", "header", "hr", "html", "i", "iframe", "img", "input",
+  "label", "li", "main", "nav", "ol", "option", "p", "pre", "section",
+  "select", "small", "span", "strong", "table", "tbody", "td", "textarea",
+  "th", "thead", "tr", "ul", "video",
+]);
+
+// definitionSymbolAt reads the symbol under one text offset for
+// Ctrl+click definition: called functions, imported names, class and
+// member names, template tags/directives/bindings, and module
+// specifiers in import/export strings. Args: source text, offset
+// inside the symbol, and whether the file is a template (.html),
+// where quoted binding expressions hold real symbols. Returns the
+// name range, or null for keywords, comments, and plain text.
+export function definitionSymbolAt(
+  text: string,
+  offset: number,
+  options: { template?: boolean } = {},
+): CalledFunction | null {
+  if (offset < 0 || offset >= text.length) return null;
+  const lineStart = text.lastIndexOf("\n", Math.max(0, offset - 1)) + 1;
+  const lineEndIndex = text.indexOf("\n", offset);
+  const lineEnd = lineEndIndex < 0 ? text.length : lineEndIndex;
+  const line = text.slice(lineStart, lineEnd);
+  const column = offset - lineStart;
+
+  // Module specifier: the quoted path in an import/export/require.
+  // The whole path is the symbol; definition opens that file.
+  if (!options.template) {
+    for (const match of line.matchAll(/(["'])(\.\.?\/[^"']*|[^"'\s]+\/[^"']*)\1/g)) {
+      const start = (match.index ?? 0) + 1;
+      const end = start + match[2].length;
+      if (column < start || column >= end) continue;
+      const before = line.slice(0, match.index ?? 0);
+      if (/\b(?:from|import|require)\s*\(?\s*$/.test(before)
+        || /^\s*import\s*$/.test(before)) {
+        return {
+          name: match[2],
+          start: lineStart + start,
+          end: lineStart + end,
+          line: text.slice(0, lineStart).split("\n").length,
+        };
+      }
+    }
+  }
+
+  // Identifier, with hyphen segments for template tags and
+  // attributes (app-tab, aria-label). A leading * or @ or [ ] ( )
+  // around a directive/binding stays outside the range.
+  let start = offset;
+  let end = offset;
+  while (start > 0 && /[\w$-]/.test(text[start - 1])) start -= 1;
+  while (end < text.length && /[\w$-]/.test(text[end])) end += 1;
+  while (start < end && text[start] === "-") start += 1;
+  while (end > start && text[end - 1] === "-") end -= 1;
+  if (start === end || offset >= end) return null;
+  const name = text.slice(start, end);
+  if (!/^[A-Za-z_$]/.test(name) || definitionKeywords.has(name)) return null;
+  if (options.template && plainHtmlTags.has(name)
+    && (text[start - 1] === "<" || text.slice(Math.max(0, start - 2), start) === "</")) {
+    return null;
+  }
+  if (!options.template && name.includes("-")) {
+    // Hyphenated text in a code file is a subtraction or template
+    // text inside a string: keep only the identifier segment the
+    // offset sits on.
+    while (start < offset && text[start] !== "-") start += 1;
+    if (text[start] === "-") start += 1;
+    end = start;
+    while (end < text.length && /[\w$]/.test(text[end])) end += 1;
+    if (start === end || offset >= end) return null;
+  }
+  const symbolName = text.slice(start, end);
+  if (!/^[A-Za-z_$]/.test(symbolName) || definitionKeywords.has(symbolName)) return null;
+
+  // Comments never hold symbols. Strings hold them only in template
+  // files, where attribute values are binding expressions.
+  let tokenStart = 0;
+  for (const token of highlightCode(text, options.template ? "template.html" : "")) {
+    const tokenEnd = tokenStart + token.text.length;
+    if (start >= tokenStart && start < tokenEnd) {
+      if (token.className === "tok-comment") return null;
+      if (token.className === "tok-string" && !options.template) return null;
+      break;
+    }
+    tokenStart = tokenEnd;
+  }
+
+  return {
+    name: symbolName,
+    start,
+    end,
+    line: text.slice(0, start).split("\n").length,
+  };
+}
+
 // editorOffsetAtPoint maps a mouse point inside the editor textarea to
 // a text offset. Args: text, x/y relative to the textarea box, and the
 // measured editor metrics. Returns null outside the text itself.

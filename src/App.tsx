@@ -179,7 +179,7 @@ import {
   diagnosticsByBlock, diagnosticsSyncDelay, filterCompletionItems,
   flattenProjectDiagnostics,
   hoverPlainText, offsetToPosition, positionToOffset,
-  projectDiagnosticCounts, renamePreviewRows, wordAtCaret, wordBeforeCaret, worstSeverity,
+  projectDiagnosticCounts, renamePreviewRows, resolveModuleSpecifier, wordAtCaret, wordBeforeCaret, worstSeverity,
   type LspCodeAction, type LspCompletionItem, type LspDefinition,
   type LspDiagnostic, type LspStatus, type LspWorkspaceEdit,
 } from "./lsp.ts";
@@ -236,7 +236,7 @@ import {
 } from "./specTests.ts";
 import {
   appendCodeToFile,
-  calledFunctionAt,
+  definitionSymbolAt,
   defaultLint,
   defaultShortcuts,
   deleteLine,
@@ -1113,8 +1113,9 @@ export function App() {
     requestText: string; requestCaret: number;
   } | null>(null);
   const [hoverText, setHoverText] = useState("");
-  // Peek definition: Ctrl-hover underlines a called function, Ctrl-click
-  // sandwiches a read-only preview under the call line. It never jumps
+  // Peek definition: Ctrl-hover underlines a symbol (called function,
+  // imported name, module path, template tag/binding), Ctrl-click
+  // sandwiches a read-only preview under its line. It never jumps
   // on its own; the panel's Jump button is the explicit navigation.
   const [peekHover, setPeekHover] = useState<CalledFunction | null>(null);
   const [peekDefinition, setPeekDefinition] = useState<{
@@ -1144,7 +1145,10 @@ export function App() {
   // project-wide diagnostics list. All explicit-click surfaces.
   const [renameDialog, setRenameDialog] = useState<{
     name: string; line: number; character: number; busy: boolean;
-    preview: { newName: string; edit: LspWorkspaceEdit } | null;
+    preview: {
+      newName: string; edit: LspWorkspaceEdit;
+      texts: Record<string, string>; note: string;
+    } | null;
     error: string;
   } | null>(null);
   const [referencesList, setReferencesList] = useState<LspDefinition[] | null>(null);
@@ -1911,6 +1915,13 @@ export function App() {
   // then polls because servers publish diagnostics asynchronously.
   const lspWholeTextRef = useRef("");
   lspWholeTextRef.current = lspWholeText;
+  // Completion popup + dirty mirrors for the diagnostics hold: while
+  // the popup is open on unsaved text, diagnostics stay frozen even
+  // when a poll answer lands mid-popup.
+  const completionOpenRef = useRef(false);
+  completionOpenRef.current = Boolean(completion);
+  const isDirtyRef = useRef(false);
+  isDirtyRef.current = isDirty;
   // buildLspDocuments is the whole project document set for multi-file
   // diagnostics: loaded source files, whole-file unsaved drafts, and
   // the open file's current text on top.
@@ -1952,8 +1963,11 @@ export function App() {
     const key = `${project}::${currentFile}`;
     const delay = diagnosticsSyncDelay(
       settings.languageDiagnosticsMode, isDirty, settings.languageDiagnosticsDelayMs,
+      Boolean(completion),
     );
     if (delay < 0) {
+      // Save mode, or the completion popup is open on dirty text:
+      // displayed diagnostics stay frozen until save / popup close.
       setLspDiagnosticsPaused(true);
       return;
     }
@@ -1964,6 +1978,7 @@ export function App() {
     const accept = (status: LspStatus | null) => {
       if (!status || lspRequestRef.current !== requestId) return;
       if (lspWholeTextRef.current !== syncedText) return;
+      if (completionOpenRef.current && isDirtyRef.current) return;
       setLspStatus((previous) => previous
         && previous.available === status.available
         && previous.server === status.server
@@ -1990,7 +2005,7 @@ export function App() {
     }, delay);
     return () => { window.clearTimeout(timer); window.clearInterval(poll); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lspEnabled, project, currentFile, lspWholeText, isDirty,
+  }, [lspEnabled, project, currentFile, lspWholeText, isDirty, Boolean(completion),
     settings.languageDiagnosticsMode, settings.languageDiagnosticsDelayMs, lspCall,
     resolvedLanguage.language?.id, resolvedLanguage.source]);
 
@@ -2025,20 +2040,22 @@ export function App() {
     const key = `${project}::${currentFile}`;
     const delay = diagnosticsSyncDelay(
       settings.languageDiagnosticsMode, isDirty, settings.languageDiagnosticsDelayMs,
+      Boolean(completion),
     );
-    if (delay < 0) return; // save mode: keep showing the last result
+    if (delay < 0) return; // save mode / completion open: keep the last result
     const requestId = ++eslintRequestRef.current;
     const syncedText = lspWholeText;
     const timer = window.setTimeout(() => {
       void eslintCall(currentFile, syncedText, false).then((result) => {
         if (eslintRequestRef.current !== requestId) return;
         if (lspWholeTextRef.current !== syncedText) return;
+        if (completionOpenRef.current && isDirtyRef.current) return;
         setEslintDisplayed({ key, result });
       });
     }, delay);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [eslintEnabledForFile, project, currentFile, lspWholeText, isDirty,
+  }, [eslintEnabledForFile, project, currentFile, lspWholeText, isDirty, Boolean(completion),
     settings.languageDiagnosticsMode, settings.languageDiagnosticsDelayMs, eslintCall]);
 
   // applyEslintFix is the explicit Fix button: ask ESLint for the
@@ -2307,18 +2324,36 @@ export function App() {
     if (!status.hover) log(status.available ? "No hover information here." : status.note || "Language server unavailable.");
   }
 
+  // moduleSpecifierDefinition resolves a relative import path to a
+  // project file locally, for servers that answer definition on the
+  // imported name and stay silent on the path itself.
+  function moduleSpecifierDefinition(symbolName: string): LspDefinition | null {
+    const resolved = resolveModuleSpecifier(currentFile, symbolName, projectPaths);
+    if (!resolved) return null;
+    return {
+      path: resolved,
+      name: resolved.split("/").pop() ?? resolved,
+      line: 0, character: 0, endLine: 0, endCharacter: 0, snippet: "",
+    };
+  }
+
   async function requestDefinition() {
     if (!lspEnabled) {
       log(lspStatus?.note || "Language server is off or unavailable for this file.");
       return;
     }
-    const { line, character } = lspPositionAtCaret();
+    const { line, character, wholeOffset } = lspPositionAtCaret();
     const status = await lspCall({
       action: "definition", project, path: currentFile, text: lspWholeText, line, character,
+      documents: buildLspDocuments(), completeDocuments: true,
     });
     if (!status) return;
     setLspStatus({ ...status, diagnostics: lspDiagnostics });
-    const target = (status.definitions ?? [])[0];
+    const symbol = definitionSymbolAt(lspWholeText, wholeOffset, {
+      template: /\.html?$/i.test(currentFile),
+    });
+    const target = (status.definitions ?? [])[0]
+      ?? (symbol ? moduleSpecifierDefinition(symbol.name) : null);
     if (!target) {
       log(status.available ? "No definition found here." : status.note || "Language server unavailable.");
       return;
@@ -2508,6 +2543,7 @@ export function App() {
     const status = await lspCall({
       action: "definition", project, path: currentFile,
       text: lspWholeText, line: position.line, character: position.character,
+      documents: buildLspDocuments(), completeDocuments: true,
     });
     if (peekRequestRef.current !== request) return;
     if (!status) {
@@ -2517,7 +2553,9 @@ export function App() {
       return;
     }
     setLspStatus({ ...status, diagnostics: lspDiagnostics });
-    const definitions = status.definitions ?? [];
+    const fallback = moduleSpecifierDefinition(call.name);
+    const definitions = status.definitions?.length
+      ? status.definitions : fallback ? [fallback] : [];
     if (!definitions.length) {
       setPeekDefinition((previous) => previous && previous.sourceText === displayText
         ? {
@@ -2559,7 +2597,7 @@ export function App() {
     return metrics;
   }
 
-  function calledFunctionFromMouse(clientX: number, clientY: number) {
+  function definitionSymbolFromMouse(clientX: number, clientY: number) {
     const area = editorRef.current;
     if (!area || showingTests || !settings.languageServer) return null;
     const rect = area.getBoundingClientRect();
@@ -2583,11 +2621,13 @@ export function App() {
       shift += spacer.length;
     }
     const realOffset = paddedOffsetToReal(paddedOffset, editorSpacers);
-    return calledFunctionAt(displayText, realOffset);
+    return definitionSymbolAt(displayText, realOffset, {
+      template: /\.html?$/i.test(currentFile),
+    });
   }
 
   function updatePeekHover(clientX: number, clientY: number, modifier: boolean) {
-    const call = modifier ? calledFunctionFromMouse(clientX, clientY) : null;
+    const call = modifier ? definitionSymbolFromMouse(clientX, clientY) : null;
     setPeekHover((previous) => (
       previous?.name === call?.name
       && previous?.start === call?.start
@@ -2605,7 +2645,7 @@ export function App() {
   function onEditorMouseDown(event: React.MouseEvent<HTMLTextAreaElement>) {
     lastEditorMouseRef.current = { clientX: event.clientX, clientY: event.clientY };
     if (event.button !== 0 || !(event.ctrlKey || event.metaKey)) return;
-    const call = calledFunctionFromMouse(event.clientX, event.clientY);
+    const call = definitionSymbolFromMouse(event.clientX, event.clientY);
     if (!call) return;
     event.preventDefault();
     const area = editorRef.current;
@@ -2622,7 +2662,7 @@ export function App() {
 
   function onEditorContextMenu(event: React.MouseEvent<HTMLTextAreaElement>) {
     if (!(event.ctrlKey || event.metaKey)) return;
-    if (calledFunctionFromMouse(event.clientX, event.clientY)) event.preventDefault();
+    if (definitionSymbolFromMouse(event.clientX, event.clientY)) event.preventDefault();
   }
 
   // Pressing Ctrl/Cmd while already hovering shows the underline
@@ -2754,11 +2794,49 @@ export function App() {
     });
   }
 
+  // fetchEditTexts loads current text for every file an edit
+  // touches: editor documents and whole-file drafts first, then the
+  // project file API for files the editor has not loaded. A rename
+  // preview/apply must cover those files with real before/after
+  // lines, and apply must edit their actual text.
+  async function fetchEditTexts(
+    edit: LspWorkspaceEdit,
+  ): Promise<Map<string, string> | null> {
+    const texts = new Map<string, string>();
+    for (const document of buildLspDocuments()) texts.set(document.path, document.text);
+    texts.set(currentFile, lspWholeText);
+    for (const file of edit.files) {
+      if (texts.has(file.path)) continue;
+      const draft = draftsRef.current.get(`${project}::${file.path}::whole`);
+      if (draft !== undefined) {
+        texts.set(file.path, draft);
+        continue;
+      }
+      try {
+        const response = await fetch(
+          `/api/file?project=${encodeURIComponent(project)}&path=${encodeURIComponent(file.path)}`,
+        );
+        if (!response.ok) return null;
+        texts.set(file.path, await response.text());
+      } catch {
+        return null;
+      }
+    }
+    return texts;
+  }
+
   // applyWorkspaceEditToEditor applies a rename/code-action edit as
   // unsaved text: the open file in the editor, other files as
   // whole-file drafts. Nothing is written to disk here. Refuses the
-  // whole edit when part of it cannot apply cleanly.
-  function applyWorkspaceEditToEditor(edit: LspWorkspaceEdit | null, label: string): boolean {
+  // whole edit when part of it cannot apply cleanly. previewTexts,
+  // when given, is the exact text the preview showed: a file that
+  // changed since preview refuses the apply, so stale ranges
+  // are never edited.
+  async function applyWorkspaceEditToEditor(
+    edit: LspWorkspaceEdit | null,
+    label: string,
+    previewTexts?: Record<string, string>,
+  ): Promise<boolean> {
     if (!edit || edit.files.length === 0) {
       if (edit?.unsupported.length) {
         log(`${label} needs ${edit.unsupported.join(", ")}, which Codecelot does not apply yet. Nothing was changed.`);
@@ -2771,9 +2849,20 @@ export function App() {
       log(`${label} needs ${edit.unsupported.join(", ")}, which Codecelot does not apply yet. Nothing was changed.`);
       return false;
     }
-    const texts = new Map<string, string>();
-    for (const document of buildLspDocuments()) texts.set(document.path, document.text);
-    texts.set(currentFile, lspWholeText);
+    const texts = await fetchEditTexts(edit);
+    if (!texts) {
+      log(`${label} touches a file Codecelot could not load. Nothing was changed.`);
+      return false;
+    }
+    if (previewTexts) {
+      for (const file of edit.files) {
+        if (previewTexts[file.path] !== undefined
+          && texts.get(file.path) !== previewTexts[file.path]) {
+          log(`${label}: ${file.path} changed since the preview. Preview again; nothing was changed.`);
+          return false;
+        }
+      }
+    }
     // A block/member draft in a target file holds unsaved text the
     // server never saw; overwriting it would lose work.
     for (const file of edit.files) {
@@ -2893,23 +2982,48 @@ export function App() {
         : current);
       return;
     }
+    const texts = await fetchEditTexts(edit);
+    if (!texts) {
+      setRenameDialog((current) => current
+        ? { ...current, busy: false, preview: null,
+          error: "Rename touches a file Codecelot could not load, so the preview would be incomplete. Nothing was changed." }
+        : current);
+      return;
+    }
     setRenameDialog((current) => current
-      ? { ...current, busy: false, error: "", preview: { newName, edit } }
+      ? {
+          ...current, busy: false, error: "",
+          preview: {
+            newName, edit,
+            texts: Object.fromEntries(
+              edit.files.map((file) => [file.path, texts.get(file.path) ?? ""]),
+            ),
+            note: status.documentsNote ?? "",
+          },
+        }
       : current);
   }
 
-  function applyRenamePreview() {
+  async function applyRenamePreview() {
     if (!renameDialog?.preview) return;
-    const { newName, edit } = renameDialog.preview;
-    setRenameDialog(null);
-    applyWorkspaceEditToEditor(edit, `Rename to ${newName}`);
+    const { newName, edit, texts } = renameDialog.preview;
+    const applied = await applyWorkspaceEditToEditor(edit, `Rename to ${newName}`, texts);
+    if (applied) {
+      setRenameDialog(null);
+    } else {
+      // Keep the dialog open with the reason in the console log;
+      // clearing the preview forces a fresh one before applying.
+      setRenameDialog((current) => current
+        ? { ...current, preview: null, error: "Rename did not apply. See the console, then preview again." }
+        : current);
+    }
   }
 
   // confirmRename is the dialog primary action: first press previews,
   // second press (same name, preview shown) applies.
   async function confirmRename() {
     if (renameDialog?.preview && renameDialog.preview.newName === renameDialog.name.trim()) {
-      applyRenamePreview();
+      await applyRenamePreview();
       return;
     }
     await previewRename();
@@ -2996,7 +3110,7 @@ export function App() {
         current = resolved;
       }
       if (current.edit) {
-        if (!applyWorkspaceEditToEditor(current.edit, current.title)) return;
+        if (!(await applyWorkspaceEditToEditor(current.edit, current.title))) return;
       }
       if (current.command) {
         const { line, character } = lspPositionAtCaret();
@@ -3007,7 +3121,7 @@ export function App() {
         });
         if (!status) return;
         if (status.workspaceEdit) {
-          applyWorkspaceEditToEditor(status.workspaceEdit, current.title);
+          await applyWorkspaceEditToEditor(status.workspaceEdit, current.title);
         } else if (!current.edit) {
           log(status.commandNote
             ? `${current.title}: ${status.commandNote}`
@@ -4462,6 +4576,14 @@ export function App() {
       log(result.summary);
       for (const failure of result.failures.slice(0, 10)) {
         log(`  ✕ ${failure.name}${failure.detail ? ` — ${failure.detail}` : ""}`);
+      }
+      if (result.status !== "passed" && result.failures.length === 0 && result.outputTail) {
+        // No parsed failures: the output tail is the explanation
+        // (compile error, browser start failure), so it lands in
+        // the console, where it is visible without opening the panel expander.
+        for (const line of result.outputTail.split("\n").slice(-12)) {
+          if (line.trim()) log(`  ${line.trimEnd()}`);
+        }
       }
       return result;
     } catch (error) {
@@ -11941,9 +12063,12 @@ export function App() {
                           ))}
                         </ul>
                       ) : null}
-                      <details>
+                      {nativeResult.reason && nativeResult.status !== "passed" ? (
+                        <p className="errorText">{nativeResult.reason}</p>
+                      ) : null}
+                      <details open={nativeResult.status !== "passed"}>
                         <summary>Output</summary>
-                        <pre className="stackTrace">{nativeResult.outputTail}</pre>
+                        <pre className="stackTrace">{nativeResult.outputTail || "(no output)"}</pre>
                       </details>
                     </div>
                   ) : null}
@@ -14293,8 +14418,11 @@ export function App() {
                         {renameDialog.preview.edit.editCount} edit{renameDialog.preview.edit.editCount === 1 ? "" : "s"} in{" "}
                         {renameDialog.preview.edit.files.length} file{renameDialog.preview.edit.files.length === 1 ? "" : "s"} (unsaved until you save each file):
                       </p>
+                      {renameDialog.preview.note ? (
+                        <p className="errorText">{renameDialog.preview.note}</p>
+                      ) : null}
                       <ul className="resultList renamePreviewList">
-                        {renamePreviewRows(renameDialog.preview.edit, new Map(buildLspDocuments().map((document) => [document.path, document.text]))).slice(0, 50).map((row, index) => (
+                        {renamePreviewRows(renameDialog.preview.edit, new Map(Object.entries(renameDialog.preview.texts))).map((row, index) => (
                           <li key={index}>
                             <span className="languageListPath">{row.path}:{row.line}</span>
                             <span className="renamePreviewBefore">{row.before}</span>
