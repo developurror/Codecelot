@@ -44,8 +44,8 @@ export const automationDefinitions: AutomationDefinition[] = [
   },
   {
     id: "captureBodies", home: "General", kind: "mode",
-    label: "Capture live request/response bodies and headers",
-    help: "Opt-in. The agent preview interceptor reports JSON bodies and safe headers (16 KiB bodies, memory only, never on disk; cookie/auth values redacted) so Debugger Network can inspect requests and feed real inputs instead of mocks. Bodies can contain tokens or passwords; only enable for your own local app. On arms capture whenever a project command runs; Ask confirms once per running app before arming.",
+    label: "Live network monitoring",
+    help: "Opt-in live network traffic: the agent preview interceptor reports JSON bodies and safe headers (16 KiB bodies, memory only, never on disk; cookie/auth values redacted) so Debugger Network can inspect requests and feed real inputs instead of mocks. Bodies can contain tokens or passwords; only enable for your own local app. On arms capture whenever a project command runs; Ask confirms once per running app before arming.",
   },
   {
     id: "autoSnapshots", home: "General", kind: "switch",

@@ -921,7 +921,7 @@ export function captureStatusLabel(
   captureEnabled: boolean,
   runningPorts: number[] = [],
 ): string {
-  if (!captureEnabled) return "Capture off";
+  if (!captureEnabled) return "Network monitoring off";
   const ports = status?.ports ?? [];
   const relevant = runningPorts.length
     ? ports.filter((entry) => runningPorts.includes(entry.port))

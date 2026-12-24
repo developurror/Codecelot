@@ -1142,6 +1142,7 @@ export function App() {
   }
   // Ask mode body capture: decision for the current running ports.
   const [captureAskDecision, setCaptureAskDecision] = useState<{ key: string; approved: boolean }>({ key: "", approved: false });
+  const captureAskPromptRef = useRef("");
   const effectiveCaptureBodies = settings.automation.captureBodies === "on"
     || (settings.automation.captureBodies === "ask" && captureAskDecision.approved);
   const quotaStoppedRef = useRef(false);
@@ -6314,7 +6315,7 @@ export function App() {
             </tbody>
           </table>
         ) : (
-          <p className="panelText">No headers captured. Headers ride with opt-in body capture (Settings ▸ General or Automation: Off, Ask, or On). Cookie/auth values are always redacted.</p>
+          <p className="panelText">No headers captured. Headers ride with live network monitoring (Settings ▸ Automation: Off, Ask, or On). Cookie/auth values are always redacted.</p>
         )}
       </div>
     );
@@ -6334,7 +6335,7 @@ export function App() {
             <p className="panelText">
               {effectiveCaptureBodies
                 ? "No body captured for this event (empty body or module/asset load). Check the capture status: page connected means poke the app again."
-                : "Body capture is off. Set it to Ask or On in Settings ▸ General or Automation. Bodies stay in memory only."}
+                : "Live network monitoring is off. Set it to Ask or On in Settings ▸ Automation. Bodies stay in memory only."}
             </p>
           ) : (
             <>
@@ -6469,11 +6470,10 @@ export function App() {
     );
   }
 
-  // renderCaptureStatus is tab-specific on purpose. Monitor
-  // (Performance) keeps the full Network inspector: capture summary,
-  // filterable request list, capture detail. Debugger shows only
-  // network errors related to the active file or selected node/chain,
-  // so the same list is not duplicated in two tabs.
+  // renderCaptureStatus: Monitor (Performance) keeps the full
+  // filterable Network inspector. Debugger lists scoped errors
+  // first, then recent requests, so live network monitoring
+  // bodies/headers are inspectable where the user is debugging.
   function renderCaptureStatus(mode: "monitor" | "debugger" = "monitor") {
     const diagnostics = captureDiagnostics(capturedEvents, liveEventsSeen);
     const allEvents = allNetworkEvents();
@@ -6486,8 +6486,14 @@ export function App() {
           blockIds: effectiveChainIds,
         })
       : [];
+    // Debugger shows scoped errors first, then the recent requests
+    // themselves, so monitoring On/Ask-approved bodies and headers
+    // are inspectable here — not only in Performance. Clicking a
+    // row opens the shared detail (headers redacted sidecar-side).
     const visibleEvents = mode === "debugger"
-      ? scopedErrors.slice(0, 60)
+      ? [...scopedErrors, ...[...allEvents].reverse()
+          .filter((event) => !scopedErrors.some((error) =>
+            networkEventKey(error) === networkEventKey(event)))].slice(0, 60)
       : filterNetworkEvents(allEvents, networkFilter).slice(0, 60);
     const selectedEvent = allEvents.find((event) =>
       networkEventKey(event) === selectedNetworkKey) ?? null;
@@ -6519,12 +6525,11 @@ export function App() {
         {networkDisconnected ? (
           <p className="panelText">No network connected</p>
         ) : mode === "debugger" ? (
-          scopedErrors.length > 0 || !networkStatus.startsWith("Connected") ? (
-            <p className="panelText">
-              {scopedErrors.length} error{scopedErrors.length === 1 ? "" : "s"}
-              {networkStatus.startsWith("Connected") ? "" : ` · ${networkStatus}`}
-            </p>
-          ) : null
+          <p className="panelText">
+            {networkStatus} · {scopedErrors.length} error{scopedErrors.length === 1 ? "" : "s"}
+            {" "}· {allEvents.length} request{allEvents.length === 1 ? "" : "s"}
+            {effectiveCaptureBodies ? " · click a request for bodies/headers" : ""}
+          </p>
         ) : (
           <p className="panelText">
             {networkStatus} · {diagnostics.eventsSeen} events · {diagnostics.bodiesCaptured} with bodies
@@ -6554,7 +6559,9 @@ export function App() {
         {visibleEvents.length === 0 && !networkDisconnected ? (
           <p className="panelText">
             {mode === "debugger"
-              ? "No errors."
+              ? effectiveCaptureBodies
+                ? "No requests yet. Poke the running app, then look again."
+                : "No errors. Live network monitoring is off (Settings ▸ Automation)."
               : `No ${networkFilter === "all" ? "" : `${networkFilter} `}requests yet.`}
           </p>
         ) : (
@@ -10927,7 +10934,10 @@ export function App() {
         && candidate.dir === entry.dir && !entry.command);
       const manual = manualCommands.find((candidate) =>
         candidate.command === entry.command && candidate.dir === entry.dir);
-      const port = portFromUrl(config?.url ?? manual?.url ?? "");
+      // Manual commands often have no URL: the port the server
+      // printed in its logs is the address (same source the Agent
+      // preview buttons use), or Ask/On never arm for them.
+      const port = portFromUrl(config?.url ?? manual?.url ?? "") ?? portFromLogs(entry.logs);
       if (port) ports.add(port);
     }
     if (agentPreview) ports.add(agentPreview.port);
@@ -10959,22 +10969,36 @@ export function App() {
       return;
     }
     const ports = runningCapturePortsKey.split(",").map(Number);
-    // Ask mode: confirm once per running app before bodies capture.
-    let capture = effectiveCaptureBodies;
-    if (settings.automation.captureBodies === "ask" && captureAskDecision.key !== runningCapturePortsKey) {
-      const approved = window.confirm(
-        `Capture request/response bodies and headers for the app on port ${ports.join(", ")}? Bodies stay in memory only; cookie/auth values are redacted.`,
-      );
-      setCaptureAskDecision({ key: runningCapturePortsKey, approved });
-      capture = approved;
-    }
-    void apiJson<{ capture: CaptureStatus }>("/api/agent/capture/arm", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ports, capture }),
-    }).then((result) => setCaptureStatus(result.capture)).catch(() => {
-      // Agent profile off: the poll error already says so plainly.
-    });
+    const runKey = `${project}:${runningCapturePortsKey}`;
+    void (async () => {
+      // Ask mode: confirm once per running app before monitoring
+      // arms. The prompt guard stops effect reruns stacking modals
+      // while the first answer is still pending.
+      let capture = settings.automation.captureBodies === "on"
+        || (settings.automation.captureBodies === "ask"
+          && captureAskDecision.key === runKey && captureAskDecision.approved);
+      if (settings.automation.captureBodies === "ask" && captureAskDecision.key !== runKey) {
+        if (captureAskPromptRef.current === runKey) return;
+        captureAskPromptRef.current = runKey;
+        const approved = await askYesNo(
+          "Live network monitoring?",
+          `Monitor live network traffic for the app on port ${ports.join(", ")}? Request/response bodies and headers stay in memory only; cookie/auth values are redacted.`,
+        );
+        captureAskPromptRef.current = "";
+        setCaptureAskDecision({ key: runKey, approved });
+        capture = approved;
+      }
+      try {
+        const result = await apiJson<{ capture: CaptureStatus }>("/api/agent/capture/arm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ports, capture }),
+        });
+        setCaptureStatus(result.capture);
+      } catch {
+        // Agent profile off: the poll error already says so plainly.
+      }
+    })();
   }, [project, runningCapturePortsKey, effectiveCaptureBodies, settings.automation.captureBodies, captureAskDecision.key]);
 
   useEffect(() => {
@@ -14701,7 +14725,6 @@ export function App() {
             </fieldset>
             <h3>Automation</h3>
             {renderAutomationControl("rememberSession")}
-            {renderAutomationControl("captureBodies")}
             {renderAutomationControl("autoSnapshots")}
 
               </>
