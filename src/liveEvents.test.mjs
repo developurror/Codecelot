@@ -918,7 +918,7 @@ test("merged bodies survive polls and module floods; capture status labels", asy
   assert.ok(pruned.some((event) => event.path === "/api/feed" && event.responseBody));
   assert.ok(pruned.some((event) => event.path === "/src/views/Feed.vue" && event.status === 500));
 
-  assert.equal(captureStatusLabel(null, false, [5173]), "Capture off");
+  assert.equal(captureStatusLabel(null, false, [5173]), "Network monitoring off");
   assert.equal(
     captureStatusLabel(null, true, [5173]),
     "Waiting for preview · port 5173",

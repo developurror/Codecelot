@@ -166,7 +166,7 @@ test("network inspector lists, filters, inspects, and jumps to faulty line", () 
   assert.match(app, /Network \+ runtime errors/);
   assert.match(app, /Errors for \$\{debuggerScopeLabel\}\. Click a row to inspect\./);
   assert.match(app, /No network connected/);
-  assert.match(app, /"No errors\."/);
+  assert.match(app, /No errors\. Live network monitoring is off/);
   assert.doesNotMatch(app, /No network or runtime errors for/);
   assert.doesNotMatch(app, /No preview events seen yet/);
   assert.match(app, /Self time per block; nested measured calls/);
@@ -181,7 +181,7 @@ test("network inspector lists, filters, inspects, and jumps to faulty line", () 
   assert.match(app, /statusExplanation\(event\)/);
   assert.match(app, /formatCapturedBody\(value, headers, malformedFlag\)/);
   assert.match(app, /malformed JSON/);
-  assert.match(app, /Body capture is off\. Set it to Ask or On in Settings/);
+  assert.match(app, /Live network monitoring is off\. Set it to Ask or On in Settings/);
   assert.match(app, /setErrorAnnotation\(\{/);
   assert.match(app, /ok: false/);
   assert.match(styles, /\.networkEventError \.networkStatus \{ color: var\(--errorRed\); \}/);
@@ -531,7 +531,7 @@ test("automation toggles mirror home tabs in the Automation tab", () => {
   assert.match(app, /automationGroups\(\)\.filter\(\(group\) => group\.home !== "Agent"\)\.map/);
   assert.match(app, /group\.definitions\.map\(\(definition\) => renderAutomationControl\(definition\.id\)\)/);
   // Home tabs render their own controls.
-  for (const id of ["rememberSession", "captureBodies", "autoSnapshots", "fallback",
+  for (const id of ["rememberSession", "autoSnapshots", "fallback",
     "autoFix", "recheckAfterApply", "honourProjectConfigs", "languageServer",
     "autoDetect", "autoCompletion", "eslintEnabled", "eslintFixOnSave",
     "importsFirst", "trimTrailing", "applyWhileTyping"]) {
@@ -547,7 +547,15 @@ test("automation toggles mirror home tabs in the Automation tab", () => {
   assert.match(app, /settings\.automation\.eslintFixOnSave === "ask"/);
   assert.match(app, /Apply ESLint fixes to/);
   assert.match(app, /settings\.automation\.captureBodies === "ask"/);
-  assert.match(app, /Capture request\/response bodies/);
+  assert.match(app, /Live network monitoring\?/);
+  // Live network monitoring lives only in Automation, not duplicated
+  // in General; its label is the plain name, bodies in the help.
+  assert.doesNotMatch(app, /renderAutomationControl\("captureBodies"\)/);
+  assert.match(registry, /label: "Live network monitoring"/);
+  // Manual commands with no URL arm from the port in their logs,
+  // and Debugger lists requests (bodies/headers), not only errors.
+  assert.match(app, /portFromUrl\(config\?\.url \?\? manual\?\.url \?\? ""\) \?\? portFromLogs\(entry\.logs\)/);
+  assert.match(app, /click a request for bodies\/headers/);
   assert.match(app, /if \(!settings\.automation\.autoCompletion\) return;/);
   assert.match(app, /if \(!settings\.automation\.autoSnapshots\) return;/);
   assert.match(app, /settings\.automation\.recheckAfterApply/);

@@ -292,7 +292,7 @@ fields read off its result, refs keep shared `{ value }` state, router
 and store stubs, primitives by name); Debugger lists every mock with a
 JSON override field, and each step log names the mocks it touched, so a
 Vue component and its script-setup functions run without the project
-running. With opt-in live body capture (Settings, off by default;
+running. With opt-in live network monitoring (Settings ▸ Automation, off by default;
 16 KiB bodies, memory only), the preview interceptor also reports
 request/response bodies and safe headers, the preview proxy captures
 failed response bodies (the Vite code error), and Debugger can feed the latest captured real
@@ -306,7 +306,7 @@ revision so a body merged in after the first poll is re-delivered, and
 buffer pruning keeps bodies/errors/API calls over module-load floods.
 The interceptor also reports browser runtime errors (window `error`,
 unhandled promise rejections, Vue unhandled-error warnings) with
-message, stack, and source file/line, whether or not body capture is
+message, stack, and source file/line, whether or not live network monitoring is
 on: the exact block pulses red, Debugger lists the error scoped to the
 active file/chain, and the editor annotation lands on the reported
 line (a precise error supersedes the vague Vue warn for the same
