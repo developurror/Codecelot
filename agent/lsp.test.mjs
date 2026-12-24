@@ -344,8 +344,19 @@ test("multi-file diagnostics, references, rename, and code actions", async () =>
   for (const session of manager.sessions.values()) session.stop();
 });
 
-test("routing covers Angular templates, C++, GDScript, React", () => {
-  assert.equal(serverKindForPath("src/app/app.component.html"), "angular");
+test("routing covers Angular templates, C++, GDScript, React", async () => {
+  // Plain HTML uses the HTML server; Angular routing needs the
+  // project (angular.json) or an explicit Angular pick. Component
+  // .ts goes to the TypeScript session, template .html to ngserver.
+  assert.equal(serverKindForPath("src/app/app.component.html"), "html");
+  assert.equal(serverKindForPath("src/app/app.component.html", "angular"), "angular");
+  assert.equal(serverKindForPath("src/app/tab.ts", "angular"), "typescript");
+  assert.equal(languageIdForPath("src/app/tab.ts", "angular"), "typescript");
+  assert.equal(languageIdForPath("src/app/tab.html", "angular"), "html");
+  const ngRoot = await mkdtemp(path.join(tmpdir(), "codecelot-ngroute-"));
+  await writeFile(path.join(ngRoot, "angular.json"), "{}");
+  assert.equal(serverKindForPath("src/app/tab.html", "", ngRoot), "angular");
+  assert.equal(serverKindForPath("src/app/tab.ts", "", ngRoot), "typescript");
   assert.equal(languageIdForPath("src/app/app.component.html"), "html");
   assert.equal(serverKindForPath("Source/Player.cpp"), "cpp");
   assert.equal(serverKindForPath("Source/Player.h"), "cpp");
@@ -396,6 +407,21 @@ test("angular: bundled ngserver only on major match, project copy wins", async (
     { CODECELOT_LSP_DIR: mismatch.bundled });
   assert.match(refused.unavailable, /needs @angular\/language-server 19\.x/);
 
+  // Bundled per-major copy: Angular 20 project, bundled root is 22,
+  // angular-20 prefix copy matches and wins.
+  const perMajor = await angularFixture("20.1.1");
+  const prefixServer = path.join(perMajor.bundled,
+    "angular-20/lib/node_modules/@angular/language-server");
+  await mkdir(path.join(prefixServer, "bin"), { recursive: true });
+  await writeFile(path.join(prefixServer, "package.json"),
+    JSON.stringify({ version: "20.3.0" }));
+  await writeFile(path.join(prefixServer, "bin/ngserver"), "");
+  const matched = resolveServer(perMajor.root, "src/app/app.component.html",
+    { CODECELOT_LSP_DIR: perMajor.bundled });
+  assert.equal(matched.source, "bundled");
+  assert.match(matched.serverLabel, /20\.3\.0/);
+  assert.ok(matched.argv.some((arg) => arg.includes("angular-20")));
+
   const own = await angularFixture("19.2.0", { projectServer: true });
   const project = resolveServer(own.root, "src/app/app.component.html",
     { CODECELOT_LSP_DIR: own.bundled });
@@ -406,7 +432,7 @@ test("angular: plain HTML and uninstalled Angular are named, not faked", async (
   const root = await mkdtemp(path.join(tmpdir(), "codecelot-html-"));
   await mkdir(path.join(root, "src"), { recursive: true });
   const plain = resolveServer(root, "src/index.html", {});
-  assert.match(plain.unavailable, /no Angular project detected/);
+  assert.match(plain.unavailable, /vscode-html-language-server/);
   await writeFile(path.join(root, "angular.json"), "{}");
   const uninstalled = resolveServer(root, "src/index.html", {});
   assert.match(uninstalled.unavailable, /dependencies are not installed/);

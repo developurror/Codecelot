@@ -50,6 +50,9 @@ export function highlightKind(filePath = "", languageId = ""): HighlightKind {
   if (languageId === "react" || languageId === "typescript"
     || languageId === "typescriptreact" || languageId === "javascript") return "script";
   if (languageId === "tailwind") return "html";
+  // Angular component code highlights as TypeScript; its template
+  // files keep the Angular template rules below.
+  if (languageId === "angular" && /\.ts$/i.test(filePath)) return "script";
   if (languageId === "bash") return "shellscript";
   if (languageId) return languageId;
   if (/(^|\/)dockerfile(\.|$)/i.test(filePath)) return "dockerfile";

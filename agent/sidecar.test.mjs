@@ -509,6 +509,7 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
     const htmlText = await html.text();
     assert.match(htmlText, /data-codecelot="live-events"/);
     assert.match(htmlText, /__codecelot\/live-event/);
+    assert.match(htmlText, /reportInteraction/);
     assert.match(html.headers.get("content-security-policy"), /unsafe-inline/);
     // A browser-reported API call (client calling localhost:3000 directly)
     // is recorded, not forwarded to the dev server.
@@ -622,6 +623,23 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
     assert.match(feedEvent.query, /token=%5Bredacted%5D/);
     assert.equal(feedEvent.responseSize, 42);
     assert.ok(!JSON.stringify(feedEvent).includes("sekrit"));
+    // Preview interaction: a click with no network request still
+    // lands as an event the graph can match to its handler.
+    const interaction = await fetch(`http://127.0.0.1:18105/preview/${appPort}/__codecelot/live-event`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "interaction", interactionType: "click", targetTag: "button",
+        targetText: "Switch", targetHref: "", path: "/tab/4",
+      }),
+    });
+    assert.equal(interaction.status, 204);
+    const interactionEvents = (await (await fetch(
+      "http://127.0.0.1:18105/preview-events?since=0")).json())
+      .events.filter((entry) => entry.kind === "interaction");
+    assert.equal(interactionEvents.length, 1);
+    assert.equal(interactionEvents[0].targetText, "Switch");
+    assert.equal(interactionEvents[0].path, "/tab/4");
     // Auto-arm + heartbeat: arming a port is remembered, the page
     // heartbeat reports version/capture and is told the armed choice
     // (dynamic switch-on without reopening), and status rides along
@@ -641,7 +659,7 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
       },
     )).json();
     assert.equal(heartbeat.capture, true);
-    assert.equal(heartbeat.interceptorVersion, 4);
+    assert.equal(heartbeat.interceptorVersion, 5);
     const statusEvents = await (await fetch("http://127.0.0.1:18105/preview-events?since=0")).json();
     assert.ok(statusEvents.bootId);
     const portStatus = statusEvents.capture.ports.find((entry) => entry.port === appPort);

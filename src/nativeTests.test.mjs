@@ -134,3 +134,42 @@ test("matching test file sits beside the source, never the source itself", () =>
   assert.equal(usesInSourceVitest([{ path: "vitest.config.ts", text: "test: { includeSource: ['src/**/*'] }" }]), true);
   assert.equal(usesInSourceVitest([{ path: "src/a.ts", text: "export const a = 1;" }]), false);
 });
+
+test("detect: angular ng test runs once headless, never watch mode", () => {
+  const karma = detectNativeSuites(
+    ["package.json", "angular.json"],
+    {
+      "package.json": JSON.stringify({
+        scripts: { test: "ng test" },
+        dependencies: { "@angular/core": "^20.1.1" },
+      }),
+      "angular.json": JSON.stringify({ projects: { app: { architect: {
+        test: { builder: "@angular/build:karma" } } } } }),
+    },
+  );
+  assert.deepEqual(karma.map((entry) => entry.id), ["angular:"]);
+  assert.deepEqual(karma[0].command,
+    ["npx", "--no-install", "ng", "test", "--watch=false", "--browsers=ChromeHeadless"]);
+  const vitestBuilder = detectNativeSuites(
+    ["package.json", "angular.json"],
+    {
+      "package.json": JSON.stringify({ scripts: { test: "ng test" } }),
+      "angular.json": JSON.stringify({ projects: { app: { architect: {
+        test: { builder: "@angular/build:unit-test" } } } } }),
+    },
+  );
+  assert.deepEqual(vitestBuilder[0].command,
+    ["npx", "--no-install", "ng", "test", "--watch=false"]);
+});
+
+test("parse angular karma totals and failures", () => {
+  const passed = parseNativeResult(suite("angular"), 0,
+    "Chrome Headless: Executed 3 of 3 SUCCESS\nTOTAL: 3 SUCCESS", "");
+  assert.equal(passed.status, "passed");
+  assert.equal(passed.passed, 3);
+  const failed = parseNativeResult(suite("angular"), 1,
+    "TabComponent should create FAILED\nExecuted 3 of 3 (1 FAILED)\nTOTAL: 1 FAILED, 2 SUCCESS", "");
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.failed, 1);
+  assert.equal(failed.passed, 2);
+});

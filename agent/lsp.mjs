@@ -42,7 +42,7 @@ export const manualLanguages = {
   typescript: { languageId: "typescript", kind: "typescript" },
   react: { languageId: "typescriptreact", kind: "typescript" },
   vue: { languageId: "vue", kind: "vue" },
-  angular: { languageId: "html", kind: "angular" },
+  angular: { languageId: "typescript", kind: "angular" },
   cpp: { languageId: "cpp", kind: "cpp" },
   gdscript: { languageId: "gdscript", kind: "gdscript" },
   python: { languageId: "python", kind: "python" },
@@ -96,6 +96,14 @@ export function languageIdForPath(filePath, manualId = "") {
     // server.js screenshot). Plain JS stays javascript.
     if (manualId === "typescript" && /\.(js|mjs|cjs)$/i.test(filePath)) return "javascript";
     if (manualId === "react" && /\.jsx$/i.test(filePath)) return "javascriptreact";
+    // Angular component and template share one ngserver session, each
+    // opened under its own languageId. Opening a component .ts as
+    // "html" left this. completion empty.
+    if (manualId === "angular") {
+      if (/\.html?$/i.test(filePath)) return "html";
+      if (/\.(js|mjs|cjs)$/i.test(filePath)) return "javascript";
+      return "typescript";
+    }
     return manual.languageId;
   }
   if (/\.vue$/i.test(filePath)) return "vue";
@@ -144,15 +152,32 @@ export function languageIdForPath(filePath, manualId = "") {
   return "";
 }
 
+// isAngularProjectFile says whether angular.json sits in an ancestor
+// folder of one file inside the project.
+export function isAngularProjectFile(projectDir, filePath) {
+  if (!projectDir) return false;
+  return ancestorDirs(projectDir, filePath)
+    .some((dir) => existsSync(path.join(dir, "angular.json")));
+}
+
 // serverKindForPath picks which server owns one file: "vue",
-// "typescript" (also React), "angular" (templates), "cpp" (clangd),
+// "typescript" (also React), "angular" (component + template in one
+// ngserver session when angular.json is detected), "cpp" (clangd),
 // or "gdscript" (Godot over TCP); "" when none does.
-export function serverKindForPath(filePath, manualId = "") {
+export function serverKindForPath(filePath, manualId = "", projectDir = "") {
   const manual = manualLanguage(manualId);
-  if (manual) return manual.kind;
+  if (manual) {
+    // Angular is two sessions by design: ngserver speaks templates
+    // only (no this. completion, no hover in component code), while
+    // the TypeScript server with the Angular language-service plugin
+    // speaks component code and inline templates.
+    if (manualId === "angular") return /\.html?$/i.test(filePath) ? "angular" : "typescript";
+    return manual.kind;
+  }
   const languageId = languageIdForPath(filePath);
   if (languageId === "vue") return "vue";
-  if (languageId === "html") return "angular";
+  if (languageId === "html" && isAngularProjectFile(projectDir, filePath)) return "angular";
+  if (languageId === "html") return "html";
   if (languageId === "cpp" || languageId === "c") return "cpp";
   if (languageId === "gdscript") return "gdscript";
   if (languageId === "shellscript") return "bash";
@@ -217,7 +242,7 @@ export function bundledDir(env = process.env) {
 // { argv, source, serverLabel, note, tsdk, tsserverPath } or
 // { unavailable: "plain reason" } when nothing can run.
 export function resolveServer(projectDir, filePath, env = process.env, manualId = "") {
-  const kind = serverKindForPath(filePath, manualId);
+  const kind = serverKindForPath(filePath, manualId, projectDir);
   if (!kind) return { unavailable: `no language server for ${path.basename(filePath)} yet (pick a language in Settings \u25b8 Linting, or use TypeScript, React, Vue, Angular, C/C++, GDScript, Python, Go, Rust)` };
   if (isSecretPath(filePath)) return { unavailable: "language server stays off secret files" };
   // Test hook: a fake server command as JSON, e.g.
@@ -233,7 +258,7 @@ export function resolveServer(projectDir, filePath, env = process.env, manualId 
   const bundled = bundledDir(env);
   if (kind === "gdscript") return resolveGodot(env);
   if (kind === "cpp") return resolveClangd(projectDir, filePath, env);
-  if (kind === "angular") return resolveAngular(projectDir, filePath, bundled);
+  if (kind === "angular") return resolveAngular(projectDir, filePath, bundled, env);
   if (kind === "python" || kind === "go" || kind === "rust") {
     return resolveBundledBinary(kind, bundled, env);
   }
@@ -278,12 +303,16 @@ export function resolveServer(projectDir, filePath, env = process.env, manualId 
   }
   const projectServer = findPackage(projectDir, filePath, "typescript-language-server");
   const projectBin = projectServer ? path.join(projectServer, "lib", "cli.mjs") : "";
+  const angularPlugin = angularPluginLocation(projectDir, filePath, bundled, env);
+  const angularNote = angularPlugin
+    ? "Angular component code via TypeScript server + @angular/language-service plugin; templates use ngserver"
+    : "";
   if (projectServer && existsSync(projectBin)) {
     return {
       argv: [process.execPath, projectBin, "--stdio"],
       source: "project",
       serverLabel: `typescript-language-server ${packageVersion(projectServer)} (project)`,
-      note: "", tsdk, tsserverPath,
+      note: angularNote, tsdk, tsserverPath, angularPlugin,
     };
   }
   const bundledBin = path.join(bundled, "typescript-language-server", "lib", "cli.mjs");
@@ -294,8 +323,8 @@ export function resolveServer(projectDir, filePath, env = process.env, manualId 
     argv: [process.execPath, bundledBin, "--stdio"],
     source: "bundled",
     serverLabel: `typescript-language-server ${packageVersion(path.join(bundled, "typescript-language-server"))} (bundled)`,
-    note: projectTypescript ? "bundled server, project TypeScript" : "bundled server and TypeScript",
-    tsdk, tsserverPath,
+    note: angularNote || (projectTypescript ? "bundled server, project TypeScript" : "bundled server and TypeScript"),
+    tsdk, tsserverPath, angularPlugin,
   };
 }
 
@@ -422,43 +451,73 @@ function majorOf(version) {
   return Number(String(version).split(".")[0]) || 0;
 }
 
-// resolveAngular decides the ngserver command for one template file.
-// Project copy wins; the bundled server runs only when its major
-// matches the project's @angular/core, because ngserver refuses or
-// misreads templates across majors. Anything else is named plainly.
-export function resolveAngular(projectDir, filePath, bundled) {
+// angularPluginLocation finds @angular/language-service matching the
+// project's @angular/core major, for the TypeScript server plugin.
+// "" when none matches; plain TypeScript help still runs.
+export function angularPluginLocation(projectDir, filePath, bundled, env = process.env) {
   const core = findPackage(projectDir, filePath, "@angular/core");
-  const hasAngularJson = ancestorDirs(projectDir, filePath)
-    .some((dir) => existsSync(path.join(dir, "angular.json")));
+  if (!core || !isAngularProjectFile(projectDir, filePath)) return "";
+  const coreMajor = majorOf(packageVersion(core));
+  const home = env.HOME || "";
+  const candidates = [
+    findPackage(projectDir, filePath, "@angular/language-service"),
+    home ? path.join(home, ".local", "lib", "node_modules", "@angular", "language-service") : "",
+    path.join(bundled, `angular-${coreMajor}`, "lib", "node_modules", "@angular", "language-service"),
+    path.join(bundled, `angular-${coreMajor}`, "node_modules", "@angular", "language-service"),
+    path.join(bundled, "@angular", "language-service"),
+  ];
+  return candidates.find((candidate) => candidate
+    && existsSync(path.join(candidate, "package.json"))
+    && majorOf(packageVersion(candidate)) === coreMajor) ?? "";
+}
+
+// resolveAngular decides the ngserver command for one Angular file
+// (component .ts or template .html). The server major must match the
+// project's @angular/core: ngserver refuses or misreads templates
+// across majors, which is how an Angular 20 project got no template
+// diagnostics from a bundled 22 server. Search order: project copy,
+// Build-tab install in the agent home, bundled per-major copies
+// (agent/Dockerfile), then the bundled root copy when it matches.
+export function resolveAngular(projectDir, filePath, bundled, env = process.env) {
+  const core = findPackage(projectDir, filePath, "@angular/core");
+  const hasAngularJson = isAngularProjectFile(projectDir, filePath);
   if (!core && !hasAngularJson) {
-    return { unavailable: "no Angular project detected for this template (no angular.json or @angular/core); plain HTML has no language server here" };
+    return { unavailable: "no Angular project detected for this file (no angular.json or @angular/core)" };
   }
   if (!core) {
     return { unavailable: "Angular project detected but dependencies are not installed (@angular/core missing); run the project install in the Build tab" };
   }
   const coreVersion = packageVersion(core);
+  const coreMajor = majorOf(coreVersion);
   const nodeModules = path.dirname(path.dirname(core));
-  const projectServer = findPackage(projectDir, filePath, "@angular/language-server");
-  const bundledServer = path.join(bundled, "@angular", "language-server");
-  const bundledVersion = packageVersion(bundledServer);
-  const useProject = Boolean(projectServer
-    && existsSync(path.join(projectServer, "bin", "ngserver")));
-  if (!useProject && majorOf(bundledVersion) !== majorOf(coreVersion)) {
-    return { unavailable: `Angular ${coreVersion} project needs @angular/language-server ${majorOf(coreVersion)}.x; bundled is ${bundledVersion || "missing"}. Install it in the project: npm install -D @angular/language-server@${majorOf(coreVersion)}` };
+  const home = env.HOME || "";
+  const candidates = [
+    { dir: findPackage(projectDir, filePath, "@angular/language-server"), source: "project" },
+    { dir: home ? path.join(home, ".local", "lib", "node_modules", "@angular", "language-server") : "", source: "installed" },
+    { dir: path.join(bundled, `angular-${coreMajor}`, "lib", "node_modules", "@angular", "language-server"), source: "bundled" },
+    { dir: path.join(bundled, `angular-${coreMajor}`, "node_modules", "@angular", "language-server"), source: "bundled" },
+    { dir: path.join(bundled, "@angular", "language-server"), source: "bundled" },
+  ];
+  const chosen = candidates.find((candidate) => candidate.dir
+    && existsSync(path.join(candidate.dir, "bin", "ngserver"))
+    && majorOf(packageVersion(candidate.dir)) === coreMajor);
+  if (!chosen) {
+    const bundledVersion = packageVersion(path.join(bundled, "@angular", "language-server"));
+    return { unavailable: `Angular ${coreVersion} project needs @angular/language-server ${coreMajor}.x; bundled root copy is ${bundledVersion || "missing"} and no matching copy was found. Install "Angular language server" in Build \u25b8 Framework / language CLIs, or add it to the project: npm install -D @angular/language-server@${coreMajor}` };
   }
-  const serverDir = useProject ? projectServer : bundledServer;
-  const version = useProject ? packageVersion(projectServer) : bundledVersion;
+  const version = packageVersion(chosen.dir);
   // ngserver probes for typescript and @angular/language-service in
   // these folders: project node_modules first, then the server's own
   // nested copies, then the bundled ones.
-  const probes = [nodeModules, path.join(serverDir, "node_modules"), bundled]
-    .filter((dir, index, list) => list.indexOf(dir) === index).join(",");
+  const probes = [nodeModules, path.join(chosen.dir, "node_modules"),
+    path.dirname(path.dirname(chosen.dir)), bundled]
+    .filter((dir, index, list) => dir && list.indexOf(dir) === index).join(",");
   return {
-    argv: [process.execPath, path.join(serverDir, "bin", "ngserver"), "--stdio",
+    argv: [process.execPath, path.join(chosen.dir, "bin", "ngserver"), "--stdio",
       "--tsProbeLocations", probes, "--ngProbeLocations", probes],
-    source: useProject ? "project" : "bundled",
-    serverLabel: `@angular/language-server ${version} (${useProject ? "project" : "bundled"})`,
-    note: "Angular templates; inline templates in .ts files use the TypeScript server",
+    source: chosen.source,
+    serverLabel: `@angular/language-server ${version} (${chosen.source})`,
+    note: "Angular component and template share this ngserver session",
     tsdk: "", tsserverPath: "",
   };
 }
@@ -976,7 +1035,12 @@ class LspSession {
         const initializationOptions = this.kind === "vue"
           ? { vue: { hybridMode: false }, typescript: { tsdk: this.resolved.tsdk } }
           : this.kind === "typescript"
-            ? { tsserver: { fallbackPath: this.resolved.tsserverPath } }
+            ? {
+              tsserver: { fallbackPath: this.resolved.tsserverPath },
+              ...(this.resolved.angularPlugin ? {
+                plugins: [{ name: "@angular/language-service", location: this.resolved.angularPlugin }],
+              } : {}),
+            }
             : {};
         await this.request("initialize", {
           processId: null,
@@ -1089,7 +1153,7 @@ export class LspManager {
 
   sessionFor(project, filePath, manualId = "") {
     const projectDir = this.projectDirFor(project);
-    const kind = serverKindForPath(filePath, manualId);
+    const kind = serverKindForPath(filePath, manualId, projectDir);
     const resolved = resolveServer(projectDir, filePath, this.env, manualId);
     if (resolved.unavailable) return { unavailable: resolved.unavailable, kind, projectDir };
     const key = `${project}::${kind}`;
@@ -1170,6 +1234,7 @@ export class LspManager {
   // note says when the set was trimmed. complete=true also closes
   // documents the editor no longer lists.
   async syncDocuments(project, documents, complete) {
+    const projectDir = this.projectDirFor(project);
     const byKind = new Map();
     let totalBytes = 0;
     let trimmed = false;
@@ -1179,7 +1244,7 @@ export class LspManager {
       const text = typeof document?.text === "string" ? document.text : null;
       if (!filePath || text === null || filePath.startsWith("/")
         || filePath.split("/").includes("..") || seen.has(filePath)) continue;
-      const kind = serverKindForPath(filePath, document?.language);
+      const kind = serverKindForPath(filePath, document?.language, projectDir);
       if (!kind || isSecretPath(filePath)) continue;
       const bytes = Buffer.byteLength(text);
       if (seen.size >= maxDocuments || bytes > maxDocumentBytes

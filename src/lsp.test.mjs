@@ -187,3 +187,26 @@ test("completion popup uses measured metrics and tab stops", () => {
   // Tab to column 4, then 6 chars: 14 + 10 * 10.
   assert.equal(tabbed.left, 114);
 });
+
+test("rename preview rows name every file and line, template included", () => {
+  const edit = {
+    files: [
+      { path: "src/app/tab/tab-component.html", edits: [
+        { startLine: 0, startCharacter: 17, endLine: 0, endCharacter: 28, newText: "togglePeaksAndLows" }] },
+      { path: "src/app/tab/tab-component.ts", edits: [
+        { startLine: 2, startCharacter: 2, endLine: 2, endCharacter: 13, newText: "togglePeaksAndLows" }] },
+    ],
+    unsupported: [], editCount: 2,
+  };
+  const texts = new Map([
+    ["src/app/tab/tab-component.html", '<button (click)="togglePeaks()">Switch</button>'],
+    ["src/app/tab/tab-component.ts", "export class TabComponent {\n  show = false;\n  togglePeaks(): void {}\n}"],
+  ]);
+  const rows = lsp.renamePreviewRows(edit, texts);
+  assert.deepEqual(rows.map((row) => `${row.path}:${row.line}`), [
+    "src/app/tab/tab-component.html:1",
+    "src/app/tab/tab-component.ts:3",
+  ]);
+  assert.match(rows[0].after, /togglePeaksAndLows/);
+  assert.match(rows[1].before, /togglePeaks\(\): void/);
+});

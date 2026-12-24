@@ -1300,3 +1300,34 @@ test("server 500 stack log attributes throw line, not sendJson", async () => {
   assert.equal(targets[0].line, 94);
   assert.match(targets[0].reason, /^stack frame/);
 });
+
+test("preview interaction lights the Angular template handler and route", () => {
+  const angularFiles = buildLiveFiles([
+    { path: "src/app/tab/tab-component.ts", text: [
+      "import { Component } from '@angular/core';",
+      "@Component({ selector: 'app-tab', templateUrl: './tab-component.html' })",
+      "export class TabComponent {",
+      "  showPeaksAndLows = false;",
+      "  togglePeaks(): void { this.showPeaksAndLows = !this.showPeaksAndLows; }",
+      "}",
+    ].join("\n") },
+    { path: "src/app/tab/tab-component.html",
+      text: '<button (click)="togglePeaks()">Switch</button>' },
+    { path: "src/app/app.routes.ts", text:
+      "export const routes = [{ path: 'tab/:id', component: TabComponent }];" },
+  ]);
+  const click = {
+    id: 1, method: "INTERACTION", path: "/tab/4", status: 200, durationMs: 0,
+    at: new Date().toISOString(), port: 4200, source: "browser",
+    kind: "interaction", interactionType: "click",
+    targetTag: "button", targetText: "Switch", targetHref: "",
+  };
+  const matches = matchLiveEvent(click, angularFiles);
+  assert.equal(matches[0]?.blockName, "togglePeaks");
+  assert.equal(matches[0]?.file, "src/app/tab/tab-component.ts");
+  assert.equal(isLiveEventError(click), false);
+  assert.match(liveEventLabel(click), /click "Switch"/);
+  const tabClick = { ...click, id: 2, targetText: "Peaks", targetHref: "/tab/4" };
+  const routeMatches = matchLiveEvent(tabClick, angularFiles);
+  assert.equal(routeMatches[0]?.blockName, "TabComponent");
+});

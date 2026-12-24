@@ -4,7 +4,7 @@
 // parsed into one concise result. Pure parsing here; App.tsx fetches
 // config texts and posts the command to the agent container.
 
-export type NativeRunnerId = "vitest" | "jest" | "node" | "pytest" | "go" | "cargo" | "custom";
+export type NativeRunnerId = "vitest" | "jest" | "angular" | "node" | "pytest" | "go" | "cargo" | "custom";
 
 export interface NativeSuite {
   id: string; // runner + dir, stable for the saved choice
@@ -40,6 +40,7 @@ export interface NativeResult {
 export const nativeRunnerLabels: Record<NativeRunnerId, string> = {
   vitest: "Vitest",
   jest: "Jest",
+  angular: "Angular (ng test)",
   node: "Project tests (npm test)",
   pytest: "pytest",
   go: "go test",
@@ -54,12 +55,39 @@ export function nativeCommand(runner: NativeRunnerId): string[] {
   switch (runner) {
     case "vitest": return ["npx", "--no-install", "vitest", "run"];
     case "jest": return ["npx", "--no-install", "jest", "--ci"];
+    case "angular": return angularTestCommand("");
     case "node": return ["npm", "test"];
     case "pytest": return ["python3", "-m", "pytest", "-q"];
     case "go": return ["go", "test", "-json", "./..."];
     case "cargo": return ["cargo", "test"];
     default: return [];
   }
+}
+
+// angularTestCommand is ng test run once, never watch mode: plain
+// `ng test` (what npm test runs) waits forever in the container,
+// which read as a stuck suite with an empty console. Karma also
+// needs a headless browser; the agent image ships Chromium and
+// CHROME_BIN points Karma at it.
+export function angularTestCommand(builder: string): string[] {
+  const command = ["npx", "--no-install", "ng", "test", "--watch=false"];
+  if (/karma/i.test(builder)) command.push("--browsers=ChromeHeadless");
+  return command;
+}
+
+// angularTestBuilder reads the test builder from angular.json text
+// (first project with a test target), "" when unreadable.
+export function angularTestBuilder(angularJsonText: string): string {
+  try {
+    const parsed = JSON.parse(angularJsonText) as {
+      projects?: Record<string, { architect?: Record<string, { builder?: string }> }>;
+    };
+    for (const project of Object.values(parsed.projects ?? {})) {
+      const builder = project.architect?.test?.builder;
+      if (builder) return builder;
+    }
+  } catch { /* unreadable angular.json: default command still runs once */ }
+  return "";
 }
 
 // matchingTestFile names the native test file beside one source file:
@@ -111,7 +139,7 @@ function baseOf(path: string): string {
 // isNativeConfigPath names files whose text detection needs.
 export function isNativeConfigPath(path: string): boolean {
   const base = baseOf(path);
-  return base === "package.json" || base === "pyproject.toml" || base === "pytest.ini"
+  return base === "package.json" || base === "angular.json" || base === "pyproject.toml" || base === "pytest.ini"
     || base === "setup.cfg" || base === "requirements.txt" || base === "go.mod"
     || base === "Cargo.toml" || /^vitest\.(config|workspace)\./.test(base)
     || /^jest\.config\./.test(base);
@@ -155,16 +183,19 @@ export function detectNativeSuites(
   texts: Record<string, string>,
 ): NativeSuite[] {
   const suites = new Map<string, NativeSuite>();
-  const add = (runner: NativeRunnerId, dir: string, evidence: string) => {
+  const add = (runner: NativeRunnerId, dir: string, evidence: string, command?: string[]) => {
     const id = `${runner}:${dir}`;
     if (!suites.has(id)) {
       suites.set(id, {
         id, runner, dir, evidence,
         label: `${nativeRunnerLabels[runner]}${dir ? ` · ${dir}` : ""}`,
-        command: nativeCommand(runner),
+        command: command ?? nativeCommand(runner),
       });
     }
   };
+  const angularDirs = new Set(paths
+    .filter((path) => baseOf(path) === "angular.json")
+    .map((path) => dirOf(path)));
 
   for (const path of paths) {
     const base = baseOf(path);
@@ -172,6 +203,12 @@ export function detectNativeSuites(
     if (/^vitest\.(config|workspace)\./.test(base)) add("vitest", dir, base);
     if (/^jest\.config\./.test(base)) add("jest", dir, base);
     if (base === "pytest.ini") add("pytest", dir, base);
+    if (base === "angular.json") {
+      const builder = angularTestBuilder(texts[path] ?? "");
+      add("angular", dir,
+        builder ? `angular.json test builder: ${builder}` : "angular.json in project",
+        angularTestCommand(builder));
+    }
     if (base === "go.mod") add("go", dir, base);
     if (base === "Cargo.toml") add("cargo", dir, base);
     if (base === "package.json" && texts[path] !== undefined) {
@@ -180,7 +217,16 @@ export function detectNativeSuites(
         if (info.deps.has("vitest") || /\bvitest\b/.test(info.testScript)) {
           add("vitest", dir, info.deps.has("vitest") ? "vitest in package.json" : "test script runs vitest");
         }
-        if (info.testScript && !/no test specified|\bvitest\b|\bjest\b/i.test(info.testScript)) {
+        const isAngular = angularDirs.has(dir) || info.deps.has("@angular/core")
+          || /\bng\s+test\b/.test(info.testScript);
+        if (isAngular) {
+          const angularJson = texts[dir ? `${dir}/angular.json` : "angular.json"] ?? "";
+          const builder = angularTestBuilder(angularJson);
+          add("angular", dir,
+            builder ? `angular.json test builder: ${builder}` : "Angular project (angular.json / @angular/core)",
+            angularTestCommand(builder));
+        }
+        if (info.testScript && !isAngular && !/no test specified|\bvitest\b|\bjest\b/i.test(info.testScript)) {
           add("node", dir, `package.json test script: ${info.testScript}`);
         }
         if (info.deps.has("jest") || info.hasJestKey || /\bjest\b/.test(info.testScript)) {
@@ -426,6 +472,35 @@ function parseCargo(text: string): Counts {
   return counts;
 }
 
+function parseAngular(text: string): Counts {
+  // Karma: "TOTAL: 3 SUCCESS" / "Executed 4 of 4 (1 FAILED)".
+  // Jasmine/Vitest builders print their own summaries; reuse those.
+  const counts = emptyCounts();
+  const total = text.match(/TOTAL:\s+(\d+)\s+(SUCCESS|FAILED)/);
+  const executed = text.match(/Executed\s+(\d+)\s+of\s+(\d+)(?:\s+\((\d+)\s+FAILED\))?/);
+  if (total || executed) {
+    const failed = executed?.[3] ? Number(executed[3]) : total?.[2] === "FAILED" ? Number(total[1]) : 0;
+    const ran = executed ? Number(executed[1]) : Number(total?.[1] ?? 0);
+    counts.failed = failed;
+    counts.passed = Math.max(0, ran - failed);
+    counts.skipped = executed ? Math.max(0, Number(executed[2]) - ran) : 0;
+    counts.total = counts.passed + counts.failed + counts.skipped;
+  } else {
+    const vitest = parseVitest(text);
+    if (vitest.total !== null) return vitest;
+    const jest = parseJest(text);
+    if (jest.total !== null) return jest;
+  }
+  for (const line of text.split("\n")) {
+    const fail = line.match(/^\s*(?:FAILED|✕|×)\s+(.+?)\s*$/)
+      ?? line.match(/^(.+?)\s+FAILED\s*$/);
+    if (fail && !/TOTAL|Executed/.test(line)) {
+      counts.failures.push({ name: fail[1].trim(), detail: "" });
+    }
+  }
+  return counts;
+}
+
 // parseNativeResult turns one finished command into the concise
 // result. Exit code decides pass/fail; parsed counts only describe
 // it, so a runner that printed "all passed" but exited nonzero (or
@@ -443,6 +518,7 @@ export function parseNativeResult(
   switch (suite.runner) {
     case "vitest": counts = parseVitest(`${stdout}\n${stderr}`); break;
     case "jest": counts = parseJest(`${stdout}\n${stderr}`); break;
+    case "angular": counts = parseAngular(`${stdout}\n${stderr}`); break;
     case "pytest": counts = parsePytest(`${stdout}\n${stderr}`); break;
     case "cargo": counts = parseCargo(`${stdout}\n${stderr}`); break;
     case "go": {
@@ -456,7 +532,7 @@ export function parseNativeResult(
 
   const combined = `${stdout}\n${stderr}`;
   const missingTool = exitCode < 0
-    || /command not found|No module named pytest|not installed|Cannot find module '?(vitest|jest)|npx: .*not found/i.test(combined);
+    || /command not found|No module named pytest|not installed|Cannot find module '?(vitest|jest)|npx: .*not found|ng: not found|No browser for ChromeHeadless|Cannot start ChromeHeadless/i.test(combined);
   const noTests = /no tests? (found|ran|collected)|No test files found|collected 0 items|no test files/i.test(combined)
     && (counts.total === null || counts.total === 0);
 

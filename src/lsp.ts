@@ -329,6 +329,42 @@ export function applyWorkspaceEdit(
   return changed;
 }
 
+export interface RenamePreviewRow {
+  path: string;
+  line: number; // 1-based
+  before: string;
+  after: string;
+}
+
+// renamePreviewRows turns a workspace edit into readable preview
+// lines: file, line, and the line before/after the edit. Edits on
+// one line merge into one row. Unknown file text shows the new text.
+export function renamePreviewRows(
+  edit: LspWorkspaceEdit,
+  texts: Map<string, string>,
+): RenamePreviewRow[] {
+  const rows: RenamePreviewRow[] = [];
+  for (const file of edit.files ?? []) {
+    const lines = (texts.get(file.path) ?? "").split("\n");
+    const byLine = new Map<number, LspTextEdit[]>();
+    for (const textEdit of file.edits) {
+      const list = byLine.get(textEdit.startLine) ?? [];
+      list.push(textEdit);
+      byLine.set(textEdit.startLine, list);
+    }
+    for (const [line, edits] of [...byLine.entries()].sort((a, b) => a[0] - b[0])) {
+      const before = (lines[line] ?? "").trim();
+      let after = lines[line] ?? "";
+      for (const textEdit of [...edits].sort((a, b) => b.startCharacter - a.startCharacter)) {
+        after = after.slice(0, textEdit.startCharacter) + textEdit.newText
+          + after.slice(textEdit.endCharacter);
+      }
+      rows.push({ path: file.path, line: line + 1, before, after: after.trim() });
+    }
+  }
+  return rows;
+}
+
 // wordAtCaret reads the identifier around the caret, for the rename
 // dialog's starting value.
 export function wordAtCaret(

@@ -42,7 +42,15 @@ export interface LiveRequestEvent {
   // unhandled rejection, Vue unhandled-error warn). kind absent means a
   // plain request event; runtime events carry message/stack/source line
   // instead of a meaningful method/status.
-  kind?: "request" | "runtime";
+  kind?: "request" | "runtime" | "interaction";
+  // Preview interaction (click/submit/change) reported by the
+  // interceptor, so client-side handlers light the graph even when
+  // no network request follows. Text is the clicked element's label,
+  // never an input value.
+  interactionType?: string;
+  targetTag?: string;
+  targetText?: string;
+  targetHref?: string;
   runtimeKind?: string; // "error" | "unhandledrejection" | "vue-warn"
   message?: string;
   stack?: string;
@@ -56,6 +64,10 @@ export function isRuntimeEvent(event: LiveRequestEvent): boolean {
   return event.kind === "runtime";
 }
 
+export function isInteractionEvent(event: LiveRequestEvent): boolean {
+  return event.kind === "interaction";
+}
+
 export interface LiveFile {
   file: string;
   text: string;
@@ -67,7 +79,7 @@ export interface LiveFile {
 // blocks live in .vue/.ts files, and matching only runnable JS left
 // Palette with zero candidates. Build output stays out.
 export function isLiveSourcePath(path: string): boolean {
-  if (!/\.(?:js|jsx|ts|tsx|mjs|cjs|vue|svelte)$/i.test(path)) return false;
+  if (!/\.(?:js|jsx|ts|tsx|mjs|cjs|vue|svelte|html?)$/i.test(path)) return false;
   if (/\.min\.(?:js|mjs|cjs)$/i.test(path)) return false;
   return !isGeneratedPath(path);
 }
@@ -814,12 +826,104 @@ function apiMatches(event: LiveRequestEvent, path: string, files: LiveFile[]): L
   return matches;
 }
 
+function normalizeLabel(text: string): string {
+  return text.replace(/\{\{[\s\S]*?\}\}/g, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function blockForMember(entry: LiveFile, member: string): CodeBlock | null {
+  return entry.blocks.find((block) =>
+    block.name === member || block.members.includes(member)
+    || block.memberBlocks.some((item) => item.name === member)
+    // One-line methods can miss member parsing; the definition shape
+    // in the block code still names the owner class.
+    || new RegExp(`(^|\\n)\\s*(?:public\\s+|private\\s+|protected\\s+|async\\s+)*${member}\\s*\\(`).test(block.code)) ?? null;
+}
+
+// interactionMatches maps one preview click/submit/change to the
+// handler it ran: Angular template event bindings ((click)="save()")
+// matched by the clicked element's label, Vue/Svelte @click and
+// on:click bindings, plain onclick, and router navigation matched
+// against route definitions (path: 'tab/:id', component: Tab).
+export function interactionMatches(event: LiveRequestEvent, files: LiveFile[]): LiveMatch[] {
+  const matches: LiveMatch[] = [];
+  const seen = new Set<string>();
+  const add = (file: string, block: CodeBlock | null, blockName: string, reason: string) => {
+    const key = `${file}::${block?.id ?? blockName}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    matches.push({ file, blockId: block?.id ?? "", blockName, reason });
+  };
+  const label = normalizeLabel(event.targetText ?? "");
+  const bindingPattern = /(?:\((?:click|submit|change|input|keyup|keydown|ngSubmit)\)|@(?:click|submit|change|input)|on:(?:click|submit|change|input)|onclick)\s*=\s*"\s*(?:this\.)?([A-Za-z_$][\w$]*)\s*\(/g;
+  for (const entry of files) {
+    if (isTestFile(entry.file)) continue;
+    for (const match of entry.text.matchAll(bindingPattern)) {
+      const method = match[1];
+      const at = match.index ?? 0;
+      const tagStart = entry.text.lastIndexOf("<", at);
+      const tagEnd = entry.text.indexOf(">", at);
+      if (tagStart < 0 || tagEnd < 0) continue;
+      const tag = entry.text.slice(tagStart, tagEnd + 1);
+      const tagName = tag.match(/^<([A-Za-z][\w-]*)/)?.[1] ?? "";
+      const closeAt = tagName ? entry.text.indexOf(`</${tagName}>`, tagEnd) : -1;
+      const inner = closeAt > tagEnd ? entry.text.slice(tagEnd + 1, closeAt) : "";
+      const innerLabel = normalizeLabel(inner);
+      const attrLabel = normalizeLabel(
+        tag.match(/(?:aria-label|title|id|name)\s*=\s*"([^"]*)"/)?.[1] ?? "");
+      const labelHit = Boolean(label) && (innerLabel === label
+        || (innerLabel.length >= 2 && label.includes(innerLabel))
+        || (label.length >= 2 && innerLabel.includes(label))
+        || (attrLabel !== "" && attrLabel === label));
+      if (!labelHit) continue;
+      // Handler lives in the same file (inline template / Vue /
+      // Svelte) or the sibling component file (tab.html -> tab.ts).
+      let owner: LiveFile | undefined = entry;
+      let block = blockForMember(entry, method);
+      if (!block) {
+        const base = entry.file.replace(/\.html?$/i, "");
+        owner = files.find((candidate) =>
+          candidate.file.replace(/\.(ts|js)$/i, "") === base
+          && blockForMember(candidate, method));
+        block = owner ? blockForMember(owner, method) : null;
+      }
+      if (owner && block) {
+        add(owner.file, block, method, `${event.interactionType ?? "click"} "${event.targetText}" in ${entry.file}`);
+      } else if (/\.html?$/i.test(entry.file)) {
+        add(entry.file, null, method, `${event.interactionType ?? "click"} "${event.targetText}"`);
+      }
+    }
+  }
+  if (matches.length) return matches;
+  // Router navigation: /tab/4 against path: 'tab/:id' definitions.
+  const targetPath = cleanPath(event.targetHref || event.path);
+  for (const entry of files) {
+    if (isTestFile(entry.file)) continue;
+    for (const match of entry.text.matchAll(/path\s*:\s*['"]([^'"]*)['"]\s*,\s*(?:component|loadComponent)\s*:\s*(?:\(\)\s*=>\s*import\([^)]*\)\.then\(\s*\(?\w+\)?\s*=>\s*\w+\.)?([A-Z][\w$]*)?/g)) {
+      const route = `/${match[1].replace(/^\/+/, "")}`;
+      if (!pathPatternMatches(route, targetPath)) continue;
+      const component = match[2] ?? "";
+      if (!component) continue;
+      const owner = files.find((candidate) =>
+        candidate.blocks.some((block) => block.name === component));
+      const block = owner?.blocks.find((item) => item.name === component) ?? null;
+      if (owner && block) {
+        add(owner.file, block, component, `route ${route} -> ${targetPath}`);
+      }
+    }
+  }
+  return matches;
+}
+
 // matchLiveEvent maps one request event to the blocks that likely served
 // it. Module paths name their file; /api paths name route handlers; a
 // path whose first segment names a route file (client base URL already
 // included /api, so it calls /posts) or any mutation also tries route
 // matching. Page loads and assets match nothing.
 export function matchLiveEvent(event: LiveRequestEvent, files: LiveFile[]): LiveMatch[] {
+  if (isInteractionEvent(event)) return interactionMatches(event, files);
   if (isRuntimeEvent(event)) {
     // Stack frame first: the browser-reported line can be
     // script-relative in a .vue file (Feed.vue?t=...:6 for the auth
@@ -869,9 +973,11 @@ export function dedupeLiveEvents(events: LiveRequestEvent[]): LiveRequestEvent[]
     // Same throw reported as window error + unhandled rejection: the
     // reported lines differ (script-relative vs exact) and the source
     // URL carries a changing ?t= stamp, so neither belongs in the key.
-    const key = isRuntimeEvent(event)
-      ? `runtime ${(event.sourceFile || event.path).split(/[?#]/)[0]} ${event.message ?? ""}`
-      : `${event.method.toUpperCase()} ${cleanPath(event.path)} ${event.status}`;
+    const key = isInteractionEvent(event)
+      ? `interaction ${event.source} ${event.id}`
+      : isRuntimeEvent(event)
+        ? `runtime ${(event.sourceFile || event.path).split(/[?#]/)[0]} ${event.message ?? ""}`
+        : `${event.method.toUpperCase()} ${cleanPath(event.path)} ${event.status}`;
     const previous = byKey.get(key);
     if (!previous) { byKey.set(key, event); continue; }
     // Merge, never drop: whichever copy carries a body/headers wins
@@ -1056,12 +1162,17 @@ export function parseLogRequestEvents(logs: string, processId: number): LiveRequ
 // i.e. a network failure. A bare log line also carries status 0, but
 // there it means "status not logged", so it stays neutral/success.
 export function isLiveEventError(event: LiveRequestEvent): boolean {
+  if (isInteractionEvent(event)) return false;
   if (isRuntimeEvent(event)) return true;
   return event.status >= 400 || (event.status === 0 && event.source !== "log");
 }
 
 // liveEventLabel is the one-line status text for a request.
 export function liveEventLabel(event: LiveRequestEvent): string {
+  if (isInteractionEvent(event)) {
+    const label = String(event.targetText || event.targetTag || "element").replace(/\s+/g, " ").trim();
+    return `${event.interactionType ?? "click"} "${label.slice(0, 60)}" ${cleanPath(event.path)}`;
+  }
   if (isRuntimeEvent(event)) {
     const message = String(event.message || "runtime error").replace(/\s+/g, " ").trim();
     const clipped = message.length > 140 ? `${message.slice(0, 139)}…` : message;
@@ -1166,8 +1277,9 @@ export function filterNetworkEvents(
   events: LiveRequestEvent[],
   filter: NetworkFilter,
 ): LiveRequestEvent[] {
-  const sorted = [...events].sort((left, right) =>
-    String(right.at).localeCompare(String(left.at)) || right.id - left.id);
+  const sorted = events.filter((event) => !isInteractionEvent(event))
+    .sort((left, right) =>
+      String(right.at).localeCompare(String(left.at)) || right.id - left.id);
   if (filter === "all") return sorted;
   if (filter === "errors") return sorted.filter((event) => isLiveEventError(event));
   return sorted.filter((event) => networkEventKind(event) === (filter === "api" ? "api" : "module"));

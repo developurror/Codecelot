@@ -82,7 +82,13 @@ programs under the inspector.
   small injected script that wraps fetch/XHR and reports
   method/path/status to a same-origin endpoint; no app code changes.
   Request lines in server process logs (morgan, access-log, pino JSON)
-  feed the same pipeline. Assets and Vite internals are ignored. This is request-level lighting, not execution tracing:
+  feed the same pipeline. Assets and Vite internals are ignored.
+  Client-side interactions light the graph too (2026-12-24): the
+  injected script reports click/submit/change with the clicked
+  element's label (never an input value), and the matcher maps it to
+  the template event binding that ran — Angular `(click)="save()"`,
+  Vue `@click`, Svelte `on:click` — or, for router navigation, to
+  the routed component (`path: 'tab/:id'` against `/tab/4`). This is request-level lighting, not execution tracing:
   it shows which blocks a poke touched, not values inside them.
 
 The browser runner runs whole blocks of JavaScript at a time. It can

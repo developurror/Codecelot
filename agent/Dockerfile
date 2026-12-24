@@ -5,8 +5,10 @@ FROM node:24-alpine
 
 # Bundled language servers (open licenses, no VS Code extensions):
 # typescript-language-server + TypeScript (Apache-2.0), Volar
-# @vue/language-server (MIT), @angular/language-server ngserver (MIT,
-# used only when its major matches the project's @angular/core), and
+# @vue/language-server (MIT), @angular/language-server ngserver (MIT;
+# majors 17-22 bundled side by side because ngserver only reads
+# templates of its own major — an Angular 20 project needs the 20
+# server), and
 # clangd via clang-extra-tools (Apache-2.0 WITH LLVM-exception; g++
 # brings the standard library headers clangd reads), basedpyright
 # for Python (MIT, npm), gopls for Go (BSD-3-Clause, apk), and
@@ -25,8 +27,10 @@ FROM node:24-alpine
 # py3-pip installs optional Python CLI modules (uv, ruff, poetry)
 # into the agent home from the Build tab.
 # go, cargo, and py3-pytest power native test suites (Unit tests tab);
-# Vitest/Jest use the project's own install.
-RUN apk add --no-cache git bash python3 py3-pip go gopls cargo rust-analyzer py3-pytest clang-extra-tools g++ \
+# Vitest/Jest use the project's own install. chromium runs Angular
+# Karma suites headless (CHROME_BIN wrapper adds --no-sandbox, which
+# a container user namespace usually cannot provide).
+RUN apk add --no-cache git bash python3 py3-pip go gopls cargo rust-analyzer py3-pytest clang-extra-tools g++ chromium nss freetype harfbuzz ca-certificates ttf-freefont \
     && npm install --global --no-audit --no-fund \
       opencode-ai@1.19.6 \
       typescript-language-server@6.1.0 \
@@ -41,7 +45,14 @@ RUN apk add --no-cache git bash python3 py3-pip go gopls cargo rust-analyzer py3
       dockerfile-language-server-nodejs@0.15.0 \
       bash-language-server@5.8.1 \
       @tailwindcss/language-server@0.16.0 \
-      @prisma/language-server@31.13.0
+      @prisma/language-server@31.13.0 \
+    && for major in 17 18 19 20 21; do \
+      npm install --global --prefix "/usr/local/lib/node_modules/angular-$major" \
+        --no-audit --no-fund "@angular/language-server@$major" || exit 1; \
+    done \
+    && printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --disable-gpu "$@"\n' \
+      > /usr/local/bin/codecelot-chrome \
+    && chmod +x /usr/local/bin/codecelot-chrome
 
 WORKDIR /agent
 COPY agent/sidecar.mjs ./sidecar.mjs
@@ -66,6 +77,7 @@ ENV AGENT_HOME=/agent-home \
     XDG_CONFIG_HOME=/agent-home/.config \
     XDG_CACHE_HOME=/agent-home/.cache \
     CODECELOT_WORKSPACE_ROOT=/workspace \
+    CHROME_BIN=/usr/local/bin/codecelot-chrome \
     AGENT_PORT=8090
 
 # Compose runs this as the user's uid/gid; the image default is node (1000).

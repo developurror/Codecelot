@@ -179,12 +179,12 @@ import {
   diagnosticsByBlock, diagnosticsSyncDelay, filterCompletionItems,
   flattenProjectDiagnostics,
   hoverPlainText, offsetToPosition, positionToOffset,
-  projectDiagnosticCounts, wordAtCaret, wordBeforeCaret, worstSeverity,
+  projectDiagnosticCounts, renamePreviewRows, wordAtCaret, wordBeforeCaret, worstSeverity,
   type LspCodeAction, type LspCompletionItem, type LspDefinition,
   type LspDiagnostic, type LspStatus, type LspWorkspaceEdit,
 } from "./lsp.ts";
 import {
-  defaultLanguageSettings, languageGroups, languagePreviewGroups, noLanguageId,
+  defaultLanguageSettings, detectedProjectLanguage, languageGroups, languagePreviewGroups, noLanguageId,
   resolveLanguage, sanitizeLanguageSettings, withFileLanguage,
   withProjectLanguage, type LanguageSettings,
 } from "./languages.ts";
@@ -1144,6 +1144,8 @@ export function App() {
   // project-wide diagnostics list. All explicit-click surfaces.
   const [renameDialog, setRenameDialog] = useState<{
     name: string; line: number; character: number; busy: boolean;
+    preview: { newName: string; edit: LspWorkspaceEdit } | null;
+    error: string;
   } | null>(null);
   const [referencesList, setReferencesList] = useState<LspDefinition[] | null>(null);
   const [codeActionsList, setCodeActionsList] = useState<LspCodeAction[] | null>(null);
@@ -2216,6 +2218,7 @@ export function App() {
     const status = await lspCall({
       action: "completion", project, path: currentFile, text: wholeText,
       line, character, triggerCharacter,
+      documents: buildLspDocuments(), completeDocuments: true,
     });
     if (!status || completionSeqRef.current !== seq) return;
     // A completion response must not refresh diagnostics mid-typing.
@@ -2850,30 +2853,66 @@ export function App() {
     }
     const current = status.prepareRename.placeholder
       || wordAtCaret(lspWholeText, wholeOffset).word;
-    setRenameDialog({ name: current, line, character, busy: false });
+    setRenameDialog({ name: current, line, character, busy: false, preview: null, error: "" });
   }
 
-  async function confirmRename() {
+  // previewRename asks the server for the workspace edit and shows
+  // every file/line it would touch (template uses included) before
+  // anything changes. Apply then uses that exact edit.
+  async function previewRename() {
     if (!renameDialog || renameDialog.busy) return;
     const newName = renameDialog.name.trim();
     if (!newName || /\s/.test(newName)) {
-      log("Rename needs one new name without spaces.");
+      setRenameDialog({ ...renameDialog, error: "Rename needs one new name without spaces.", preview: null });
       return;
     }
-    setRenameDialog({ ...renameDialog, busy: true });
+    setRenameDialog({ ...renameDialog, busy: true, error: "" });
     const status = await lspCall({
       action: "rename", project, path: currentFile, text: lspWholeText,
       line: renameDialog.line, character: renameDialog.character, newName,
       documents: buildLspDocuments(), completeDocuments: true,
     });
-    setRenameDialog(null);
-    if (!status) return;
-    setLspStatus({ ...status, diagnostics: lspDiagnostics });
-    if (!status.available) {
-      log(status.note || "Language server unavailable.");
+    if (!status) {
+      setRenameDialog((current) => current ? { ...current, busy: false, error: "Language server did not answer." } : current);
       return;
     }
-    applyWorkspaceEditToEditor(status.workspaceEdit ?? null, `Rename to ${newName}`);
+    setLspStatus({ ...status, diagnostics: lspDiagnostics });
+    if (!status.available) {
+      setRenameDialog((current) => current
+        ? { ...current, busy: false, preview: null, error: status.note || "Language server unavailable." }
+        : current);
+      return;
+    }
+    const edit = status.workspaceEdit ?? null;
+    if (!edit || edit.files.length === 0) {
+      setRenameDialog((current) => current
+        ? { ...current, busy: false, preview: null,
+          error: edit?.unsupported.length
+            ? `Rename needs ${edit.unsupported.join(", ")}, which Codecelot does not apply yet.`
+            : "The language server found nothing to rename here." }
+        : current);
+      return;
+    }
+    setRenameDialog((current) => current
+      ? { ...current, busy: false, error: "", preview: { newName, edit } }
+      : current);
+  }
+
+  function applyRenamePreview() {
+    if (!renameDialog?.preview) return;
+    const { newName, edit } = renameDialog.preview;
+    setRenameDialog(null);
+    applyWorkspaceEditToEditor(edit, `Rename to ${newName}`);
+  }
+
+  // confirmRename is the dialog primary action: first press previews,
+  // second press (same name, preview shown) applies.
+  async function confirmRename() {
+    if (renameDialog?.preview && renameDialog.preview.newName === renameDialog.name.trim()) {
+      applyRenamePreview();
+      return;
+    }
+    await previewRename();
   }
 
   async function requestReferences() {
@@ -4406,6 +4445,7 @@ export function App() {
     if ("error" in suite) throw new Error(suite.error);
     setBusy("Running native tests");
     setNativeError("");
+    log(`Running native tests: ${suite.label} — ${suite.command.join(" ")} (agent container, output lands here when it finishes, 5 minute cap).`);
     try {
       const body = await apiJson<{ code: number; stdout: string; stderr: string }>(
         "/api/agent/run",
@@ -11880,6 +11920,9 @@ export function App() {
                       />
                     </div>
                   ) : null}
+                  {busy === "Running native tests" ? (
+                    <p className="panelText"><span className="spinner" /> Running in the agent container… Angular/Karma suites can take a minute on first build. Output appears below and in the console when the run finishes.</p>
+                  ) : null}
                   {nativeError ? <p className="errorText">{nativeError}</p> : null}
                   {nativeResult ? (
                     <div className={nativeResult.status === "passed" ? "nativeResultOk" : "nativeResultBad"}>
@@ -14236,16 +14279,35 @@ export function App() {
                       autoFocus
                       value={renameDialog.name}
                       disabled={renameDialog.busy}
-                      onChange={(event) => setRenameDialog({ ...renameDialog, name: event.target.value })}
+                      onChange={(event) => setRenameDialog({ ...renameDialog, name: event.target.value, preview: null, error: "" })}
                       onKeyDown={(event) => {
                         if (event.key === "Enter") void confirmRename();
                         if (event.key === "Escape") setRenameDialog(null);
                       }}
                     />
                   </label>
+                  {renameDialog.error ? <p className="errorText">{renameDialog.error}</p> : null}
+                  {renameDialog.preview ? (
+                    <div className="renamePreview">
+                      <p className="panelText">
+                        {renameDialog.preview.edit.editCount} edit{renameDialog.preview.edit.editCount === 1 ? "" : "s"} in{" "}
+                        {renameDialog.preview.edit.files.length} file{renameDialog.preview.edit.files.length === 1 ? "" : "s"} (unsaved until you save each file):
+                      </p>
+                      <ul className="resultList renamePreviewList">
+                        {renamePreviewRows(renameDialog.preview.edit, new Map(buildLspDocuments().map((document) => [document.path, document.text]))).slice(0, 50).map((row, index) => (
+                          <li key={index}>
+                            <span className="languageListPath">{row.path}:{row.line}</span>
+                            <span className="renamePreviewBefore">{row.before}</span>
+                            <span className="renamePreviewAfter">{row.after}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
                   <div className="skillModalActions">
                     <button type="button" disabled={renameDialog.busy} onClick={() => void confirmRename()}>
-                      {renameDialog.busy ? <span className="spinner" /> : null} Rename
+                      {renameDialog.busy ? <span className="spinner" /> : null}{" "}
+                      {renameDialog.preview ? "Apply rename" : "Preview rename"}
                     </button>
                     <button type="button" onClick={() => setRenameDialog(null)}>Cancel</button>
                   </div>
@@ -15485,13 +15547,15 @@ export function App() {
                 disabled={!project}
                 onChange={(event) => setSettings((previous) => ({ ...previous, languageSettings: withProjectLanguage(previous.languageSettings, project, event.target.value) }))}
               >
-                <option value="">No project pick</option>
+                <option value="">{detectedProjectLanguage(projectPaths)
+                  ? `Auto-detect (${detectedProjectLanguage(projectPaths)?.label} detected)`
+                  : "Auto-detect (no project pick)"}</option>
                 <option value={noLanguageId}>No language support</option>
                 {languageGroups().map((group) => (
                   <optgroup key={group.category} label={group.category}>
                     {group.entries.map((language) => (
                       <option key={language.id} value={language.id}>
-                        {language.framework ? `${language.framework} (${language.label})` : language.label}
+                        {language.framework && language.label !== language.framework ? `${language.framework} (${language.label})` : language.label}
                       </option>
                     ))}
                   </optgroup>
@@ -15511,7 +15575,7 @@ export function App() {
                   <optgroup key={group.category} label={group.category}>
                     {group.entries.map((language) => (
                       <option key={language.id} value={language.id}>
-                        {language.framework ? `${language.framework} (${language.label})` : language.label}
+                        {language.framework && language.label !== language.framework ? `${language.framework} (${language.label})` : language.label}
                       </option>
                     ))}
                   </optgroup>
@@ -15533,7 +15597,7 @@ export function App() {
               const previewOptions = previewGroups.flatMap((group) => group.options);
               const preview = previewOptions.find((option) => option.value === languagePreview)
                 ?? previewOptions.find((option) =>
-                  option.value === `language:${resolvedLanguage.language?.id ?? "typescript"}`)
+                  option.value === `language:${resolvedLanguage.language?.id ?? detectedProjectLanguage(projectPaths)?.id ?? "typescript"}`)
                 ?? previewOptions[0];
               const code = preview.exampleKind === "framework"
                 ? exampleForFramework(preview.exampleKey)
