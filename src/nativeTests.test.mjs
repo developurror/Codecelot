@@ -173,3 +173,36 @@ test("parse angular karma totals and failures", () => {
   assert.equal(failed.failed, 1);
   assert.equal(failed.passed, 2);
 });
+
+test("parse angular karma failure blocks and final progress line", () => {
+  const output = [
+    "Chrome Headless 140: Executed 1 of 3 (1 FAILED) (0 secs / 0.1 secs)",
+    "FAILED",
+    "TabComponent should create",
+    "\tError: Expected true to be false.",
+    "Chrome Headless 140: Executed 3 of 3 (1 FAILED) (0.2 secs / 0.1 secs)",
+    "TOTAL: 1 FAILED, 2 SUCCESS",
+  ].join("\n");
+  const result = parseNativeResult(suite("angular"), 1, output, "");
+  assert.equal(result.status, "failed");
+  assert.deepEqual([result.passed, result.failed, result.total], [2, 1, 3]);
+  assert.equal(result.failures[0].name, "TabComponent should create");
+  assert.match(result.failures[0].detail, /Expected true/);
+});
+
+test("angular exit 1 without summary names the browser or compile reason", () => {
+  const browser = parseNativeResult(suite("angular"), 1, "",
+    "ERROR [launcher]: No binary for ChromeHeadless browser on your platform.\n  Please, set CHROME_BIN env variable.\n");
+  assert.equal(browser.status, "error");
+  assert.match(browser.summary, /headless browser did not start/);
+  assert.match(browser.reason, /No binary for ChromeHeadless/);
+  assert.match(browser.reason, /rebuild/);
+  assert.match(browser.outputTail, /CHROME_BIN/);
+
+  const compile = parseNativeResult(suite("angular"), 1,
+    "✘ [ERROR] TS2305: Module '\"./tab/tab.component\"' has no exported member 'TabComponent'. [plugin angular-compiler]\n\n    src/app/app.routes.ts:2:9:\n", "");
+  assert.equal(compile.status, "error");
+  assert.match(compile.summary, /without a test summary/);
+  assert.match(compile.reason, /no exported member 'TabComponent'/);
+  assert.match(compile.outputTail, /app\.routes\.ts/);
+});

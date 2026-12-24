@@ -474,10 +474,24 @@ test("language support wiring: detection, effective lint, connections", () => {
   assert.match(app, /savedShortcutsVersion !== shortcutDefaultsVersion/);
   assert.match(app, /shortcutsVersion: shortcutDefaultsVersion/);
   assert.match(app, /Alt\+Enter is code actions, not completion accept/);
-  // Peek definition: Ctrl/Cmd-hover underlines a called function,
-  // Ctrl/Cmd-click sandwiches a preview under the call line, and
-  // only the explicit Jump button navigates.
-  assert.match(app, /calledFunctionAt\(displayText, realOffset\)/);
+  // Peek definition: Ctrl/Cmd-hover underlines a symbol (called
+  // function, imported name, module path, template tag/binding),
+  // Ctrl/Cmd-click sandwiches a preview under its line, and only
+  // the explicit Jump button navigates.
+  assert.match(app, /definitionSymbolAt\(displayText, realOffset/);
+  assert.match(app, /resolveModuleSpecifier\(currentFile, symbolName, projectPaths\)/);
+  // Diagnostics hold while the completion popup is open on dirty
+  // text, and resume when it closes.
+  assert.match(app, /completionOpenRef\.current && isDirtyRef\.current/);
+  assert.match(app, /Boolean\(completion\),\n    settings\.languageDiagnosticsMode|diagnosticsSyncDelay\(\n      settings\.languageDiagnosticsMode, isDirty, settings\.languageDiagnosticsDelayMs,\n      Boolean\(completion\),/);
+  // Rename preview carries the exact file texts and lists every
+  // row; apply refuses a file that changed since preview.
+  assert.match(app, /fetchEditTexts\(edit\)/);
+  assert.match(app, /changed since the preview/);
+  assert.match(app, /Object\.entries\(renameDialog\.preview\.texts\)/);
+  // Native suite failure output opens by default with its reason.
+  assert.match(app, /<details open=\{nativeResult\.status !== "passed"\}>/);
+  assert.match(app, /nativeResult\.reason/);
   assert.match(app, /editorOffsetAtPoint\(/);
   assert.match(app, /onMouseMove=\{onEditorMouseMove\}/);
   assert.match(app, /onMouseDown=\{onEditorMouseDown\}/);

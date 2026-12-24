@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   bindingFromEvent,
   calledFunctionAt,
+  definitionSymbolAt,
   defaultShortcuts,
   editorOffsetAtPoint,
   findTypeMismatches, findUndefinedCalls,
@@ -637,4 +638,38 @@ test("undefined call: Vue macros, Svelte runes, Zig @builtins are built in", () 
     findUndefinedCalls("pub fn main() void { feeeetch(); }", "src/main.zig").map((issue) => issue.name),
     ["feeeetch"],
   );
+});
+
+test("definitionSymbolAt finds imports, module paths, and template symbols", () => {
+  const routes = [
+    'import { TabComponent } from "./tab/tab.component";',
+    "export const routes = [{ path: \"tab\", component: TabComponent }];",
+    "const label = \"TabComponent\";",
+    "// TabComponent in a comment",
+  ].join("\n");
+  assert.equal(
+    definitionSymbolAt(routes, routes.indexOf("TabComponent") + 2)?.name,
+    "TabComponent",
+  );
+  assert.equal(
+    definitionSymbolAt(routes, routes.indexOf("./tab") + 3)?.name,
+    "./tab/tab.component",
+  );
+  assert.equal(
+    definitionSymbolAt(routes, routes.lastIndexOf("component: TabComponent") + 13)?.name,
+    "TabComponent",
+  );
+  assert.equal(definitionSymbolAt(routes, routes.indexOf('"TabComponent"') + 2), null);
+  assert.equal(definitionSymbolAt(routes, routes.indexOf("// TabComponent") + 4), null);
+  assert.equal(definitionSymbolAt(routes, routes.indexOf("import") + 2), null);
+  assert.equal(definitionSymbolAt(routes, routes.indexOf("const") + 2), null);
+
+  const template = '<app-tab *ngIf="ready" [title]="heading" (click)="save()">{{ heading }}</app-tab><p>text</p>';
+  const at = (needle) => definitionSymbolAt(template, template.indexOf(needle) + 1, { template: true })?.name;
+  assert.equal(at("app-tab"), "app-tab");
+  assert.equal(at("ngIf"), "ngIf");
+  assert.equal(at("title"), "title");
+  assert.equal(at("heading"), "heading");
+  assert.equal(at("save"), "save");
+  assert.equal(definitionSymbolAt(template, template.indexOf("<p>") + 1, { template: true }), null);
 });

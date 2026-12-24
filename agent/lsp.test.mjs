@@ -8,8 +8,9 @@ import { chmod, mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  LspManager, languageIdForPath, normalizeCompletion, normalizeDefinitions,
-  normalizeWorkspaceEdit, resolveServer, serverKindForPath, stripSnippet,
+  LspManager, diskDocuments, languageIdForPath, mergeReferenceEdits,
+  normalizeCompletion, normalizeDefinitions, normalizeWorkspaceEdit,
+  resolveServer, serverKindForPath, stripSnippet, wordAtPosition,
 } from "./lsp.mjs";
 
 const fakeSource = `#!/usr/bin/env node
@@ -534,4 +535,92 @@ test("gdscript: fake Godot LSP over TCP answers diagnostics and completion", asy
     for (const session of manager.sessions.values()) session.stop();
     server.close();
   }
+});
+
+test("mergeReferenceEdits completes a definition-only rename", () => {
+  const texts = new Map([
+    ["src/app/tab/tab.component.ts", "export class TabComponent {}\n"],
+    ["src/app/app.routes.ts",
+      'import { TabComponent } from "./tab/tab.component";\n'
+      + "export const routes = [{ component: TabComponent }];\n"],
+    ["src/app/alias.ts",
+      'import { TabComponent as Tab } from "./tab/tab.component";\n'
+      + "export const alias = Tab;\n"],
+    ["src/app/tab/tab.component.html", "<p>{{ title }}</p>\n"],
+  ]);
+  const definitionOnly = {
+    files: [{
+      path: "src/app/tab/tab.component.ts",
+      edits: [{
+        startLine: 0, startCharacter: 13, endLine: 0, endCharacter: 25,
+        newText: "TabComponent1",
+      }],
+    }],
+    unsupported: [], editCount: 1,
+  };
+  const references = [
+    { path: "src/app/tab/tab.component.ts", line: 0, character: 13, endLine: 0, endCharacter: 25 },
+    { path: "src/app/app.routes.ts", line: 0, character: 9, endLine: 0, endCharacter: 21 },
+    { path: "src/app/app.routes.ts", line: 1, character: 36, endLine: 1, endCharacter: 48 },
+    { path: "src/app/alias.ts", line: 0, character: 9, endLine: 0, endCharacter: 21 },
+    { path: "src/app/alias.ts", line: 1, character: 21, endLine: 1, endCharacter: 24 },
+  ];
+  const merged = mergeReferenceEdits(
+    definitionOnly, references, texts, "TabComponent", "TabComponent1",
+  );
+  assert.deepEqual(merged.files.map((file) => file.path), [
+    "src/app/alias.ts",
+    "src/app/app.routes.ts",
+    "src/app/tab/tab.component.ts",
+  ]);
+  // Routes import + use, alias import specifier only (local alias
+  // uses keep their name), definition once.
+  assert.equal(merged.editCount, 4);
+  assert.equal(
+    merged.files.find((file) => file.path.endsWith("app.routes.ts")).edits.length, 2,
+  );
+  assert.equal(
+    merged.files.find((file) => file.path.endsWith("alias.ts")).edits.length, 1,
+  );
+  assert.deepEqual(
+    wordAtPosition("export class TabComponent {}", { line: 0, character: 15 }),
+    {
+      word: "TabComponent",
+      range: { startLine: 0, startCharacter: 13, endLine: 0, endCharacter: 25 },
+    },
+  );
+  assert.equal(wordAtPosition("const x = 1;", { line: 0, character: 8 }), null);
+});
+
+test("diskDocuments reads project sources for whole-project actions", async () => {
+  const { project } = await makeManager();
+  await mkdir(path.join(project, "src"), { recursive: true });
+  await mkdir(path.join(project, "node_modules", "pkg"), { recursive: true });
+  await writeFile(path.join(project, "src", "routes.ts"), "export const routes = [];\n");
+  await writeFile(path.join(project, "node_modules", "pkg", "index.ts"), "export {};\n");
+  const documents = diskDocuments(project, new Set(["typescript"]));
+  assert.deepEqual(documents.map((document) => document.path).sort(), [
+    "main.ts", "other.ts", "src/routes.ts",
+  ]);
+});
+
+test("references and rename cover disk files the editor did not send", async () => {
+  const { manager } = await makeManager();
+  // No documents at all: disk augmentation syncs other.ts, so the
+  // reference snippet and rename edit include it.
+  const references = await manager.handle({
+    action: "references", project: "demo", path: "main.ts",
+    text: "const count: number = 1;\n", line: 0, character: 8,
+  });
+  assert.equal(references.references.length, 2);
+  assert.match(references.references[1].snippet, /export const total/);
+  const renamed = await manager.handle({
+    action: "rename", project: "demo", path: "main.ts",
+    text: "const count: number = 1;\n", line: 0, character: 8, newName: "total",
+  });
+  assert.deepEqual(
+    renamed.workspaceEdit.files.map((file) => file.path),
+    ["main.ts", "other.ts"],
+  );
+  for (const session of manager.sessions.values()) session.stop();
 });

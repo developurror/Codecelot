@@ -153,14 +153,50 @@ export function clampLspDelay(value: unknown, fallback: number, min: number, max
 
 // diagnosticsSyncDelay decides when diagnostics may refresh. Clean
 // text (open/save) syncs promptly; dirty text waits for the idle
-// delay, or never until save in save mode. Returns ms, or -1 for save.
+// delay, or never until save in save mode. While the completion
+// popup is open on dirty text, diagnostics hold (-2): half-typed
+// names like ngIiiif are the popup's business until it closes, then
+// the normal pause/save timing resumes. Returns ms, -1 for save
+// mode, or -2 while completion holds them.
 export function diagnosticsSyncDelay(
   mode: "idle" | "save",
   dirty: boolean,
   idleDelayMs: number,
+  completionOpen = false,
 ): number {
   if (!dirty) return 250;
+  if (completionOpen) return -2;
   return mode === "save" ? -1 : clampLspDelay(idleDelayMs, 2500, 500, 10000);
+}
+
+// resolveModuleSpecifier maps a relative import path ("./tab.component")
+// to a project file, trying the usual extensions and index files.
+// Returns "" for package imports and paths with no matching file.
+// The language server normally answers definition on the specifier
+// itself; this covers servers that stay silent there.
+export function resolveModuleSpecifier(
+  fromPath: string,
+  specifier: string,
+  projectPaths: string[],
+): string {
+  if (!/^\.\.?\//.test(specifier)) return "";
+  const folder = fromPath.includes("/") ? fromPath.slice(0, fromPath.lastIndexOf("/")) : "";
+  const parts = (folder ? folder.split("/") : []).concat(specifier.split("/"));
+  const normalized: string[] = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") normalized.pop();
+    else normalized.push(part);
+  }
+  const base = normalized.join("/");
+  if (!base) return "";
+  const known = new Set(projectPaths);
+  const candidates = [base,
+    ...[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".html", ".json"]
+      .map((extension) => base + extension),
+    ...["/index.ts", "/index.tsx", "/index.js", "/index.jsx"]
+      .map((suffix) => base + suffix)];
+  return candidates.find((candidate) => known.has(candidate)) ?? "";
 }
 
 // completionPopupPosition anchors the popup above the caret line.

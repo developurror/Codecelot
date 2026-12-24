@@ -50,9 +50,11 @@ RUN apk add --no-cache git bash python3 py3-pip go gopls cargo rust-analyzer py3
       npm install --global --prefix "/usr/local/lib/node_modules/angular-$major" \
         --no-audit --no-fund "@angular/language-server@$major" || exit 1; \
     done \
-    && printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --disable-gpu "$@"\n' \
+    && test -x /usr/bin/chromium \
+    && printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox --disable-setuid-sandbox --disable-dev-shm-usage --disable-gpu --no-first-run "$@"\n' \
       > /usr/local/bin/codecelot-chrome \
-    && chmod +x /usr/local/bin/codecelot-chrome
+    && chmod +x /usr/local/bin/codecelot-chrome \
+    && /usr/local/bin/codecelot-chrome --version
 
 WORKDIR /agent
 COPY agent/sidecar.mjs ./sidecar.mjs
