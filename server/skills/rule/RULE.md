@@ -231,5 +231,9 @@ and re-check, never report it as working).
    (tests) and limits (rules) with the user first.
 3. Smallest change satisfying it.
 4. Check with `run_tests`, `check_rules`, `run_chain` as fits.
+   Only a failing check sends you back, and only to fix what it
+   names; a passing check ends the loop — do not re-inspect,
+   re-decide, or re-check a finished step.
 5. Measure when speed could move; compare with baseline.
-6. Report what held, level/domain/seed, and what is not checked.
+6. Report once what held, level/domain/seed, and what is not
+   checked.

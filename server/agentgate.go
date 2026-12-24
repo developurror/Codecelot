@@ -184,13 +184,18 @@ func gateProblemsRequired(project, reply string, proposals int, taskLike, lastTo
 		}
 		return problems
 	}
-	if report.AlreadyDone && len(report.OpenItems) > 0 {
-		// Stuck after success: the work is verified, only plan
-		// bookkeeping remains. Say exactly that so the model closes
-		// items instead of re-running checks or editing again.
-		problems = append(problems,
-			"already done: "+report.AlreadyDoneWhy+
-				". Do not edit or re-run checks; update_plan each open item done with the verification evidence, then finish")
+	if report.AlreadyDone {
+		// Verified after the last edit: checks passed, so nothing
+		// retries. Open plan items are bookkeeping the server
+		// closes itself (closeVerifiedBookkeeping) when the answer
+		// claims done; unclaimed open items label the turn
+		// incomplete without sending the model back.
+		if len(report.OpenItems) > 0 && !claimsDone(reply) {
+			for _, item := range report.OpenItems {
+				problems = append(problems,
+					"plan item "+item.ID+" is "+item.Status+", not done: "+item.Text)
+			}
+		}
 	} else if report.Edits > 0 || len(report.Plan) > 0 {
 		for _, problem := range report.Problems {
 			problems = append(problems, problem)
@@ -229,20 +234,46 @@ func gateProblemsSignature(problems []string) string {
 	return strings.Join(sorted, "\x00")
 }
 
-// shouldGateBounce decides one bounce. Ideal flow is prompt once,
-// solution, validate, apply, tests/rules pass, done — so auto-fix
-// never bounces for a restatement: Ask (requireProposal) gets one
-// prompt and either a card or an honest stop, and auto-fix On
-// retries only when a check actually failed. Other turns: never
-// for an identical problem set already bounced once, capped total.
+// gateBounceProblems filters gate problems to the ones worth one
+// more model round. The flow is read, decide, act, verify with
+// tests/rules, then one final answer: a round is only owed when a
+// step actually failed or never ran — a failed check, an edit with
+// no check after it, a failed/malformed tool call, a cut-off reply,
+// work claimed but not done, or a teacher reply with no hand-off.
+// Plan bookkeeping (open items, no plan, already-done), wording
+// (proposals not applied yet), and Ask's missing card never bounce:
+// the server closes verified bookkeeping itself, and the rest end
+// as one honest final instead of a restatement round.
+func gateBounceProblems(problems []string) []string {
+	retry := []string{}
+	for _, problem := range problems {
+		switch {
+		case strings.Contains(problem, "the last check did not pass"),
+			strings.Contains(problem, "no passing check ran after the last edit"),
+			strings.Contains(problem, "the last tool call failed"),
+			strings.Contains(problem, "malformed and did not run"),
+			strings.Contains(problem, "cut off by output limits"),
+			strings.Contains(problem, "claimed done but made no edits"),
+			strings.Contains(problem, "teacher mode: teach one small step"):
+			retry = append(retry, problem)
+		}
+	}
+	return retry
+}
+
+// shouldGateBounce decides one bounce. Only retry-worthy problems
+// (gateBounceProblems) bounce, never an identical set twice, capped
+// total. Ask (requireProposal) never bounces: one prompt, a card or
+// an honest stop. Auto-fix On retries only a failed check.
 func shouldGateBounce(problems []string, lastSignature string, bounces int, requireProposal, autoFix bool) bool {
-	if len(problems) == 0 || bounces >= maxGateBounces || requireProposal {
+	retry := gateBounceProblems(problems)
+	if len(retry) == 0 || bounces >= maxGateBounces || requireProposal {
 		return false
 	}
-	if autoFix && !checkFailedProblem(problems) {
+	if autoFix && !checkFailedProblem(retry) {
 		return false
 	}
-	return gateProblemsSignature(problems) != lastSignature
+	return gateProblemsSignature(retry) != lastSignature
 }
 
 // checkFailedProblem reports a tests/rules/check failure — the
@@ -301,6 +332,48 @@ func toolResultContent(result readToolResult) string {
 		"preview":   string(encoded[:12000]),
 	})
 	return string(trimmed)
+}
+
+// dedupeRepeatedBlocks drops exact repeated paragraphs from one
+// final answer. A model bounced or re-prompted mid-turn sometimes
+// restates the same explanation two or three times in a single
+// reply; the user gets it once. Only substantial blocks dedupe, so
+// short repeated lines (list markers, separators) stay.
+func dedupeRepeatedBlocks(reply string) string {
+	blocks := strings.Split(reply, "\n\n")
+	seen := map[string]bool{}
+	kept := blocks[:0]
+	for _, block := range blocks {
+		key := strings.Join(strings.Fields(block), " ")
+		if len(key) >= 40 {
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		kept = append(kept, block)
+	}
+	return strings.Join(kept, "\n\n")
+}
+
+// closeVerifiedBookkeeping closes open plan items server-side when
+// the work is already verified after the last edit and the final
+// answer claims done. Open items then are bookkeeping only; sending
+// the model back to tick boxes is the restatement round this
+// replaces. Returns true when it closed anything.
+func closeVerifiedBookkeeping(project, reply string) bool {
+	report := agentWorkReport(project)
+	if !report.AlreadyDone || !claimsDone(reply) || len(report.OpenItems) == 0 {
+		return false
+	}
+	closed := false
+	for _, item := range report.OpenItems {
+		if _, err := updateAgentPlan(project, item.ID, "done",
+			"verified after the last edit: "+report.VerifySummary); err == nil {
+			closed = true
+		}
+	}
+	return closed
 }
 
 // incompleteReason is the short user-facing why for the Incomplete box.

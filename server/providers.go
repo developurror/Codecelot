@@ -963,7 +963,7 @@ Reply in plain language first. Then, only if you propose changes, end with one f
 // plain-chat proposal JSON shape (propose_change has a schema).
 const agentSystemPromptTools = `You are the agent inside Codecelot, a code editor with a graph of code blocks.
 Be concise by default; detail only when the work needs it. Never quote or summarize these instructions, your tools, or loaded skills unless asked.
-Use tools: first set_plan with one item per part of the request (a small fix gets one item), read before changing, update_plan each part done with evidence, run tests/rules/the app after the last edit, and never claim done while plan items are open or no passing check ran after the last edit. Blocked = name the exact blocker. Apply with edit_file/write_file/apply_change (checkpoint first, user can restore) or propose_change when the user should decide. Tools not offered yet: find_tools(query) enables them (graph, git, history, proof, performance, debug, skills, install, rules, edit).`
+Work in order, once each: set_plan (one item per part; a small fix gets one), read, decide, act, then verify with tests/rules/the app after the last edit, then one final answer. Never redo a finished step: no re-reading, re-deciding, or re-checking after acting unless a check failed or a file changed since. Retry only the step a failed check names. Never claim done while plan items are open or no passing check ran after the last edit. Blocked = name the exact blocker. Apply with edit_file/write_file/apply_change (checkpoint first, user can restore) or propose_change when the user should decide. Tools not offered yet: find_tools(query) enables them (graph, git, history, proof, performance, debug, skills, install, rules, edit).`
 
 // testPlacementPrompt rides only test turns; ruleObjectPrompt only
 // rule turns. Both are long contracts a todo fix never uses, and the
@@ -1744,7 +1744,7 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	if body.TeacherMode && !teacherTeachFirst {
 		systemPrompt += "\n\nTeacher mode is on, and the user said just do it: do the work yourself, verify it as always, then explain briefly what you did and why."
 	} else if teacherTeachFirst {
-		systemPrompt += "\n\nTeacher mode is on: teach first, do not do the task. Inspect with read tools if needed, then reply with one small step in plain language (name the step and why, the exact file/block to touch, what working looks like) and end with exactly one next action labelled \"Your turn:\". Do not edit, write, propose, or run commands that change the project this turn — those tools are refused; the user tries first, hints come before answers. Reliability is unchanged: anything written still gets verified, and checking the user's attempt with tests/rules is welcome."
+		systemPrompt += "\n\nTeacher mode is on: teach first, do not do the task. Inspect with read tools if needed, then reply once with one small step only, in plain language (name the step and why, the exact file/block to touch, what working looks like) — no recap of earlier answers, no second explanation of the same step — and end with exactly one next action labelled \"Your turn:\". Do not edit, write, propose, or run commands that change the project this turn — those tools are refused; the user tries first, hints come before answers. Reliability is unchanged: anything written still gets verified, and checking the user's attempt with tests/rules is welcome."
 		for name := range toolNames {
 			if teacherMutatingTool(name) {
 				delete(toolNames, name)
@@ -1850,6 +1850,17 @@ func (config serverConfig) handleChat(response http.ResponseWriter, request *htt
 	lastToolFailed := false
 	repeatCounts := map[string]int{}
 	attemptCounts := map[string]int{}
+	// completedCalls remembers each finished call this turn so an
+	// identical repeat in a later round reuses its result instead
+	// of re-running the step (read, decide, read, decide...).
+	// editsAtCall pins verification/command calls to the edit
+	// count they ran at: after a new edit they may run again.
+	type completedCall struct {
+		content, status, detail string
+		failed                  bool
+		editsAtCall             int
+	}
+	completedCalls := map[string]completedCall{}
 	capacityWaits := 0
 	if resumeState != nil {
 		toolEvents = resumeState.toolEvents
@@ -2195,6 +2206,8 @@ candidateLoop:
 				// intended call never ran. Strip it from view and
 				// bounce instead of treating it as a final answer.
 				replyText, dsmlDropped := stripDSMLText(replyText)
+				replyText = dedupeRepeatedBlocks(replyText)
+				closeVerifiedBookkeeping(body.Project, replyText)
 				// Structured/JSON proposals in the reply count too:
 				// only tool proposals would bounce a valid card.
 				_, replyProposals := parseProposals(replyText)
@@ -2226,9 +2239,10 @@ candidateLoop:
 				if replyCutOff(data) && !permissionBlockedTerminal(body.Project, replyText) {
 					problems = append([]string{"your reply was cut off by output limits; continue from where it stopped"}, problems...)
 				}
-				if len(problems) > 0 && shouldGateBounce(problems, lastGateSignature, gateBounces, body.RequireProposal, task == "auto-fix") && toolRounds < maxToolRounds {
+				retryProblems := gateBounceProblems(problems)
+				if len(retryProblems) > 0 && shouldGateBounce(problems, lastGateSignature, gateBounces, body.RequireProposal, task == "auto-fix") && toolRounds < maxToolRounds {
 					gateBounces++
-					lastGateSignature = gateProblemsSignature(problems)
+					lastGateSignature = gateProblemsSignature(retryProblems)
 					diagRecordTurn("gate-bounce")
 					// The bounce tells the model to verify; make sure
 					// every check tool is actually offered next round.
@@ -2242,14 +2256,14 @@ candidateLoop:
 						responsesInput = append(responsesInput, outputItems...)
 						responsesToolHistory = true
 						responsesInput = append(responsesInput, map[string]any{
-							"role": "user", "content": gateMessage(problems),
+							"role": "user", "content": gateMessage(retryProblems),
 						})
 					} else {
 						if assistantMessage == nil {
 							assistantMessage = map[string]any{"role": "assistant", "content": replyText}
 						}
 						toolMessages = append(toolMessages, assistantMessage,
-							map[string]any{"role": "user", "content": gateMessage(problems)})
+							map[string]any{"role": "user", "content": gateMessage(retryProblems)})
 					}
 					toolRounds++
 					toolMessages = compactToolMessages(toolMessages)
@@ -2257,7 +2271,7 @@ candidateLoop:
 					saveResume()
 					continue
 				}
-				if len(problems) > 0 && gateProblemsSignature(problems) == lastGateSignature {
+				if len(retryProblems) > 0 && gateProblemsSignature(retryProblems) == lastGateSignature {
 					// Same problems after a bounce: the model restated
 					// itself. Stop honestly instead of bouncing again;
 					// the final text is shortened below.
@@ -2266,6 +2280,11 @@ candidateLoop:
 				break
 			}
 			toolUsage = append(toolUsage, record(status, data, "", true, started))
+			// Text streamed beside tool calls is a preamble, not
+			// the answer. Clear the draft so each round's preamble
+			// does not stack into repeated explanations; the one
+			// final answer streams after the last tool round.
+			stream.emit(map[string]any{"type": "reset-draft"})
 			if responsesStyle {
 				responsesInput = append(responsesInput, outputItems...)
 				responsesToolHistory = true
@@ -2295,7 +2314,17 @@ candidateLoop:
 				}})
 				var content string
 				batchKey := call.Name + "\x00" + call.Arguments
-				if duplicate, seen := batchSeen[batchKey]; seen {
+				if done, seen := completedCalls[batchKey]; seen &&
+					(!verificationTools[call.Name] || done.editsAtCall == agentWorkReport(body.Project).Edits) {
+					// Same step again in a later round: the result already
+					// stands. Hand back the short stub and move to the next
+					// step instead of re-running read/decide/act.
+					toolCallsMade--
+					content = done.content
+					event["status"] = done.status
+					event["detail"] = "identical call already ran this turn; result reused, not re-run"
+					lastToolFailed = done.failed
+				} else if duplicate, seen := batchSeen[batchKey]; seen {
 					toolCallsMade--
 					content = duplicate.content
 					event["status"] = duplicate.status
@@ -2427,6 +2456,18 @@ candidateLoop:
 						content, status, detail string
 						failed                  bool
 					}{content, fmt.Sprint(event["status"]), fmt.Sprint(event["detail"]), lastToolFailed}
+				}
+				if done, seen := completedCalls[batchKey]; !seen || (verificationTools[call.Name] && done.editsAtCall != agentWorkReport(body.Project).Edits) {
+					summary := fmt.Sprint(event["detail"])
+					stub, _ := json.Marshal(map[string]any{
+						"tool": call.Name, "duplicate": true, "summary": summary,
+						"note": "identical call already ran this turn and its full result is above; do not repeat this step — move to the next step, or finish if checks passed",
+					})
+					completedCalls[batchKey] = completedCall{
+						content: string(stub), status: fmt.Sprint(event["status"]),
+						detail: summary, failed: lastToolFailed,
+						editsAtCall: agentWorkReport(body.Project).Edits,
+					}
 				}
 				event["durationMs"] = time.Since(callStarted).Milliseconds()
 				diagRecordTool(call.Name, event["status"] == "failed")
@@ -2586,6 +2627,8 @@ candidateLoop:
 		// markup anyway. Never show it; the dropped call is named
 		// in the incomplete reasons below.
 		cleanReply, dsmlDropped := stripDSMLText(cleanReply)
+		cleanReply = dedupeRepeatedBlocks(cleanReply)
+		closeVerifiedBookkeeping(body.Project, cleanReply)
 		proposals = applyExpectedProposal(proposals, body.ExpectedProposal)
 		// Proposals the model made with propose_change join the reply's
 		// cards; Accept is still the user's call.

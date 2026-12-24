@@ -7,6 +7,7 @@ import {
   checkpointIdOf,
   cleanDraftRequest,
   clearDraftTextParts,
+  finalChatParts,
   appendTextToParts,
   appendToolToParts,
   dedupeToolCalls,
@@ -295,6 +296,15 @@ test("failed call diagnostics show arguments, duration, repeat attempt", () => {
   ]);
   assert.equal(merged[0].argsSummary, 'command="npm test"');
   assert.equal(merged[0].attempt, 3);
+});
+
+test("final parts keep tool groups and one final answer only", () => {
+  let parts = appendTextToParts([], "Preamble explanation, first draft.");
+  parts = appendToolToParts(parts, { id: "1", title: "read_file", status: "completed" });
+  parts = appendTextToParts(parts, "Same explanation restated.");
+  const final = finalChatParts(parts, "One final answer.");
+  assert.deepEqual(final.map((part) => part.kind), ["tools", "text"]);
+  assert.equal(final[1].text, "One final answer.");
 });
 
 test("gate bounce reset drops draft text, keeps tool groups", () => {

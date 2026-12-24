@@ -55,7 +55,7 @@ func TestWeakModelClaimingDoneIsSentBackToFinish(t *testing.T) {
 	if len(bodies) != 4 {
 		t.Fatalf("provider calls %d, want 4 (write, claim, gate bounce, final)", len(bodies))
 	}
-	if !strings.Contains(bodies[2], "completion check") || !strings.Contains(bodies[2], "no plan was set") {
+	if !strings.Contains(bodies[2], "completion check") || !strings.Contains(bodies[2], "no passing check") {
 		t.Fatalf("gate message missing from bounce: %s", bodies[2])
 	}
 	text := recorder.Body.String()
@@ -386,8 +386,17 @@ func TestGateBounceCaps(t *testing.T) {
 	if shouldGateBounce([]string{"other"}, signature, maxGateBounces, false, false) {
 		t.Fatal("bounce cap must stop the loop")
 	}
-	if !shouldGateBounce([]string{"other"}, signature, 1, false, false) {
-		t.Fatal("different problems may bounce within cap")
+	if shouldGateBounce([]string{"plan item 2 is todo, not done: delete"}, "", 0, false, false) {
+		t.Fatal("plan bookkeeping alone must not bounce a finished answer")
+	}
+	if shouldGateBounce([]string{"no plan was set: call set_plan"}, "", 0, false, false) {
+		t.Fatal("missing plan alone must not bounce")
+	}
+	if !shouldGateBounce([]string{"no passing check ran after the last edit: run run_tests"}, "", 0, false, false) {
+		t.Fatal("unverified edit bounces once to run the check")
+	}
+	if !shouldGateBounce([]string{"the last check did not pass: check_rules: 1 failed"}, signature, 1, false, false) {
+		t.Fatal("a different failed check may bounce within cap")
 	}
 	if gateProblemsSignature([]string{"b", "a"}) != gateProblemsSignature([]string{"a", "b"}) {
 		t.Fatal("signature must be order-independent")
@@ -420,5 +429,38 @@ func TestProposeChangeEditAliasAndSettledTitle(t *testing.T) {
 	list = appendToolProposal(list, *result.Proposal, states)
 	if len(list) != 1 {
 		t.Fatalf("identical proposals dedupe to one card: %d", len(list))
+	}
+}
+
+// Verified work with open plan bookkeeping: server closes items,
+// gate stays silent, no restatement round.
+func TestVerifiedBookkeepingClosesWithoutBounce(t *testing.T) {
+	resetAgentWork("book-demo")
+	if _, err := setAgentPlan("book-demo", []any{"add", "verify"}); err != nil {
+		t.Fatal(err)
+	}
+	recordAgentEdit("book-demo")
+	recordAgentVerify("book-demo", "run_tests", readToolResult{
+		Summary: "3/3 tests passed",
+		Data:    map[string]any{"total": float64(3), "passed": float64(3), "failed": float64(0)},
+	})
+	if !closeVerifiedBookkeeping("book-demo", "Done, both parts work.") {
+		t.Fatal("verified bookkeeping should close server-side")
+	}
+	if open := openPlanItems("book-demo"); len(open) != 0 {
+		t.Fatalf("open items remain: %+v", open)
+	}
+	if problems := gateProblems("book-demo", "Done, both parts work.", 0, true, false, false); len(problems) != 0 {
+		t.Fatalf("verified final must not bounce: %v", problems)
+	}
+}
+
+// Exact repeated paragraphs in one final answer show once.
+func TestDedupeRepeatedBlocks(t *testing.T) {
+	para := "The green is one CSS variable, so changing its value restyles every checked todo title at once."
+	reply := para + "\n\nStep one is small.\n\n" + para + "\n\nYour turn: try it."
+	got := dedupeRepeatedBlocks(reply)
+	if strings.Count(got, para) != 1 || !strings.Contains(got, "Your turn:") {
+		t.Fatalf("repeated block not deduped: %q", got)
 	}
 }

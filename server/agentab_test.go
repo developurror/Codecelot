@@ -125,7 +125,7 @@ func TestTodoPromptWithAndWithoutCodecelotLoop(t *testing.T) {
 	if strings.Contains(recorderA.Body.String(), `"incomplete":true`) {
 		t.Fatalf("arm A ended incomplete: %s", recorderA.Body.String())
 	}
-	if !strings.Contains(recorderA.Body.String(), "duplicate call in same batch ignored") ||
+	if !strings.Contains(recorderA.Body.String(), "identical call already ran this turn") ||
 		!strings.Contains(recorderA.Body.String(), "server ran verify_app instead") {
 		t.Fatalf("arm A should dedupe duplicate update_plan and substitute verify_app: %s", recorderA.Body.String())
 	}
