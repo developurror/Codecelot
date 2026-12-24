@@ -11,6 +11,8 @@ import {
   appendTextToParts,
   appendToolToParts,
   dedupeToolCalls,
+  parseChatInline,
+  parseChatMarkdown,
   parseChatStreamChunk,
   partsToText,
   segmentsFromText,
@@ -313,4 +315,29 @@ test("gate bounce reset drops draft text, keeps tool groups", () => {
   parts = appendTextToParts(parts, "Restated explanation.");
   const cleared = clearDraftTextParts(parts);
   assert.deepEqual(cleared.map((part) => part.kind), ["tools"]);
+});
+
+test("chat markdown: inline code value stays one span, bold renders", () => {
+  const blocks = parseChatMarkdown(
+    "**Step: change the colour.** Line 12 defines `--success: #81c784;` and line 257 uses it: `.todo-item.done .todo-title { color: var(--success); }`",
+  );
+  assert.equal(blocks.length, 1);
+  const spans = blocks[0].spans;
+  assert.equal(spans[0].kind, "bold");
+  assert.deepEqual(
+    spans.filter((span) => span.kind === "code").map((span) => span.text),
+    ["--success: #81c784;", ".todo-item.done .todo-title { color: var(--success); }"],
+  );
+  // No raw markers survive into text spans.
+  assert.ok(!spans.some((span) => span.kind === "text" && /[`*]/.test(span.text)));
+});
+
+test("chat markdown: inline triple fence, fenced block, list, unclosed tick", () => {
+  const inline = parseChatInline("uses it: ```css .done { color: green; }``` today");
+  assert.deepEqual(inline.filter((span) => span.kind === "code").map((span) => span.text), [".done { color: green; }"]);
+  const blocks = parseChatMarkdown("Try:\n\n1. Edit line 257\n2. Change `--success`\n\n```css\n.done { color: pink; }\n```\n\nA stray ` tick stays.");
+  assert.deepEqual(blocks.map((block) => block.kind), ["paragraph", "list", "code", "paragraph"]);
+  assert.equal(blocks[1].ordered, true);
+  assert.equal(blocks[2].text, ".done { color: pink; }");
+  assert.match(blocks[3].spans[0].text, /stray ` tick/);
 });

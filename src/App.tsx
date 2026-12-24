@@ -67,6 +67,7 @@ import {
   cleanDraftRequest,
   agentPerformanceSummary,
   appendToolToParts,
+  parseChatMarkdown,
   parseChatStreamChunk,
   partsToText,
   segmentsFromText,
@@ -74,6 +75,7 @@ import {
   toolCallDetail,
   toolCallDiagnostics,
   withChatDisplayText,
+  type ChatInline,
   type ChatPart,
   type ChatStreamEvent,
   type ToolCall,
@@ -457,6 +459,47 @@ interface GitStatusView {
   isRepo: boolean; repoRoot?: string; branch: string; upstream?: string;
   ahead: number; behind: number; detached: boolean;
   files: GitFileStatus[]; branches: string[]; log: GitLogEntry[]; note?: string;
+}
+
+// ChatMarkdown renders an agent reply's markdown subset (inline code,
+// bold, lists, fenced blocks) so backticks and ** never show raw and
+// split a sentence around a value. Spans are React text, never HTML.
+function ChatInlineSpans({ spans }: { spans: ChatInline[] }) {
+  return (
+    <>
+      {spans.map((span, index) => {
+        if (span.kind === "code") return <code key={index} className="chatInlineCode">{span.text}</code>;
+        if (span.kind === "bold") return <strong key={index}><ChatInlineSpans spans={span.spans} /></strong>;
+        if (span.kind === "italic") return <em key={index}><ChatInlineSpans spans={span.spans} /></em>;
+        if (span.kind === "link") return <a key={index} href={span.href} target="_blank" rel="noreferrer">{span.text}</a>;
+        return <span key={index}>{span.text}</span>;
+      })}
+    </>
+  );
+}
+
+function ChatMarkdown({ text }: { text: string }) {
+  return (
+    <>
+      {parseChatMarkdown(text).map((block, index) => {
+        if (block.kind === "code") {
+          return <pre key={index} className="chatCodeBlock"><code>{block.text}</code></pre>;
+        }
+        if (block.kind === "heading") {
+          return <p key={index} className="chatHeading"><ChatInlineSpans spans={block.spans} /></p>;
+        }
+        if (block.kind === "list") {
+          const items = block.items.map((item, itemIndex) => (
+            <li key={itemIndex}><ChatInlineSpans spans={item} /></li>
+          ));
+          return block.ordered
+            ? <ol key={index} className="chatList">{items}</ol>
+            : <ul key={index} className="chatList">{items}</ul>;
+        }
+        return <p key={index}><ChatInlineSpans spans={block.spans} /></p>;
+      })}
+    </>
+  );
 }
 
 // DiffView renders one unified diff: added lines green, removed red,
@@ -8995,14 +9038,14 @@ export function App() {
     }
     const teacherJustDoIt = /\b(just do it|do it for me|just show me|show me the (code|answer|solution))\b/i.test(trimmed);
     const teacherPrompt = !settings.teacherMode ? "" : teacherJustDoIt
-      ? "Teacher mode is on, and the user said just do it: do the work yourself, verify it as always, then explain briefly what you did and why.\n\n"
-      : "Teacher mode is on: teach first, do not do the task. Inspect if needed, then reply once with one small step only, in plain language — no recap of earlier answers, no second explanation of the same step — (name the step and why, the exact file/block to touch, what working looks like) and end with exactly one next action labelled \"Your turn:\". Do not edit, write, or propose the change this turn; the user tries first, hints come before answers. Reliability is unchanged: anything written still gets verified.\n\n";
+      ? "Teacher mode is on, and the user said just do it: do the work yourself, verify it as always, then explain briefly what you did and why. Answer style: state what is true directly. Save contrast phrasing ('X, not Y', 'everything is in A, not B') for correcting an assumption the user actually made or choosing between options they raised; when they made no assumption, leave the unmentioned alternative out. Inline code for short names and values; a fenced block for a multi-line snippet or a full rule.\n\n"
+      : "Teacher mode is on: teach first, do not do the task. Inspect if needed, then reply once with one small step only, in plain language — no recap of earlier answers, no second explanation of the same step — (name the step and why, the exact file/block to touch, what working looks like) and end with exactly one next action labelled \"Your turn:\". Do not edit, write, or propose the change this turn; the user tries first, hints come before answers. Reliability is unchanged: anything written still gets verified. Answer style: state what is true directly. Save contrast phrasing ('X, not Y', 'everything is in A, not B') for correcting an assumption the user actually made or choosing between options they raised; when they made no assumption, leave the unmentioned alternative out. Inline code for short names and values; a fenced block for a multi-line snippet or a full rule.\n\n";
     const skillPrompt = `${teacherPrompt}${bundledSkillText}${enabledSkills.length ? `Before starting, read these agent skill files and follow them: ${enabledSkills.join(", ")}.\n\n` : ""}`;
     // Recent turns ride along (capped): a fresh ACP session with no
     // history re-claims or redoes earlier work.
     const recentHistory = history.slice(0, -1).slice(-6)
       .map((entry) => `${entry.role}: ${entry.text.slice(0, 1500)}`).join("\n");
-    const promptText = `${skillPrompt}Codecelot tools are available over MCP (work in order, once each: set_plan, read, decide, act, verify with tests/rules, then one final answer; never redo a finished step unless a check failed or a file changed since; retry only what a failed check names; set_plan one item per part of the request; update_plan done with evidence; a passing check after the last edit before claiming done; read tools: (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, rule_templates, network_errors, runtime_errors, live_events, performance_report, network_performance, list_skills; plus write/run tools such as propose_change, propose_skill_change, run_tests, check_rules, proof_obligation, rule_templates, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.${recentHistory ? `\n\nRecent conversation:\n${recentHistory}` : ""}\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
+    const promptText = `${skillPrompt}Codecelot tools are available over MCP (work in order, once each: set_plan, read, decide, act, verify with tests/rules, then one final answer; never redo a finished step unless a check failed or a file changed since; retry only what a failed check names; set_plan one item per part of the request; update_plan done with evidence; a passing check after the last edit before claiming done; read tools: (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, rule_templates, network_errors, runtime_errors, live_events, performance_report, network_performance, list_skills; plus write/run tools such as propose_change, propose_skill_change, run_tests, check_rules, proof_obligation, rule_templates, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first. Answer style: state what is true directly. Save contrast phrasing ('X, not Y', 'everything is in A, not B') for correcting an assumption the user actually made or choosing between options they raised; when they made no assumption, leave the unmentioned alternative out. Inline code for short names and values; a fenced block for a multi-line snippet or a full rule.${recentHistory ? `\n\nRecent conversation:\n${recentHistory}` : ""}\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
     let harnessOk = false;
     let quotaBlockedHarness = false;
     try {
@@ -12553,7 +12596,7 @@ export function App() {
                           {entry.role === "assistant" ? (
                             (entry.parts ?? segmentsFromText(entry.text)).map((part, partIndex) =>
                               part.kind === "text" ? (
-                                <p key={partIndex}>{entry.proposals?.some((proposal) => proposal.file === ".codecelot/rules") ? proposalSummary(part.text, "Proposal ready — not applied yet.") : stripEchoedInstructions(part.text)}</p>
+                                <ChatMarkdown key={partIndex} text={entry.proposals?.some((proposal) => proposal.file === ".codecelot/rules") ? proposalSummary(part.text, "Proposal ready — not applied yet.") : stripEchoedInstructions(part.text)} />
                               ) : (
                                 <button key={partIndex} type="button" className={`toolGroupLink ${part.calls.some((call) => call.status === "failed") ? "logBad" : part.calls.some((call) => call.status === "running") ? "logWarn" : "logOk"}`} onClick={() => setActiveTab("Agent logs")}>{summarizeToolCalls(part.calls)} — view in Agent logs</button>
                               ),
@@ -12620,7 +12663,7 @@ export function App() {
                             <div key={proposalIndex} className="proposalCard">
                               <strong>{proposal.state === "pending" ? "Proposal ready — not applied yet" : `Proposal ${proposal.state}`}: {proposal.title}</strong>
                               <span className="proposalMeta">{proposalActionLabel(proposal)}</span>
-                              {proposal.description ? <p>{proposal.description}</p> : null}
+                              {proposal.description ? <ChatMarkdown text={proposal.description} /> : null}
                               {proposal.diff && proposal.file !== ".codecelot/rules" ? (
                                 <details open>
                                   <summary>Diff</summary>
