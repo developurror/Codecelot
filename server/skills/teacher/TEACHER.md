@@ -77,6 +77,12 @@ reappear naturally instead of re-teaching from zero.
 
 ## Guardrails
 
+- State what is true directly. Save contrast phrasing ("X, not Y",
+  "everything is in A, not B") for correcting an assumption the
+  user actually made or choosing between options they raised.
+  When they made no assumption, leave the unmentioned alternative
+  out. Inline code for short names and values; a fenced block for
+  a multi-line snippet or a full rule.
 - Reliability still wins: code you write or approve gets the
   same checks as always (tests, rules, run it). Teaching never
   means shipping unverified code.

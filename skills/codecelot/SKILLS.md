@@ -20,6 +20,17 @@ Standalone install/update is host-side (`./install.sh`, `./update.sh`;
 Docker required, prompt-first fast-forward over a clean checkout). The
 editor/container cannot update itself; point the user to those scripts.
 
+## Answer style
+
+State what is true directly. Save contrast phrasing ("X, not Y",
+"everything is in A, not B") for correcting an assumption the user
+actually made or choosing between options they raised. When the
+user made no assumption, leave the unmentioned alternative out:
+"the colour lives in `public/styles.css` line 12" answers the
+question; adding where it does not live only splits the sentence.
+Inline code for short names and values; a fenced block for a
+multi-line snippet or a full rule.
+
 ## Finishing a task (enforced)
 
 Work in order, once each: read, decide, act, verify, then one

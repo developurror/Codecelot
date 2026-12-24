@@ -448,4 +448,149 @@ export function parseChatStreamChunk(
   return { events, buffer: rest };
 }
 
+// Chat markdown: agent replies use inline code, bold, lists, and
+// fenced blocks. Rendering the raw text left backticks and ** in the
+// bubble, splitting sentences around values like `--success: #81c784;`.
+// This small parser covers that subset; anything else stays literal
+// text, and React escapes every span, so model output cannot inject
+// markup. Links render only for http(s) targets.
+export type ChatInline =
+  | { kind: "text"; text: string }
+  | { kind: "code"; text: string }
+  | { kind: "bold"; spans: ChatInline[] }
+  | { kind: "italic"; spans: ChatInline[] }
+  | { kind: "link"; text: string; href: string };
+
+export type ChatBlock =
+  | { kind: "paragraph"; spans: ChatInline[] }
+  | { kind: "heading"; spans: ChatInline[] }
+  | { kind: "list"; ordered: boolean; items: ChatInline[][] }
+  | { kind: "code"; text: string; language: string };
+
+// parseChatInline splits one line/paragraph into spans. A code span
+// opens with a run of backticks and closes with a run of the same
+// length, so ``code`` and inline ```css …``` both stay one span and
+// punctuation inside (`;`, `{`, `:`) never splits it.
+export function parseChatInline(text: string): ChatInline[] {
+  const spans: ChatInline[] = [];
+  let plain = "";
+  const flush = () => {
+    if (plain) spans.push({ kind: "text", text: plain });
+    plain = "";
+  };
+  let index = 0;
+  while (index < text.length) {
+    const char = text[index];
+    if (char === "`") {
+      let run = 0;
+      while (text[index + run] === "`") run++;
+      const fence = "`".repeat(run);
+      const close = text.indexOf(fence, index + run);
+      // A longer closing run still closes: models write ```css … ```
+      // inline, and the language word belongs to the code, trimmed.
+      if (close > index + run) {
+        let code = text.slice(index + run, close);
+        if (run >= 3) code = code.replace(/^[a-zA-Z][\w-]*\s+/, "");
+        if (code.startsWith(" ") && code.endsWith(" ") && code.trim()) {
+          code = code.slice(1, -1);
+        }
+        flush();
+        spans.push({ kind: "code", text: code });
+        index = close + run;
+        while (text[index] === "`") index++;
+        continue;
+      }
+      plain += fence;
+      index += run;
+      continue;
+    }
+    if (char === "*" && text[index + 1] === "*") {
+      const close = text.indexOf("**", index + 2);
+      if (close > index + 2) {
+        flush();
+        spans.push({ kind: "bold", spans: parseChatInline(text.slice(index + 2, close)) });
+        index = close + 2;
+        continue;
+      }
+    }
+    if (char === "*" && text[index + 1] && text[index + 1] !== " ") {
+      const close = text.indexOf("*", index + 1);
+      if (close > index + 1 && text[close - 1] !== " ") {
+        flush();
+        spans.push({ kind: "italic", spans: parseChatInline(text.slice(index + 1, close)) });
+        index = close + 1;
+        continue;
+      }
+    }
+    if (char === "[") {
+      const link = /^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/.exec(text.slice(index));
+      if (link) {
+        flush();
+        spans.push({ kind: "link", text: link[1], href: link[2] });
+        index += link[0].length;
+        continue;
+      }
+    }
+    plain += char;
+    index++;
+  }
+  flush();
+  return spans;
+}
+
+// parseChatMarkdown splits a reply into blocks: fenced code, headings,
+// lists, and paragraphs (blank-line separated, single newlines kept).
+export function parseChatMarkdown(text: string): ChatBlock[] {
+  const blocks: ChatBlock[] = [];
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  let paragraph: string[] = [];
+  const flushParagraph = () => {
+    const joined = paragraph.join("\n").trim();
+    paragraph = [];
+    if (joined) blocks.push({ kind: "paragraph", spans: parseChatInline(joined) });
+  };
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    const fence = /^\s*```([\w-]*)\s*$/.exec(line);
+    if (fence) {
+      flushParagraph();
+      const code: string[] = [];
+      index++;
+      while (index < lines.length && !/^\s*```\s*$/.test(lines[index])) {
+        code.push(lines[index]);
+        index++;
+      }
+      blocks.push({ kind: "code", text: code.join("\n"), language: fence[1] });
+      continue;
+    }
+    if (!line.trim()) {
+      flushParagraph();
+      continue;
+    }
+    const heading = /^\s{0,3}#{1,6}\s+(.*)$/.exec(line);
+    if (heading) {
+      flushParagraph();
+      blocks.push({ kind: "heading", spans: parseChatInline(heading[1].trim()) });
+      continue;
+    }
+    const item = /^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/.exec(line);
+    if (item) {
+      flushParagraph();
+      const ordered = item[1] !== undefined;
+      const items: ChatInline[][] = [parseChatInline(item[2])];
+      while (index + 1 < lines.length) {
+        const next = /^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/.exec(lines[index + 1]);
+        if (!next || (next[1] !== undefined) !== ordered) break;
+        index++;
+        items.push(parseChatInline(next[2]));
+      }
+      blocks.push({ kind: "list", ordered, items });
+      continue;
+    }
+    paragraph.push(line);
+  }
+  flushParagraph();
+  return blocks;
+}
+
 export function closeStaleRunning<T extends {status?: string}>(calls: T[]): T[] { return calls.map((c) => c.status === "running" ? { ...c, status: "interrupted" } : c); }
