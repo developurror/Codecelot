@@ -112,8 +112,8 @@ func TestVerifyAppCRUDSmokeAndCleanup(t *testing.T) {
 }
 
 // Stuck after success: verified edits + open plan items is
-// already-done bookkeeping; the gate says close items, do not
-// re-check, and a stray failed tool after success does not bounce.
+// already-done bookkeeping; the gate gives no problems at all —
+// checks passed, so nothing retries or re-checks.
 func TestAlreadyDoneDetection(t *testing.T) {
 	resetAgentWork("demo")
 	if _, err := setAgentPlan("demo", []any{"add todo", "delete todo", "write docs"}); err != nil {
@@ -129,11 +129,11 @@ func TestAlreadyDoneDetection(t *testing.T) {
 		t.Fatalf("already-done not detected: %v %q", done, why)
 	}
 	problems := gateProblems("demo", "Done!", 0, true, true, false)
-	joined := strings.Join(problems, "; ")
-	if !strings.Contains(joined, "already done") ||
-		!strings.Contains(joined, "Do not edit or re-run checks") ||
-		strings.Contains(joined, "last tool call failed") {
-		t.Fatalf("gate should give bookkeeping-only bounce: %s", joined)
+	if len(problems) != 0 {
+		t.Fatalf("verified final must have no gate problems: %v", problems)
+	}
+	if shouldGateBounce(problems, "", 0, false, false) {
+		t.Fatal("verified final must not bounce")
 	}
 	// Auto-close only what the smoke proved.
 	closed := autoClosePlanFromSmoke("demo", "CRUD smoke passed")

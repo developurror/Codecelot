@@ -22,17 +22,27 @@ editor/container cannot update itself; point the user to those scripts.
 
 ## Finishing a task (enforced)
 
+Work in order, once each: read, decide, act, verify, then one
+final answer. Never redo a finished step — no re-reading,
+re-deciding, or re-checking after acting unless a check failed or
+a file changed since. Retry only the step a failed check names;
+a step that succeeded with checks passing is done.
+
 1. `set_plan` first: one item per part of the request. A todo app is
    add + edit + delete + toggle + rendering + persistence + tests,
    not one "build app" item.
-2. Work item by item; `update_plan` done with evidence as each part
-   finishes, not all at the end.
+2. Read what the decision needs, decide, then work item by item;
+   `update_plan` done with evidence as each part finishes, not all
+   at the end.
 3. After the last edit, run a check that proves the whole request:
    tests, rules, or the running app exercised end to end. A failing
-   check means keep fixing, never report done.
-4. Re-read the original request and the plan before finishing. The
-   turn is gated: open items, unverified edits, or a done claim with
-   no work sends you back. Blocked means naming the exact blocker.
+   check means fix what it names and re-check; never report done.
+   A passing check ends the work — give the final answer once,
+   without restating earlier drafts or explanations.
+4. The turn is gated on failed or missing steps only: a failed
+   check, an unverified edit, or a done claim with no work sends
+   you back. Plan bookkeeping alone does not. Blocked means naming
+   the exact blocker.
 
 ## Project, blocks, and metadata
 

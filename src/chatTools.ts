@@ -143,6 +143,16 @@ export function clearDraftTextParts(parts: ChatPart[]): ChatPart[] {
   return parts.filter((part) => part.kind !== "text");
 }
 
+// finalChatParts builds the finished bubble: tool groups plus the
+// one final answer. Streamed text from earlier rounds (preambles
+// beside tool calls, drafts a gate bounce replaced, completion-check
+// notices) is dropped, so the same explanation never stacks two or
+// three times in one bubble.
+export function finalChatParts(parts: ChatPart[], reply: string): ChatPart[] {
+  const tools = parts.filter((part) => part.kind === "tools");
+  return reply ? [...tools, { kind: "text", text: reply }] : tools;
+}
+
 // appendLineToParts adds one status line (checkpoint, model, error, ...)
 // as its own paragraph after whatever came before.
 export function appendLineToParts(parts: ChatPart[], line: string): ChatPart[] {

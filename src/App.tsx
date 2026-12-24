@@ -61,6 +61,7 @@ import {
   appendLineToParts,
   appendTextToParts,
   clearDraftTextParts,
+  finalChatParts,
   chatDisplayText,
   checkpointIdOf,
   cleanDraftRequest,
@@ -7833,21 +7834,10 @@ export function App() {
       (result.proposals ?? []).forEach(addProposal);
       (result.toolEvents ?? []).forEach((call) => addProposal(call.proposal));
       liveProposalRaws.forEach(addProposal);
-      // Keep the live order (text, tools, text) when streaming showed
-      // it. A reply fence held back live, or a plain non-streamed
-      // reply, rebuilds the parts so nothing is missing.
-      let parts: ChatPart[] | undefined = liveParts.length ? liveParts : undefined;
-      const liveText = liveParts
-        .filter((part) => part.kind === "text")
-        .map((part) => (part.kind === "text" ? part.text : ""))
-        .join("\n");
-      if (!result.streamed || !liveText.trim()) {
-        parts = appendTextToParts(liveParts, result.reply);
-      } else if (result.reply.includes("```") && !liveText.includes("```")) {
-        parts = [];
-        for (const call of result.toolEvents ?? []) parts = appendToolToParts(parts, call);
-        parts = appendTextToParts(parts, result.reply);
-      }
+      // One final answer: tool groups plus result.reply once.
+      // Streamed preambles/drafts from earlier rounds are dropped
+      // so the same explanation never stacks in one bubble.
+      const parts: ChatPart[] | undefined = finalChatParts(liveParts, result.reply);
       if (result.toolEvents?.length) {
         void applyToolEvents(result.toolEvents.map((call, index) => ({
           id: call.id ?? `direct-${Date.now()}-${index}`,
@@ -9006,13 +8996,13 @@ export function App() {
     const teacherJustDoIt = /\b(just do it|do it for me|just show me|show me the (code|answer|solution))\b/i.test(trimmed);
     const teacherPrompt = !settings.teacherMode ? "" : teacherJustDoIt
       ? "Teacher mode is on, and the user said just do it: do the work yourself, verify it as always, then explain briefly what you did and why.\n\n"
-      : "Teacher mode is on: teach first, do not do the task. Inspect if needed, then reply with one small step in plain language (name the step and why, the exact file/block to touch, what working looks like) and end with exactly one next action labelled \"Your turn:\". Do not edit, write, or propose the change this turn; the user tries first, hints come before answers. Reliability is unchanged: anything written still gets verified.\n\n";
+      : "Teacher mode is on: teach first, do not do the task. Inspect if needed, then reply once with one small step only, in plain language — no recap of earlier answers, no second explanation of the same step — (name the step and why, the exact file/block to touch, what working looks like) and end with exactly one next action labelled \"Your turn:\". Do not edit, write, or propose the change this turn; the user tries first, hints come before answers. Reliability is unchanged: anything written still gets verified.\n\n";
     const skillPrompt = `${teacherPrompt}${bundledSkillText}${enabledSkills.length ? `Before starting, read these agent skill files and follow them: ${enabledSkills.join(", ")}.\n\n` : ""}`;
     // Recent turns ride along (capped): a fresh ACP session with no
     // history re-claims or redoes earlier work.
     const recentHistory = history.slice(0, -1).slice(-6)
       .map((entry) => `${entry.role}: ${entry.text.slice(0, 1500)}`).join("\n");
-    const promptText = `${skillPrompt}Codecelot tools are available over MCP (set_plan first: one item per part of the request; update_plan done with evidence; a passing check after the last edit before claiming done; read tools: (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, rule_templates, network_errors, runtime_errors, live_events, performance_report, network_performance, list_skills; plus write/run tools such as propose_change, propose_skill_change, run_tests, check_rules, proof_obligation, rule_templates, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.${recentHistory ? `\n\nRecent conversation:\n${recentHistory}` : ""}\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
+    const promptText = `${skillPrompt}Codecelot tools are available over MCP (work in order, once each: set_plan, read, decide, act, verify with tests/rules, then one final answer; never redo a finished step unless a check failed or a file changed since; retry only what a failed check names; set_plan one item per part of the request; update_plan done with evidence; a passing check after the last edit before claiming done; read tools: (read tools: list_files, read_file, search_code, list_blocks, read_block, block_wires, relationships, list_tests, list_rules, rule_templates, network_errors, runtime_errors, live_events, performance_report, network_performance, list_skills; plus write/run tools such as propose_change, propose_skill_change, run_tests, check_rules, proof_obligation, rule_templates, run_chain; names may carry a codecelot prefix). Use them to inspect blocks, tests, rules, debugger errors, and performance instead of asking for pasted context, and to make and check changes. Tool permissions in Settings decide what runs, asks first, or is refused; edits take a checkpoint first.${recentHistory ? `\n\nRecent conversation:\n${recentHistory}` : ""}\n\n${trimmed}\n\nContext:\n${chatContext().detail}`;
     let harnessOk = false;
     let quotaBlockedHarness = false;
     try {
