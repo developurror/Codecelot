@@ -28,7 +28,7 @@ actually made or choosing between options they raised. When the
 user made no assumption, leave the unmentioned alternative out:
 "the colour lives in `public/styles.css` line 12" answers the
 question; adding where it does not live only splits the sentence.
-Inline code for short names and values; a fenced block for a
+Put a line break after each sentence in prose. Inline code for short names and values; a fenced block for a
 multi-line snippet or a full rule.
 
 ## Finishing a task (enforced)

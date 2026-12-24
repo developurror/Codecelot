@@ -341,3 +341,15 @@ test("chat markdown: inline triple fence, fenced block, list, unclosed tick", ()
   assert.equal(blocks[2].text, ".done { color: pink; }");
   assert.match(blocks[3].spans[0].text, /stray ` tick/);
 });
+
+test("chat markdown: line break after every sentence, code untouched", () => {
+  const blocks = parseChatMarkdown(
+    "**Step: change the colour.** Line 12 defines `--success: #81c784;` in `public/styles.css`. Use e.g. a light pink. Your turn: save and reload.",
+  );
+  const kinds = blocks[0].spans.map((span) => span.kind);
+  assert.deepEqual(kinds, ["bold", "break", "text", "code", "text", "code", "text", "break", "text", "break", "text"]);
+  assert.equal(blocks[0].spans[3].text, "--success: #81c784;");
+  // Streaming partial text renders the same way, no break mid-sentence.
+  const partial = parseChatMarkdown("First sentence done. Second still stream");
+  assert.deepEqual(partial[0].spans.map((span) => span.kind), ["text", "break", "text"]);
+});
