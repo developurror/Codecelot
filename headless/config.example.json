@@ -1,0 +1,28 @@
+{
+  "transport": "http",
+  "address": ":8080",
+  "port": 18081,
+  "workspace": "./workspace",
+  "project": "",
+  "mcpToken": "change-me-to-a-long-random-token",
+  "ask": "deny",
+  "permissions": {
+    "read": "allow",
+    "runChecks": "allow",
+    "write": "allow",
+    "runProject": "deny",
+    "destructive": "deny"
+  },
+  "discord": {
+    "enabled": false,
+    "port": 18082,
+    "token": "",
+    "publicKey": "",
+    "applicationId": "",
+    "guildId": "",
+    "approvalChannelId": "",
+    "allowedUsers": [],
+    "allowedGuilds": [],
+    "allowedChannels": []
+  }
+}

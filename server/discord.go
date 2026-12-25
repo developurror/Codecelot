@@ -7,8 +7,8 @@ package main
 // Interactions arrive over HTTPS (no gateway websocket, no message
 // reading, no message-content intent); every request is Ed25519
 // signature-checked, and only allowlisted Discord users may command
-// or approve. The bot token comes from the environment only and is
-// never logged, stored in a project, or echoed in an error.
+// or approve. The bot token comes from the environment or the
+// gitignored headless/config.json and is never logged, stored in a project, or echoed in an error.
 
 import (
 	"bytes"
@@ -62,7 +62,8 @@ func approvalNotifierFromContext(ctx context.Context) approvalNotifier {
 	return notify
 }
 
-// discordFromEnv reads the Discord settings. Nothing is required
+// discordFromEnv reads Discord settings from the environment where
+// set; empty variables leave config-file values alone. Nothing is required
 // until Discord mode (or command registration) is switched on;
 // validateDiscord enforces the set then, fail-closed.
 func (config *serverConfig) discordFromEnv() error {
@@ -70,10 +71,18 @@ func (config *serverConfig) discordFromEnv() error {
 		config.discord = true
 		config.headless = true
 	}
-	config.discordToken = strings.TrimSpace(os.Getenv("CODECELOT_DISCORD_TOKEN"))
-	config.discordApplicationID = strings.TrimSpace(os.Getenv("CODECELOT_DISCORD_APPLICATION_ID"))
-	config.discordGuildID = strings.TrimSpace(os.Getenv("CODECELOT_DISCORD_GUILD_ID"))
-	config.discordApprovalChannelID = strings.TrimSpace(os.Getenv("CODECELOT_DISCORD_APPROVAL_CHANNEL_ID"))
+	if value := strings.TrimSpace(os.Getenv("CODECELOT_DISCORD_TOKEN")); value != "" {
+		config.discordToken = value
+	}
+	if value := strings.TrimSpace(os.Getenv("CODECELOT_DISCORD_APPLICATION_ID")); value != "" {
+		config.discordApplicationID = value
+	}
+	if value := strings.TrimSpace(os.Getenv("CODECELOT_DISCORD_GUILD_ID")); value != "" {
+		config.discordGuildID = value
+	}
+	if value := strings.TrimSpace(os.Getenv("CODECELOT_DISCORD_APPROVAL_CHANNEL_ID")); value != "" {
+		config.discordApprovalChannelID = value
+	}
 	if key := strings.TrimSpace(os.Getenv("CODECELOT_DISCORD_PUBLIC_KEY")); key != "" {
 		decoded, err := hex.DecodeString(key)
 		if err != nil || len(decoded) != ed25519.PublicKeySize {
@@ -82,17 +91,20 @@ func (config *serverConfig) discordFromEnv() error {
 		config.discordPublicKey = decoded
 	}
 	var err error
-	if config.discordAllowedUsers, err = parseDiscordIDList(
-		"CODECELOT_DISCORD_ALLOWED_USERS", os.Getenv("CODECELOT_DISCORD_ALLOWED_USERS")); err != nil {
-		return err
+	if value := os.Getenv("CODECELOT_DISCORD_ALLOWED_USERS"); value != "" {
+		if config.discordAllowedUsers, err = parseDiscordIDList("CODECELOT_DISCORD_ALLOWED_USERS", value); err != nil {
+			return err
+		}
 	}
-	if config.discordAllowedGuilds, err = parseDiscordIDList(
-		"CODECELOT_DISCORD_ALLOWED_GUILDS", os.Getenv("CODECELOT_DISCORD_ALLOWED_GUILDS")); err != nil {
-		return err
+	if value := os.Getenv("CODECELOT_DISCORD_ALLOWED_GUILDS"); value != "" {
+		if config.discordAllowedGuilds, err = parseDiscordIDList("CODECELOT_DISCORD_ALLOWED_GUILDS", value); err != nil {
+			return err
+		}
 	}
-	if config.discordAllowedChannels, err = parseDiscordIDList(
-		"CODECELOT_DISCORD_ALLOWED_CHANNELS", os.Getenv("CODECELOT_DISCORD_ALLOWED_CHANNELS")); err != nil {
-		return err
+	if value := os.Getenv("CODECELOT_DISCORD_ALLOWED_CHANNELS"); value != "" {
+		if config.discordAllowedChannels, err = parseDiscordIDList("CODECELOT_DISCORD_ALLOWED_CHANNELS", value); err != nil {
+			return err
+		}
 	}
 	if config.discordGuildID != "" {
 		// One named guild is also the only guild commands answer in,
@@ -101,8 +113,9 @@ func (config *serverConfig) discordFromEnv() error {
 			config.discordAllowedGuilds = map[string]bool{config.discordGuildID: true}
 		}
 	}
-	config.discordAPIBase = strings.TrimRight(strings.TrimSpace(
-		os.Getenv("CODECELOT_DISCORD_API_BASE")), "/")
+	if value := strings.TrimSpace(os.Getenv("CODECELOT_DISCORD_API_BASE")); value != "" {
+		config.discordAPIBase = strings.TrimRight(value, "/")
+	}
 	if config.discordAPIBase == "" {
 		config.discordAPIBase = "https://discord.com/api/v10"
 	}
@@ -141,7 +154,7 @@ func validDiscordID(id string) bool {
 // the bot token and application id from the environment.
 func (config serverConfig) validateDiscordRegistration() error {
 	if config.discordToken == "" || strings.ContainsAny(config.discordToken, " \t\r\n") {
-		return errors.New("CODECELOT_DISCORD_TOKEN must hold the bot token (environment only, never in a project file)")
+		return errors.New("discord token must be set (CODECELOT_DISCORD_TOKEN or discord.token in headless/config.json, never in a project file)")
 	}
 	if !validDiscordID(config.discordApplicationID) {
 		return errors.New("CODECELOT_DISCORD_APPLICATION_ID must be the numeric application id from the Discord developer portal")

@@ -92,6 +92,7 @@ services:
     cpus: 2.0
 
   # Headless MCP-only mode (opt-in): no web UI, agents only.
+  # Easiest start: ./run_headless.sh (reads headless/config.json).
   #   CODECELOT_MCP_TOKEN=change-me docker compose --profile headless --profile agent up --build
   # POST http://127.0.0.1:18081/mcp with Authorization: Bearer <token>.
   # The token defaults empty here so normal/agent builds interpolate
@@ -116,11 +117,14 @@ services:
       CODECELOT_PROJECT: ${CODECELOT_PROJECT:-}
       CODECELOT_HEADLESS_PERMISSIONS: ${CODECELOT_HEADLESS_PERMISSIONS:-}
       CODECELOT_HEADLESS_ASK: ${CODECELOT_HEADLESS_ASK:-}
+      # Optional headless/config.json (see run_headless.sh); env wins.
+      CODECELOT_HEADLESS_CONFIG: /headless/config.json
     networks:
       - agent-net
     volumes:
       - ${CODECELOT_WORKSPACE:-./workspace}:/workspace
       - codecelot-config:/config
+      - ./headless:/headless:ro
     read_only: true
     tmpfs:
       - /tmp
@@ -164,12 +168,14 @@ services:
       CODECELOT_DISCORD_ALLOWED_USERS: ${CODECELOT_DISCORD_ALLOWED_USERS:-}
       CODECELOT_DISCORD_ALLOWED_GUILDS: ${CODECELOT_DISCORD_ALLOWED_GUILDS:-}
       CODECELOT_DISCORD_ALLOWED_CHANNELS: ${CODECELOT_DISCORD_ALLOWED_CHANNELS:-}
+      CODECELOT_HEADLESS_CONFIG: /headless/config.json
     networks:
       - default
       - agent-net
     volumes:
       - ${CODECELOT_WORKSPACE:-./workspace}:/workspace
       - codecelot-config:/config
+      - ./headless:/headless:ro
     read_only: true
     tmpfs:
       - /tmp

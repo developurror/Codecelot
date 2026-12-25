@@ -52,7 +52,11 @@ Setup:
    with the `bot` and `applications.commands` scopes and only the
    View Channel + Send Messages permissions (for the approval
    channel). No privileged intents: the bot never reads messages.
-2. Put the secrets in the environment — never in a project file,
+2. Put the secrets in the `discord` block of `headless/config.json`
+   (copy `headless/config.example.json`, set `"enabled": true`; the
+   file is gitignored, keep it `chmod 600`), then start with
+   `./run_headless.sh`. Or put them in the environment instead —
+   environment values override the file. Never in a project file,
    never in chat. If a token ever leaks, reset it in the portal.
 
    ```sh
@@ -122,7 +126,7 @@ Pros: ask permissions become answerable without the editor, so a
 swarm can run with `write=ask,destructive=ask` instead of pre-allowed
 or refused; commands are deterministic tool calls with concise
 private replies; allowlists fail closed; the token lives only in the
-environment.
+gitignored config file or the environment.
 
 Cons: a public HTTPS endpoint to operate; approval prompts show a
 capped summary/diff, not the editor's full diff view; replies are
