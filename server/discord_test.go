@@ -533,6 +533,31 @@ func TestDiscordAskWithoutProviderExplainsSetup(t *testing.T) {
 	}
 }
 
+func TestDiscordProviderSelectionByName(t *testing.T) {
+	config, _, _, _ := discordFixture(t)
+	if err := config.saveProviders([]storedProvider{
+		{ID: "custom-1", Name: "APIMODELS", Kind: "direct-api", Model: "m"},
+		{ID: "gemini", Name: "Gemini", Kind: "direct-api", Model: "g"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The Settings name, any case, selects the provider.
+	for _, wanted := range []string{"APIMODELS", "apimodels", " ApiModels ", "custom-1"} {
+		config.discordProviderID = wanted
+		provider, err := config.discordAgentProvider()
+		if err != nil || provider.ID != "custom-1" {
+			t.Fatalf("providerId %q: %+v, %v", wanted, provider, err)
+		}
+	}
+	// Unknown value names the configured providers.
+	config.discordProviderID = "nope"
+	_, err := config.discordAgentProvider()
+	if err == nil || !strings.Contains(err.Error(), `"nope"`) ||
+		!strings.Contains(err.Error(), "APIMODELS") || !strings.Contains(err.Error(), "Gemini") {
+		t.Fatalf("unknown provider error: %v", err)
+	}
+}
+
 func TestChunkDiscordText(t *testing.T) {
 	chunks := chunkDiscordText(strings.Repeat("line of text\n", 400))
 	if len(chunks) < 2 {

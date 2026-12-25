@@ -45,7 +45,7 @@ type headlessFileConfig struct {
 		AllowedUsers      []discordID `json:"allowedUsers"`
 		AllowedGuilds     []discordID `json:"allowedGuilds"`
 		AllowedChannels   []discordID `json:"allowedChannels"`
-		ProviderID        string      `json:"providerId"` // agent for /codecelot ask; empty = first configured
+		ProviderID        string      `json:"providerId"` // agent for /codecelot ask: Settings name (any case) or id; empty = first configured
 		Model             string      `json:"model"`      // ask model override; empty = provider model
 	} `json:"discord"`
 }

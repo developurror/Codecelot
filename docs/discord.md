@@ -27,7 +27,9 @@ Commands (replies are private/ephemeral, one short message each):
 Each project command takes an optional `project`; without one it
 uses `CODECELOT_PROJECT`. `ask` runs the configured agent exactly
 like the editor chat: same provider (the first configured one, or
-`discord.providerId` / `discord.model` in `headless/config.json`),
+`discord.providerId` / `discord.model` in `headless/config.json`;
+`providerId` takes the provider's name as shown in Settings, any
+case — for example `"APIMODELS"`),
 same tools, permission table, checkpoints, plan, and completion
 gate. Ask-permissions post Approve/Deny buttons as private
 follow-ups. The conversation is recorded in a shared chat log in

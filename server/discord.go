@@ -725,16 +725,35 @@ func discordAskLock(project string) *sync.Mutex {
 }
 
 // discordAgentProvider picks the agent for ask: the configured
-// provider id when set, else the first configured provider with a
+// provider when set, else the first configured provider with a
 // model. Providers live in the shared config folder, so this is the
-// same agent the editor Settings show.
+// same agent the editor Settings show. The config value may be the
+// provider's internal id or its Settings name (case-insensitive),
+// because the name is what the user sees and can copy.
 func (config serverConfig) discordAgentProvider() (storedProvider, error) {
-	if config.discordProviderID != "" {
-		return config.findProvider(config.discordProviderID)
-	}
 	providers, err := config.loadProviders()
 	if err != nil {
 		return storedProvider{}, err
+	}
+	if wanted := strings.TrimSpace(config.discordProviderID); wanted != "" {
+		for _, provider := range providers {
+			if provider.ID == wanted {
+				return provider, nil
+			}
+		}
+		for _, provider := range providers {
+			if strings.EqualFold(strings.TrimSpace(provider.Name), wanted) {
+				return provider, nil
+			}
+		}
+		if len(providers) == 0 {
+			return storedProvider{}, fmt.Errorf("provider %q not found: no providers are configured yet; add one in the editor Settings, then ask again", wanted)
+		}
+		names := make([]string, 0, len(providers))
+		for _, provider := range providers {
+			names = append(names, provider.Name)
+		}
+		return storedProvider{}, fmt.Errorf("provider %q not found; configured providers: %s. Set discord.providerId in headless/config.json to one of those names, or leave it empty to use the first one", wanted, strings.Join(names, ", "))
 	}
 	for _, provider := range providers {
 		if provider.Model != "" {
