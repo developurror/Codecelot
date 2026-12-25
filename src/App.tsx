@@ -348,6 +348,10 @@ interface ChatEntry {
   structured?: boolean;
   structuredFallback?: boolean;
   toolsFallback?: boolean;
+  // Shared-log entries (Discord turns) carry their server id so
+  // polling merges each one once; source labels where it came from.
+  sharedId?: string;
+  source?: string;
   skillFiles?: string[];
   answeredBy?: AnsweredBy;
   fallbackNote?: string;
@@ -363,6 +367,10 @@ interface DirectChatResult {
   structured?: boolean;
   structuredFallback?: boolean;
   toolsFallback?: boolean;
+  // Shared-log entries (Discord turns) carry their server id so
+  // polling merges each one once; source labels where it came from.
+  sharedId?: string;
+  source?: string;
   streamed?: boolean;
   streamFallback?: boolean;
   toolEvents?: ToolCall[];
@@ -1692,6 +1700,44 @@ export function App() {
   useEffect(() => {
     if (project) localStorage.setItem(`codecelot.chatDraft.${project}`, chatDraft);
   }, [project, chatDraft]);
+  // Discord agent turns land in the shared server chat log; poll and
+  // merge unseen entries so this editor shows that conversation too.
+  useEffect(() => {
+    if (!project) return;
+    let cancelled = false;
+    async function pollSharedChat() {
+      try {
+        const response = await fetch(`/api/chat-log?project=${encodeURIComponent(project)}`);
+        if (!response.ok || cancelled) return;
+        const data = (await response.json()) as {
+          entries?: { id: string; role: "user" | "assistant"; text: string; source: string }[];
+        };
+        const seen = new Set(chatEntriesRef.current.map((entry) => entry.sharedId).filter(Boolean));
+        const fresh = (data.entries ?? [])
+          .filter((entry) => entry.id && !seen.has(entry.id))
+          .map((entry) => ({
+            role: entry.role,
+            text: entry.text,
+            displayText: entry.role === "user" ? `[Discord] ${entry.text}` : undefined,
+            sharedId: entry.id,
+            source: entry.source,
+          } satisfies ChatEntry));
+        if (fresh.length > 0 && !cancelled) {
+          chatEntriesRef.current = [...chatEntriesRef.current, ...fresh].slice(-100);
+          setChatEntries(chatEntriesRef.current);
+        }
+      } catch {
+        // Shared log is best-effort; local chat keeps working.
+      }
+    }
+    void pollSharedChat();
+    const timer = window.setInterval(() => void pollSharedChat(), 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [project]);
+
   // Chat opens at the latest message and follows new ones.
   useEffect(() => {
     if (activeTab !== "Chat with your agent") return;

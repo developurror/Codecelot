@@ -84,6 +84,8 @@ type serverConfig struct {
 	discordAllowedGuilds     map[string]bool
 	discordAllowedChannels   map[string]bool
 	discordAPIBase           string
+	discordProviderID        string // agent for /codecelot ask; empty = first configured provider
+	discordModel             string // model override for ask; empty = provider model
 	discordHTTPClient        *http.Client
 }
 
@@ -256,6 +258,7 @@ func newHandler(config serverConfig) http.Handler {
 	mux.HandleFunc("POST /api/providers/test", config.handleTestProvider)
 	mux.HandleFunc("GET /api/providers/models", config.handleProviderModels)
 	mux.HandleFunc("POST /api/chat", config.handleChat)
+	mux.HandleFunc("GET /api/chat-log", config.handleChatLog)
 	mux.HandleFunc("GET /api/agent/usage", config.handleUsageSummary)
 	mux.HandleFunc("GET /api/agent/diagnostics", config.handleAgentDiagnostics)
 	mux.HandleFunc("POST /api/agent/usage", config.handleRecordUsage)

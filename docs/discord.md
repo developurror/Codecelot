@@ -4,14 +4,16 @@
 
 A Discord bot paired with [headless MCP mode](headless-mcp.md) in one
 process. Discord is the human surface headless mode lacks: concise
-slash commands for status and checks, and Approve/Deny buttons when
-a tool permission is set to **ask**. An agent swarm can run over MCP
-while a human watches and approves from Discord; there is still no
-web UI, no file API, and no editor in this mode.
+slash commands for status and checks, agent chat, and Approve/Deny
+buttons when a tool permission is set to **ask**. An agent swarm can
+run over MCP while a human watches, chats, and approves from
+Discord; there is still no web UI, no file API, and no editor in
+this mode.
 
 Commands (replies are private/ephemeral, one short message each):
 
 ```text
+/codecelot ask       chat with the configured agent (prompt required)
 /codecelot status    processes + checkpoints
 /codecelot files     list project files        (optional folder)
 /codecelot search    find literal text         (query required)
@@ -23,9 +25,19 @@ Commands (replies are private/ephemeral, one short message each):
 ```
 
 Each project command takes an optional `project`; without one it
-uses `CODECELOT_PROJECT`. There is deliberately no chat-with-the-agent
-command and no write/delete command: agents write over MCP under the
-permission table, humans approve on Discord.
+uses `CODECELOT_PROJECT`. `ask` runs the configured agent exactly
+like the editor chat: same provider (the first configured one, or
+`discord.providerId` / `discord.model` in `headless/config.json`),
+same tools, permission table, checkpoints, plan, and completion
+gate. Ask-permissions post Approve/Deny buttons as private
+follow-ups. The conversation is recorded in a shared chat log in
+the config folder, so an open editor on the same workspace shows
+the Discord turns in its chat panel (labelled `[Discord]`) and the
+file changes as they land. One ask turn runs per project at a
+time. There is still no direct write/delete command: the agent
+writes under the permission table, humans approve on Discord.
+After upgrading, re-register the commands once (step 3) so `ask`
+appears.
 
 ## How is it made?
 
@@ -55,7 +67,13 @@ Setup:
 2. Put the secrets in the `discord` block of `headless/config.json`
    (copy `headless/config.example.json`, set `"enabled": true`; the
    file is gitignored, keep it `chmod 600`), then start with
-   `./run_headless.sh`. Discord ids in the file (`applicationId`,
+   `./run_headless.sh`. With Discord enabled the script starts the
+   discord + agent profiles, registers the slash commands, starts a
+   Cloudflare quick tunnel (`cloudflared` in Docker, nothing to
+   install), and prints the Interactions Endpoint URL to paste into
+   the portal (step 4). The quick-tunnel URL changes on restart, so
+   re-paste it then; set `CODECELOT_DISCORD_TUNNEL=0` to use your
+   own HTTPS proxy instead. Discord ids in the file (`applicationId`,
    `guildId`, `approvalChannelId`, `allowedUsers`, `allowedGuilds`,
    `allowedChannels`) load as quoted strings or bare numbers. Or put them in the environment instead —
    environment values override the file. Never in a project file,
@@ -91,11 +109,15 @@ Setup:
    Without Docker: `go run . -discord-register-commands`, then
    `CODECELOT_DISCORD=1 go run .` (or `-discord`).
 4. Discord must reach the interactions endpoint over public HTTPS.
-   Put your reverse proxy or tunnel in front of the loopback port
-   (18082 in Compose) and set the app's **Interactions Endpoint URL**
-   to `https://your-host/discord/interactions`. Proxy only that
-   path: `/mcp` stays off the public proxy, token or not. Discord
-   verifies the endpoint with a signed ping when you save it.
+   `./run_headless.sh` handles this with its quick tunnel and
+   prints the exact URL; paste it in the developer portal under
+   your app -> General Information -> **Interactions Endpoint
+   URL**, then Save. With your own proxy instead, put it in front
+   of the loopback port (18082 in Compose), expose only
+   `/discord/interactions` (`/mcp` stays off the public proxy,
+   token or not), and set the URL to
+   `https://your-host/discord/interactions`. Discord verifies the
+   endpoint with a signed ping when you save it.
 
 The Compose service defaults every secret to empty so normal and
 agent builds interpolate without them; the Discord server itself
@@ -114,10 +136,12 @@ users, and the MCP token are set, naming the missing piece.
   token holder approve its own destructive calls. Discord clicks are
   signature-checked and allowlisted per user, so approval stays a
   named human decision.
-- **Not a chat agent in Discord**: Discord cannot show the graph,
-  diffs, or debugger, so pretending it is the editor would mislead.
-  Agents work over MCP; Discord is for concise commands and
-  approvals. Use the editor chat for real agent work.
+- **Agent chat through the editor's own turn**: `ask` calls the
+  same chat handler as the editor instead of a second agent loop,
+  so permissions, checkpoints, the plan, and the completion gate
+  cannot drift between surfaces. Discord still cannot show the
+  graph, diffs, or debugger; proposals the agent surfaces wait in
+  the editor chat to Accept or Reject, and the reply says so.
 - **Not a separate bot program**: a second process would duplicate
   the permission/confinement/checkpoint boundary and drift from it.
   One binary: editor, headless MCP, or Discord + headless MCP.
@@ -133,7 +157,7 @@ gitignored config file or the environment.
 Cons: a public HTTPS endpoint to operate; approval prompts show a
 capped summary/diff, not the editor's full diff view; replies are
 one message, so long output is trimmed with the fitting check named;
-no message reading, no agent chat, no graph — by design. Interaction
+no message reading and no graph — by design; agent replies are capped/chunked, and editor-originated chat history stays in the browser (Discord turns are the shared ones). Interaction
 replies must land within about 15 minutes, so a command stuck behind
 an unanswered approval plus a long test suite can finish without its
 reply arriving (the approval itself still times out at 9 minutes).

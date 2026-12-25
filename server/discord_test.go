@@ -412,7 +412,7 @@ func TestDiscordRegisterCommands(t *testing.T) {
 	for _, want := range []string{
 		`"name":"codecelot"`, `"name":"status"`, `"name":"files"`,
 		`"name":"search"`, `"name":"tests"`, `"name":"verify"`,
-		`"name":"git"`, `"name":"approvals"`, `"name":"help"`,
+		`"name":"git"`, `"name":"approvals"`, `"name":"help"`, `"name":"ask"`, `"name":"prompt"`,
 	} {
 		if !strings.Contains(request.Raw, want) {
 			t.Fatalf("registration missing %s: %s", want, request.Raw)
@@ -464,6 +464,83 @@ func TestComposeSecretsOptionalForNormalBuilds(t *testing.T) {
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("compose.yaml missing %q", want)
+		}
+	}
+}
+
+func TestDiscordAskRunsConfiguredAgentAndSharesChatLog(t *testing.T) {
+	config, fake, privateKey, _ := discordFixture(t)
+	var providerSaw string
+	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		raw := make([]byte, 0)
+		buffer := make([]byte, 4096)
+		for {
+			count, err := request.Body.Read(buffer)
+			raw = append(raw, buffer[:count]...)
+			if err != nil {
+				break
+			}
+		}
+		providerSaw = string(raw)
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = response.Write([]byte(`{"choices":[{"message":{"content":"Hello from the agent."}}]}`))
+	}))
+	defer provider.Close()
+	if err := config.saveProviders([]storedProvider{{
+		ID: "fake", Name: "Fake", Kind: "direct-api",
+		BaseURL: provider.URL + "/v1", Model: "m", APIKey: "test-key-value", Local: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	recorder := discordCall(t, config, privateKey,
+		discordCommandPayload(discordTestUser, "ask", map[string]string{"prompt": "say hello"}))
+	if !strings.Contains(recorder.Body.String(), `"type":5`) {
+		t.Fatalf("ask must defer: %s", recorder.Body.String())
+	}
+	reply := fake.waitFor(t, http.MethodPatch, "/messages/@original")
+	content, _ := reply.Body["content"].(string)
+	if !strings.Contains(content, "Hello from the agent.") {
+		t.Fatalf("ask reply: %q", content)
+	}
+	if !strings.Contains(providerSaw, "say hello") {
+		t.Fatalf("provider never saw the prompt: %s", providerSaw)
+	}
+	entries := config.chatLogFor("demo")
+	if len(entries) != 2 || entries[0].Role != "user" || entries[0].Source != "discord" ||
+		entries[1].Role != "assistant" || !strings.Contains(entries[1].Text, "Hello from the agent.") {
+		t.Fatalf("shared chat log: %+v", entries)
+	}
+	// The editor reads the same log over its API.
+	request := httptest.NewRequest(http.MethodGet, "/api/chat-log?project=demo", nil)
+	logRecorder := httptest.NewRecorder()
+	newHandler(config).ServeHTTP(logRecorder, request)
+	if !strings.Contains(logRecorder.Body.String(), "say hello") {
+		t.Fatalf("chat-log API: %s", logRecorder.Body.String())
+	}
+}
+
+func TestDiscordAskWithoutProviderExplainsSetup(t *testing.T) {
+	config, fake, privateKey, _ := discordFixture(t)
+	recorder := discordCall(t, config, privateKey,
+		discordCommandPayload(discordTestUser, "ask", map[string]string{"prompt": "hi"}))
+	if !strings.Contains(recorder.Body.String(), `"type":5`) {
+		t.Fatalf("ask must defer: %s", recorder.Body.String())
+	}
+	reply := fake.waitFor(t, http.MethodPatch, "/messages/@original")
+	content, _ := reply.Body["content"].(string)
+	if !strings.Contains(content, "no agent configured") {
+		t.Fatalf("ask without provider: %q", content)
+	}
+}
+
+func TestChunkDiscordText(t *testing.T) {
+	chunks := chunkDiscordText(strings.Repeat("line of text\n", 400))
+	if len(chunks) < 2 {
+		t.Fatalf("expected chunks, got %d", len(chunks))
+	}
+	for _, chunk := range chunks {
+		if len([]rune(chunk)) > discordContentLimit {
+			t.Fatalf("chunk %d runes over limit", len([]rune(chunk)))
 		}
 	}
 }

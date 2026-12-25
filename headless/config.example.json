@@ -23,6 +23,8 @@
     "approvalChannelId": "",
     "allowedUsers": [],
     "allowedGuilds": [],
-    "allowedChannels": []
+    "allowedChannels": [],
+    "providerId": "",
+    "model": ""
   }
 }

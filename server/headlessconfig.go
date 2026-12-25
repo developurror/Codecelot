@@ -45,6 +45,8 @@ type headlessFileConfig struct {
 		AllowedUsers      []discordID `json:"allowedUsers"`
 		AllowedGuilds     []discordID `json:"allowedGuilds"`
 		AllowedChannels   []discordID `json:"allowedChannels"`
+		ProviderID        string      `json:"providerId"` // agent for /codecelot ask; empty = first configured
+		Model             string      `json:"model"`      // ask model override; empty = provider model
 	} `json:"discord"`
 }
 
@@ -175,6 +177,8 @@ func (config *serverConfig) applyHeadlessFileConfig(file *headlessFileConfig) er
 		config.discordApplicationID = string(discord.ApplicationID)
 		config.discordGuildID = string(discord.GuildID)
 		config.discordApprovalChannelID = string(discord.ApprovalChannelID)
+		config.discordProviderID = strings.TrimSpace(discord.ProviderID)
+		config.discordModel = strings.TrimSpace(discord.Model)
 		for name, id := range map[string]string{
 			"discord.applicationId":     config.discordApplicationID,
 			"discord.guildId":           config.discordGuildID,
