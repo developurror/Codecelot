@@ -55,7 +55,9 @@ Setup:
 2. Put the secrets in the `discord` block of `headless/config.json`
    (copy `headless/config.example.json`, set `"enabled": true`; the
    file is gitignored, keep it `chmod 600`), then start with
-   `./run_headless.sh`. Or put them in the environment instead —
+   `./run_headless.sh`. Discord ids in the file (`applicationId`,
+   `guildId`, `approvalChannelId`, `allowedUsers`, `allowedGuilds`,
+   `allowedChannels`) load as quoted strings or bare numbers. Or put them in the environment instead —
    environment values override the file. Never in a project file,
    never in chat. If a token ever leaks, reset it in the portal.
 

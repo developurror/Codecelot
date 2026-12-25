@@ -55,6 +55,59 @@ func TestHeadlessConfigFileFolderAndPrecedence(t *testing.T) {
 	}
 }
 
+// Discord ids copied as bare numbers load the same as quoted strings,
+// digits exact (snowflakes outgrow float precision), mixed in one list.
+func TestHeadlessConfigDiscordNumericIDs(t *testing.T) {
+	dir := writeHeadlessConfig(t, `{"discord": {"enabled": true,
+		"applicationId": 123456789012345678, "guildId": "234567890123456789",
+		"approvalChannelId": 345678901234567890,
+		"allowedUsers": [456789012345678901, "567890123456789012"],
+		"allowedGuilds": [234567890123456789],
+		"allowedChannels": ["345678901234567890", 678901234567890123]}}`)
+	file, err := loadHeadlessFileConfig(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config serverConfig
+	if err := config.applyHeadlessFileConfig(file); err != nil {
+		t.Fatal(err)
+	}
+	if config.discordApplicationID != "123456789012345678" ||
+		config.discordGuildID != "234567890123456789" ||
+		config.discordApprovalChannelID != "345678901234567890" ||
+		!config.discordAllowedUsers["456789012345678901"] ||
+		!config.discordAllowedUsers["567890123456789012"] ||
+		!config.discordAllowedGuilds["234567890123456789"] ||
+		!config.discordAllowedChannels["345678901234567890"] ||
+		!config.discordAllowedChannels["678901234567890123"] {
+		t.Fatalf("numeric discord ids not applied exactly: %+v", config)
+	}
+	// Non-whole or non-numeric ids fail with the accepted forms named.
+	for name, body := range map[string]string{
+		"float user":    `{"discord": {"allowedUsers": [123456789012345678.5]}}`,
+		"exponent user": `{"discord": {"allowedUsers": [1.23e17]}}`,
+		"negative user": `{"discord": {"allowedUsers": [-123456789012345678]}}`,
+		"boolean user":  `{"discord": {"allowedUsers": [true]}}`,
+		"object guild":  `{"discord": {"guildId": {"id": 123456789012345678}}}`,
+		"word channel":  `{"discord": {"approvalChannelId": "general"}}`,
+		"short user":    `{"discord": {"allowedUsers": [123]}}`,
+		"word app id":   `{"discord": {"applicationId": "my-app"}}`,
+	} {
+		dir := writeHeadlessConfig(t, body)
+		file, err := loadHeadlessFileConfig(dir, true)
+		if err == nil && file != nil {
+			var config serverConfig
+			err = config.applyHeadlessFileConfig(file)
+		}
+		if err == nil || !strings.Contains(err.Error(), "numeric") {
+			t.Fatalf("%s must fail naming numeric ids: %v", name, err)
+		}
+		if strings.Contains(err.Error(), "cannot unmarshal") {
+			t.Fatalf("%s must not surface a raw unmarshal error: %v", name, err)
+		}
+	}
+}
+
 func TestHeadlessConfigExampleParses(t *testing.T) {
 	file, err := loadHeadlessFileConfig("../headless/config.example.json", true)
 	if err != nil {
