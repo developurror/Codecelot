@@ -912,9 +912,16 @@ export function interactionMatches(event: LiveRequestEvent, files: LiveFile[]): 
           /(?:component|loadComponent)\s*:\s*(?:\(\)\s*=>\s*import\([^)]*\)\.then\(\s*\(?\w+\)?\s*=>\s*\w+\.)?([A-Z][\w$]*)/,
         )?.[1] ?? "";
         if (!component) continue;
+        // Definition wins over the routes file's import block of
+        // the same name, so the component itself lights up.
         const owner = files.find((candidate) =>
-          candidate.blocks.some((block) => block.name === component));
-        const block = owner?.blocks.find((item) => item.name === component) ?? null;
+          candidate.blocks.some((block) =>
+            block.name === component && block.kind !== "import"))
+          ?? files.find((candidate) =>
+            candidate.blocks.some((block) => block.name === component));
+        const block = owner?.blocks.find((item) =>
+          item.name === component && item.kind !== "import")
+          ?? owner?.blocks.find((item) => item.name === component) ?? null;
         if (owner && block) {
           add(owner.file, block, component, `route ${route} -> ${routePath}`);
           return;

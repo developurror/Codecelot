@@ -560,8 +560,17 @@ export function completionContext(
       /(\((?:[\w.-]+)\)|\[\([\w.-]+\)\]|\[[\w.-]+\]|\*[\w.-]+|@[\w.-]+|:[\w.-]+|v-[\w.-]+|#[\w.-]+)\s*=\s*(["'])([^"']*)$/,
     );
     if (attr) return { trigger: "", fragment };
-    // Typing a directive/attribute name inside a tag: <div *ng, <div (cl
-    if (/(?:\s|^)[(*\[@:#][\w.-]*$/.test(tagText)) {
+    // Component/directive tag name: <app-lo, <app-, <di. The
+    // fragment keeps hyphens so selector labels filter correctly.
+    const tagName = tagText.match(/^<([A-Za-z][\w-]*)$/);
+    if (tagName) return { trigger: "", fragment: tagName[1] };
+    if (/^<$/.test(tagText)) return { trigger: "", fragment: "" };
+    // Typing a directive/attribute/event name inside a tag:
+    // <div *ng, <div (cl, <div ng, <div [ng, <button (click)=
+    // (incomplete event, value not started yet).
+    if (/(?:\s)(?:\(\[|\[\(|[(*\[@:#])?[\w.-]*$/.test(tagText)
+      || /\([\w.-]+\)\s*=\s*$/.test(tagText)
+      || /\[[\w.-]+\]\s*=\s*$/.test(tagText)) {
       return { trigger: "", fragment };
     }
   }
@@ -686,4 +695,23 @@ export function mergeWorkspaceEdits(
     unsupported: [...left.unsupported, ...right.unsupported],
     editCount,
   };
+}
+
+// incompleteTemplateAtCaret reports a half-typed template construct
+// at the caret (unclosed tag, binding, event, or interpolation).
+// Diagnostics hold while it is true on dirty text: pausing to think
+// mid-(click)="..." or <app-lo must not pop an error (and its panel)
+// over the typing. Saving still syncs and reports for real.
+export function incompleteTemplateAtCaret(
+  text: string,
+  caret: number,
+  filePath: string,
+): boolean {
+  if (!/\.(?:html?|vue|svelte|astro)$/i.test(filePath)
+    && !/template\s*:\s*[`'"]/.test(text.slice(0, 4000))) return false;
+  if (completionContext(text, caret, filePath)) return true;
+  const before = text.slice(0, Math.max(0, caret));
+  const tagStart = before.lastIndexOf("<");
+  if (tagStart >= 0 && !before.slice(tagStart).includes(">")) return true;
+  return before.lastIndexOf("{{") > before.lastIndexOf("}}");
 }

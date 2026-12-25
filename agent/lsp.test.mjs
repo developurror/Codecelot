@@ -635,6 +635,14 @@ test("scan rename fallback and signature hover fallback", async () => {
     ["src/app/app.routes.ts",
       "import { TabComponent } from './tab-component/tab-component';\n"],
   ]);
+  const { mergeImportScanEdits } = await import("./lsp.mjs");
+  const definitionOnly = { files: [{ path: "src/app/tab-component/tab-component.ts",
+    edits: [{ startLine: 0, startCharacter: 13, endLine: 0, endCharacter: 25,
+      newText: "PanelComponent" }] }], unsupported: [], editCount: 1 };
+  const completed = mergeImportScanEdits(
+    definitionOnly, texts, "TabComponent", "PanelComponent");
+  assert.ok(completed.files.some((file) => file.path === "src/app/app.routes.ts"),
+    JSON.stringify(completed));
   const edit = scanRenameEdits(texts, "toggleTempType", "switchTempType");
   assert.equal(edit.editCount, 2);
   assert.deepEqual(edit.files.map((file) => file.path), [

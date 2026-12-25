@@ -947,6 +947,34 @@ export function scanRenameEdits(texts, oldName, newName) {
   return mergeReferenceEdits(null, references, texts, oldName, newName);
 }
 
+// mergeImportScanEdits completes a partial rename (definition or
+// references only) with exact occurrences in files that import the
+// symbol or bind it in a template. A server that answers rename for
+// the declaration alone otherwise leaves app.routes.ts importing a
+// name that no longer exists. Unrelated same-name files stay out.
+export function mergeImportScanEdits(edit, texts, oldName, newName) {
+  const escaped = oldName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const importPattern = new RegExp(
+    `\\bimport\\b[^;]*\\b${escaped}\\b|\\bfrom\\s+['"][^'"]*${escaped}`,
+  );
+  const references = [];
+  for (const [filePath, text] of texts ?? []) {
+    if (typeof text !== "string" || isSecretPath(filePath)) continue;
+    const inEdit = (edit?.files ?? []).some((file) => file.path === filePath);
+    if (!inEdit && !importPattern.test(text) && !/\.html?$/i.test(filePath)) continue;
+    const pattern = new RegExp(`\\b${escaped}\\b`, "g");
+    text.split("\n").forEach((lineText, line) => {
+      for (const match of lineText.matchAll(pattern)) {
+        references.push({
+          path: filePath, line, character: match.index,
+          endLine: line, endCharacter: match.index + oldName.length,
+        });
+      }
+    });
+  }
+  return mergeReferenceEdits(edit, references, texts, oldName, newName);
+}
+
 // signatureFromTexts finds a declaration line for one name in known
 // texts: class/interface/function/const/property/method shapes.
 // Hover fallback when the server answers empty, so a property or
@@ -1764,6 +1792,9 @@ export class LspManager {
         }
         if (references.length) {
           edit = mergeReferenceEdits(edit, references, knownTexts, word.word, newName);
+        }
+        if (edit && edit.files.length) {
+          edit = mergeImportScanEdits(edit, knownTexts, word.word, newName);
         }
         if (!edit || edit.files.length === 0 || edit.editCount === 0) {
           edit = scanRenameEdits(knownTexts, word.word, newName);

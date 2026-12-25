@@ -1313,8 +1313,10 @@ test("preview interaction lights the Angular template handler and route", () => 
     ].join("\n") },
     { path: "src/app/tab/tab-component.html",
       text: '<button (click)="togglePeaks()">Switch</button>' },
-    { path: "src/app/app.routes.ts", text:
-      "export const routes = [{ path: 'tab/:id', component: TabComponent }];" },
+    { path: "src/app/app.routes.ts", text: [
+      "import { TabComponent } from './tab/tab-component';",
+      "export const routes = [{ path: 'tab/:id', component: TabComponent }];",
+    ].join("\n") },
   ]);
   const click = {
     id: 1, method: "INTERACTION", path: "/tab/4", status: 200, durationMs: 0,
@@ -1330,6 +1332,7 @@ test("preview interaction lights the Angular template handler and route", () => 
   const tabClick = { ...click, id: 2, targetText: "Peaks", targetHref: "/tab/4" };
   const routeMatches = matchLiveEvent(tabClick, angularFiles);
   assert.equal(routeMatches[0]?.blockName, "TabComponent");
+  assert.equal(routeMatches[0]?.file, "src/app/tab/tab-component.ts");
   // Tab anchor with bound routerLink and interpolated label, href
   // lost to re-render: label + current route still light the tab.
   const tabFiles = buildLiveFiles([
