@@ -236,3 +236,38 @@ test("resolveModuleSpecifier maps relative imports to project files", () => {
   assert.equal(lsp.resolveModuleSpecifier("src/app/app.routes.ts", "@angular/core", paths), "");
   assert.equal(lsp.resolveModuleSpecifier("src/app/app.routes.ts", "./missing", paths), "");
 });
+
+test("completion context covers template interpolation and bindings", () => {
+  const at = (text, file = "src/app/tab/tab-component.html") =>
+    lsp.completionContext(text, text.length, file);
+  assert.deepEqual(at("<h3>{{"), { trigger: "", fragment: "" });
+  assert.deepEqual(at("<h3>{{ tab"), { trigger: "", fragment: "tab" });
+  assert.deepEqual(at('<button (click)="'), { trigger: "", fragment: "" });
+  assert.deepEqual(at('<button (click)="tog'), { trigger: "", fragment: "tog" });
+  assert.deepEqual(at('<div *ngIf="pea'), { trigger: "", fragment: "pea" });
+  assert.deepEqual(at('<div [title]="tem'), { trigger: "", fragment: "tem" });
+  assert.deepEqual(at("@if (pea"), { trigger: "", fragment: "pea" });
+  assert.deepEqual(at("this.tem", "src/app/tab/tab-component.ts"),
+    { trigger: ".", fragment: "tem" });
+  assert.equal(at("<p>plain text"), null);
+  assert.equal(at("const value = pea", "src/app/tab/tab-component.ts"), null);
+});
+
+test("file rename follows exported symbol naming", () => {
+  assert.deepEqual(
+    lsp.fileRenameForSymbol("src/app/tab-component/tab-component.ts", "TabComponent", "PanelComponent"),
+    { from: "src/app/tab-component/tab-component.ts",
+      to: "src/app/tab-component/panel-component.ts",
+      oldBase: "tab-component", newBase: "panel-component" });
+  assert.equal(
+    lsp.fileRenameForSymbol("src/app/tab-component/tab-component.ts", "toggleTempType", "switchTempType"),
+    null);
+  const texts = new Map([
+    ["src/app/app.routes.ts", "import { TabComponent } from './tab-component/tab-component';\n"],
+    ["src/app/tab-component/tab-component.spec.ts", "import { TabComponent } from './tab-component';\n"],
+  ]);
+  const edits = lsp.importPathEdits(texts, "tab-component", "panel-component");
+  assert.equal(edits.editCount, 2);
+  const merged = lsp.mergeWorkspaceEdits(edits, edits);
+  assert.equal(merged.editCount, 2);
+});

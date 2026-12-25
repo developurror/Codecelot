@@ -1469,6 +1469,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   border: 1px solid var(--border); border-radius: 8px;
   background: #171b24; box-shadow: 0 10px 28px rgba(0,0,0,0.5); padding: 8px 10px;
 }
+.mouseHoverPopup { pointer-events: none; max-width: 460px; }
 .hoverPopup pre {
   margin: 0; font-family: ui-monospace, monospace; font-size: 12px;
   white-space: pre-wrap; color: var(--text); flex: 1;

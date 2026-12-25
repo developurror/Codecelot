@@ -1330,4 +1330,24 @@ test("preview interaction lights the Angular template handler and route", () => 
   const tabClick = { ...click, id: 2, targetText: "Peaks", targetHref: "/tab/4" };
   const routeMatches = matchLiveEvent(tabClick, angularFiles);
   assert.equal(routeMatches[0]?.blockName, "TabComponent");
+  // Tab anchor with bound routerLink and interpolated label, href
+  // lost to re-render: label + current route still light the tab.
+  const tabFiles = buildLiveFiles([
+    { path: "src/app/app.html",
+      text: "<a [routerLink]=\"[\'/tab\', id]\">tab {{id}}</a>" },
+    { path: "src/app/tab-component/tab-component.ts",
+      text: "export class TabComponent { toggleTempType() {} }" },
+    { path: "src/app/app.routes.ts", text: [
+      "export const routes = [",
+      "  { path: '', component: NoTabComponent },",
+      "  { path: 'tab/:tabId',",
+      "    component: TabComponent },",
+      "];",
+    ].join("\n") },
+  ]);
+  const anchorClick = { ...click, id: 3, path: "/tab/2",
+    targetTag: "a", targetText: "tab 3", targetHref: "" };
+  const anchorMatches = matchLiveEvent(anchorClick, tabFiles);
+  assert.ok(anchorMatches.some((match) => match.blockName === "TabComponent"),
+    JSON.stringify(anchorMatches));
 });

@@ -523,3 +523,167 @@ export function completionKindLabel(kind: number): string {
   };
   return labels[kind] ?? "";
 }
+
+// completionContext decides whether typing at the caret should open
+// completion, and with which trigger. Member access (this.) works in
+// code; templates add interpolation {{ }}, event bindings
+// (click)="...", property/structural bindings [x]="..." / *ngIf="...",
+// two-way [(x)]="...", control flow @if (...), and Vue/Svelte
+// @click="..." / :prop="...". Args: whole display text, caret offset,
+// file path. Returns trigger character ("" = invoked) and fragment.
+export function completionContext(
+  text: string,
+  caret: number,
+  filePath: string,
+): { trigger: string; fragment: string } | null {
+  const before = text.slice(0, Math.max(0, caret));
+  const fragment = wordBeforeCaret(text, caret);
+  if (/(?:[\w$)\]]|\?)\.[\w$]*$/.test(before)) {
+    return { trigger: ".", fragment };
+  }
+  const template = /\.(?:html?|vue|svelte|astro)$/i.test(filePath)
+    || /template\s*:\s*[`'"]/.test(text.slice(0, 4000));
+  if (!template) return null;
+  // Inside an unclosed interpolation: {{, {{ name, {{ user.na
+  const openInterp = before.lastIndexOf("{{");
+  const closeInterp = before.lastIndexOf("}}");
+  if (openInterp > closeInterp && !before.slice(openInterp).includes("\n\n")) {
+    return { trigger: "", fragment };
+  }
+  // Inside a binding attribute value on the current tag: the last
+  // =" or =' before the caret belongs to a binding attribute and
+  // its quote is still open.
+  const tagStart = before.lastIndexOf("<");
+  const tagText = tagStart >= 0 ? before.slice(tagStart) : "";
+  if (tagStart >= 0 && !tagText.includes(">")) {
+    const attr = tagText.match(
+      /(\((?:[\w.-]+)\)|\[\([\w.-]+\)\]|\[[\w.-]+\]|\*[\w.-]+|@[\w.-]+|:[\w.-]+|v-[\w.-]+|#[\w.-]+)\s*=\s*(["'])([^"']*)$/,
+    );
+    if (attr) return { trigger: "", fragment };
+    // Typing a directive/attribute name inside a tag: <div *ng, <div (cl
+    if (/(?:\s|^)[(*\[@:#][\w.-]*$/.test(tagText)) {
+      return { trigger: "", fragment };
+    }
+  }
+  // Angular control flow: @if (na, @for (item of it, @switch (va
+  if (/@(?:if|else if|for|switch|case)\s*\([^)]*$/.test(before)) {
+    return { trigger: "", fragment };
+  }
+  return null;
+}
+
+// kebabName turns PascalCase/camelCase into kebab-case file naming.
+export function kebabName(name: string): string {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2")
+    .replace(/[_\s]+/g, "-")
+    .toLowerCase();
+}
+
+const renameFileSuffixes = [
+  "Component", "Service", "Directive", "Pipe", "Guard", "Interceptor",
+  "Resolver", "Module", "Controller", "Model", "Store",
+];
+
+// fileRenameForSymbol names the file rename that follows a symbol
+// rename, IntelliJ style: TabComponent in tab-component.ts renamed
+// to PanelComponent offers panel-component.ts (same folder). Also
+// PascalCase and plain matching bases. Returns null when the file
+// name does not follow the symbol.
+export function fileRenameForSymbol(
+  filePath: string,
+  oldName: string,
+  newName: string,
+): { from: string; to: string; oldBase: string; newBase: string } | null {
+  if (!oldName || !newName || oldName === newName) return null;
+  const slash = filePath.lastIndexOf("/");
+  const folder = slash >= 0 ? filePath.slice(0, slash + 1) : "";
+  const fileName = filePath.slice(slash + 1);
+  const dot = fileName.indexOf(".");
+  if (dot <= 0) return null;
+  const base = fileName.slice(0, dot);
+  const rest = fileName.slice(dot); // .ts, .component.ts, .spec.ts
+  const suffix = renameFileSuffixes.find((entry) =>
+    oldName.endsWith(entry) && oldName.length > entry.length);
+  const oldCore = suffix ? oldName.slice(0, -suffix.length) : oldName;
+  const newCore = suffix && newName.endsWith(suffix)
+    ? newName.slice(0, -suffix.length) : newName;
+  let newBase = "";
+  if (base === kebabName(oldName)) newBase = kebabName(newName);
+  else if (suffix && base === kebabName(oldCore)) newBase = kebabName(newCore);
+  else if (base === oldName) newBase = newName;
+  else if (base === oldCore && suffix) newBase = newCore;
+  else if (base.toLowerCase() === oldName.toLowerCase()) newBase = newName;
+  if (!newBase || newBase === base) return null;
+  return {
+    from: filePath,
+    to: `${folder}${newBase}${rest}`,
+    oldBase: base,
+    newBase,
+  };
+}
+
+// importPathEdits rewrites quoted module paths that name the old
+// file base (./tab-component, ../tab/tab-component.spec) to the new
+// base, so a file rename keeps imports pointing at it.
+export function importPathEdits(
+  texts: Map<string, string>,
+  oldBase: string,
+  newBase: string,
+): LspWorkspaceEdit {
+  const files: LspWorkspaceEdit["files"] = [];
+  let editCount = 0;
+  const pattern = new RegExp(
+    `(['"\`])((?:\\.{1,2}/|@/)[^'"\`]*?/)${oldBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}((?:\\.[\\w-]+)?)(['"\`])`,
+    "g",
+  );
+  const barePattern = new RegExp(
+    `(['"\`])((?:\\.{1,2}/))${oldBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}((?:\\.[\\w-]+)?)(['"\`])`,
+    "g",
+  );
+  for (const [path, text] of texts) {
+    const edits: LspTextEdit[] = [];
+    for (const regex of [pattern, barePattern]) {
+      for (const match of text.matchAll(regex)) {
+        const at = (match.index ?? 0) + match[1].length + match[2].length;
+        if (edits.some((edit) =>
+          positionToOffset(text, edit.startLine, edit.startCharacter) === at)) continue;
+        edits.push({ ...offsetToEditRange(text, at, at + oldBase.length), newText: newBase });
+      }
+    }
+    if (edits.length) {
+      files.push({ path, edits });
+      editCount += edits.length;
+    }
+  }
+  return { files, unsupported: [], editCount };
+}
+
+// mergeWorkspaceEdits combines two edits (symbol rename + import
+// path rewrites), dropping exact duplicates.
+export function mergeWorkspaceEdits(
+  left: LspWorkspaceEdit,
+  right: LspWorkspaceEdit,
+): LspWorkspaceEdit {
+  const byPath = new Map<string, LspTextEdit[]>();
+  let editCount = 0;
+  for (const edit of [left, right]) {
+    for (const file of edit.files) {
+      const list = byPath.get(file.path) ?? [];
+      for (const textEdit of file.edits) {
+        const key = `${textEdit.startLine}:${textEdit.startCharacter}:${textEdit.endLine}:${textEdit.endCharacter}:${textEdit.newText}`;
+        if (list.some((entry) =>
+          `${entry.startLine}:${entry.startCharacter}:${entry.endLine}:${entry.endCharacter}:${entry.newText}` === key)) continue;
+        list.push(textEdit);
+        editCount += 1;
+      }
+      byPath.set(file.path, list);
+    }
+  }
+  return {
+    files: [...byPath.entries()].map(([path, edits]) => ({ path, edits })),
+    unsupported: [...left.unsupported, ...right.unsupported],
+    editCount,
+  };
+}

@@ -659,7 +659,7 @@ test("preview proxy forwards HTTP and websocket upgrade to IPv6-only localhost a
       },
     )).json();
     assert.equal(heartbeat.capture, true);
-    assert.equal(heartbeat.interceptorVersion, 5);
+    assert.equal(heartbeat.interceptorVersion, 6);
     const statusEvents = await (await fetch("http://127.0.0.1:18105/preview-events?since=0")).json();
     assert.ok(statusEvents.bootId);
     const portStatus = statusEvents.capture.ports.find((entry) => entry.port === appPort);

@@ -656,7 +656,8 @@ func (config serverConfig) handleCreateFolder(response http.ResponseWriter, requ
 }
 
 // handleMoveEntry moves one file or folder into another folder (or the
-// project root when "to" is empty). It never overwrites, and a folder
+// project root when "to" is empty). With "name" it renames the entry
+// in place (refactor file rename). It never overwrites, and a folder
 // cannot move into itself or one of its own descendants.
 func (config serverConfig) handleMoveEntry(response http.ResponseWriter, request *http.Request) {
 	projectRoot, ok := config.projectFromQuery(response, request)
@@ -699,13 +700,22 @@ func (config serverConfig) handleMoveEntry(response http.ResponseWriter, request
 			return
 		}
 	}
-	destinationAbsolute := filepath.Join(targetAbsolute, filepath.Base(sourceAbsolute))
+	destinationName := filepath.Base(sourceAbsolute)
+	if renameTo := request.URL.Query().Get("name"); renameTo != "" {
+		if renameTo != filepath.Base(renameTo) || renameTo == "." || renameTo == ".." ||
+			strings.ContainsAny(renameTo, "/\\") {
+			writeError(response, http.StatusBadRequest, errors.New("new name must be one plain file name"))
+			return
+		}
+		destinationName = renameTo
+	}
+	destinationAbsolute := filepath.Join(targetAbsolute, destinationName)
 	if destinationAbsolute == sourceAbsolute {
 		writeJSON(response, http.StatusOK, map[string]any{"moved": filepath.ToSlash(cleanSource)})
 		return
 	}
 	if _, err := os.Lstat(destinationAbsolute); err == nil {
-		writeError(response, http.StatusConflict, fmt.Errorf("%q already exists in that folder", filepath.Base(sourceAbsolute)))
+		writeError(response, http.StatusConflict, fmt.Errorf("%q already exists in that folder", destinationName))
 		return
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		writeError(response, http.StatusInternalServerError, err)
@@ -715,7 +725,7 @@ func (config serverConfig) handleMoveEntry(response http.ResponseWriter, request
 		writeError(response, http.StatusInternalServerError, err)
 		return
 	}
-	movedPath := filepath.Base(sourceAbsolute)
+	movedPath := destinationName
 	if targetFolder != "" {
 		movedPath = filepath.ToSlash(filepath.Join(cleanTarget, movedPath))
 	}
