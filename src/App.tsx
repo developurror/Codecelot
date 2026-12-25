@@ -1,4 +1,4 @@
-import { Fragment, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { parseBlocks, type CodeBlock } from "./blocks";
 import { isGeneratedPath } from "./generatedPaths.ts";
 import { OcelotMark } from "./OcelotMark.tsx";
@@ -1487,6 +1487,30 @@ export function App() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editorSpacerSignature]);
+  // Typing in a code file while an error spacer is present rewrites
+  // the padded textarea value on every keystroke; the browser drops
+  // the caret at EOF and the onChange rAF restore can run before
+  // React commits that value, so the commit teleports it again.
+  // Restore in a layout effect, after the commit: only when the
+  // padded value actually changed, a spacer is involved, and the
+  // caret sits at EOF while the tracked real selection does not.
+  const prevPaddedDisplayTextRef = useRef(paddedDisplayText);
+  useLayoutEffect(() => {
+    const changed = prevPaddedDisplayTextRef.current !== paddedDisplayText;
+    prevPaddedDisplayTextRef.current = paddedDisplayText;
+    if (!changed || editorSpacers.length === 0) return;
+    const area = editorRef.current;
+    if (!area || document.activeElement !== area) return;
+    const { start, end } = realSelectionRef.current;
+    if (start >= displayText.length) return;
+    if (area.selectionStart !== area.value.length
+      || area.selectionEnd !== area.value.length) return;
+    area.selectionStart = realOffsetToPadded(
+      Math.min(start, displayText.length), editorSpacers);
+    area.selectionEnd = realOffsetToPadded(
+      Math.min(end, displayText.length), editorSpacers);
+    prevCaretRef.current = area.selectionStart;
+  });
   // Editing, switching file/view, or turning the language server off
   // makes a peek preview stale; close it instead of showing old code.
   const peekViewKey = `${editorMode}:${selectedBlock?.id ?? ""}:${selectedMember ? `${selectedMember.className}.${selectedMember.memberName}` : ""}`;
@@ -10575,6 +10599,9 @@ export function App() {
       setPeekDefinition(null);
     }
     setDisplayText(edit.text);
+    realSelectionRef.current = {
+      start: edit.selectionStart, end: edit.selectionEnd,
+    };
     requestAnimationFrame(() => {
       const area = editorRef.current;
       if (!area) return;

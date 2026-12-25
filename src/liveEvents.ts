@@ -842,6 +842,136 @@ function blockForMember(entry: LiveFile, member: string): CodeBlock | null {
     || new RegExp(`(^|\\n)\\s*(?:public\\s+|private\\s+|protected\\s+|async\\s+)*${member}\\s*\\(`).test(block.code)) ?? null;
 }
 
+// Involved-node expansion for interactions: a state change lights
+// every part that took part — the component, its parents (selector
+// use or the router-outlet host), its template children, and the
+// services it injects — not only the handler or routed component.
+function selectorOf(entry: LiveFile, block: CodeBlock): string {
+  const before = entry.text.slice(Math.max(0, block.startOffset - 800), block.startOffset);
+  return before.match(/selector\s*:\s*['"]([^'"]+)['"]/)?.[1]
+    ?? entry.text.match(/selector\s*:\s*['"]([^'"]+)['"]/)?.[1] ?? "";
+}
+
+function templateOf(entry: LiveFile, block: CodeBlock, files: LiveFile[]): string {
+  const inline = entry.text.slice(Math.max(0, block.startOffset - 800), block.endOffset)
+    .match(/template\s*:\s*`([\s\S]*?)`/)?.[1];
+  if (inline) return inline;
+  const base = entry.file.replace(/\.(ts|js|tsx|jsx)$/i, "");
+  return files.find((candidate) =>
+    candidate.file.replace(/\.html?$/i, "") === base
+    && /\.html?$/i.test(candidate.file))?.text ?? "";
+}
+
+function definitionOf(files: LiveFile[], name: string):
+  { entry: LiveFile; block: CodeBlock } | null {
+  for (const entry of files) {
+    if (isTestFile(entry.file)) continue;
+    const block = entry.blocks.find((item) =>
+      item.name === name && item.kind !== "import");
+    if (block) return { entry, block };
+  }
+  return null;
+}
+
+function ownerOfTemplate(entry: LiveFile, files: LiveFile[]):
+  { entry: LiveFile; block: CodeBlock } | null {
+  const own = entry.blocks.find((block) => block.kind === "class")
+    ?? entry.blocks.find((block) => block.kind !== "import" && /^[A-Z]/.test(block.name));
+  if (own) return { entry, block: own };
+  const base = entry.file.replace(/\.html?$/i, "");
+  const sibling = files.find((candidate) =>
+    candidate.file.replace(/\.(ts|js|tsx|jsx)$/i, "") === base
+    && candidate.file !== entry.file);
+  const block = sibling?.blocks.find((item) => item.kind === "class")
+    ?? sibling?.blocks.find((item) => item.kind !== "import" && /^[A-Z]/.test(item.name));
+  return sibling && block ? { entry: sibling, block } : null;
+}
+
+function injectedNames(entry: LiveFile, block: CodeBlock): string[] {
+  const region = entry.text.slice(Math.max(0, block.startOffset - 200), block.endOffset);
+  const names = new Set<string>();
+  for (const match of region.matchAll(/\binject\s*\(\s*([A-Z][\w$]*)/g)) names.add(match[1]);
+  const ctor = region.match(/constructor\s*\(([\s\S]*?)\)\s*\{/)?.[1] ?? "";
+  for (const match of ctor.matchAll(/:\s*([A-Z][\w$]*)/g)) names.add(match[1]);
+  for (const match of region.matchAll(
+    /(?:private|public|protected|readonly)\s+[\w$]+\s*:\s*([A-Z][\w$]*)/g)) {
+    names.add(match[1]);
+  }
+  names.delete(block.name);
+  return [...names];
+}
+
+function expandInvolved(
+  matches: LiveMatch[],
+  files: LiveFile[],
+  add: (file: string, block: CodeBlock | null, blockName: string, reason: string) => void,
+): void {
+  const selectorOwners = new Map<string, { entry: LiveFile; block: CodeBlock }>();
+  for (const entry of files) {
+    if (isTestFile(entry.file)) continue;
+    for (const block of entry.blocks) {
+      if (block.kind === "import") continue;
+      const selector = selectorOf(entry, block);
+      if (selector) selectorOwners.set(selector, { entry, block });
+    }
+  }
+  type Node = { entry: LiveFile; block: CodeBlock };
+  const queue: Node[] = [];
+  const visited = new Set<string>();
+  const enqueue = (node: Node | null) => {
+    if (!node) return;
+    const key = `${node.entry.file}::${node.block.id}`;
+    if (visited.has(key) || visited.size >= 24) return;
+    visited.add(key);
+    queue.push(node);
+  };
+  for (const match of [...matches]) {
+    const entry = files.find((candidate) => candidate.file === match.file);
+    const block = entry?.blocks.find((item) => item.id === match.blockId);
+    if (entry && block && block.kind !== "import") enqueue({ entry, block });
+  }
+  while (queue.length > 0) {
+    const { entry, block } = queue.shift() as Node;
+    const selector = selectorOf(entry, block);
+    // Injected services.
+    for (const name of injectedNames(entry, block)) {
+      const target = definitionOf(files, name);
+      if (target) {
+        add(target.entry.file, target.block, name, `injected into ${block.name}`);
+        enqueue(target);
+      }
+    }
+    // Template children: <app-child> selectors and PascalCase tags.
+    const template = templateOf(entry, block, files)
+      .replace(/<!--[\s\S]*?-->/g, "");
+    for (const match of template.matchAll(/<([A-Za-z][\w-]*)/g)) {
+      const child = selectorOwners.get(match[1])
+        ?? (/^[A-Z]/.test(match[1]) ? definitionOf(files, match[1]) : null);
+      if (child && child.block.id !== block.id) {
+        add(child.entry.file, child.block, child.block.name,
+          `child of ${block.name}`);
+        enqueue(child);
+      }
+    }
+    // Parents: a template using this selector, or hosting the
+    // router-outlet this component renders into.
+    for (const candidate of files) {
+      if (isTestFile(candidate.file)) continue;
+      const text = candidate.text.replace(/<!--[\s\S]*?-->/g, "");
+      const usesSelector = selector !== ""
+        && new RegExp(`<${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s>/]`).test(text);
+      const hostsOutlet = selector !== "" && /<router-outlet[\s>/]/.test(text);
+      if (!usesSelector && !hostsOutlet) continue;
+      const parent = ownerOfTemplate(candidate, files);
+      if (parent && parent.block.id !== block.id) {
+        add(parent.entry.file, parent.block, parent.block.name,
+          usesSelector ? `parent of ${block.name}` : `router-outlet host of ${block.name}`);
+        enqueue(parent);
+      }
+    }
+  }
+}
+
 // interactionMatches maps one preview click/submit/change to the
 // handler it ran: Angular template event bindings ((click)="save()")
 // matched by the clicked element's label, Vue/Svelte @click and
@@ -924,6 +1054,27 @@ export function interactionMatches(event: LiveRequestEvent, files: LiveFile[]): 
           ?? owner?.blocks.find((item) => item.name === component) ?? null;
         if (owner && block) {
           add(owner.file, block, component, `route ${route} -> ${routePath}`);
+          // The router took part too: light the routes block that
+          // holds this definition and its import of the component.
+          const routeLine = entry.text.slice(0, match.index ?? 0).split("\n").length;
+          // Parsed data blocks can end before a multiline routes
+          // array does; fall back to the last block above the line.
+          const routesBlock = entry.blocks.find((item) =>
+            item.kind !== "import"
+            && routeLine >= item.startLine && routeLine <= item.endLine)
+            ?? [...entry.blocks].reverse().find((item) =>
+              item.kind !== "import" && item.startLine <= routeLine);
+          if (routesBlock) {
+            add(entry.file, routesBlock, routesBlock.name,
+              `router for ${routePath}`);
+          }
+          const importBlock = entry.blocks.find((item) =>
+            item.kind === "import"
+            && (item.name === component || item.members.includes(component)));
+          if (importBlock) {
+            add(entry.file, importBlock, component,
+              `router import of ${component}`);
+          }
           return;
         }
       }
@@ -960,6 +1111,7 @@ export function interactionMatches(event: LiveRequestEvent, files: LiveFile[]): 
     }
   }
   routeComponent(targetPath);
+  expandInvolved(matches, files, add);
   return matches;
 }
 

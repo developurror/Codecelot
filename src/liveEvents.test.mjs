@@ -1353,4 +1353,58 @@ test("preview interaction lights the Angular template handler and route", () => 
   const anchorMatches = matchLiveEvent(anchorClick, tabFiles);
   assert.ok(anchorMatches.some((match) => match.blockName === "TabComponent"),
     JSON.stringify(anchorMatches));
+  // The router block lights beside the routed component.
+  assert.ok(anchorMatches.some((match) =>
+    match.file === "src/app/app.routes.ts" && match.blockName === "routes"),
+    JSON.stringify(anchorMatches));
+});
+
+test("tab switch lights router, component, parent, child and injected", () => {
+  const files = buildLiveFiles([
+    { path: "src/app/app.ts", text: [
+      "import { Component } from '@angular/core';",
+      "@Component({ selector: 'app-root', templateUrl: './app.html' })",
+      "export class App {}",
+    ].join("\n") },
+    { path: "src/app/app.html",
+      text: "<nav>tabs</nav><router-outlet></router-outlet><!-- <app-tab></app-tab> -->" },
+    { path: "src/app/tab/tab-component.ts", text: [
+      "import { Component, inject } from '@angular/core';",
+      "@Component({ selector: 'app-tab', templateUrl: './tab-component.html' })",
+      "export class TabComponent {",
+      "  private temps = inject(TemperatureService);",
+      "  toggleTempType() {}",
+      "}",
+    ].join("\n") },
+    { path: "src/app/tab/tab-component.html",
+      text: '<button (click)="toggleTempType()">Switch</button><app-peak-list></app-peak-list>' },
+    { path: "src/app/peak/peak-list.ts", text: [
+      "import { Component } from '@angular/core';",
+      "@Component({ selector: 'app-peak-list', template: '<p>peaks</p>' })",
+      "export class PeakListComponent {}",
+    ].join("\n") },
+    { path: "src/app/temperature.service.ts",
+      text: "export class TemperatureService { list() { return []; } }" },
+    { path: "src/app/app.routes.ts", text: [
+      "import { TabComponent } from './tab/tab-component';",
+      "export const routes = [{ path: 'tab/:tabId', component: TabComponent }];",
+    ].join("\n") },
+  ]);
+  const click = {
+    id: 9, method: "INTERACTION", path: "/tab/5", status: 200, durationMs: 0,
+    at: new Date().toISOString(), port: 4200, source: "browser",
+    kind: "interaction", interactionType: "click",
+    targetTag: "a", targetText: "tab 5", targetHref: "/tab/5",
+  };
+  const matches = matchLiveEvent(click, files);
+  const names = matches.map((match) => `${match.file}:${match.blockName}`);
+  for (const expected of [
+    "src/app/tab/tab-component.ts:TabComponent",
+    "src/app/app.routes.ts:routes",
+    "src/app/app.ts:App",
+    "src/app/peak/peak-list.ts:PeakListComponent",
+    "src/app/temperature.service.ts:TemperatureService",
+  ]) {
+    assert.ok(names.includes(expected), `${expected} in ${JSON.stringify(names)}`);
+  }
 });

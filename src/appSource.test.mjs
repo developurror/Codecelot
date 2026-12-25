@@ -1070,3 +1070,13 @@ test("not-probed recheck never triggers autofix; stop resolves banner", async ()
   assert.doesNotMatch(app, /Auto-fix stopping/);
   assert.match(app, /findUndefinedCalls\(text, currentFile\)/);
 });
+
+test("error spacer never teleports caret to EOF in code files", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const app = await readFile(new URL("./App.tsx", import.meta.url), "utf8");
+  // Layout-effect restore after the padded value commits, guarded
+  // to the EOF-teleport signature so real EOF carets stay put.
+  assert.match(app, /useLayoutEffect\(\(\) => \{\n    const changed = prevPaddedDisplayTextRef/);
+  assert.match(app, /area\.selectionStart !== area\.value\.length/);
+  assert.match(app, /if \(start >= displayText\.length\) return;/);
+});
