@@ -174,11 +174,11 @@ import {
   type FileConnections,
 } from "./languageSupport.ts";
 import {
-  applyCompletion, applyWorkspaceEdit, clampLspDelay, completionKindLabel,
-  completionPopupPosition, definitionPreviewLines, diagnosticSeverityLabel,
+  applyCompletion, applyWorkspaceEdit, clampLspDelay, completionContext, completionKindLabel,
+  completionPopupPosition, definitionPreviewLines, diagnosticSeverityLabel, fileRenameForSymbol,
   diagnosticsByBlock, diagnosticsSyncDelay, filterCompletionItems,
   flattenProjectDiagnostics,
-  hoverPlainText, offsetToPosition, positionToOffset,
+  hoverPlainText, importPathEdits, mergeWorkspaceEdits, offsetToPosition, positionToOffset,
   projectDiagnosticCounts, renamePreviewRows, resolveModuleSpecifier, wordAtCaret, wordBeforeCaret, worstSeverity,
   type LspCodeAction, type LspCompletionItem, type LspDefinition,
   type LspDiagnostic, type LspStatus, type LspWorkspaceEdit,
@@ -1113,6 +1113,14 @@ export function App() {
     requestText: string; requestCaret: number;
   } | null>(null);
   const [hoverText, setHoverText] = useState("");
+  // Plain mouse hover: type/signature tooltip near the pointer,
+  // debounced so moving across code does not spam the server.
+  const [mouseHover, setMouseHover] = useState<{
+    text: string; left: number; top: number; name: string;
+  } | null>(null);
+  const mouseHoverTimerRef = useRef(0);
+  const mouseHoverSeqRef = useRef(0);
+  const mouseHoverKeyRef = useRef("");
   // Peek definition: Ctrl-hover underlines a symbol (called function,
   // imported name, module path, template tag/binding), Ctrl-click
   // sandwiches a read-only preview under its line. It never jumps
@@ -1144,10 +1152,12 @@ export function App() {
   // Rename dialog, references/code-action/project-tool lists, and the
   // project-wide diagnostics list. All explicit-click surfaces.
   const [renameDialog, setRenameDialog] = useState<{
-    name: string; line: number; character: number; busy: boolean;
+    name: string; oldName: string; line: number; character: number; busy: boolean;
+    renameFile: boolean;
     preview: {
       newName: string; edit: LspWorkspaceEdit;
       texts: Record<string, string>; note: string;
+      fileRename: { from: string; to: string } | null;
     } | null;
     error: string;
   } | null>(null);
@@ -2256,14 +2266,17 @@ export function App() {
   // scheduleCompletion debounces automatic completion: it fires only
   // after the configured pause since the last keystroke, with the
   // latest text and caret. Manual completion stays immediate.
-  function scheduleCompletion(typed: { displayText: string; caret: number }) {
+  function scheduleCompletion(
+    typed: { displayText: string; caret: number },
+    trigger = ".",
+  ) {
     // Automation toggle: no popup while typing; manual completion
     // (Ctrl+Space, editor tools) stays available either way.
     if (!settings.automation.autoCompletion) return;
     window.clearTimeout(completionTimerRef.current);
     completionSeqRef.current += 1;
     completionTimerRef.current = window.setTimeout(() => {
-      void requestCompletion(".", typed);
+      void requestCompletion(trigger, typed);
     }, clampLspDelay(settings.languageCompletionDelayMs, 350, 0, 2000));
   }
 
@@ -2640,6 +2653,44 @@ export function App() {
   function onEditorMouseMove(event: React.MouseEvent<HTMLTextAreaElement>) {
     lastEditorMouseRef.current = { clientX: event.clientX, clientY: event.clientY };
     updatePeekHover(event.clientX, event.clientY, event.ctrlKey || event.metaKey);
+    // Plain hover shows the type/signature. Debounced, one request
+    // per word; Ctrl-hover keeps its peek meaning instead.
+    if (event.ctrlKey || event.metaKey || showingTests || !lspEnabled || completion) {
+      window.clearTimeout(mouseHoverTimerRef.current);
+      if (mouseHover) setMouseHover(null);
+      mouseHoverKeyRef.current = "";
+      return;
+    }
+    const symbol = definitionSymbolFromMouse(event.clientX, event.clientY);
+    if (!symbol) {
+      window.clearTimeout(mouseHoverTimerRef.current);
+      if (mouseHover) setMouseHover(null);
+      mouseHoverKeyRef.current = "";
+      return;
+    }
+    const key = `${currentFile}:${symbol.start}:${symbol.name}`;
+    if (key === mouseHoverKeyRef.current) return;
+    mouseHoverKeyRef.current = key;
+    window.clearTimeout(mouseHoverTimerRef.current);
+    const area = editorRef.current;
+    const rect = area?.getBoundingClientRect();
+    const left = rect ? Math.max(8, event.clientX - rect.left + 12) : 14;
+    const top = rect ? Math.max(8, event.clientY - rect.top + 18) : 12;
+    const wholeOffset = (lspSlice?.startOffset ?? 0) + Math.min(symbol.end - 1, symbol.start + 1);
+    mouseHoverTimerRef.current = window.setTimeout(() => {
+      const seq = ++mouseHoverSeqRef.current;
+      const position = offsetToPosition(lspWholeText, wholeOffset);
+      void lspCall({
+        action: "hover", project, path: currentFile, text: lspWholeText,
+        line: position.line, character: position.character,
+        documents: buildLspDocuments(), completeDocuments: true,
+      }).then((status) => {
+        if (!status || mouseHoverSeqRef.current !== seq
+          || mouseHoverKeyRef.current !== key) return;
+        const text = hoverPlainText(status.hover ?? "");
+        setMouseHover(text ? { text, left, top, name: symbol.name } : null);
+      }).catch(() => undefined);
+    }, 450);
   }
 
   function onEditorMouseDown(event: React.MouseEvent<HTMLTextAreaElement>) {
@@ -2921,66 +2972,108 @@ export function App() {
   }
 
   async function requestRename() {
-    if (!lspEnabled) {
-      log(lspStatus?.note || "Language server is off or unavailable for this file.");
-      return;
-    }
     const { line, character, wholeOffset } = lspPositionAtCaret();
-    const status = await lspCall({
-      action: "prepareRename", project, path: currentFile, text: lspWholeText,
-      line, character, documents: buildLspDocuments(), completeDocuments: true,
+    const word = wordAtCaret(lspWholeText, wholeOffset).word;
+    if (!word) {
+      log("Put the caret on a name to rename it.");
+      return;
+    }
+    // Refactor tool: the dialog opens for any identifier in any
+    // language. The language server answers when it can; the
+    // project scan in previewRename covers the rest.
+    if (lspEnabled) {
+      const status = await lspCall({
+        action: "prepareRename", project, path: currentFile, text: lspWholeText,
+        line, character, documents: buildLspDocuments(), completeDocuments: true,
+      });
+      if (status) setLspStatus({ ...status, diagnostics: lspDiagnostics });
+    }
+    const candidate = fileRenameForSymbol(currentFile, word, `${word}Renamed`);
+    setRenameDialog({
+      name: word, oldName: word, line, character, busy: false,
+      renameFile: Boolean(candidate), preview: null, error: "",
     });
-    if (!status) return;
-    setLspStatus({ ...status, diagnostics: lspDiagnostics });
-    if (!status.available) {
-      log(status.note || "Language server unavailable.");
-      return;
-    }
-    if (!status.prepareRename) {
-      log("This spot cannot be renamed. Put the caret on a name the language server owns.");
-      return;
-    }
-    const current = status.prepareRename.placeholder
-      || wordAtCaret(lspWholeText, wholeOffset).word;
-    setRenameDialog({ name: current, line, character, busy: false, preview: null, error: "" });
   }
 
   // previewRename asks the server for the workspace edit and shows
   // every file/line it would touch (template uses included) before
   // anything changes. Apply then uses that exact edit.
+  // scanRenameLocally is the refactor fallback when no language
+  // server answers: exact identifier occurrences in loaded project
+  // texts. Preview lists every line, so noise is visible.
+  function scanRenameLocally(oldName: string, newName: string): LspWorkspaceEdit {
+    const texts = new Map<string, string>();
+    for (const document of buildLspDocuments()) texts.set(document.path, document.text);
+    texts.set(currentFile, lspWholeText);
+    const pattern = new RegExp(`\\b${oldName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "g");
+    const files: LspWorkspaceEdit["files"] = [];
+    let editCount = 0;
+    for (const [path, text] of texts) {
+      const edits: LspWorkspaceEdit["files"][number]["edits"] = [];
+      text.split("\n").forEach((lineText, line) => {
+        for (const match of lineText.matchAll(pattern)) {
+          edits.push({
+            startLine: line, startCharacter: match.index,
+            endLine: line, endCharacter: match.index + oldName.length,
+            newText: newName,
+          });
+        }
+      });
+      if (edits.length) { files.push({ path, edits }); editCount += edits.length; }
+    }
+    return { files, unsupported: [], editCount };
+  }
+
   async function previewRename() {
     if (!renameDialog || renameDialog.busy) return;
     const newName = renameDialog.name.trim();
-    if (!newName || /\s/.test(newName)) {
-      setRenameDialog({ ...renameDialog, error: "Rename needs one new name without spaces.", preview: null });
+    if (!newName || /\s/.test(newName) || newName === renameDialog.oldName) {
+      setRenameDialog({ ...renameDialog, error: "Rename needs a different new name without spaces.", preview: null });
       return;
     }
     setRenameDialog({ ...renameDialog, busy: true, error: "" });
-    const status = await lspCall({
-      action: "rename", project, path: currentFile, text: lspWholeText,
-      line: renameDialog.line, character: renameDialog.character, newName,
-      documents: buildLspDocuments(), completeDocuments: true,
-    });
-    if (!status) {
-      setRenameDialog((current) => current ? { ...current, busy: false, error: "Language server did not answer." } : current);
-      return;
+    let edit: LspWorkspaceEdit | null = null;
+    let note = "";
+    if (lspEnabled) {
+      const status = await lspCall({
+        action: "rename", project, path: currentFile, text: lspWholeText,
+        line: renameDialog.line, character: renameDialog.character, newName,
+        documents: buildLspDocuments(), completeDocuments: true,
+      }).catch(() => null);
+      if (status) {
+        setLspStatus({ ...status, diagnostics: lspDiagnostics });
+        edit = status.workspaceEdit ?? null;
+        note = status.documentsNote ?? "";
+        const unsupported = edit?.unsupported ?? [];
+        if (unsupported.length) {
+          setRenameDialog((current) => current
+            ? { ...current, busy: false, preview: null,
+              error: `Rename needs ${unsupported.join(", ")}, which Codecelot does not apply yet.` }
+            : current);
+          return;
+        }
+      }
     }
-    setLspStatus({ ...status, diagnostics: lspDiagnostics });
-    if (!status.available) {
-      setRenameDialog((current) => current
-        ? { ...current, busy: false, preview: null, error: status.note || "Language server unavailable." }
-        : current);
-      return;
-    }
-    const edit = status.workspaceEdit ?? null;
     if (!edit || edit.files.length === 0) {
+      edit = scanRenameLocally(renameDialog.oldName, newName);
+      note = "Project scan rename (language server found nothing): check each line before applying.";
+    }
+    if (edit.files.length === 0) {
       setRenameDialog((current) => current
-        ? { ...current, busy: false, preview: null,
-          error: edit?.unsupported.length
-            ? `Rename needs ${edit.unsupported.join(", ")}, which Codecelot does not apply yet.`
-            : "The language server found nothing to rename here." }
+        ? { ...current, busy: false, preview: null, error: "No occurrences found to rename." }
         : current);
       return;
+    }
+    // Optional file rename follows the symbol (exported class in a
+    // matching file): import paths naming the old base rewrite too.
+    const fileRename = renameDialog.renameFile
+      ? fileRenameForSymbol(currentFile, renameDialog.oldName, newName) : null;
+    if (fileRename) {
+      const known = new Map<string, string>();
+      for (const document of buildLspDocuments()) known.set(document.path, document.text);
+      known.set(currentFile, lspWholeText);
+      edit = mergeWorkspaceEdits(
+        edit, importPathEdits(known, fileRename.oldBase, fileRename.newBase));
     }
     const texts = await fetchEditTexts(edit);
     if (!texts) {
@@ -2998,7 +3091,9 @@ export function App() {
             texts: Object.fromEntries(
               edit.files.map((file) => [file.path, texts.get(file.path) ?? ""]),
             ),
-            note: status.documentsNote ?? "",
+            note,
+            fileRename: fileRename
+              ? { from: fileRename.from, to: fileRename.to } : null,
           },
         }
       : current);
@@ -3006,16 +3101,45 @@ export function App() {
 
   async function applyRenamePreview() {
     if (!renameDialog?.preview) return;
-    const { newName, edit, texts } = renameDialog.preview;
+    const { newName, edit, texts, fileRename } = renameDialog.preview;
     const applied = await applyWorkspaceEditToEditor(edit, `Rename to ${newName}`, texts);
-    if (applied) {
-      setRenameDialog(null);
-    } else {
-      // Keep the dialog open with the reason in the console log;
-      // clearing the preview forces a fresh one before applying.
+    if (!applied) {
       setRenameDialog((current) => current
         ? { ...current, preview: null, error: "Rename did not apply. See the console, then preview again." }
         : current);
+      return;
+    }
+    setRenameDialog(null);
+    if (!fileRename) return;
+    // Symbol edits are unsaved drafts; the file itself moves on
+    // disk now, and editor paths/drafts follow it.
+    try {
+      const folder = fileRename.from.includes("/")
+        ? fileRename.from.slice(0, fileRename.from.lastIndexOf("/")) : "";
+      const newFileName = fileRename.to.split("/").pop() ?? "";
+      const result = await apiJson<{ moved: string }>(
+        `/api/move?project=${encodeURIComponent(project)}&path=${encodeURIComponent(fileRename.from)}&to=${encodeURIComponent(folder)}&name=${encodeURIComponent(newFileName)}`,
+        { method: "POST" },
+      );
+      const remap = (path: string) => path === fileRename.from ? result.moved : path;
+      if (currentFile === fileRename.from) setCurrentFile(result.moved);
+      setOpenTabs((previous) => remapTabs(previous, fileRename.from, result.moved));
+      setDirtyFiles((previous) => previous.map(remap));
+      setSelectedTreePath(result.moved);
+      const draftEntries = [...draftsRef.current.entries()];
+      for (const [key, value] of draftEntries) {
+        if (key.startsWith(`${project}::${fileRename.from}::`)) {
+          draftsRef.current.delete(key);
+          draftsRef.current.set(
+            key.replace(`${project}::${fileRename.from}::`, `${project}::${result.moved}::`),
+            value);
+        }
+      }
+      persistDrafts();
+      await loadProjectFiles(project);
+      log(`Renamed file ${fileRename.from} to ${result.moved}. Save the edited files to keep the symbol rename.`);
+    } catch (error) {
+      log(`Symbol renamed (unsaved), file rename failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -14397,7 +14521,7 @@ export function App() {
             {renameDialog ? (
               <div className="modalOverlay" onClick={() => setRenameDialog(null)}>
                 <div className="modal renameModal" role="dialog" aria-modal="true" aria-label="Rename symbol" onClick={(event) => event.stopPropagation()}>
-                  <h2>Rename symbol</h2>
+                  <h2>Rename {renameDialog.oldName}</h2>
                   <label className="skillAddField">
                     New name
                     <input
@@ -14411,6 +14535,14 @@ export function App() {
                       }}
                     />
                   </label>
+                  {fileRenameForSymbol(currentFile, renameDialog.oldName, renameDialog.name.trim() || `${renameDialog.oldName}Renamed`) ? (
+                    <Switch
+                      checked={renameDialog.renameFile}
+                      disabled={renameDialog.busy}
+                      label="Also rename the file to follow the symbol"
+                      onChange={(checked) => setRenameDialog({ ...renameDialog, renameFile: checked, preview: null })}
+                    />
+                  ) : null}
                   {renameDialog.error ? <p className="errorText">{renameDialog.error}</p> : null}
                   {renameDialog.preview ? (
                     <div className="renamePreview">
@@ -14418,6 +14550,11 @@ export function App() {
                         {renameDialog.preview.edit.editCount} edit{renameDialog.preview.edit.editCount === 1 ? "" : "s"} in{" "}
                         {renameDialog.preview.edit.files.length} file{renameDialog.preview.edit.files.length === 1 ? "" : "s"} (unsaved until you save each file):
                       </p>
+                      {renameDialog.preview.fileRename ? (
+                        <p className="panelText">
+                          File: {renameDialog.preview.fileRename.from} → {renameDialog.preview.fileRename.to}
+                        </p>
+                      ) : null}
                       {renameDialog.preview.note ? (
                         <p className="errorText">{renameDialog.preview.note}</p>
                       ) : null}
@@ -14536,29 +14673,25 @@ export function App() {
                       setPeekDefinition(null);
                       setPeekHover(null);
                     }
-                    const typedChar = nextReal[caret - 1] ?? "";
                     setDisplayText(nextReal);
+                    setMouseHover(null);
+                    mouseHoverKeyRef.current = "";
                     if (!showingTests && lspEnabled) {
-                      if (typedChar === ".") {
-                        setCompletion(null);
-                        scheduleCompletion({ displayText: nextReal, caret });
-                      } else if (completion) {
-                        if (/[\w$]/.test(typedChar) && /[\w$]+\.[\w$]*$/.test(nextReal.slice(0, caret))) {
-                          setCompletion({
-                            ...completion, index: 0,
-                            fragment: wordBeforeCaret(nextReal, caret),
-                            anchor: completionAnchorAt(nextReal, caret),
-                          });
-                        } else {
-                          cancelScheduledCompletion();
-                          setCompletion(null);
-                        }
-                      } else if (/[\w$]/.test(typedChar)
-                        && /[\w$]+\.[\w$]*$/.test(nextReal.slice(0, caret))) {
-                        // Still typing a member name: restart the pause.
-                        scheduleCompletion({ displayText: nextReal, caret });
+                      // Member access in code, plus template
+                      // interpolation {{ }}, event/property bindings
+                      // and control flow in Angular/Vue/Svelte files.
+                      const context = completionContext(nextReal, caret, currentFile);
+                      if (context && !completion) {
+                        scheduleCompletion({ displayText: nextReal, caret }, context.trigger);
+                      } else if (context && completion) {
+                        setCompletion({
+                          ...completion, index: 0,
+                          fragment: context.fragment,
+                          anchor: completionAnchorAt(nextReal, caret),
+                        });
                       } else {
                         cancelScheduledCompletion();
+                        if (completion) setCompletion(null);
                       }
                     }
                     if (editorSpacers.length) {
@@ -14583,6 +14716,9 @@ export function App() {
                   onMouseLeave={() => {
                     lastEditorMouseRef.current = null;
                     setPeekHover(null);
+                    window.clearTimeout(mouseHoverTimerRef.current);
+                    mouseHoverKeyRef.current = "";
+                    setMouseHover(null);
                   }}
                   onMouseDown={onEditorMouseDown}
                   onContextMenu={onEditorContextMenu}
@@ -14877,6 +15013,15 @@ export function App() {
                   <div className="hoverPopup" role="tooltip">
                     <pre>{hoverText}</pre>
                     <button type="button" className="iconButton" title="Close hover" onClick={() => setHoverText("")}><i className="fa-solid fa-xmark" aria-hidden="true" /></button>
+                  </div>
+                ) : null}
+                {mouseHover && !hoverText ? (
+                  <div
+                    className="hoverPopup mouseHoverPopup"
+                    role="tooltip"
+                    style={{ left: mouseHover.left, top: mouseHover.top }}
+                  >
+                    <pre>{mouseHover.text}</pre>
                   </div>
                 ) : null}
               </div>

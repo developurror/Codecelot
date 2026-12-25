@@ -924,6 +924,49 @@ export function mergeReferenceEdits(edit, references, texts, oldName, newName) {
   };
 }
 
+// scanRenameEdits is the refactor fallback for servers that answer
+// rename/references with nothing (Angular plugin failures, plain
+// languages without a server): every exact identifier occurrence in
+// the known project texts becomes an edit. The preview lists each
+// line before applying, so same-name noise is visible, never silent.
+export function scanRenameEdits(texts, oldName, newName) {
+  const references = [];
+  const pattern = new RegExp(`\\b${oldName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "g");
+  for (const [filePath, text] of texts ?? []) {
+    if (typeof text !== "string" || isSecretPath(filePath)) continue;
+    const lines = text.split("\n");
+    lines.forEach((lineText, line) => {
+      for (const match of lineText.matchAll(pattern)) {
+        references.push({
+          path: filePath, line, character: match.index,
+          endLine: line, endCharacter: match.index + oldName.length,
+        });
+      }
+    });
+  }
+  return mergeReferenceEdits(null, references, texts, oldName, newName);
+}
+
+// signatureFromTexts finds a declaration line for one name in known
+// texts: class/interface/function/const/property/method shapes.
+// Hover fallback when the server answers empty, so a property or
+// method still shows its type/signature.
+export function signatureFromTexts(texts, name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const declaration = new RegExp(
+    `^\\s*(?:export\\s+)?(?:default\\s+)?(?:abstract\\s+)?(?:class|interface|enum|type|function|const|let|var)\\s+${escaped}\\b`
+    + `|^\\s*(?:public|private|protected|readonly|static|async|override|abstract|get|set)\\s+(?:readonly\\s+|static\\s+|async\\s+)*${escaped}\\s*[(:=]`
+    + `|^\\s*${escaped}\\s*(?::|\\([^)]*\\)\\s*(?::|\\{))`,
+  );
+  for (const [, text] of texts ?? []) {
+    if (typeof text !== "string") continue;
+    for (const line of text.split("\n")) {
+      if (declaration.test(line)) return line.trim().replace(/\{\s*$/, "").trim().slice(0, 240);
+    }
+  }
+  return "";
+}
+
 const diskSkipFolders = new Set([
   "node_modules", ".git", "dist", "build", "out", "coverage",
   ".angular", ".next", ".cache", "vendor", "target", "__pycache__",
@@ -1591,7 +1634,28 @@ export class LspManager {
     }
     if (action === "hover") {
       const result = await session.request("textDocument/hover", { textDocument: { uri }, position });
-      return withNote({ hover: normalizeHover(result) });
+      let hover = normalizeHover(result);
+      if (!hover && text !== null) {
+        // Template members and some component shapes get an empty
+        // hover from ngserver/the plugin. The definition line is
+        // the signature the user asked for; scan known texts last.
+        let definitions = [];
+        try {
+          definitions = normalizeLocations(
+            await session.request("textDocument/definition", { textDocument: { uri }, position }),
+            found.projectDir, knownTexts);
+        } catch { /* cross-check below */ }
+        if (!definitions.length) {
+          definitions = await this.angularCrossCheck(
+            project, filePath, text, position, "textDocument/definition", documents);
+        }
+        hover = definitions.find((entry) => entry.snippet)?.snippet ?? "";
+        if (!hover) {
+          const word = wordAtPosition(text, position);
+          if (word) hover = signatureFromTexts(knownTexts, word.word);
+        }
+      }
+      return withNote({ hover });
     }
     if (action === "definition") {
       const result = await session.request("textDocument/definition", { textDocument: { uri }, position });
@@ -1655,9 +1719,11 @@ export class LspManager {
               project, filePath, text, position, "textDocument/references", documents,
             );
           }
-          if (references.length) {
-            prepared = { range: word.range, placeholder: word.word };
-          }
+          // Refactor tool: a plain identifier is renameable even
+          // when the server knows no references; the preview scan
+          // shows every occurrence before anything applies.
+          prepared = { range: word.range, placeholder: word.word };
+          void references;
         }
       }
       return withNote({ prepareRename: prepared });
@@ -1699,8 +1765,14 @@ export class LspManager {
         if (references.length) {
           edit = mergeReferenceEdits(edit, references, knownTexts, word.word, newName);
         }
+        if (!edit || edit.files.length === 0 || edit.editCount === 0) {
+          edit = scanRenameEdits(knownTexts, word.word, newName);
+        }
       }
-      if (!edit && renameError) throw new Error(renameError);
+      if ((!edit || edit.files.length === 0) && renameError) {
+        // Scan found nothing either; surface the server reason.
+        throw new Error(renameError);
+      }
       return withNote({ workspaceEdit: edit });
     }
     if (action === "codeActions") {

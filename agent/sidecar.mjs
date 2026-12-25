@@ -88,6 +88,13 @@ function childEnv(binDirs = []) {
     XDG_CACHE_HOME: path.join(agentHome, ".cache"),
     LANG: process.env.LANG || "C.UTF-8",
     TERM: "dumb",
+    // Karma finds the agent image Chromium through CHROME_BIN.
+    // The scrubbed env dropped it, so ng test died with "No binary
+    // for ChromeHeadless" even though the image ships Chromium.
+    ...(process.env.CHROME_BIN
+      ? { CHROME_BIN: process.env.CHROME_BIN }
+      : existsSync("/usr/local/bin/codecelot-chrome")
+        ? { CHROME_BIN: "/usr/local/bin/codecelot-chrome" } : {}),
   };
 }
 
@@ -1081,7 +1088,7 @@ const maxPreviewEvents = 400;
 // page's heartbeat, so the UI can say armed/waiting/connected instead
 // of guessing. Memory only, like the events themselves.
 const captureState = new Map();
-const interceptorVersion = 5;
+const interceptorVersion = 6;
 function captureEntry(port) {
   let entry = captureState.get(port);
   if (!entry) {
@@ -1355,7 +1362,7 @@ var stack="";try{stack=new Error(text).stack||"";}catch(e){}
 var loc=runtimeLocation(stack);
 reportRuntime("vue-warn",text.slice(0,1000),stack,loc.file,loc.line,loc.column);}}catch(e){}
 return originalWarn.apply(this,arguments);};}
-function reportInteraction(type,target){try{
+function reportInteraction(type,target,earlyHref){try{
 var el=target&&target.closest?target.closest("button,a,[role='tab'],[role='button'],input,select,textarea,label,summary"):target;
 if(!el||!el.tagName)return;
 var tag=String(el.tagName).toLowerCase();
@@ -1369,6 +1376,7 @@ text=(el.innerText||el.textContent||"").replace(/\\s+/g," ").trim()
 var href="";
 var anchor=el.closest?el.closest("a[href]"):null;
 if(anchor){try{href=new URL(anchor.getAttribute("href"),location.href).pathname;}catch(e){}}
+if(!href&&earlyHref)href=earlyHref;
 var payload={kind:"interaction",interactionType:type,targetTag:tag,
 targetText:String(text).slice(0,120),targetHref:href,path:location.pathname};
 var body=JSON.stringify(payload);
@@ -1377,9 +1385,14 @@ fetch("${liveReportPath}",{method:"POST",headers:{"Content-Type":"application/js
 ["click","submit","change"].forEach(function(type){
 window.addEventListener(type,function(event){
 var target=event.target;
+// Capture the anchor href now: router navigation can detach or
+// re-render the tab anchor before the delayed report reads it.
+var earlyHref="";
+try{var anchor=target&&target.closest?target.closest("a[href]"):null;
+if(anchor)earlyHref=new URL(anchor.getAttribute("href"),location.href).pathname;}catch(e){}
 // Report after the app handler and any router navigation settle,
 // so path names the page the interaction landed on.
-setTimeout(function(){reportInteraction(type,target);},30);
+setTimeout(function(){reportInteraction(type,target,earlyHref);},150);
 },true);});
 var originalFetch=window.fetch;
 if(originalFetch){window.fetch=function(input,init){var started=performance.now();var method=(init&&init.method)||(input&&input.method)||"GET";var url=typeof input==="string"?input:(input&&input.url)||"";

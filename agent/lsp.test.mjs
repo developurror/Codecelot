@@ -624,3 +624,23 @@ test("references and rename cover disk files the editor did not send", async () 
   );
   for (const session of manager.sessions.values()) session.stop();
 });
+
+test("scan rename fallback and signature hover fallback", async () => {
+  const { scanRenameEdits, signatureFromTexts } = await import("./lsp.mjs");
+  const texts = new Map([
+    ["src/app/tab-component/tab-component.ts",
+      "export class TabComponent {\n  public range: number = 0;\n  toggleTempType(): void {}\n}\n"],
+    ["src/app/tab-component/tab-component.html",
+      '<button (click)="toggleTempType()">Switch</button>\n'],
+    ["src/app/app.routes.ts",
+      "import { TabComponent } from './tab-component/tab-component';\n"],
+  ]);
+  const edit = scanRenameEdits(texts, "toggleTempType", "switchTempType");
+  assert.equal(edit.editCount, 2);
+  assert.deepEqual(edit.files.map((file) => file.path), [
+    "src/app/tab-component/tab-component.html",
+    "src/app/tab-component/tab-component.ts",
+  ]);
+  assert.equal(signatureFromTexts(texts, "range"), "public range: number = 0;");
+  assert.equal(signatureFromTexts(texts, "toggleTempType"), "toggleTempType(): void {}");
+});

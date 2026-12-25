@@ -896,24 +896,63 @@ export function interactionMatches(event: LiveRequestEvent, files: LiveFile[]): 
       }
     }
   }
-  if (matches.length) return matches;
   // Router navigation: /tab/4 against path: 'tab/:id' definitions.
+  // Runs beside handler matching: a tab anchor has no (click)
+  // binding, and its label ("tab 3") matches the template anchor
+  // text ("tab {{id}}") through its routerLink.
   const targetPath = cleanPath(event.targetHref || event.path);
-  for (const entry of files) {
-    if (isTestFile(entry.file)) continue;
-    for (const match of entry.text.matchAll(/path\s*:\s*['"]([^'"]*)['"]\s*,\s*(?:component|loadComponent)\s*:\s*(?:\(\)\s*=>\s*import\([^)]*\)\.then\(\s*\(?\w+\)?\s*=>\s*\w+\.)?([A-Z][\w$]*)?/g)) {
-      const route = `/${match[1].replace(/^\/+/, "")}`;
-      if (!pathPatternMatches(route, targetPath)) continue;
-      const component = match[2] ?? "";
-      if (!component) continue;
-      const owner = files.find((candidate) =>
-        candidate.blocks.some((block) => block.name === component));
-      const block = owner?.blocks.find((item) => item.name === component) ?? null;
-      if (owner && block) {
-        add(owner.file, block, component, `route ${route} -> ${targetPath}`);
+  const routeComponent = (routePath: string) => {
+    for (const entry of files) {
+      if (isTestFile(entry.file)) continue;
+      for (const match of entry.text.matchAll(/path\s*:\s*['"]([^'"]*)['"]/g)) {
+        const route = `/${match[1].replace(/^\/+/, "")}`;
+        if (!pathPatternMatches(route, routePath)) continue;
+        const window = entry.text.slice(match.index ?? 0, (match.index ?? 0) + 400);
+        const component = window.match(
+          /(?:component|loadComponent)\s*:\s*(?:\(\)\s*=>\s*import\([^)]*\)\.then\(\s*\(?\w+\)?\s*=>\s*\w+\.)?([A-Z][\w$]*)/,
+        )?.[1] ?? "";
+        if (!component) continue;
+        const owner = files.find((candidate) =>
+          candidate.blocks.some((block) => block.name === component));
+        const block = owner?.blocks.find((item) => item.name === component) ?? null;
+        if (owner && block) {
+          add(owner.file, block, component, `route ${route} -> ${routePath}`);
+          return;
+        }
       }
     }
+  };
+  // Template routerLink anchors: static routerLink="/tab/3",
+  // bound [routerLink]="['/tab', id]" / [routerLink]="'/tab/' + id".
+  for (const entry of files) {
+    if (isTestFile(entry.file) || !/\.(?:html?|vue|svelte)$/i.test(entry.file)) continue;
+    for (const match of entry.text.matchAll(/\[?routerLink\]?\s*=\s*"([^"]*)"/g)) {
+      const at = match.index ?? 0;
+      const tagStart = entry.text.lastIndexOf("<", at);
+      const tagEnd = entry.text.indexOf(">", at);
+      if (tagStart < 0 || tagEnd < 0) continue;
+      const tagName = entry.text.slice(tagStart, tagEnd + 1)
+        .match(/^<([A-Za-z][\w-]*)/)?.[1] ?? "";
+      const closeAt = tagName ? entry.text.indexOf(`</${tagName}>`, tagEnd) : -1;
+      const innerLabel = normalizeLabel(
+        closeAt > tagEnd ? entry.text.slice(tagEnd + 1, closeAt) : "");
+      const labelHit = Boolean(label) && innerLabel !== ""
+        && (innerLabel === label || label.startsWith(`${innerLabel} `)
+          || innerLabel.startsWith(`${label} `));
+      const segments = [...match[1].matchAll(/'([^']*)'|"([^"]*)"/g)]
+        .map((part) => part[1] ?? part[2] ?? "");
+      const linkedPath = cleanPath(
+        segments.join("/").replace(/\/{2,}/g, "/") || match[1]);
+      const hrefHit = targetPath !== "/" && (pathPatternMatches(
+        linkedPath.includes(":") ? linkedPath : `${linkedPath}/:param`, targetPath)
+        || linkedPath === targetPath);
+      if (!labelHit && !hrefHit) continue;
+      // Bound segments miss the id value; the clicked href/path
+      // carries it, so route matching uses that when present.
+      routeComponent(targetPath !== "/" ? targetPath : linkedPath);
+    }
   }
+  routeComponent(targetPath);
   return matches;
 }
 

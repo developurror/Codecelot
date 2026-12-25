@@ -69,6 +69,8 @@ services:
       XDG_CONFIG_HOME: /agent-home/.config
       XDG_CACHE_HOME: /agent-home/.cache
       AGENT_PERMISSION_POLICY: ${AGENT_PERMISSION_POLICY:-workspace}
+      # Karma headless browser shipped in the agent image.
+      CHROME_BIN: /usr/local/bin/codecelot-chrome
       # Fallback harness model when Settings leaves it empty.
       AGENT_MODEL: ${AGENT_MODEL:-}
     volumes:

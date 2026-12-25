@@ -510,7 +510,8 @@ test("language support wiring: detection, effective lint, connections", () => {
   assert.match(styles, /\.peekDefinitionGutterSpacer \{ height: calc\(16 \* 1\.55em\)/);
   assert.match(app, /measureText\(expanded\)/);
   assert.match(app, /action: "diagnostics", project, path: currentFile/);
-  assert.match(app, /scheduleCompletion\(\{ displayText: nextReal, caret \}\)/);
+  assert.match(app, /completionContext\(nextReal, caret, currentFile\)/);
+  assert.match(app, /scheduleCompletion\(\{ displayText: nextReal, caret \}, context\.trigger\)/);
   assert.match(app, /diagnosticsSyncDelay\(/);
   assert.match(app, /languageDiagnosticsMode/);
   assert.match(app, /languageCompletionDelayMs/);

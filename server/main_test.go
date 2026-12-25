@@ -247,11 +247,17 @@ func TestProjectHandlersEndToEnd(t *testing.T) {
 	if recorder := doRequest(http.MethodPost, "/api/move?project=demo&path=lib&to=lib/nested", ""); recorder.Code != http.StatusBadRequest {
 		t.Fatalf("move folder into descendant: status %d, expected bad request", recorder.Code)
 	}
-	if recorder := doRequest(http.MethodPost, "/api/move?project=demo&path=lib/app.js&to=", ""); recorder.Code != http.StatusOK {
+	if recorder := doRequest(http.MethodPost, "/api/move?project=demo&path=lib/app.js&to=lib&name=panel.js", ""); recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"lib/panel.js"`) {
+		t.Fatalf("rename file in place: status %d, body %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder := doRequest(http.MethodPost, "/api/move?project=demo&path=lib/panel.js&to=lib&name=../evil.js", ""); recorder.Code != http.StatusBadRequest {
+		t.Fatalf("rename escaping folder: status %d, expected bad request", recorder.Code)
+	}
+	if recorder := doRequest(http.MethodPost, "/api/move?project=demo&path=lib/panel.js&to=", ""); recorder.Code != http.StatusOK {
 		t.Fatalf("move file to root: status %d, body %s", recorder.Code, recorder.Body.String())
 	}
-	if recorder := doRequest(http.MethodDelete, "/api/file?project=demo&path=app.js", ""); recorder.Code != http.StatusOK {
-		t.Fatalf("delete moved file: status %d, body %s", recorder.Code, recorder.Body.String())
+	if recorder := doRequest(http.MethodDelete, "/api/file?project=demo&path=panel.js", ""); recorder.Code != http.StatusOK {
+		t.Fatalf("delete renamed file: status %d, body %s", recorder.Code, recorder.Body.String())
 	}
 	if recorder := doRequest(http.MethodDelete, "/api/file?project=demo&path=lib", ""); recorder.Code != http.StatusOK {
 		t.Fatalf("delete move target folder: status %d, body %s", recorder.Code, recorder.Body.String())
