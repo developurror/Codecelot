@@ -249,6 +249,16 @@ test("completion context covers template interpolation and bindings", () => {
   assert.deepEqual(at("@if (pea"), { trigger: "", fragment: "pea" });
   assert.deepEqual(at("this.tem", "src/app/tab/tab-component.ts"),
     { trigger: ".", fragment: "tem" });
+  assert.deepEqual(at("<app-lo"), { trigger: "", fragment: "app-lo" });
+  assert.deepEqual(at("<div ng"), { trigger: "", fragment: "ng" });
+  assert.deepEqual(at("<div [ng"), { trigger: "", fragment: "ng" });
+  assert.deepEqual(at("<button (click)="), { trigger: "", fragment: "" });
+  assert.equal(lsp.incompleteTemplateAtCaret(
+    '<button (click)="tog', 21, "src/app/tab/tab-component.html"), true);
+  assert.equal(lsp.incompleteTemplateAtCaret(
+    "<app-lo", 7, "src/app/app.html"), true);
+  assert.equal(lsp.incompleteTemplateAtCaret(
+    "<p>done</p>", 11, "src/app/app.html"), false);
   assert.equal(at("<p>plain text"), null);
   assert.equal(at("const value = pea", "src/app/tab/tab-component.ts"), null);
 });

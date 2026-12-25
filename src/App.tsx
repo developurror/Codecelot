@@ -178,7 +178,7 @@ import {
   completionPopupPosition, definitionPreviewLines, diagnosticSeverityLabel, fileRenameForSymbol,
   diagnosticsByBlock, diagnosticsSyncDelay, filterCompletionItems,
   flattenProjectDiagnostics,
-  hoverPlainText, importPathEdits, mergeWorkspaceEdits, offsetToPosition, positionToOffset,
+  hoverPlainText, importPathEdits, incompleteTemplateAtCaret, mergeWorkspaceEdits, offsetToPosition, positionToOffset,
   projectDiagnosticCounts, renamePreviewRows, resolveModuleSpecifier, wordAtCaret, wordBeforeCaret, worstSeverity,
   type LspCodeAction, type LspCompletionItem, type LspDefinition,
   type LspDiagnostic, type LspStatus, type LspWorkspaceEdit,
@@ -1181,6 +1181,9 @@ export function App() {
   const [titleSlide, setTitleSlide] = useState(0);
   const highlightRef = useRef<HTMLPreElement>(null);
   const prevCaretRef = useRef(0);
+  // Real (unpadded) selection, so a spacer panel appearing can
+  // restore the caret instead of the browser dropping it at EOF.
+  const realSelectionRef = useRef({ start: 0, end: 0 });
   const annotationPanelRef = useRef<HTMLDivElement>(null);
   const syncStampRef = useRef(0);
   const runSyncStampRef = useRef(0);
@@ -1470,6 +1473,18 @@ export function App() {
       .reduce((sum, entry) => sum + entry.length, 0);
     const delta = before(editorSpacerEntries) - before(previous);
     if (delta) area.scrollTop = Math.max(0, area.scrollTop + delta * lineHeight);
+    // The padded value changed under the caret (error/peek panel
+    // appeared or cleared): put the selection back where it was in
+    // real coordinates. Without this the browser moves the caret
+    // to the end of the file while the user is mid-typing.
+    if (document.activeElement === area) {
+      const { start, end } = realSelectionRef.current;
+      area.selectionStart = realOffsetToPadded(
+        Math.min(start, displayText.length), editorSpacers);
+      area.selectionEnd = realOffsetToPadded(
+        Math.min(end, displayText.length), editorSpacers);
+      prevCaretRef.current = area.selectionStart;
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editorSpacerSignature]);
   // Editing, switching file/view, or turning the language server off
@@ -1971,12 +1986,15 @@ export function App() {
       return;
     }
     const key = `${project}::${currentFile}`;
+    const incomplete = isDirty && incompleteTemplateAtCaret(
+      lspWholeText, realSelectionRef.current.start, currentFile);
     const delay = diagnosticsSyncDelay(
       settings.languageDiagnosticsMode, isDirty, settings.languageDiagnosticsDelayMs,
-      Boolean(completion),
+      Boolean(completion) || incomplete,
     );
     if (delay < 0) {
-      // Save mode, or the completion popup is open on dirty text:
+      // Save mode, completion open, or a half-typed template
+      // construct on dirty text:
       // displayed diagnostics stay frozen until save / popup close.
       setLspDiagnosticsPaused(true);
       return;
@@ -1989,6 +2007,8 @@ export function App() {
       if (!status || lspRequestRef.current !== requestId) return;
       if (lspWholeTextRef.current !== syncedText) return;
       if (completionOpenRef.current && isDirtyRef.current) return;
+      if (isDirtyRef.current && incompleteTemplateAtCaret(
+        syncedText, realSelectionRef.current.start, currentFile)) return;
       setLspStatus((previous) => previous
         && previous.available === status.available
         && previous.server === status.server
@@ -4103,7 +4123,11 @@ export function App() {
       }
     }
     prevCaretRef.current = area.selectionStart;
-    const realCaret = paddedOffsetToReal(area.selectionStart, editorSpacers);
+    realSelectionRef.current = {
+      start: paddedOffsetToReal(area.selectionStart, editorSpacers),
+      end: paddedOffsetToReal(area.selectionEnd, editorSpacers),
+    };
+    const realCaret = realSelectionRef.current.start;
     const line = text.slice(0, realCaret).split("\n").length;
     setCaretLine(line);
     if (completion) {
@@ -14668,6 +14692,10 @@ export function App() {
                       editorSpacers,
                     );
                     const caret = paddedOffsetToReal(area.selectionStart, editorSpacers);
+                    realSelectionRef.current = {
+                      start: caret,
+                      end: paddedOffsetToReal(area.selectionEnd, editorSpacers),
+                    };
                     if (nextReal !== displayText) {
                       peekRequestRef.current += 1;
                       setPeekDefinition(null);
