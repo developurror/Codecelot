@@ -64,6 +64,9 @@ type serverConfig struct {
 	configDir     string
 	// Headless MCP-only mode (server/headless.go).
 	headless            bool
+	headlessStdio       bool
+	addressFromFile     bool
+	workspaceFromFile   string
 	mcpToken            string
 	headlessAsk         string // deny (default) or allow
 	headlessPermissions map[string]string
@@ -90,8 +93,9 @@ func main() {
 	discordFlag := flag.Bool("discord", false, "Discord bot paired with headless MCP: slash commands and approvals, no web UI")
 	registerFlag := flag.Bool("discord-register-commands", false, "register the /codecelot slash commands with Discord, then exit")
 	projectFlag := flag.String("project", "", "default project for headless MCP calls")
+	configFlag := flag.String("config", "", "headless config file or folder (headless/config.json); implies headless mode")
 	flag.Parse()
-	config, err := loadConfig()
+	config, err := loadConfig(*configFlag, *configFlag != "")
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
@@ -120,11 +124,12 @@ func main() {
 			log.Fatalf("discord: %v", err)
 		}
 	}
+	stdio := *stdioFlag || config.headlessStdio
 	if config.headless {
-		if err := config.validateHeadless(*stdioFlag); err != nil {
+		if err := config.validateHeadless(stdio); err != nil {
 			log.Fatalf("headless: %v", err)
 		}
-		if *stdioFlag {
+		if stdio {
 			log.Printf("Codecelot headless MCP on stdio, workspace folder %s", config.workspaceRoot)
 			if err := config.runMCPStdio(context.Background(), os.Stdin, os.Stdout); err != nil {
 				log.Fatalf("headless stdio: %v", err)
@@ -143,10 +148,31 @@ func main() {
 	log.Fatal(http.ListenAndServe(config.address, handler))
 }
 
-// loadConfig reads environment configuration and makes sure the workspace
-// folder exists. Defaults make `go run .` from server/ use ../workspace.
-func loadConfig() (serverConfig, error) {
+// loadConfig reads the headless config file (when named), then
+// environment configuration, and makes sure the workspace folder
+// exists. Precedence: defaults < config file < environment < flags
+// (flags are applied in main). Defaults make `go run .` from server/
+// use ../workspace.
+func loadConfig(configPath string, configRequired bool) (serverConfig, error) {
+	if configPath == "" {
+		configPath = os.Getenv("CODECELOT_HEADLESS_CONFIG")
+	}
+	var file *headlessFileConfig
+	if configPath != "" {
+		var err error
+		if file, err = loadHeadlessFileConfig(configPath, configRequired); err != nil {
+			return serverConfig{}, err
+		}
+	}
+	config := serverConfig{configDir: configDirPath()}
+	if err := config.applyHeadlessFileConfig(file); err != nil {
+		return serverConfig{}, err
+	}
+
 	workspaceRoot := os.Getenv("CODECELOT_WORKSPACE_ROOT")
+	if workspaceRoot == "" {
+		workspaceRoot = config.workspaceFromFile
+	}
 	if workspaceRoot == "" {
 		workspaceRoot = firstExistingDir("../workspace", "workspace")
 	}
@@ -164,6 +190,7 @@ func loadConfig() (serverConfig, error) {
 	if !info.IsDir() {
 		return serverConfig{}, fmt.Errorf("workspace folder %s is not a directory", absoluteRoot)
 	}
+	config.workspaceRoot = absoluteRoot
 
 	webRoot := os.Getenv("CODECELOT_WEB_ROOT")
 	if webRoot == "" {
@@ -173,19 +200,20 @@ func loadConfig() (serverConfig, error) {
 	if err != nil {
 		return serverConfig{}, err
 	}
+	config.webRoot = absoluteWebRoot
 
-	address := os.Getenv("CODECELOT_ADDR")
-	if address == "" {
-		address = ":8080"
+	if address := os.Getenv("CODECELOT_ADDR"); address != "" {
+		config.address = address
+	} else if config.address == "" {
+		config.address = ":8080"
 	}
-	config := serverConfig{workspaceRoot: absoluteRoot, webRoot: absoluteWebRoot, address: address, configDir: configDirPath()}
 	if err := config.headlessFromEnv(); err != nil {
 		return serverConfig{}, err
 	}
 	if err := config.discordFromEnv(); err != nil {
 		return serverConfig{}, err
 	}
-	if config.headless && os.Getenv("CODECELOT_ADDR") == "" {
+	if config.headless && os.Getenv("CODECELOT_ADDR") == "" && !config.addressFromFile {
 		// Headless defaults to loopback; reaching further needs an
 		// explicit address plus a token (validateHeadless enforces).
 		config.address = "127.0.0.1:8080"

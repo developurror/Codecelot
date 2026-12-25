@@ -213,17 +213,23 @@ cannot reach your home network.
 
 For external agents or a swarm, Codecelot can run with no web UI at
 all, serving only its tools over MCP (stdio or HTTP) under the same
-permissions, confinement, and checkpoints:
+permissions, confinement, and checkpoints. Settings live in one file
+instead of a long list of arguments:
 
 ```sh
-CODECELOT_MCP_TOKEN=change-me docker compose --profile headless --profile agent up --build
-# POST http://127.0.0.1:18081/mcp with Authorization: Bearer change-me
+./run_headless.sh
+# first run creates headless/config.json from the example; edit it
+# (at least mcpToken), then run ./run_headless.sh again to start
+# POST http://127.0.0.1:18081/mcp with Authorization: Bearer <mcpToken>
 ```
 
-Permissions come from `CODECELOT_HEADLESS_PERMISSIONS` at launch;
-`ask` refuses because nobody can answer it. Editor-only checks
-(block tests, rules, chains) refuse plainly headless — native tests
-and `verify_app` are the verification path. Full detail:
+`headless/config.example.json` is the template; your
+`headless/config.json` is gitignored because it holds tokens.
+Permissions, the default project, the published port, the workspace
+folder, and the Discord settings all live there. Environment
+variables and flags still override the file when set. Editor-only
+checks (block tests, rules, chains) refuse plainly headless — native
+tests and `verify_app` are the verification path. Full detail:
 [docs/headless-mcp.md](docs/headless-mcp.md).
 
 ### Discord (commands and approvals, paired with headless)
@@ -233,7 +239,7 @@ A Discord bot can pair with headless mode in one process: concise
 git, approvals) with private replies, and Approve/Deny buttons when
 a permission is set to ask — so agents run over MCP while a human
 approves from Discord. Only allowlisted Discord users may command or
-approve; the bot token comes from the environment only.
+approve; the bot token comes from `headless/config.json` or the environment.
 
 ```sh
 docker compose --profile discord --profile agent up --build

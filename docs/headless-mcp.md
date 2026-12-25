@@ -23,15 +23,40 @@ and commands checkpoint first through the agent container — exactly as
 in the editor. Nothing about the boundary is reimplemented for
 headless; only the transport and the missing human differ.
 
+The normal way is one config file plus one script:
+
 ```sh
+./run_headless.sh
+# first run copies headless/config.example.json to headless/config.json
+# and stops; edit it (at least mcpToken), then run it again to start
+#   -> POST http://127.0.0.1:18081/mcp  with Authorization: Bearer <mcpToken>
+```
+
+`headless/config.json` holds the transport, address, published port,
+workspace folder, default project, MCP token, ask behaviour,
+permissions, and the Discord block. It is gitignored (it holds
+tokens); keep it `chmod 600`. The script reads the port, workspace,
+and Discord switch on the host and starts Compose with the agent
+container; the server reads the rest from the mounted file. Set
+`discord.enabled` to `true` there and the same script starts the
+Discord profile instead. Unknown keys or bad values are startup
+errors, never silently ignored.
+
+Precedence, lowest to highest: defaults, config file, environment,
+flags. So the older shapes still work and can override the file:
+
+```sh
+# Config file directly (a folder means config.json inside it):
+./codecelot-server -config headless/
+
 # HTTP, loopback only (default headless bind):
 CODECELOT_HEADLESS=1 CODECELOT_PROJECT=my-app ./codecelot-server
 #   -> POST http://127.0.0.1:8080/mcp
 
-# stdio, for a local agent process:
+# stdio, for a local agent process (or "transport": "stdio" in the file):
 ./codecelot-server -mcp-stdio -project my-app
 
-# Docker (agent container included for checkpoints/writes):
+# Docker without the script (agent container included):
 CODECELOT_MCP_TOKEN=change-me docker compose --profile headless --profile agent up --build
 #   -> POST http://127.0.0.1:18081/mcp  with Authorization: Bearer change-me
 ```
@@ -44,9 +69,13 @@ refused plainly.
 Permissions are set by the operator at launch, not by a browser
 session:
 
-```sh
-CODECELOT_HEADLESS_PERMISSIONS=read=allow,runChecks=allow,write=allow,runProject=deny,destructive=deny
+```json
+"permissions": {"read": "allow", "runChecks": "allow", "write": "allow",
+                "runProject": "deny", "destructive": "deny"}
 ```
+
+(or the same set as
+`CODECELOT_HEADLESS_PERMISSIONS=read=allow,runChecks=allow,write=allow,runProject=deny,destructive=deny`.)
 
 Unset classes keep the editor defaults (destructive = ask). A typo is
 a startup error, never a silent widening. **Ask has nobody to answer

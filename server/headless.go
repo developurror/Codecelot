@@ -416,19 +416,27 @@ func (config serverConfig) runHeadlessNativeTests(ctx context.Context, project, 
 	}, nil
 }
 
-// headlessFromEnv fills headless fields from the environment. Flags in
-// main override the two mode switches.
+// headlessFromEnv fills headless fields from the environment where set;
+// empty variables leave config-file values alone. Flags in main win.
 func (config *serverConfig) headlessFromEnv() error {
 	if value := os.Getenv("CODECELOT_HEADLESS"); value == "1" || strings.EqualFold(value, "true") {
 		config.headless = true
 	}
-	config.mcpToken = os.Getenv("CODECELOT_MCP_TOKEN")
-	config.headlessAsk = strings.ToLower(strings.TrimSpace(os.Getenv("CODECELOT_HEADLESS_ASK")))
-	config.defaultProject = os.Getenv("CODECELOT_PROJECT")
-	permissions, err := parseHeadlessPermissions(os.Getenv("CODECELOT_HEADLESS_PERMISSIONS"))
-	if err != nil {
-		return err
+	if value := os.Getenv("CODECELOT_MCP_TOKEN"); value != "" {
+		config.mcpToken = value
 	}
-	config.headlessPermissions = permissions
+	if value := os.Getenv("CODECELOT_HEADLESS_ASK"); value != "" {
+		config.headlessAsk = strings.ToLower(strings.TrimSpace(value))
+	}
+	if value := os.Getenv("CODECELOT_PROJECT"); value != "" {
+		config.defaultProject = value
+	}
+	if value := os.Getenv("CODECELOT_HEADLESS_PERMISSIONS"); value != "" {
+		permissions, err := parseHeadlessPermissions(value)
+		if err != nil {
+			return err
+		}
+		config.headlessPermissions = permissions
+	}
 	return nil
 }
