@@ -35,17 +35,51 @@ type headlessFileConfig struct {
 	Ask         string            `json:"ask"` // deny (default) or allow
 	Permissions map[string]string `json:"permissions"`
 	Discord     *struct {
-		Enabled           bool     `json:"enabled"`
-		Port              *int     `json:"port"`
-		Token             string   `json:"token"`
-		PublicKey         string   `json:"publicKey"`
-		ApplicationID     string   `json:"applicationId"`
-		GuildID           string   `json:"guildId"`
-		ApprovalChannelID string   `json:"approvalChannelId"`
-		AllowedUsers      []string `json:"allowedUsers"`
-		AllowedGuilds     []string `json:"allowedGuilds"`
-		AllowedChannels   []string `json:"allowedChannels"`
+		Enabled           bool        `json:"enabled"`
+		Port              *int        `json:"port"`
+		Token             string      `json:"token"`
+		PublicKey         string      `json:"publicKey"`
+		ApplicationID     discordID   `json:"applicationId"`
+		GuildID           discordID   `json:"guildId"`
+		ApprovalChannelID discordID   `json:"approvalChannelId"`
+		AllowedUsers      []discordID `json:"allowedUsers"`
+		AllowedGuilds     []discordID `json:"allowedGuilds"`
+		AllowedChannels   []discordID `json:"allowedChannels"`
 	} `json:"discord"`
+}
+
+// discordID is one Discord snowflake id in the config file. People
+// copy these as bare numbers as often as quoted strings, so both
+// forms load: "123456789012345678" and 123456789012345678. A number
+// keeps its exact digits from the file text (snowflakes are longer
+// than a float can hold exactly). Anything else is a startup error
+// naming the accepted forms instead of a raw unmarshal message.
+type discordID string
+
+func (id *discordID) UnmarshalJSON(data []byte) error {
+	text := strings.TrimSpace(string(data))
+	if text == "null" {
+		*id = ""
+		return nil
+	}
+	if strings.HasPrefix(text, `"`) {
+		var quoted string
+		if err := json.Unmarshal(data, &quoted); err != nil {
+			return err
+		}
+		*id = discordID(strings.TrimSpace(quoted))
+		return nil
+	}
+	for _, character := range text {
+		if character < '0' || character > '9' {
+			return fmt.Errorf("discord ids must be numeric strings or whole numbers (for example \"123456789012345678\" or 123456789012345678), not %s", text)
+		}
+	}
+	if text == "" {
+		return errors.New("discord ids must be numeric strings or whole numbers (for example \"123456789012345678\" or 123456789012345678)")
+	}
+	*id = discordID(text)
+	return nil
 }
 
 // resolveHeadlessConfigPath accepts a config file or its folder
@@ -138,9 +172,18 @@ func (config *serverConfig) applyHeadlessFileConfig(file *headlessFileConfig) er
 			config.discord = true
 		}
 		config.discordToken = strings.TrimSpace(discord.Token)
-		config.discordApplicationID = strings.TrimSpace(discord.ApplicationID)
-		config.discordGuildID = strings.TrimSpace(discord.GuildID)
-		config.discordApprovalChannelID = strings.TrimSpace(discord.ApprovalChannelID)
+		config.discordApplicationID = string(discord.ApplicationID)
+		config.discordGuildID = string(discord.GuildID)
+		config.discordApprovalChannelID = string(discord.ApprovalChannelID)
+		for name, id := range map[string]string{
+			"discord.applicationId":     config.discordApplicationID,
+			"discord.guildId":           config.discordGuildID,
+			"discord.approvalChannelId": config.discordApprovalChannelID,
+		} {
+			if id != "" && !validDiscordID(id) {
+				return fmt.Errorf("headless config: %s must be a numeric Discord id, as a string or a whole number (for example \"123456789012345678\" or 123456789012345678)", name)
+			}
+		}
 		if key := strings.TrimSpace(discord.PublicKey); key != "" {
 			decoded, err := hex.DecodeString(key)
 			if err != nil || len(decoded) != ed25519.PublicKeySize {
@@ -162,15 +205,15 @@ func (config *serverConfig) applyHeadlessFileConfig(file *headlessFileConfig) er
 	return nil
 }
 
-func discordIDSet(name string, ids []string) (map[string]bool, error) {
+func discordIDSet(name string, ids []discordID) (map[string]bool, error) {
 	set := map[string]bool{}
-	for _, id := range ids {
-		id = strings.TrimSpace(id)
+	for _, entry := range ids {
+		id := string(entry)
 		if id == "" {
 			continue
 		}
 		if !validDiscordID(id) {
-			return nil, fmt.Errorf("headless config: %s entries must be numeric Discord ids", name)
+			return nil, fmt.Errorf("headless config: %s entries must be numeric Discord ids, as strings or whole numbers (for example \"123456789012345678\" or 123456789012345678)", name)
 		}
 		set[id] = true
 	}
