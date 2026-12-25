@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -112,6 +113,12 @@ func (config *serverConfig) discordFromEnv() error {
 		if len(config.discordAllowedGuilds) == 0 {
 			config.discordAllowedGuilds = map[string]bool{config.discordGuildID: true}
 		}
+	}
+	if value := strings.TrimSpace(os.Getenv("CODECELOT_DISCORD_PROVIDER_ID")); value != "" {
+		config.discordProviderID = value
+	}
+	if value := strings.TrimSpace(os.Getenv("CODECELOT_DISCORD_MODEL")); value != "" {
+		config.discordModel = value
 	}
 	if value := strings.TrimSpace(os.Getenv("CODECELOT_DISCORD_API_BASE")); value != "" {
 		config.discordAPIBase = strings.TrimRight(value, "/")
@@ -322,9 +329,11 @@ func discordCommandDefinitions() []map[string]any {
 	project := discordStringOption("project", "Project folder (default: CODECELOT_PROJECT)", false)
 	return []map[string]any{{
 		"name":        "codecelot",
-		"description": "Codecelot status, checks, and approvals",
+		"description": "Codecelot agent chat, status, checks, and approvals",
 		"type":        1,
 		"options": []map[string]any{
+			discordSubcommand("ask", "Chat with the configured agent, like the editor chat",
+				discordStringOption("prompt", "What to ask the agent", true), project),
 			discordSubcommand("status", "Processes and checkpoints", project),
 			discordSubcommand("files", "List project files", project,
 				discordStringOption("folder", "Folder to list", false)),
@@ -477,6 +486,7 @@ func (config serverConfig) handleDiscordInteraction(response http.ResponseWriter
 }
 
 const discordHelp = "Codecelot commands (replies are private to you):\n" +
+	"`/codecelot ask prompt` chat with the configured agent (it can edit under the permission table; ask-permissions post Approve/Deny buttons) · " +
 	"`/codecelot status` processes + checkpoints · `files` list files · " +
 	"`search query` find code · `tests` native suite · `verify url` app smoke · " +
 	"`git` status · `approvals` pending requests.\n" +
@@ -513,6 +523,8 @@ func (config serverConfig) handleDiscordCommand(interaction discordInteraction) 
 	var tool string
 	args := map[string]any{}
 	switch subcommand {
+	case "ask":
+		tool = "ask" // handled below, not a tool call
 	case "status":
 		tool = "project_status"
 	case "files":
@@ -541,6 +553,16 @@ func (config serverConfig) handleDiscordCommand(interaction discordInteraction) 
 	}
 	if project == "" {
 		return discordEphemeral("No project named: pass `project`, or set CODECELOT_PROJECT.")
+	}
+	if subcommand == "ask" {
+		if strings.TrimSpace(options["prompt"]) == "" {
+			return discordEphemeral("`ask` needs a prompt.")
+		}
+		go config.runDiscordAsk(interaction, project, strings.TrimSpace(options["prompt"]))
+		return map[string]any{
+			"type": discordCallbackDeferred,
+			"data": map[string]any{"flags": discordFlagEphemeral},
+		}
 	}
 	go config.runDiscordToolCommand(interaction, project, tool, args)
 	return map[string]any{
@@ -689,4 +711,185 @@ func (config serverConfig) handleDiscordButton(interaction discordInteraction) m
 		"type": discordCallbackUpdate,
 		"data": discordMessage(content, []map[string]any{}),
 	}
+}
+
+// --- agent chat ---------------------------------------------------------------
+
+// One ask turn per project at a time: two Discord prompts racing the
+// same project would interleave edits and plan state.
+var discordAskLocks sync.Map // project -> *sync.Mutex
+
+func discordAskLock(project string) *sync.Mutex {
+	lock, _ := discordAskLocks.LoadOrStore(project, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
+
+// discordAgentProvider picks the agent for ask: the configured
+// provider id when set, else the first configured provider with a
+// model. Providers live in the shared config folder, so this is the
+// same agent the editor Settings show.
+func (config serverConfig) discordAgentProvider() (storedProvider, error) {
+	if config.discordProviderID != "" {
+		return config.findProvider(config.discordProviderID)
+	}
+	providers, err := config.loadProviders()
+	if err != nil {
+		return storedProvider{}, err
+	}
+	for _, provider := range providers {
+		if provider.Model != "" {
+			return provider, nil
+		}
+	}
+	return storedProvider{}, errors.New("no agent configured yet: add a provider in the editor Settings (or set discord.providerId in headless/config.json), then ask again")
+}
+
+type discordChatRecorder struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (recorder *discordChatRecorder) Header() http.Header {
+	if recorder.header == nil {
+		recorder.header = http.Header{}
+	}
+	return recorder.header
+}
+func (recorder *discordChatRecorder) Write(data []byte) (int, error) {
+	if recorder.status == 0 {
+		recorder.status = http.StatusOK
+	}
+	return recorder.body.Write(data)
+}
+func (recorder *discordChatRecorder) WriteHeader(status int) { recorder.status = status }
+
+// runDiscordAsk runs one chat turn through the same handleChat the
+// editor uses: same provider, tools, permission table, checkpoints,
+// plan and completion gate. Ask-permissions post Approve/Deny
+// buttons as private follow-ups. The turn is recorded in the shared
+// chat log so an open editor shows it, and the reply is edited into
+// the deferred response (extra chunks as follow-ups).
+func (config serverConfig) runDiscordAsk(interaction discordInteraction, project, prompt string) {
+	reply := func(content string) {
+		chunks := chunkDiscordText(content)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		err := config.discordAPI(ctx, "ask reply", http.MethodPatch,
+			"/webhooks/"+interaction.ApplicationID+"/"+interaction.Token+"/messages/@original",
+			discordMessage(chunks[0], nil), false)
+		if err != nil {
+			log.Printf("discord: could not deliver ask reply: %v", err)
+			return
+		}
+		for _, chunk := range chunks[1:] {
+			message := discordMessage(chunk, nil)
+			message["flags"] = discordFlagEphemeral
+			if err := config.discordAPI(ctx, "ask follow-up", http.MethodPost,
+				"/webhooks/"+interaction.ApplicationID+"/"+interaction.Token,
+				message, false); err != nil {
+				log.Printf("discord: could not deliver ask follow-up: %v", err)
+				return
+			}
+		}
+	}
+	lock := discordAskLock(project)
+	if !lock.TryLock() {
+		reply("⏳ The agent is already working on `" + project + "` from an earlier ask. Wait for that reply, then ask again.")
+		return
+	}
+	defer lock.Unlock()
+
+	provider, err := config.discordAgentProvider()
+	if err != nil {
+		reply("❌ " + err.Error())
+		return
+	}
+	config.appendChatLog(project, "user", prompt, "discord")
+	messages := []map[string]any{}
+	for _, entry := range config.chatLogFor(project) {
+		messages = append(messages, map[string]any{"role": entry.Role, "content": entry.Text})
+	}
+	if len(messages) > 21 {
+		messages = messages[len(messages)-21:]
+	}
+	body, _ := json.Marshal(map[string]any{
+		"providerId": provider.ID,
+		"model":      config.discordModel,
+		"project":    project,
+		"task":       "discord",
+		"messages":   messages,
+		"context":    "Project " + project + " · asked from Discord. An open editor shares this workspace and shows this conversation.",
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 14*time.Minute)
+	defer cancel()
+	ctx = withApprovalNotifier(ctx, func(ctx context.Context, request *approvalRequest) error {
+		message := discordApprovalMessage(request)
+		message["flags"] = discordFlagEphemeral
+		return config.discordAPI(ctx, "approval prompt", http.MethodPost,
+			"/webhooks/"+interaction.ApplicationID+"/"+interaction.Token,
+			message, false)
+	})
+	request := (&http.Request{Method: http.MethodPost}).WithContext(ctx)
+	request.Body = io.NopCloser(bytes.NewReader(body))
+	request.Header = http.Header{"Content-Type": []string{"application/json"}}
+	recorder := &discordChatRecorder{}
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				log.Printf("discord: ask panicked: %v", recovered)
+				recorder.status = http.StatusInternalServerError
+				recorder.body.Reset()
+				recorder.body.WriteString(`{"error":"the agent turn failed inside Codecelot; check the server log"}`)
+			}
+		}()
+		config.handleChat(recorder, request)
+	}()
+	var result struct {
+		Reply      string     `json:"reply"`
+		Proposals  []proposal `json:"proposals"`
+		Incomplete bool       `json:"incomplete"`
+		Blocked    bool       `json:"blocked"`
+		Error      string     `json:"error"`
+	}
+	_ = json.Unmarshal(recorder.body.Bytes(), &result)
+	text := strings.TrimSpace(result.Reply)
+	if text == "" {
+		text = strings.TrimSpace(result.Error)
+	}
+	if text == "" {
+		text = "The agent returned no reply."
+	}
+	if len(result.Proposals) > 0 {
+		text += fmt.Sprintf("\n\n📝 %d proposal(s) waiting in the editor chat to Accept or Reject.", len(result.Proposals))
+	}
+	if result.Blocked {
+		text = "⛔ Blocked.\n" + text
+	} else if result.Incomplete {
+		text = "⚠️ Incomplete.\n" + text
+	}
+	config.appendChatLog(project, "assistant", text, "discord")
+	reply(text)
+}
+
+// chunkDiscordText splits a long agent reply into Discord-sized
+// messages on line boundaries where possible.
+func chunkDiscordText(text string) []string {
+	if utf8.RuneCountInString(text) <= discordContentLimit {
+		return []string{text}
+	}
+	chunks := []string{}
+	for utf8.RuneCountInString(text) > discordContentLimit {
+		runes := []rune(text)
+		cut := discordContentLimit
+		if index := strings.LastIndex(string(runes[:cut]), "\n"); index > cut/2 {
+			cut = utf8.RuneCountInString(string(runes[:cut])[:index])
+		}
+		chunks = append(chunks, strings.TrimSpace(string(runes[:cut])))
+		text = strings.TrimSpace(string(runes[cut:]))
+	}
+	if text != "" {
+		chunks = append(chunks, text)
+	}
+	return chunks
 }

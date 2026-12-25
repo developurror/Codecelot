@@ -235,14 +235,19 @@ tests and `verify_app` are the verification path. Full detail:
 ### Discord (commands and approvals, paired with headless)
 
 A Discord bot can pair with headless mode in one process: concise
-`/codecelot` slash commands (status, files, search, tests, verify,
-git, approvals) with private replies, and Approve/Deny buttons when
-a permission is set to ask — so agents run over MCP while a human
-approves from Discord. Only allowlisted Discord users may command or
+`/codecelot` slash commands (ask the configured agent, status, files,
+search, tests, verify, git, approvals) with private replies, and
+Approve/Deny buttons when a permission is set to ask — chat with the
+agent from Discord like the editor chat, and an open editor shows
+the same conversation. Only allowlisted Discord users may command or
 approve; the bot token comes from `headless/config.json` or the environment.
 
 ```sh
-docker compose --profile discord --profile agent up --build
+# discord.enabled=true in headless/config.json, then:
+./run_headless.sh
+# starts the bot, registers commands, opens a Cloudflare quick
+# tunnel, and prints the Interactions Endpoint URL to paste into
+# the Discord developer portal (General Information -> Save)
 ```
 
 Setup (developer-portal app, env vars, command registration,
